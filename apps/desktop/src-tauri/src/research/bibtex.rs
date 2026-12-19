@@ -6,8 +6,8 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 use crate::research::library::{
-    extract_arxiv_id_from_url, normalize_arxiv_id, normalize_doi, research_note_list,
-    research_paper_get,
+    extract_arxiv_id_from_url, load_notes_by_paper_ids, load_papers_by_ids, normalize_arxiv_id,
+    normalize_doi,
 };
 use crate::research::types::{
     CitationExportFormat, CitationExportInput, CitationExportResult, PaperCreateInput,
@@ -1743,23 +1743,37 @@ pub fn research_citations_export(
         return Err(AppError::invalid_input("paperIds must not be empty"));
     }
     let include_notes = input.include_notes.unwrap_or(false);
+    let want_notes = include_notes
+        && matches!(
+            input.format,
+            CitationExportFormat::Bibtex | CitationExportFormat::Ris
+        );
+    let papers_map = load_papers_by_ids(conn, &input.paper_ids)?;
+    for pid in &input.paper_ids {
+        if !papers_map.contains_key(pid) {
+            return Err(AppError::paper_not_found(pid));
+        }
+    }
+    let notes_map = if want_notes {
+        load_notes_by_paper_ids(conn, &input.paper_ids)?
+    } else {
+        HashMap::new()
+    };
     let mut formatted = Vec::with_capacity(input.paper_ids.len());
     for pid in &input.paper_ids {
-        let paper = research_paper_get(conn, pid)?;
-        let notes_opt = if include_notes
-            && matches!(
-                input.format,
-                CitationExportFormat::Bibtex | CitationExportFormat::Ris
-            ) {
-            Some(research_note_list(conn, &paper.id, None)?)
+        let paper = papers_map
+            .get(pid)
+            .ok_or_else(|| AppError::paper_not_found(pid))?;
+        let notes_slice = if want_notes {
+            Some(notes_map.get(&paper.id).map_or(&[][..], Vec::as_slice))
         } else {
             None
         };
         let item = match input.format {
-            CitationExportFormat::Bibtex => format_bibtex_inner(&paper, notes_opt.as_deref()),
-            CitationExportFormat::Ris => format_ris_inner(&paper, notes_opt.as_deref()),
-            CitationExportFormat::Apa => format_apa7(&paper),
-            CitationExportFormat::Gbt7714 => format_gbt7714(&paper),
+            CitationExportFormat::Bibtex => format_bibtex_inner(paper, notes_slice),
+            CitationExportFormat::Ris => format_ris_inner(paper, notes_slice),
+            CitationExportFormat::Apa => format_apa7(paper),
+            CitationExportFormat::Gbt7714 => format_gbt7714(paper),
         };
         formatted.push(item);
     }

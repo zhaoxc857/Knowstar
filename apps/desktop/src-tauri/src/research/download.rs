@@ -586,7 +586,7 @@ where
             .map(ToOwned::to_owned);
 
         let target_paper_id = if let Some(pid) = existing_paper_id.as_deref() {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             let p = research_paper_get(&conn, pid)?;
             p.id
         } else {
@@ -673,7 +673,7 @@ where
     let error_emitted = Arc::new(AtomicBool::new(false));
     let res: AppResult<PaperView> = async {
         let paper = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             research_paper_get(&conn, paper_id)?
         };
         let trimmed_override = pdf_url_override

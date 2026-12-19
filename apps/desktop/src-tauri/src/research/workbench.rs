@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
@@ -707,6 +707,18 @@ fn opt_trimmed(raw: Option<&str>) -> Option<String> {
         .map(ToOwned::to_owned)
 }
 
+#[inline]
+fn sql_enum_err(col: usize, err: AppError) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        col,
+        rusqlite::types::Type::Text,
+        Box::new(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            err.message,
+        )),
+    )
+}
+
 fn parse_fact_code_num(code: &str) -> Option<u32> {
     let trimmed = code.trim();
     let rest = trimmed.strip_prefix('N').or_else(|| trimmed.strip_prefix('n'))?;
@@ -754,16 +766,8 @@ pub fn get_charter(conn: &Connection, project_id: &str) -> AppResult<Option<Rese
                 let proto_raw: String = r.get(7)?;
                 let status_raw: String = r.get(9)?;
                 let ep_raw: String = r.get(10)?;
-                let status = CharterStatus::from_db(&status_raw).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        9,
-                        rusqlite::types::Type::Text,
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            e.message,
-                        )),
-                    )
-                })?;
+                let status =
+                    CharterStatus::from_db(&status_raw).map_err(|e| sql_enum_err(9, e))?;
                 let epistemic_mode =
                     EpistemicMode::from_db(&ep_raw).unwrap_or(EpistemicMode::Exploration);
                 Ok(ResearchCharter {
@@ -907,16 +911,7 @@ pub fn upsert_charter(
 fn map_screening_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResearchScreening> {
     let authors_raw: String = row.get(5)?;
     let stage_raw: String = row.get(9)?;
-    let stage = ScreeningStage::from_db(&stage_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(
-            9,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e.message,
-            )),
-        )
-    })?;
+    let stage = ScreeningStage::from_db(&stage_raw).map_err(|e| sql_enum_err(9, e))?;
     Ok(ResearchScreening {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1105,10 +1100,32 @@ pub fn batch_decide_screening(
     }
     tx.commit()?;
 
+    let mut unique_ids = updated_ids.clone();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    let mut by_id: HashMap<String, ResearchScreening> = HashMap::with_capacity(unique_ids.len());
+    for batch in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let sql = format!(
+            "SELECT id, project_id, paper_id, external_id, title, authors_json,
+                    year, venue, query_provenance, stage, reason, decided_by,
+                    created_at, updated_at
+             FROM research_screening
+             WHERE id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), map_screening_row)?;
+        for r in rows {
+            let rec = r?;
+            by_id.insert(rec.id.clone(), rec);
+        }
+    }
+
     let mut out = Vec::with_capacity(updated_ids.len());
     for sid in updated_ids {
-        if let Some(rec) = get_screening_by_id(conn, &sid)? {
-            out.push(rec);
+        if let Some(rec) = by_id.get(&sid) {
+            out.push(rec.clone());
         }
     }
     Ok(out)
@@ -1267,16 +1284,7 @@ pub fn list_paper_evidence(conn: &Connection, project_id: &str) -> AppResult<Vec
 
 fn map_result_fact_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ResultFact> {
     let status_raw: String = row.get(11)?;
-    let status = ResultFactStatus::from_db(&status_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(
-            11,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e.message,
-            )),
-        )
-    })?;
+    let status = ResultFactStatus::from_db(&status_raw).map_err(|e| sql_enum_err(11, e))?;
     Ok(ResultFact {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1483,16 +1491,8 @@ fn map_manuscript_section_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Manus
     let outline_raw: String = row.get(6)?;
     let glossary_raw: String = row.get(8)?;
     let status_raw: String = row.get(10)?;
-    let status = ManuscriptSectionStatus::from_db(&status_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(
-            10,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e.message,
-            )),
-        )
-    })?;
+    let status =
+        ManuscriptSectionStatus::from_db(&status_raw).map_err(|e| sql_enum_err(10, e))?;
     Ok(ManuscriptSection {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1545,16 +1545,8 @@ pub fn upsert_manuscript_section(
             [&id],
             |r| {
                 let status_raw: String = r.get(8)?;
-                let status = ManuscriptSectionStatus::from_db(&status_raw).map_err(|e| {
-                    rusqlite::Error::FromSqlConversionFailure(
-                        8,
-                        rusqlite::types::Type::Text,
-                        Box::new(std::io::Error::new(
-                            std::io::ErrorKind::InvalidData,
-                            e.message,
-                        )),
-                    )
-                })?;
+                let status = ManuscriptSectionStatus::from_db(&status_raw)
+                    .map_err(|e| sql_enum_err(8, e))?;
                 Ok(ExistingSectionMeta {
                     project_id: r.get(0)?,
                     parent_id: r.get(1)?,
@@ -1732,16 +1724,7 @@ fn map_claim_audit_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ClaimAudit> 
     let links_raw: String = row.get(6)?;
     let status_raw: String = row.get(7)?;
     let review_raw: String = row.get(9)?;
-    let audit_status = ClaimAuditStatus::from_db(&status_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(
-            7,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                e.message,
-            )),
-        )
-    })?;
+    let audit_status = ClaimAuditStatus::from_db(&status_raw).map_err(|e| sql_enum_err(7, e))?;
     Ok(ClaimAudit {
         id: row.get(0)?,
         project_id: row.get(1)?,
@@ -1928,20 +1911,8 @@ fn map_dataset_spec_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResearchDatas
     let leakage_json: String = r.get(7)?;
     let status_raw: String = r.get(12)?;
 
-    let role = DatasetRole::from_db(&role_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(
-            3,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.message)),
-        )
-    })?;
-    let status = DatasetSpecStatus::from_db(&status_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(
-            12,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.message)),
-        )
-    })?;
+    let role = DatasetRole::from_db(&role_raw).map_err(|e| sql_enum_err(3, e))?;
+    let status = DatasetSpecStatus::from_db(&status_raw).map_err(|e| sql_enum_err(12, e))?;
 
     let schema = serde_json::from_str(&schema_json).unwrap_or_else(|_| serde_json::json!({}));
     let split_strategy =
@@ -2265,13 +2236,7 @@ fn map_experiment_plan_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<ResearchEx
     let bound_codes_json: String = r.get(8)?;
     let status_raw: String = r.get(11)?;
 
-    let status = ExperimentPlanStatus::from_db(&status_raw).map_err(|e| {
-        rusqlite::Error::FromSqlConversionFailure(
-            11,
-            rusqlite::types::Type::Text,
-            Box::new(std::io::Error::new(std::io::ErrorKind::InvalidData, e.message)),
-        )
-    })?;
+    let status = ExperimentPlanStatus::from_db(&status_raw).map_err(|e| sql_enum_err(11, e))?;
 
     let baselines =
         serde_json::from_str(&baselines_json).unwrap_or_else(|_| serde_json::json!([]));

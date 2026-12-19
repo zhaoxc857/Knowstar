@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, params_from_iter};
 
 use crate::error::{AppError, AppResult};
 use crate::research::bibtex::{
@@ -113,7 +113,7 @@ pub async fn research_paper_import_bib(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let _ = research_project_get(&conn, pid)?;
     }
 
@@ -1226,7 +1226,7 @@ pub async fn research_zotero_inspect(
     zotero_dir: Option<String>,
 ) -> AppResult<ZoteroInspectResult> {
     let settings = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         get_settings(&conn)?
     };
     let detected = detect_default_zotero_dir(&settings);
@@ -1368,10 +1368,19 @@ fn read_zotero_snapshot(
         let target_cids = collect_descendant_collection_ids(&zconn, root_cid, has_deleted_cols)?;
         let mut set = HashSet::new();
         if !target_cids.is_empty() {
-            let mut stmt =
-                zconn.prepare("SELECT DISTINCT itemID FROM collectionItems WHERE collectionID = ?1")?;
-            for cid in target_cids {
-                for r in stmt.query_map([cid], |r| r.get::<_, i64>(0))? {
+            let mut sorted_cids: Vec<i64> = target_cids.into_iter().collect();
+            sorted_cids.sort_unstable();
+            sorted_cids.dedup();
+            for batch in sorted_cids.chunks(200) {
+                let placeholders = vec!["?"; batch.len()].join(", ");
+                let sql = format!(
+                    "SELECT DISTINCT itemID FROM collectionItems WHERE collectionID IN ({placeholders})"
+                );
+                let mut stmt = zconn.prepare(&sql)?;
+                let rows = stmt.query_map(params_from_iter(batch.iter().copied()), |r| {
+                    r.get::<_, i64>(0)
+                })?;
+                for r in rows {
                     set.insert(r?);
                 }
             }
@@ -1424,112 +1433,7 @@ fn read_zotero_snapshot(
         .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let storage_dir = zotero_dir.join("storage");
-    let canon_storage = if storage_dir.is_dir() {
-        std::fs::canonicalize(&storage_dir).ok()
-    } else {
-        None
-    };
-
-    let mut fields_stmt = zconn.prepare(
-        "SELECT f.fieldName, idv.value
-         FROM itemData id
-         JOIN fields f ON f.fieldID = id.fieldID
-         JOIN itemDataValues idv ON idv.valueID = id.valueID
-         WHERE id.itemID = ?1",
-    )?;
-    let mut creators_stmt = zconn.prepare(
-        "SELECT c.firstName, c.lastName
-         FROM itemCreators ic
-         JOIN creators c ON c.creatorID = ic.creatorID
-         WHERE ic.itemID = ?1
-         ORDER BY ic.orderIndex ASC",
-    )?;
-    let mut tags_stmt = if table_exists(&zconn, "itemTags") && table_exists(&zconn, "tags") {
-        Some(zconn.prepare(
-            "SELECT DISTINCT t.name
-             FROM itemTags it
-             JOIN tags t ON t.tagID = it.tagID
-             WHERE it.itemID = ?1
-             ORDER BY t.name ASC",
-        )?)
-    } else {
-        None
-    };
-    let mut notes_stmt = if import_notes && table_exists(&zconn, "itemNotes") {
-        let note_sql = if has_deleted_items {
-            "SELECT n.note
-             FROM itemNotes n
-             JOIN items ni ON ni.itemID = n.itemID
-             LEFT JOIN deletedItems d ON d.itemID = ni.itemID
-             WHERE n.parentItemID = ?1 AND d.itemID IS NULL
-             ORDER BY n.itemID ASC"
-        } else {
-            "SELECT n.note
-             FROM itemNotes n
-             WHERE n.parentItemID = ?1
-             ORDER BY n.itemID ASC"
-        };
-        Some(zconn.prepare(note_sql)?)
-    } else {
-        None
-    };
-    let mut annot_stmt = if import_notes
-        && table_exists(&zconn, "itemAnnotations")
-        && table_exists(&zconn, "itemAttachments")
-        && column_exists(&zconn, "itemAnnotations", "text")
-        && column_exists(&zconn, "itemAnnotations", "comment")
-    {
-        let page_expr = if column_exists(&zconn, "itemAnnotations", "pageLabel") {
-            "a.pageLabel"
-        } else {
-            "NULL"
-        };
-        let annot_sql = if has_deleted_items {
-            format!(
-                "SELECT a.text, a.comment, {page_expr}
-                 FROM itemAnnotations a
-                 JOIN itemAttachments ia ON ia.itemID = a.parentItemID
-                 LEFT JOIN deletedItems da ON da.itemID = a.itemID
-                 LEFT JOIN deletedItems di ON di.itemID = ia.itemID
-                 WHERE ia.parentItemID = ?1 AND da.itemID IS NULL AND di.itemID IS NULL
-                 ORDER BY a.itemID ASC"
-            )
-        } else {
-            format!(
-                "SELECT a.text, a.comment, {page_expr}
-                 FROM itemAnnotations a
-                 JOIN itemAttachments ia ON ia.itemID = a.parentItemID
-                 WHERE ia.parentItemID = ?1
-                 ORDER BY a.itemID ASC"
-            )
-        };
-        Some(zconn.prepare(&annot_sql)?)
-    } else {
-        None
-    };
-    let has_attachments = resolve_attachments && table_exists(&zconn, "itemAttachments");
-    let mut att_stmt = if has_attachments {
-        let att_sql = if has_deleted_items {
-            "SELECT ai.key, ia.path, ia.contentType
-             FROM itemAttachments ia
-             JOIN items ai ON ai.itemID = ia.itemID
-             LEFT JOIN deletedItems d ON d.itemID = ai.itemID
-             WHERE ia.parentItemID = ?1 AND d.itemID IS NULL
-             ORDER BY ia.itemID ASC"
-        } else {
-            "SELECT ai.key, ia.path, ia.contentType
-             FROM itemAttachments ia
-             JOIN items ai ON ai.itemID = ia.itemID
-             WHERE ia.parentItemID = ?1
-             ORDER BY ia.itemID ASC"
-        };
-        Some(zconn.prepare(att_sql)?)
-    } else {
-        None
-    };
-
-    let mut extracted = Vec::new();
+    let mut target_item_ids: Vec<i64> = Vec::new();
     for (item_id, _item_key, type_name) in raw_items {
         if matches!(
             type_name.as_str(),
@@ -1542,64 +1446,155 @@ fn read_zotero_snapshot(
         {
             continue;
         }
+        target_item_ids.push(item_id);
+    }
+    if target_item_ids.is_empty() {
+        return Ok(Vec::new());
+    }
 
-        let mut field_map: HashMap<String, String> = HashMap::new();
-        let frows = fields_stmt.query_map([item_id], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for fr in frows {
-            let (k, v) = fr?;
-            if !v.trim().is_empty() {
-                field_map.insert(k, v);
-            }
-        }
+    let storage_dir = zotero_dir.join("storage");
+    let canon_storage = if storage_dir.is_dir() {
+        std::fs::canonicalize(&storage_dir).ok()
+    } else {
+        None
+    };
 
-        let Some(title) = field_map.get("title").map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) else {
-            continue;
-        };
+    let mut unique_ids = target_item_ids.clone();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
 
-        let mut authors = Vec::new();
-        let crows = creators_stmt.query_map([item_id], |r| {
+    let mut fields_by_item: HashMap<i64, HashMap<String, String>> =
+        HashMap::with_capacity(unique_ids.len());
+    for batch in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let sql = format!(
+            "SELECT id.itemID, f.fieldName, idv.value
+             FROM itemData id
+             JOIN fields f ON f.fieldID = id.fieldID
+             JOIN itemDataValues idv ON idv.valueID = id.valueID
+             WHERE id.itemID IN ({placeholders})"
+        );
+        let mut stmt = zconn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(batch.iter().copied()), |r| {
             Ok((
-                r.get::<_, Option<String>>(0)?.unwrap_or_default(),
-                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
             ))
         })?;
-        for cr in crows {
-            let (first, last) = cr?;
+        for fr in rows {
+            let (item_id, k, v) = fr?;
+            if !v.trim().is_empty() {
+                fields_by_item.entry(item_id).or_default().insert(k, v);
+            }
+        }
+    }
+
+    let mut titled_ids: Vec<i64> = target_item_ids
+        .iter()
+        .copied()
+        .filter(|id| {
+            fields_by_item
+                .get(id)
+                .and_then(|m| m.get("title"))
+                .is_some_and(|t| !t.trim().is_empty())
+        })
+        .collect();
+    if titled_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    titled_ids.sort_unstable();
+    titled_ids.dedup();
+
+    let mut creators_by_item: HashMap<i64, Vec<String>> = HashMap::with_capacity(titled_ids.len());
+    for batch in titled_ids.chunks(200) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let sql = format!(
+            "SELECT ic.itemID, c.firstName, c.lastName
+             FROM itemCreators ic
+             JOIN creators c ON c.creatorID = ic.creatorID
+             WHERE ic.itemID IN ({placeholders})
+             ORDER BY ic.itemID ASC, ic.orderIndex ASC"
+        );
+        let mut stmt = zconn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(batch.iter().copied()), |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, Option<String>>(1)?.unwrap_or_default(),
+                r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+            ))
+        })?;
+        for cr in rows {
+            let (item_id, first, last) = cr?;
             let full = match (first.trim(), last.trim()) {
                 ("", "") => continue,
                 ("", l) => l.to_string(),
                 (f, "") => f.to_string(),
                 (f, l) => format!("{f} {l}"),
             };
-            authors.push(full);
+            creators_by_item.entry(item_id).or_default().push(full);
         }
+    }
 
-        let mut tags = Vec::new();
-        if let Some(ref mut tstmt) = tags_stmt {
-            for tr in tstmt.query_map([item_id], |r| r.get::<_, String>(0))? {
-                let t = tr?.trim().to_string();
-                if !t.is_empty() && !tags.contains(&t) {
-                    tags.push(t);
+    let mut tags_by_item: HashMap<i64, Vec<String>> = HashMap::new();
+    if table_exists(&zconn, "itemTags") && table_exists(&zconn, "tags") {
+        for batch in titled_ids.chunks(200) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let sql = format!(
+                "SELECT DISTINCT it.itemID, t.name
+                 FROM itemTags it
+                 JOIN tags t ON t.tagID = it.tagID
+                 WHERE it.itemID IN ({placeholders})
+                 ORDER BY it.itemID ASC, t.name ASC"
+            );
+            let mut stmt = zconn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(batch.iter().copied()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for tr in rows {
+                let (item_id, raw_tag) = tr?;
+                let t = raw_tag.trim().to_string();
+                if !t.is_empty() {
+                    let list = tags_by_item.entry(item_id).or_default();
+                    if !list.contains(&t) {
+                        list.push(t);
+                    }
                 }
             }
         }
+    }
 
-        let bibtex_raw = extract_bbt_citekey(&field_map).map(|citekey| {
-            format!(
-                "@article{{{citekey},\n  title = {{{}}},\n}}",
-                escape_bibtex_field(&title)
-            )
-        });
-
-        let mut notes = Vec::new();
-        if let Some(ref mut nstmt) = notes_stmt {
-            for nr in nstmt.query_map([item_id], |r| r.get::<_, Option<String>>(0))? {
-                if let Some(raw_html) = nr? {
+    let mut notes_by_item: HashMap<i64, Vec<ZoteroExtractedNote>> = HashMap::new();
+    if import_notes && table_exists(&zconn, "itemNotes") {
+        for batch in titled_ids.chunks(200) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let note_sql = if has_deleted_items {
+                format!(
+                    "SELECT n.parentItemID, n.note
+                     FROM itemNotes n
+                     JOIN items ni ON ni.itemID = n.itemID
+                     LEFT JOIN deletedItems d ON d.itemID = ni.itemID
+                     WHERE n.parentItemID IN ({placeholders}) AND d.itemID IS NULL
+                     ORDER BY n.parentItemID ASC, n.itemID ASC"
+                )
+            } else {
+                format!(
+                    "SELECT n.parentItemID, n.note
+                     FROM itemNotes n
+                     WHERE n.parentItemID IN ({placeholders})
+                     ORDER BY n.parentItemID ASC, n.itemID ASC"
+                )
+            };
+            let mut stmt = zconn.prepare(&note_sql)?;
+            let rows = stmt.query_map(params_from_iter(batch.iter().copied()), |r| {
+                Ok((r.get::<_, i64>(0)?, r.get::<_, Option<String>>(1)?))
+            })?;
+            for nr in rows {
+                let (parent_id, html_opt) = nr?;
+                if let Some(raw_html) = html_opt {
                     let md = html_note_to_markdown(&raw_html);
                     if !md.is_empty() {
-                        notes.push(ZoteroExtractedNote {
+                        notes_by_item.entry(parent_id).or_default().push(ZoteroExtractedNote {
                             page_number: Some(1),
                             quote_text: None,
                             content_md: md,
@@ -1608,16 +1603,51 @@ fn read_zotero_snapshot(
                 }
             }
         }
-        if let Some(ref mut astmt) = annot_stmt {
-            let arows = astmt.query_map([item_id], |r| {
+    }
+
+    if import_notes
+        && table_exists(&zconn, "itemAnnotations")
+        && table_exists(&zconn, "itemAttachments")
+        && column_exists(&zconn, "itemAnnotations", "text")
+        && column_exists(&zconn, "itemAnnotations", "comment")
+    {
+        let page_expr = if column_exists(&zconn, "itemAnnotations", "pageLabel") {
+            "a.pageLabel"
+        } else {
+            "NULL"
+        };
+        for batch in titled_ids.chunks(200) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let annot_sql = if has_deleted_items {
+                format!(
+                    "SELECT ia.parentItemID, a.text, a.comment, {page_expr}
+                     FROM itemAnnotations a
+                     JOIN itemAttachments ia ON ia.itemID = a.parentItemID
+                     LEFT JOIN deletedItems da ON da.itemID = a.itemID
+                     LEFT JOIN deletedItems di ON di.itemID = ia.itemID
+                     WHERE ia.parentItemID IN ({placeholders}) AND da.itemID IS NULL AND di.itemID IS NULL
+                     ORDER BY ia.parentItemID ASC, a.itemID ASC"
+                )
+            } else {
+                format!(
+                    "SELECT ia.parentItemID, a.text, a.comment, {page_expr}
+                     FROM itemAnnotations a
+                     JOIN itemAttachments ia ON ia.itemID = a.parentItemID
+                     WHERE ia.parentItemID IN ({placeholders})
+                     ORDER BY ia.parentItemID ASC, a.itemID ASC"
+                )
+            };
+            let mut stmt = zconn.prepare(&annot_sql)?;
+            let rows = stmt.query_map(params_from_iter(batch.iter().copied()), |r| {
                 Ok((
-                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, i64>(0)?,
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })?;
-            for ar in arows {
-                let (text_opt, comment_opt, page_opt) = ar?;
+            for ar in rows {
+                let (parent_id, text_opt, comment_opt, page_opt) = ar?;
                 let quote = text_opt
                     .map(|s| s.trim().to_string())
                     .filter(|s| !s.is_empty());
@@ -1629,13 +1659,79 @@ fn read_zotero_snapshot(
                     (None, Some(q)) => format!("> {q}"),
                     (None, None) => continue,
                 };
-                notes.push(ZoteroExtractedNote {
+                notes_by_item.entry(parent_id).or_default().push(ZoteroExtractedNote {
                     page_number: parse_page_label(page_opt.as_deref()),
                     quote_text: quote,
                     content_md,
                 });
             }
         }
+    }
+
+    type RawAttachmentTuple = (String, Option<String>, Option<String>);
+    let mut attachments_by_item: HashMap<i64, Vec<RawAttachmentTuple>> = HashMap::new();
+    if resolve_attachments && table_exists(&zconn, "itemAttachments") {
+        for batch in titled_ids.chunks(200) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let att_sql = if has_deleted_items {
+                format!(
+                    "SELECT ia.parentItemID, ai.key, ia.path, ia.contentType
+                     FROM itemAttachments ia
+                     JOIN items ai ON ai.itemID = ia.itemID
+                     LEFT JOIN deletedItems d ON d.itemID = ai.itemID
+                     WHERE ia.parentItemID IN ({placeholders}) AND d.itemID IS NULL
+                     ORDER BY ia.parentItemID ASC, ia.itemID ASC"
+                )
+            } else {
+                format!(
+                    "SELECT ia.parentItemID, ai.key, ia.path, ia.contentType
+                     FROM itemAttachments ia
+                     JOIN items ai ON ai.itemID = ia.itemID
+                     WHERE ia.parentItemID IN ({placeholders})
+                     ORDER BY ia.parentItemID ASC, ia.itemID ASC"
+                )
+            };
+            let mut stmt = zconn.prepare(&att_sql)?;
+            let rows = stmt.query_map(params_from_iter(batch.iter().copied()), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
+            })?;
+            for ar in rows {
+                let (parent_id, att_key, path_opt, ct_opt) = ar?;
+                attachments_by_item
+                    .entry(parent_id)
+                    .or_default()
+                    .push((att_key, path_opt, ct_opt));
+            }
+        }
+    }
+
+    let mut extracted = Vec::with_capacity(titled_ids.len());
+    for item_id in target_item_ids {
+        let Some(field_map) = fields_by_item.remove(&item_id) else {
+            continue;
+        };
+        let Some(title) = field_map
+            .get("title")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+
+        let authors = creators_by_item.remove(&item_id).unwrap_or_default();
+        let tags = tags_by_item.remove(&item_id).unwrap_or_default();
+        let bibtex_raw = extract_bbt_citekey(&field_map).map(|citekey| {
+            format!(
+                "@article{{{citekey},\n  title = {{{}}},\n}}",
+                escape_bibtex_field(&title)
+            )
+        });
+        let notes = notes_by_item.remove(&item_id).unwrap_or_default();
 
         let year = field_map.get("date").and_then(|d| {
             let mut digits = String::new();
@@ -1674,16 +1770,8 @@ fn read_zotero_snapshot(
 
         let mut pdf_paths = Vec::new();
         let mut item_warnings = Vec::new();
-        if let Some(ref mut att_stmt) = att_stmt {
-            let att_rows = att_stmt.query_map([item_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, Option<String>>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
-            })?;
-            for ar in att_rows {
-                let (att_key, path_opt, ct_opt) = ar?;
+        if let Some(att_rows) = attachments_by_item.remove(&item_id) {
+            for (att_key, path_opt, ct_opt) in att_rows {
                 let Some(raw_path) = path_opt else { continue };
                 let is_pdf_ct = ct_opt
                     .as_deref()
@@ -1729,7 +1817,7 @@ pub async fn research_zotero_scan_import(
     let trimmed_dir = input.zotero_dir.trim();
     let zotero_dir = if trimmed_dir.is_empty() {
         let settings = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             get_settings(&conn)?
         };
         detect_default_zotero_dir(&settings).ok_or_else(|| {
@@ -1752,7 +1840,7 @@ pub async fn research_zotero_scan_import(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let _ = research_project_get(&conn, pid)?;
     }
 
@@ -1941,7 +2029,7 @@ pub(crate) async fn research_zotero_push_papers_to_endpoint(
     }
     let validated_endpoint = assert_valid_zotero_connector_endpoint(endpoint, false)?;
     let ris_res = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         research_citations_export(
             &conn,
             CitationExportInput {

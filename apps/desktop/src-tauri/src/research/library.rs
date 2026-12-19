@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
@@ -425,12 +425,222 @@ fn map_paper_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PaperView> {
 }
 
 fn hydrate_paper_projects(conn: &Connection, papers: &mut [PaperView]) -> AppResult<()> {
+    if papers.is_empty() {
+        return Ok(());
+    }
+    let mut unique_ids: Vec<String> = papers.iter().map(|p| p.id.clone()).collect();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+
+    let mut by_paper: HashMap<String, (Vec<String>, BTreeMap<String, ProjectPaperRole>)> =
+        HashMap::with_capacity(unique_ids.len());
+    for batch in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let sql = format!(
+            "SELECT rpp.paper_id, rpp.project_id, rpp.role
+             FROM research_project_paper rpp
+             JOIN research_project rp ON rp.id = rpp.project_id
+             WHERE rp.deleted_at IS NULL AND rpp.paper_id IN ({placeholders})
+             ORDER BY rpp.added_at ASC, rpp.project_id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for r in rows {
+            let (paper_id, project_id, role_raw) = r?;
+            let role = ProjectPaperRole::from_db(&role_raw).unwrap_or(ProjectPaperRole::Related);
+            let entry = by_paper
+                .entry(paper_id)
+                .or_insert_with(|| (Vec::new(), BTreeMap::new()));
+            entry.0.push(project_id.clone());
+            entry.1.insert(project_id, role);
+        }
+    }
+
     for p in papers {
-        let (ids, roles) = load_paper_projects(conn, &p.id)?;
-        p.project_ids = ids;
-        p.project_roles = roles;
+        if let Some((ids, roles)) = by_paper.get(&p.id) {
+            p.project_ids = ids.clone();
+            p.project_roles = roles.clone();
+        } else {
+            p.project_ids.clear();
+            p.project_roles.clear();
+        }
     }
     Ok(())
+}
+
+pub(crate) fn load_papers_by_ids(
+    conn: &Connection,
+    paper_ids: &[String],
+) -> AppResult<HashMap<String, PaperView>> {
+    let mut unique_ids: Vec<String> = paper_ids
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    if unique_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut fetched = Vec::with_capacity(unique_ids.len());
+    for batch in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let sql = format!(
+            "SELECT {PAPER_SELECT_COLS}
+             FROM paper p
+             LEFT JOIN material m ON m.id = p.material_id AND m.deleted_at IS NULL
+             WHERE p.deleted_at IS NULL AND p.id IN ({placeholders})"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), map_paper_row)?;
+        for r in rows {
+            fetched.push(r?);
+        }
+    }
+
+    hydrate_paper_projects(conn, &mut fetched)?;
+    Ok(fetched.into_iter().map(|p| (p.id.clone(), p)).collect())
+}
+
+pub(crate) fn load_notes_by_paper_ids(
+    conn: &Connection,
+    paper_ids: &[String],
+) -> AppResult<HashMap<String, Vec<PaperNoteView>>> {
+    let mut unique_ids: Vec<String> = paper_ids
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    if unique_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut out: HashMap<String, Vec<PaperNoteView>> = HashMap::new();
+    for batch in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let sql = format!(
+            "SELECT id, paper_id, page_number, quote_text, content_md, note_kind, created_at, updated_at
+             FROM paper_note
+             WHERE deleted_at IS NULL AND paper_id IN ({placeholders})
+             ORDER BY page_number ASC, created_at ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            let kind_raw: String = r.get(5)?;
+            Ok(PaperNoteView {
+                id: r.get(0)?,
+                paper_id: r.get(1)?,
+                page_number: r.get(2)?,
+                quote_text: r.get(3)?,
+                content_md: r.get(4)?,
+                note_kind: PaperNoteKind::from_db(&kind_raw).unwrap_or(PaperNoteKind::Insight),
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+            })
+        })?;
+        for r in rows {
+            let note = r?;
+            out.entry(note.paper_id.clone()).or_default().push(note);
+        }
+    }
+    Ok(out)
+}
+
+#[derive(Debug, Default)]
+pub(crate) struct LocalPaperLookupIndex {
+    by_doi: HashMap<String, String>,
+    by_arxiv: HashMap<String, String>,
+    by_title_year: HashMap<(String, i32), String>,
+}
+
+impl LocalPaperLookupIndex {
+    pub(crate) fn load(conn: &Connection) -> AppResult<Self> {
+        let mut stmt = conn.prepare(
+            "SELECT id, doi, arxiv_id, title, year
+             FROM paper
+             WHERE deleted_at IS NULL
+             ORDER BY created_at ASC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i32>>(4)?,
+            ))
+        })?;
+
+        let mut idx = Self::default();
+        for row in rows {
+            let (id, doi, arxiv_id, title, year) = row?;
+            if let Some(raw_doi) = doi.as_deref() {
+                let raw_lower = raw_doi.trim().to_lowercase();
+                if !raw_lower.is_empty() {
+                    idx.by_doi.entry(raw_lower).or_insert_with(|| id.clone());
+                }
+                if let Some(norm_doi) = normalize_doi(Some(raw_doi)) {
+                    idx.by_doi.entry(norm_doi).or_insert_with(|| id.clone());
+                }
+            }
+            if let Some(raw_arxiv) = arxiv_id.as_deref() {
+                let raw_lower = raw_arxiv.trim().to_lowercase();
+                if !raw_lower.is_empty() {
+                    idx.by_arxiv.entry(raw_lower).or_insert_with(|| id.clone());
+                }
+                if let Some(norm_arxiv) = normalize_arxiv_id(Some(raw_arxiv)) {
+                    idx.by_arxiv.entry(norm_arxiv).or_insert_with(|| id.clone());
+                }
+            }
+            let norm_title = title.trim();
+            if !norm_title.is_empty()
+                && let Some(y) = year
+            {
+                idx.by_title_year
+                    .entry((norm_title.to_lowercase(), y))
+                    .or_insert_with(|| id.clone());
+            }
+        }
+        Ok(idx)
+    }
+
+    pub(crate) fn find(
+        &self,
+        doi: Option<&str>,
+        arxiv_id: Option<&str>,
+        title: Option<&str>,
+        year: Option<i32>,
+    ) -> Option<String> {
+        if let Some(norm_doi) = normalize_doi(doi)
+            && let Some(id) = self.by_doi.get(&norm_doi)
+        {
+            return Some(id.clone());
+        }
+        if let Some(norm_arxiv) = normalize_arxiv_id(arxiv_id)
+            && let Some(id) = self.by_arxiv.get(&norm_arxiv)
+        {
+            return Some(id.clone());
+        }
+        if let Some(norm_title) = title.map(str::trim).filter(|s| !s.is_empty())
+            && let Some(y) = year
+            && let Some(id) = self.by_title_year.get(&(norm_title.to_lowercase(), y))
+        {
+            return Some(id.clone());
+        }
+        None
+    }
 }
 
 pub fn research_paper_get(conn: &Connection, id: &str) -> AppResult<PaperView> {
@@ -1360,6 +1570,74 @@ mod tests {
         assert_eq!(all_proj.len(), 525);
         let all_lib = list_papers_unbounded(&conn, None).unwrap();
         assert_eq!(all_lib.len(), 525);
+    }
+
+    #[test]
+    fn batched_lookup_index_and_chunked_paper_note_loaders_scale_past_200_batch_boundary() {
+        let conn = open_memory().unwrap();
+        let proj = research_project_upsert(
+            &conn,
+            ResearchProjectInput {
+                title: "Chunked Batch Hydration".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let now = now_millis();
+        let mut ids = Vec::with_capacity(435);
+        for idx in 1..=435 {
+            let pid = format!("p_batch_{idx:04}");
+            let doi = format!("10.1000/batch.{idx}");
+            let arxiv = format!("2401.{idx:05}");
+            conn.execute(
+                "INSERT INTO paper (id, title, authors_json, year, doi, arxiv_id, created_at, updated_at)
+                 VALUES (?1, ?2, '[\"Ada\"]', 2025, ?3, ?4, ?5, ?5)",
+                params![pid, format!("Batch Paper {idx}"), doi, arxiv, now + idx],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+                 VALUES (?1, ?2, 'core', ?3)",
+                params![&proj.id, pid, now + idx],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paper_note (id, paper_id, page_number, content_md, note_kind, created_at, updated_at)
+                 VALUES (?1, ?2, 1, ?3, 'insight', ?4, ?4)",
+                params![format!("note_{idx:04}"), pid, format!("Note {idx}"), now + idx],
+            )
+            .unwrap();
+            ids.push(pid);
+        }
+
+        let papers_map = load_papers_by_ids(&conn, &ids).unwrap();
+        assert_eq!(papers_map.len(), 435);
+        assert_eq!(papers_map["p_batch_0435"].project_ids, vec![proj.id]);
+
+        let notes_map = load_notes_by_paper_ids(&conn, &ids).unwrap();
+        assert_eq!(notes_map.len(), 435);
+        assert_eq!(notes_map["p_batch_0201"][0].content_md, "Note 201");
+
+        let lookup = LocalPaperLookupIndex::load(&conn).unwrap();
+        assert_eq!(
+            lookup
+                .find(Some("https://doi.org/10.1000/BATCH.435"), None, None, None)
+                .as_deref(),
+            Some("p_batch_0435")
+        );
+        assert_eq!(
+            lookup
+                .find(None, Some("arXiv:2401.00205v2"), None, None)
+                .as_deref(),
+            Some("p_batch_0205")
+        );
+        assert_eq!(
+            lookup
+                .find(None, None, Some("  batch paper 399 "), Some(2025))
+                .as_deref(),
+            Some("p_batch_0399")
+        );
+        assert_eq!(lookup.find(None, None, Some("Batch Paper 399"), None), None);
     }
 }
 

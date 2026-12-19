@@ -2,15 +2,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, params, params_from_iter, types::Value as SqlValue};
 use tokio::time::sleep;
 use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::research::library::{
-    S2_API_KEY_SECRET_NAME, find_existing_paper_id, normalize_arxiv_id, normalize_doi,
-    research_paper_get, research_project_get,
+    LocalPaperLookupIndex, S2_API_KEY_SECRET_NAME, load_papers_by_ids, normalize_arxiv_id,
+    normalize_doi, research_paper_get, research_project_get,
 };
 use crate::research::providers::{ProviderEndpoints, encode_url_path_identifier};
 use crate::research::types::{
@@ -517,9 +517,12 @@ fn collect_seed_papers(
         let ids: Vec<String> = stmt
             .query_map([proj_id], |r| r.get::<_, String>(0))?
             .collect::<Result<Vec<_>, _>>()?;
+        let papers_by_id = load_papers_by_ids(conn, &ids)?;
         for id in ids {
-            if seen.insert(id.clone()) {
-                seeds.push(research_paper_get(conn, &id)?);
+            if seen.insert(id.clone())
+                && let Some(p) = papers_by_id.get(&id)
+            {
+                seeds.push(p.clone());
             }
         }
     }
@@ -544,38 +547,98 @@ struct CachedEdgeRow {
     fetched_at: i64,
 }
 
-fn load_edges_for_source(conn: &Connection, source_id: &str) -> AppResult<Vec<CachedEdgeRow>> {
-    let mut stmt = conn.prepare(
-        "SELECT id, target_paper_id, target_external_id, target_title,
-                target_year, target_authors_json, target_doi, target_arxiv_id,
-                target_url, target_pdf_url, target_abstract, target_citation_count,
-                edge_kind, fetched_at
-         FROM paper_citation_edge
-         WHERE source_paper_id = ?1
-         ORDER BY target_citation_count DESC, target_title ASC",
-    )?;
-    let rows = stmt.query_map([source_id], |r| {
-        let kind_raw: String = r.get(12)?;
-        Ok(CachedEdgeRow {
-            id: r.get(0)?,
-            target_paper_id: r.get(1)?,
-            target_external_id: r.get(2)?,
-            target_title: r.get(3)?,
-            target_year: r.get(4)?,
-            target_authors_json: r.get(5)?,
-            target_doi: r.get(6)?,
-            target_arxiv_id: r.get(7)?,
-            target_url: r.get(8)?,
-            target_pdf_url: r.get(9)?,
-            target_abstract: r.get(10)?,
-            target_citation_count: r.get(11)?,
-            edge_kind: CitationEdgeKind::from_db(&kind_raw).unwrap_or(CitationEdgeKind::Cites),
-            fetched_at: r.get(13)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        out.push(r?);
+fn load_edges_for_sources(
+    conn: &Connection,
+    source_ids: &[String],
+) -> AppResult<HashMap<String, Vec<CachedEdgeRow>>> {
+    let mut unique_ids: Vec<String> = source_ids
+        .iter()
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .collect();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    if unique_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut out: HashMap<String, Vec<CachedEdgeRow>> = HashMap::with_capacity(unique_ids.len());
+    for batch in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let sql = format!(
+            "SELECT source_paper_id, id, target_paper_id, target_external_id, target_title,
+                    target_year, target_authors_json, target_doi, target_arxiv_id,
+                    target_url, target_pdf_url, target_abstract, target_citation_count,
+                    edge_kind, fetched_at
+             FROM paper_citation_edge
+             WHERE source_paper_id IN ({placeholders})
+             ORDER BY source_paper_id ASC, target_citation_count DESC, target_title ASC, id ASC"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            let source_id: String = r.get(0)?;
+            let kind_raw: String = r.get(13)?;
+            Ok((
+                source_id,
+                CachedEdgeRow {
+                    id: r.get(1)?,
+                    target_paper_id: r.get(2)?,
+                    target_external_id: r.get(3)?,
+                    target_title: r.get(4)?,
+                    target_year: r.get(5)?,
+                    target_authors_json: r.get(6)?,
+                    target_doi: r.get(7)?,
+                    target_arxiv_id: r.get(8)?,
+                    target_url: r.get(9)?,
+                    target_pdf_url: r.get(10)?,
+                    target_abstract: r.get(11)?,
+                    target_citation_count: r.get(12)?,
+                    edge_kind: CitationEdgeKind::from_db(&kind_raw)
+                        .unwrap_or(CitationEdgeKind::Cites),
+                    fetched_at: r.get(14)?,
+                },
+            ))
+        })?;
+        for r in rows {
+            let (source_id, edge) = r?;
+            out.entry(source_id).or_default().push(edge);
+        }
+    }
+    Ok(out)
+}
+
+fn load_latest_edge_fetch_times(
+    conn: &Connection,
+    seeds: &[PaperView],
+) -> AppResult<HashMap<String, i64>> {
+    let mut unique_ids: Vec<String> = seeds.iter().map(|s| s.id.clone()).collect();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+    if unique_ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+
+    let mut out = HashMap::with_capacity(unique_ids.len());
+    for batch in unique_ids.chunks(200) {
+        let placeholders = vec!["?"; batch.len()].join(", ");
+        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let sql = format!(
+            "SELECT source_paper_id, MAX(fetched_at)
+             FROM paper_citation_edge
+             WHERE source_paper_id IN ({placeholders})
+             GROUP BY source_paper_id"
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?))
+        })?;
+        for r in rows {
+            let (sid, ts_opt) = r?;
+            if let Some(ts) = ts_opt {
+                out.insert(sid, ts);
+            }
+        }
     }
     Ok(out)
 }
@@ -594,6 +657,7 @@ pub fn research_citation_graph_get(
         });
     }
 
+    let lookup = LocalPaperLookupIndex::load(conn)?;
     let mut nodes_by_id: HashMap<String, CitationGraphNode> = HashMap::new();
     let mut paper_id_to_node_id: HashMap<String, String> = HashMap::new();
     let mut ext_to_node_id: HashMap<String, String> = HashMap::new();
@@ -636,18 +700,52 @@ pub fn research_citation_graph_get(
     let mut hop1_local_ids: Vec<String> = Vec::new();
     let seed_ids: Vec<String> = seeds.iter().map(|s| s.id.clone()).collect();
 
-    for (hop, source_ids) in [(1i32, seed_ids.clone()), (2i32, Vec::new())] {
+    for (hop, source_ids) in [(1i32, seed_ids), (2i32, Vec::new())] {
         let current_sources = if hop == 1 {
             source_ids
         } else {
             hop1_local_ids.clone()
         };
+        if current_sources.is_empty() {
+            continue;
+        }
+
+        let mut edges_by_source = load_edges_for_sources(conn, &current_sources)?;
+
+        // Collect all matched local paper IDs not yet hydrated so we batch-fetch them in 1 pass
+        let mut missing_local_ids: Vec<String> = Vec::new();
+        for src_paper_id in &current_sources {
+            if !paper_id_to_node_id.contains_key(src_paper_id) {
+                continue;
+            }
+            if let Some(cached_edges) = edges_by_source.get(src_paper_id) {
+                for row in cached_edges {
+                    let matched_id = row.target_paper_id.clone().or_else(|| {
+                        lookup.find(
+                            row.target_doi.as_deref(),
+                            row.target_arxiv_id.as_deref(),
+                            Some(&row.target_title),
+                            row.target_year,
+                        )
+                    });
+                    if let Some(lid) = matched_id
+                        && !paper_id_to_node_id.contains_key(&lid)
+                    {
+                        missing_local_ids.push(lid);
+                    }
+                }
+            }
+        }
+        let local_papers_by_id = load_papers_by_ids(conn, &missing_local_ids)?;
+
         for src_paper_id in current_sources {
             let src_node_id = match paper_id_to_node_id.get(&src_paper_id) {
                 Some(n) => n.clone(),
                 None => continue,
             };
-            let cached_edges = load_edges_for_source(conn, &src_paper_id)?;
+            let Some(cached_edges) = edges_by_source.remove(&src_paper_id) else {
+                continue;
+            };
             for row in cached_edges {
                 max_fetched_at = Some(match max_fetched_at {
                     Some(prev) => prev.max(row.fetched_at),
@@ -655,21 +753,18 @@ pub fn research_citation_graph_get(
                 });
 
                 let matched_local_id = row.target_paper_id.clone().or_else(|| {
-                    find_existing_paper_id(
-                        conn,
+                    lookup.find(
                         row.target_doi.as_deref(),
                         row.target_arxiv_id.as_deref(),
                         Some(&row.target_title),
                         row.target_year,
                     )
-                    .ok()
-                    .flatten()
                 });
 
                 let target_node_id = if let Some(ref local_id) = matched_local_id {
                     if let Some(existing) = paper_id_to_node_id.get(local_id) {
                         existing.clone()
-                    } else if let Ok(local_paper) = research_paper_get(conn, local_id) {
+                    } else if let Some(local_paper) = local_papers_by_id.get(local_id) {
                         let nid = format!("paper:{}", local_paper.id);
                         paper_id_to_node_id.insert(local_paper.id.clone(), nid.clone());
                         nodes_by_id.insert(
@@ -687,12 +782,12 @@ pub fn research_citation_graph_get(
                                 pdf_url: local_paper.pdf_url.clone(),
                                 abstract_text: local_paper.abstract_text.clone(),
                                 citation_count: local_paper.citation_count,
-                                status: paper_node_status(&local_paper).to_string(),
+                                status: paper_node_status(local_paper).to_string(),
                                 hop,
                             },
                         );
                         if hop == 1 {
-                            hop1_local_ids.push(local_paper.id);
+                            hop1_local_ids.push(local_paper.id.clone());
                         }
                         nid
                     } else {
@@ -760,7 +855,7 @@ pub async fn fetch_citation_graph_with_endpoints(
     endpoints: &ProviderEndpoints,
 ) -> AppResult<CitationGraphViewData> {
     let seeds = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         collect_seed_papers(&conn, input.paper_id.as_deref(), input.project_id.as_deref())?
     };
     if seeds.is_empty() {
@@ -773,6 +868,10 @@ pub async fn fetch_citation_graph_with_endpoints(
 
     let force_refresh = input.force_refresh.unwrap_or(false);
     let now = now_millis();
+    let latest_fetch_by_seed = {
+        let conn = state.db_read()?;
+        load_latest_edge_fetch_times(&conn, &seeds)?
+    };
     let s2_api_key = state
         .secrets
         .get(S2_API_KEY_SECRET_NAME)
@@ -781,16 +880,7 @@ pub async fn fetch_citation_graph_with_endpoints(
     let http = shared_citation_http()?;
 
     for mut seed in seeds {
-        let latest_fetch: Option<i64> = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-            conn.query_row(
-                "SELECT MAX(fetched_at) FROM paper_citation_edge WHERE source_paper_id = ?1",
-                [&seed.id],
-                |r| r.get(0),
-            )
-            .optional()?
-            .flatten()
-        };
+        let latest_fetch = latest_fetch_by_seed.get(&seed.id).copied();
 
         if !force_refresh
             && let Some(ts) = latest_fetch
@@ -822,18 +912,11 @@ pub async fn fetch_citation_graph_with_endpoints(
             continue;
         }
 
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        for rec in fetched {
-            let target_paper_id = find_existing_paper_id(
-                &conn,
-                rec.doi.as_deref(),
-                rec.arxiv_id.as_deref(),
-                Some(&rec.title),
-                rec.year,
-            )?;
-            let edge_id = Uuid::now_v7().to_string();
-            let authors_json = serde_json::to_string(&rec.authors)?;
-            conn.execute(
+        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let lookup = LocalPaperLookupIndex::load(&conn)?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
                 "INSERT INTO paper_citation_edge (
                     id, source_paper_id, target_paper_id, target_external_id, target_title,
                     target_year, target_authors_json, target_doi, target_arxiv_id,
@@ -852,7 +935,17 @@ pub async fn fetch_citation_graph_with_endpoints(
                     target_abstract = COALESCE(excluded.target_abstract, paper_citation_edge.target_abstract),
                     target_citation_count = MAX(paper_citation_edge.target_citation_count, excluded.target_citation_count),
                     fetched_at = excluded.fetched_at",
-                params![
+            )?;
+            for rec in fetched {
+                let target_paper_id = lookup.find(
+                    rec.doi.as_deref(),
+                    rec.arxiv_id.as_deref(),
+                    Some(&rec.title),
+                    rec.year,
+                );
+                let edge_id = Uuid::now_v7().to_string();
+                let authors_json = serde_json::to_string(&rec.authors)?;
+                stmt.execute(params![
                     edge_id,
                     seed.id,
                     target_paper_id,
@@ -868,12 +961,13 @@ pub async fn fetch_citation_graph_with_endpoints(
                     rec.citation_count,
                     rec.edge_kind.as_str(),
                     now
-                ],
-            )?;
+                ])?;
+            }
         }
+        tx.commit()?;
     }
 
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research_citation_graph_get(&conn, input.paper_id.as_deref(), input.project_id.as_deref())
 }
 

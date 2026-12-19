@@ -15,12 +15,12 @@ use crate::providers;
 use crate::research::bibtex::build_academic_bibliography;
 use crate::research::epistemic::{EpistemicMode, EpistemicValidationReport};
 use crate::research::library::{
-    create_or_dedup_paper, normalize_arxiv_id, normalize_doi, research_note_list,
-    research_paper_list, research_project_add_paper, research_project_get,
+    create_or_dedup_paper, list_papers_unbounded, load_notes_by_paper_ids, normalize_arxiv_id,
+    normalize_doi, research_project_add_paper, research_project_get,
 };
 use crate::research::linter::{ManuscriptLintReport, run_manuscript_linters};
 use crate::research::types::{
-    PaperCreateInput, PaperListFilter, PaperNoteView, PaperView, ProjectPaperRole,
+    PaperCreateInput, PaperNoteView, PaperView, ProjectPaperRole,
 };
 use crate::research::workbench::{
     CharterStatus, ClaimAudit, ClaimAuditStatus, ManuscriptSection, ManuscriptSectionStatus,
@@ -311,6 +311,105 @@ fn make_research_agent_live_emitter(
     }))
 }
 
+#[inline]
+fn build_budgets_override(
+    max_turns: Option<u32>,
+    max_tool_calls: Option<u32>,
+) -> Option<AgentBudgets> {
+    if max_turns.is_some() || max_tool_calls.is_some() {
+        Some(AgentBudgets {
+            max_turns: max_turns.unwrap_or(0),
+            max_tool_calls: max_tool_calls.unwrap_or(0),
+            max_total_tokens: 0,
+        })
+    } else {
+        None
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_and_start_agent_task(
+    state: &AppState,
+    task_id: &str,
+    agent_id: &str,
+    project_id: &str,
+    title: &str,
+    params_json: &str,
+    est_prompt_tokens: i64,
+    est_completion_tokens: i64,
+    steps: &[NewTaskStep],
+    running_step_id: &str,
+) -> AppResult<TaskView> {
+    let mut conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let task_view = create_task_with_steps(
+        &mut conn,
+        task_id,
+        "agent",
+        Some(agent_id),
+        "research_project",
+        project_id,
+        title,
+        params_json,
+        est_prompt_tokens,
+        est_completion_tokens,
+        0.0,
+        steps,
+    )?;
+    checkpoint_step_running(&conn, task_id, running_step_id)?;
+    Ok(task_view)
+}
+
+fn fail_or_cancel_agent_step(
+    state: &Arc<AppState>,
+    task_id: &str,
+    step_id: &str,
+    cancel: &CancellationToken,
+    emit: &TaskEmitter,
+    err: AppError,
+) -> AppError {
+    unregister_task_token(state, task_id);
+    let db_res: AppResult<()> = (|| {
+        if err.code == "cancelled" || cancel.is_cancelled() {
+            let view = {
+                let mut conn = state
+                    .db
+                    .lock()
+                    .map_err(|_| AppError::db("DB lock poisoned"))?;
+                mark_task_cancelled(&mut conn, task_id)?
+            };
+            emit(TaskEvent::Cancelled { task: view });
+        } else {
+            let view = {
+                let mut conn = state
+                    .db
+                    .lock()
+                    .map_err(|_| AppError::db("DB lock poisoned"))?;
+                let _ = checkpoint_step_failed(
+                    &mut conn,
+                    task_id,
+                    step_id,
+                    err.code,
+                    &err.message,
+                );
+                finalize_task_failed(&conn, task_id, err.code, &err.message)?
+            };
+            emit(TaskEvent::Failed {
+                task: view,
+                code: err.code.to_string(),
+                message: err.message.clone(),
+            });
+        }
+        Ok(())
+    })();
+    match db_res {
+        Ok(()) => err,
+        Err(db_err) => db_err,
+    }
+}
+
 pub async fn run_literature_scout(
     state: &Arc<AppState>,
     req: RunLiteratureScoutInput,
@@ -350,110 +449,79 @@ pub async fn run_literature_scout_with_tools_and_stream(
         return Err(AppError::invalid_input("projectId cannot be empty"));
     }
 
-    // 1. Pre-hydrate charter, existing papers, and existing screening pool (short-lived DB lock)
-    let (project_title, out_lang, charter_ctx, existing_papers_ctx, task_view, agent_step_id, cp_step_id) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+    // Phase 1a: Pre-hydrate charter, existing papers, and screening pool on concurrent read pool
+    let (project_title, out_lang, charter_ctx, existing_papers_ctx) = {
+        let conn = state.db_read()?;
         let project = research_project_get(&conn, &project_id)?;
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
         let charter = get_charter(&conn, &project_id)?;
-        let project_papers = research_paper_list(
-            &conn,
-            Some(PaperListFilter {
-                project_id: Some(project_id.clone()),
-                limit: Some(200),
-                ..Default::default()
-            }),
-        )?
-        .items;
-        let library_papers = research_paper_list(
-            &conn,
-            Some(PaperListFilter {
-                limit: Some(200),
-                ..Default::default()
-            }),
-        )?
-        .items;
+        let all_library_papers = list_papers_unbounded(&conn, None)?;
+        let project_papers: Vec<PaperView> = all_library_papers
+            .iter()
+            .filter(|p| p.project_ids.iter().any(|pid| pid == &project_id))
+            .take(200)
+            .cloned()
+            .collect();
+        let library_papers: Vec<PaperView> = all_library_papers.into_iter().take(200).collect();
         let existing_screening = list_screening(&conn, &project_id, None)?;
 
         let charter_ctx = format_charter_context(&project.title, charter.as_ref());
         let existing_papers_ctx =
             format_existing_papers_context(&project_papers, &library_papers, &existing_screening);
-
-        let task_id = Uuid::now_v7().to_string();
-        let agent_step_id = Uuid::now_v7().to_string();
-        let cp_step_id = Uuid::now_v7().to_string();
-        let params_json = serde_json::to_string(&json!({
-            "agentId": "literature-scout",
-            "projectId": &project_id,
-            "outLang": &out_lang,
-            "taskGoal": &req.task_goal,
-            "customPrompt": &req.custom_prompt,
-        }))?;
-        let steps = vec![
-            NewTaskStep {
-                id: agent_step_id.clone(),
-                step_key: "literature_scout".to_string(),
-                ord: 0,
-                title: "Literature Scout".to_string(),
-                step_kind: "agent_loop".to_string(),
-                input_json: json!({ "agentId": "literature-scout", "projectId": &project_id })
-                    .to_string(),
-            },
-            NewTaskStep {
-                id: cp_step_id.clone(),
-                step_key: "hitl_screening_approval".to_string(),
-                ord: 1,
-                title: "PRISMA Screening Approval".to_string(),
-                step_kind: "checkpoint".to_string(),
-                input_json: json!({ "kind": "prisma_screening_approval", "projectId": &project_id })
-                    .to_string(),
-            },
-        ];
-
-        let title = format!("Literature Scout · {}", project.title);
-        let task_view = create_task_with_steps(
-            &mut conn,
-            &task_id,
-            "agent",
-            Some("literature-scout"),
-            "research_project",
-            &project_id,
-            &title,
-            &params_json,
-            4_000,
-            2_000,
-            0.0,
-            &steps,
-        )?;
-        (
-            project.title,
-            out_lang,
-            charter_ctx,
-            existing_papers_ctx,
-            task_view,
-            agent_step_id,
-            cp_step_id,
-        )
+        (project.title, out_lang, charter_ctx, existing_papers_ctx)
     };
+
+    // Phase 1b: Minimal writer lock ONLY for task + initial step creation
+    let raw_task_id = Uuid::now_v7().to_string();
+    let agent_step_id = Uuid::now_v7().to_string();
+    let cp_step_id = Uuid::now_v7().to_string();
+    let params_json = serde_json::to_string(&json!({
+        "agentId": "literature-scout",
+        "projectId": &project_id,
+        "outLang": &out_lang,
+        "taskGoal": &req.task_goal,
+        "customPrompt": &req.custom_prompt,
+    }))?;
+    let steps = vec![
+        NewTaskStep {
+            id: agent_step_id.clone(),
+            step_key: "literature_scout".to_string(),
+            ord: 0,
+            title: "Literature Scout".to_string(),
+            step_kind: "agent_loop".to_string(),
+            input_json: json!({ "agentId": "literature-scout", "projectId": &project_id })
+                .to_string(),
+        },
+        NewTaskStep {
+            id: cp_step_id.clone(),
+            step_key: "hitl_screening_approval".to_string(),
+            ord: 1,
+            title: "PRISMA Screening Approval".to_string(),
+            step_kind: "checkpoint".to_string(),
+            input_json: json!({ "kind": "prisma_screening_approval", "projectId": &project_id })
+                .to_string(),
+        },
+    ];
+    let title = format!("Literature Scout · {project_title}");
+    let task_view = create_and_start_agent_task(
+        state,
+        &raw_task_id,
+        "literature-scout",
+        &project_id,
+        &title,
+        &params_json,
+        4_000,
+        2_000,
+        &steps,
+        &agent_step_id,
+    )?;
 
     let task_id = task_view.id.clone();
     let cancel = register_resume_token(state, &task_id)?;
     emit(TaskEvent::Started {
         task: task_view.clone(),
     });
-
-    // 2. Mark agent_loop step running
-    {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-        checkpoint_step_running(&conn, &task_id, &agent_step_id)?;
-    }
     emit(TaskEvent::StepStarted {
         task_id: task_id.clone(),
         step_id: agent_step_id.clone(),
@@ -463,15 +531,7 @@ pub async fn run_literature_scout_with_tools_and_stream(
         total_steps: 2,
     });
 
-    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
-        Some(AgentBudgets {
-            max_turns: req.max_turns.unwrap_or(0),
-            max_tool_calls: req.max_tool_calls.unwrap_or(0),
-            max_total_tokens: 0,
-        })
-    } else {
-        None
-    };
+    let budgets_override = build_budgets_override(req.max_turns, req.max_tool_calls);
 
     let task_goal = req.task_goal.clone().unwrap_or_else(|| {
         format!(
@@ -513,43 +573,8 @@ pub async fn run_literature_scout_with_tools_and_stream(
     )
     .await;
 
-    let outcome = match loop_res {
-        Ok(o) => o,
-        Err(err) => {
-            unregister_task_token(state, &task_id);
-            if err.code == "cancelled" || cancel.is_cancelled() {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    mark_task_cancelled(&mut conn, &task_id)?
-                };
-                emit(TaskEvent::Cancelled { task: view });
-            } else {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    let _ = checkpoint_step_failed(
-                        &mut conn,
-                        &task_id,
-                        &agent_step_id,
-                        err.code,
-                        &err.message,
-                    );
-                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
-                };
-                emit(TaskEvent::Failed {
-                    task: view,
-                    code: err.code.to_string(),
-                    message: err.message.clone(),
-                });
-            }
-            return Err(err);
-        }
-    };
+    let outcome = loop_res
+        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &agent_step_id, &cancel, &emit, err))?;
 
     // 3. Persist agent_loop step completion & pause at HITL Checkpoint (`awaiting_approval`)
     let outcome_json = serde_json::to_string(&outcome)?;
@@ -1055,8 +1080,9 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
         ));
     }
 
-    // Step 1 (100% free & deterministic) + Step 2 (Delta-only claim extraction)
+    // Phase 1a: Pure-SELECT deterministic linters + delta-only claim extraction on read pool
     let (
+        project_title,
         out_lang,
         lint_report,
         charter_ctx,
@@ -1066,14 +1092,9 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
         skipped_claims_count,
         all_sections_empty,
         sections_snapshot,
-        task_view,
-        lint_step_id,
-        audit_step_id,
+        existing_audits,
     ) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let project = research_project_get(&conn, &project_id)?;
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
@@ -1134,45 +1155,70 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
         let charter_ctx = format_charter_context(&project.title, charter.as_ref());
         let result_facts_summary = format_result_facts_summary(&facts);
 
-        let task_id = Uuid::now_v7().to_string();
-        let lint_step_id = Uuid::now_v7().to_string();
-        let audit_step_id = Uuid::now_v7().to_string();
-        let steps = vec![
-            NewTaskStep {
-                id: lint_step_id.clone(),
-                step_key: "deterministic_lint".to_string(),
-                ord: 0,
-                title: "Deterministic Manuscript Linters".to_string(),
-                step_kind: "validate".to_string(),
-                input_json: json!({ "projectId": &project_id }).to_string(),
-            },
-            NewTaskStep {
-                id: audit_step_id.clone(),
-                step_key: "claim_citation_audit".to_string(),
-                ord: 1,
-                title: "Isolated Claim & Citation Audit".to_string(),
-                step_kind: "agent_loop".to_string(),
-                input_json: json!({
-                    "agentId": "claim-citation-auditor",
-                    "projectId": &project_id,
-                    "forceRecheck": req.force_recheck,
-                    "deltaClaimsCount": delta_claims.len(),
-                    "skippedClaimsCount": skipped,
-                })
-                .to_string(),
-            },
-        ];
+        (
+            project.title,
+            out_lang,
+            lint_report,
+            charter_ctx,
+            result_facts_summary,
+            all_claims,
+            delta_claims,
+            skipped,
+            all_sections_empty,
+            sections_snapshot,
+            existing_audits,
+        )
+    };
 
-        let title = format!("Claim & Citation Auditor · {}", project.title);
-        let params_json = serde_json::to_string(&json!({
-            "agentId": "claim-citation-auditor",
-            "projectId": &project_id,
-            "forceRecheck": req.force_recheck,
-            "outLang": &out_lang,
-        }))?;
+    let short_circuit = delta_claims.is_empty()
+        && ((!all_claims.is_empty() && !req.force_recheck) || all_sections_empty);
+
+    // Phase 1b: Minimal writer lock ONLY for task creation + initial deterministic step checkpoint
+    let raw_task_id = Uuid::now_v7().to_string();
+    let lint_step_id = Uuid::now_v7().to_string();
+    let audit_step_id = Uuid::now_v7().to_string();
+    let steps = vec![
+        NewTaskStep {
+            id: lint_step_id.clone(),
+            step_key: "deterministic_lint".to_string(),
+            ord: 0,
+            title: "Deterministic Manuscript Linters".to_string(),
+            step_kind: "validate".to_string(),
+            input_json: json!({ "projectId": &project_id }).to_string(),
+        },
+        NewTaskStep {
+            id: audit_step_id.clone(),
+            step_key: "claim_citation_audit".to_string(),
+            ord: 1,
+            title: "Isolated Claim & Citation Audit".to_string(),
+            step_kind: "agent_loop".to_string(),
+            input_json: json!({
+                "agentId": "claim-citation-auditor",
+                "projectId": &project_id,
+                "forceRecheck": req.force_recheck,
+                "deltaClaimsCount": delta_claims.len(),
+                "skippedClaimsCount": skipped_claims_count,
+            })
+            .to_string(),
+        },
+    ];
+    let title = format!("Claim & Citation Auditor · {project_title}");
+    let params_json = serde_json::to_string(&json!({
+        "agentId": "claim-citation-auditor",
+        "projectId": &project_id,
+        "forceRecheck": req.force_recheck,
+        "outLang": &out_lang,
+    }))?;
+    let lint_json = serde_json::to_string(&lint_report)?;
+
+    let (task_view, short_circuit_completed_view) = {
+        let mut conn = state
+            .db
+            .lock()
+            .map_err(|_| AppError::db("DB lock poisoned"))?;
         let task_view = create_task_with_steps(
             &mut conn,
-            &task_id,
+            &raw_task_id,
             "agent",
             Some("claim-citation-auditor"),
             "research_project",
@@ -1184,32 +1230,23 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
             0.0,
             &steps,
         )?;
-
-        let lint_json = serde_json::to_string(&lint_report)?;
         let _ = checkpoint_step_completed(
             &mut conn,
-            &task_id,
+            &task_view.id,
             &lint_step_id,
             &lint_json,
             0,
             0,
             0.0,
         )?;
-
-        (
-            out_lang,
-            lint_report,
-            charter_ctx,
-            result_facts_summary,
-            all_claims,
-            delta_claims,
-            skipped,
-            all_sections_empty,
-            sections_snapshot,
-            task_view,
-            lint_step_id,
-            audit_step_id,
-        )
+        let sc_view = if short_circuit {
+            let _ = checkpoint_step_skipped(&mut conn, &task_view.id, &audit_step_id)?;
+            Some(finalize_task_completed(&conn, &task_view.id, None)?)
+        } else {
+            checkpoint_step_running(&conn, &task_view.id, &audit_step_id)?;
+            None
+        };
+        (task_view, sc_view)
     };
 
     let task_id = task_view.id.clone();
@@ -1227,19 +1264,7 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
     // Delta-only short-circuit: skip LLM ONLY when delta_claims is empty AND
     // either (we have unchanged audited claims and !force_recheck) OR all targeted sections are empty.
     // If all_claims is empty but non-empty prose exists, fall through to unannotated-prose audit.
-    if delta_claims.is_empty()
-        && ((!all_claims.is_empty() && !req.force_recheck) || all_sections_empty)
-    {
-        let (completed_view, audits) = {
-            let mut conn = state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
-            let _ = checkpoint_step_skipped(&mut conn, &task_id, &audit_step_id)?;
-            let view = finalize_task_completed(&conn, &task_id, None)?;
-            let audits = list_claim_audits(&conn, &project_id, None)?;
-            (view, audits)
-        };
+    if let Some(completed_view) = short_circuit_completed_view {
         emit(TaskEvent::Completed {
             task: completed_view.clone(),
             artifact_id: None,
@@ -1252,19 +1277,12 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
             delta_claims_count: 0,
             llm_called: false,
             outcome: None,
-            audits,
+            audits: existing_audits,
         });
     }
 
     // Step 3: Isolated Adversarial Audit (fresh context, role: reasoner, zero prose-write tools)
     let cancel = register_resume_token(state, &task_id)?;
-    {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-        checkpoint_step_running(&conn, &task_id, &audit_step_id)?;
-    }
     emit(TaskEvent::StepStarted {
         task_id: task_id.clone(),
         step_id: audit_step_id.clone(),
@@ -1304,15 +1322,7 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
         "{delta_claims_block}\n\n{lint_summary}\n\nFor each delta claim above, verify cited chunks via fetch_chunks_by_id, numeric values via lookup_result_facts, and DOIs via verify_doi_metadata, then call record_claim_audit with the exact sectionId, claimCode, claimText, and claimHash."
     );
 
-    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
-        Some(AgentBudgets {
-            max_turns: req.max_turns.unwrap_or(0),
-            max_tool_calls: req.max_tool_calls.unwrap_or(0),
-            max_total_tokens: 0,
-        })
-    } else {
-        None
-    };
+    let budgets_override = build_budgets_override(req.max_turns, req.max_tool_calls);
 
     let live_cb = make_research_agent_live_emitter(
         &on_stream,
@@ -1349,43 +1359,8 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
     )
     .await;
 
-    let outcome = match loop_res {
-        Ok(o) => o,
-        Err(err) => {
-            unregister_task_token(state, &task_id);
-            if err.code == "cancelled" || cancel.is_cancelled() {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    mark_task_cancelled(&mut conn, &task_id)?
-                };
-                emit(TaskEvent::Cancelled { task: view });
-            } else {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    let _ = checkpoint_step_failed(
-                        &mut conn,
-                        &task_id,
-                        &audit_step_id,
-                        err.code,
-                        &err.message,
-                    );
-                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
-                };
-                emit(TaskEvent::Failed {
-                    task: view,
-                    code: err.code.to_string(),
-                    message: err.message.clone(),
-                });
-            }
-            return Err(err);
-        }
-    };
+    let outcome = loop_res
+        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &audit_step_id, &cancel, &emit, err))?;
 
     unregister_task_token(state, &task_id);
 
@@ -1953,8 +1928,9 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
         ));
     }
 
-    // 1. Deterministically pre-hydrate ALL mandatory context in Rust before turn 1
+    // Phase 1a: Deterministically pre-hydrate ALL mandatory context on concurrent read pool
     let (
+        target_section_title,
         out_lang,
         charter_ctx,
         glossary_ctx,
@@ -1963,14 +1939,8 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
         bibliography_ctx,
         paper_evidence_ctx,
         result_facts_summary,
-        task_view,
-        draft_step_id,
-        lint_step_id,
     ) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let project = research_project_get(&conn, &project_id)?;
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
@@ -1993,24 +1963,17 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
             )));
         }
 
-        let project_papers = research_paper_list(
-            &conn,
-            Some(PaperListFilter {
-                project_id: Some(project_id.clone()),
-                limit: Some(200),
-                ..Default::default()
-            }),
-        )?
-        .items;
+        let project_papers: Vec<PaperView> = list_papers_unbounded(&conn, Some(&project_id))?
+            .into_iter()
+            .take(200)
+            .collect();
         let evidence = list_paper_evidence(&conn, &project_id)?;
-        let mut notes_by_paper: HashMap<String, Vec<PaperNoteView>> = HashMap::new();
-        for p in project_papers.iter().take(60) {
-            if let Ok(notes) = research_note_list(&conn, &p.id, None)
-                && !notes.is_empty()
-            {
-                notes_by_paper.insert(p.id.clone(), notes);
-            }
-        }
+        let top_60_ids: Vec<String> = project_papers
+            .iter()
+            .take(60)
+            .map(|p| p.id.clone())
+            .collect();
+        let notes_by_paper = load_notes_by_paper_ids(&conn, &top_60_ids)?;
         let facts = list_result_facts(&conn, &project_id)?;
 
         let charter_ctx = format_full_charter_context(&project.title, charter.as_ref());
@@ -2022,57 +1985,8 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
             format_paper_evidence_context(&project_papers, &evidence, &notes_by_paper, true);
         let result_facts_summary = format_result_facts_summary(&facts);
 
-        let task_id = Uuid::now_v7().to_string();
-        let draft_step_id = Uuid::now_v7().to_string();
-        let lint_step_id = Uuid::now_v7().to_string();
-        let title = format!("Manuscript Drafter · {}", target_section.title);
-        let params_json = serde_json::to_string(&json!({
-            "agentId": "manuscript-drafter",
-            "projectId": &project_id,
-            "sectionId": &section_id,
-            "userFocus": &req.user_focus,
-            "outLang": &out_lang,
-        }))?;
-        let steps = vec![
-            NewTaskStep {
-                id: draft_step_id.clone(),
-                step_key: "manuscript_draft".to_string(),
-                ord: 0,
-                title: format!("Draft Section: {}", target_section.title),
-                step_kind: "agent_loop".to_string(),
-                input_json: json!({
-                    "agentId": "manuscript-drafter",
-                    "projectId": &project_id,
-                    "sectionId": &section_id,
-                })
-                .to_string(),
-            },
-            NewTaskStep {
-                id: lint_step_id.clone(),
-                step_key: "deterministic_lint".to_string(),
-                ord: 1,
-                title: "Deterministic Manuscript Linters".to_string(),
-                step_kind: "validate".to_string(),
-                input_json: json!({ "projectId": &project_id }).to_string(),
-            },
-        ];
-
-        let task_view = create_task_with_steps(
-            &mut conn,
-            &task_id,
-            "agent",
-            Some("manuscript-drafter"),
-            "research_project",
-            &project_id,
-            &title,
-            &params_json,
-            4_500,
-            2_500,
-            0.0,
-            &steps,
-        )?;
-
         (
+            target_section.title.clone(),
             out_lang,
             charter_ctx,
             glossary_ctx,
@@ -2081,25 +1995,62 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
             bibliography_ctx,
             paper_evidence_ctx,
             result_facts_summary,
-            task_view,
-            draft_step_id,
-            lint_step_id,
         )
     };
+
+    // Phase 1b: Minimal writer lock ONLY for task + initial step creation
+    let raw_task_id = Uuid::now_v7().to_string();
+    let draft_step_id = Uuid::now_v7().to_string();
+    let lint_step_id = Uuid::now_v7().to_string();
+    let title = format!("Manuscript Drafter · {target_section_title}");
+    let params_json = serde_json::to_string(&json!({
+        "agentId": "manuscript-drafter",
+        "projectId": &project_id,
+        "sectionId": &section_id,
+        "userFocus": &req.user_focus,
+        "outLang": &out_lang,
+    }))?;
+    let steps = vec![
+        NewTaskStep {
+            id: draft_step_id.clone(),
+            step_key: "manuscript_draft".to_string(),
+            ord: 0,
+            title: format!("Draft Section: {target_section_title}"),
+            step_kind: "agent_loop".to_string(),
+            input_json: json!({
+                "agentId": "manuscript-drafter",
+                "projectId": &project_id,
+                "sectionId": &section_id,
+            })
+            .to_string(),
+        },
+        NewTaskStep {
+            id: lint_step_id.clone(),
+            step_key: "deterministic_lint".to_string(),
+            ord: 1,
+            title: "Deterministic Manuscript Linters".to_string(),
+            step_kind: "validate".to_string(),
+            input_json: json!({ "projectId": &project_id }).to_string(),
+        },
+    ];
+    let task_view = create_and_start_agent_task(
+        state,
+        &raw_task_id,
+        "manuscript-drafter",
+        &project_id,
+        &title,
+        &params_json,
+        4_500,
+        2_500,
+        &steps,
+        &draft_step_id,
+    )?;
 
     let task_id = task_view.id.clone();
     let cancel = register_resume_token(state, &task_id)?;
     emit(TaskEvent::Started {
         task: task_view.clone(),
     });
-
-    {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-        checkpoint_step_running(&conn, &task_id, &draft_step_id)?;
-    }
     emit(TaskEvent::StepStarted {
         task_id: task_id.clone(),
         step_id: draft_step_id.clone(),
@@ -2109,15 +2060,7 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
         total_steps: 2,
     });
 
-    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
-        Some(AgentBudgets {
-            max_turns: req.max_turns.unwrap_or(0),
-            max_tool_calls: req.max_tool_calls.unwrap_or(0),
-            max_total_tokens: 0,
-        })
-    } else {
-        None
-    };
+    let budgets_override = build_budgets_override(req.max_turns, req.max_tool_calls);
 
     let live_cb = make_research_agent_live_emitter(
         &on_stream,
@@ -2158,43 +2101,8 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
     )
     .await;
 
-    let outcome = match loop_res {
-        Ok(o) => o,
-        Err(err) => {
-            unregister_task_token(state, &task_id);
-            if err.code == "cancelled" || cancel.is_cancelled() {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    mark_task_cancelled(&mut conn, &task_id)?
-                };
-                emit(TaskEvent::Cancelled { task: view });
-            } else {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    let _ = checkpoint_step_failed(
-                        &mut conn,
-                        &task_id,
-                        &draft_step_id,
-                        err.code,
-                        &err.message,
-                    );
-                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
-                };
-                emit(TaskEvent::Failed {
-                    task: view,
-                    code: err.code.to_string(),
-                    message: err.message.clone(),
-                });
-            }
-            return Err(err);
-        }
-    };
+    let outcome = loop_res
+        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &draft_step_id, &cancel, &emit, err))?;
 
     unregister_task_token(state, &task_id);
 
@@ -2949,12 +2857,9 @@ pub async fn polish_manuscript_section_guarded(
         ));
     }
 
-    // 1. Load target section, venue, locale, and ModelRole::Main target (short-lived DB lock)
+    // 1. Load target section, venue, locale, and ModelRole::Main target (concurrent read pool)
     let (section, target_venue, out_lang, target) = {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
         let charter = get_charter(&conn, &project_id)?;
@@ -3295,116 +3200,94 @@ pub async fn run_design_advisor_with_tools_and_stream(
         DesignAdvisorMode::RedTeam => Some(0.15),
     };
 
-    // 1. Pre-hydrate current research_charter, all paper_evidence (baselines & limitations!), and paper_notes
+    // Phase 1a: Pre-hydrate current research_charter, paper_evidence, and paper_notes on read pool
     let (
+        project_title,
         out_lang,
         charter_before,
         charter_ctx,
         paper_evidence_ctx,
         paper_notes_ctx,
-        task_view,
-        advisor_step_id,
     ) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let project = research_project_get(&conn, &project_id)?;
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
         let charter = get_charter(&conn, &project_id)?;
-        let project_papers = research_paper_list(
-            &conn,
-            Some(PaperListFilter {
-                project_id: Some(project_id.clone()),
-                limit: Some(200),
-                ..Default::default()
-            }),
-        )?
-        .items;
+        let project_papers: Vec<PaperView> = list_papers_unbounded(&conn, Some(&project_id))?
+            .into_iter()
+            .take(200)
+            .collect();
         let evidence = list_paper_evidence(&conn, &project_id)?;
-        let mut notes_by_paper: HashMap<String, Vec<PaperNoteView>> = HashMap::new();
-        for p in project_papers.iter().take(60) {
-            if let Ok(notes) = research_note_list(&conn, &p.id, None)
-                && !notes.is_empty()
-            {
-                notes_by_paper.insert(p.id.clone(), notes);
-            }
-        }
+        let top_60_ids: Vec<String> = project_papers
+            .iter()
+            .take(60)
+            .map(|p| p.id.clone())
+            .collect();
+        let notes_by_paper = load_notes_by_paper_ids(&conn, &top_60_ids)?;
 
         let charter_ctx = format_full_charter_context(&project.title, charter.as_ref());
         let paper_evidence_ctx =
             format_paper_evidence_context(&project_papers, &evidence, &notes_by_paper, false);
         let paper_notes_ctx = format_paper_notes_context(&project_papers, &notes_by_paper);
 
-        let task_id = Uuid::now_v7().to_string();
-        let advisor_step_id = Uuid::now_v7().to_string();
-        let mode_label = match req.mode {
-            DesignAdvisorMode::Scoping => "RQ Scoping",
-            DesignAdvisorMode::RedTeam => "Red-Team Protocol Critic",
-        };
-        let title = format!("Design Advisor ({mode_label}) · {}", project.title);
-        let params_json = serde_json::to_string(&json!({
-            "agentId": "research-design-advisor",
-            "projectId": &project_id,
-            "mode": req.mode.as_str(),
-            "roleUsed": role_used,
-            "question": &req.question,
-            "outLang": &out_lang,
-        }))?;
-        let steps = vec![NewTaskStep {
-            id: advisor_step_id.clone(),
-            step_key: "design_advisor".to_string(),
-            ord: 0,
-            title: format!("Research Design Advisor ({mode_label})"),
-            step_kind: "agent_loop".to_string(),
-            input_json: json!({
-                "agentId": "research-design-advisor",
-                "projectId": &project_id,
-                "mode": req.mode.as_str(),
-            })
-            .to_string(),
-        }];
-
-        let task_view = create_task_with_steps(
-            &mut conn,
-            &task_id,
-            "agent",
-            Some("research-design-advisor"),
-            "research_project",
-            &project_id,
-            &title,
-            &params_json,
-            3_500,
-            2_000,
-            0.0,
-            &steps,
-        )?;
-
         (
+            project.title,
             out_lang,
             charter,
             charter_ctx,
             paper_evidence_ctx,
             paper_notes_ctx,
-            task_view,
-            advisor_step_id,
         )
     };
+
+    // Phase 1b: Minimal writer lock ONLY for task + initial step creation
+    let raw_task_id = Uuid::now_v7().to_string();
+    let advisor_step_id = Uuid::now_v7().to_string();
+    let mode_label = match req.mode {
+        DesignAdvisorMode::Scoping => "RQ Scoping",
+        DesignAdvisorMode::RedTeam => "Red-Team Protocol Critic",
+    };
+    let title = format!("Design Advisor ({mode_label}) · {project_title}");
+    let params_json = serde_json::to_string(&json!({
+        "agentId": "research-design-advisor",
+        "projectId": &project_id,
+        "mode": req.mode.as_str(),
+        "roleUsed": role_used,
+        "question": &req.question,
+        "outLang": &out_lang,
+    }))?;
+    let steps = vec![NewTaskStep {
+        id: advisor_step_id.clone(),
+        step_key: "design_advisor".to_string(),
+        ord: 0,
+        title: format!("Research Design Advisor ({mode_label})"),
+        step_kind: "agent_loop".to_string(),
+        input_json: json!({
+            "agentId": "research-design-advisor",
+            "projectId": &project_id,
+            "mode": req.mode.as_str(),
+        })
+        .to_string(),
+    }];
+    let task_view = create_and_start_agent_task(
+        state,
+        &raw_task_id,
+        "research-design-advisor",
+        &project_id,
+        &title,
+        &params_json,
+        3_500,
+        2_000,
+        &steps,
+        &advisor_step_id,
+    )?;
 
     let task_id = task_view.id.clone();
     let cancel = register_resume_token(state, &task_id)?;
     emit(TaskEvent::Started {
         task: task_view.clone(),
     });
-
-    {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-        checkpoint_step_running(&conn, &task_id, &advisor_step_id)?;
-    }
     emit(TaskEvent::StepStarted {
         task_id: task_id.clone(),
         step_id: advisor_step_id.clone(),
@@ -3414,15 +3297,7 @@ pub async fn run_design_advisor_with_tools_and_stream(
         total_steps: 1,
     });
 
-    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
-        Some(AgentBudgets {
-            max_turns: req.max_turns.unwrap_or(0),
-            max_tool_calls: req.max_tool_calls.unwrap_or(0),
-            max_total_tokens: 0,
-        })
-    } else {
-        None
-    };
+    let budgets_override = build_budgets_override(req.max_turns, req.max_tool_calls);
 
     let default_question = match req.mode {
         DesignAdvisorMode::Scoping => {
@@ -3478,44 +3353,10 @@ pub async fn run_design_advisor_with_tools_and_stream(
     )
     .await;
 
-    let outcome = match loop_res {
-        Ok(o) => o,
-        Err(err) => {
-            let _ = take_proposed_charter_patch(&task_id);
-            unregister_task_token(state, &task_id);
-            if err.code == "cancelled" || cancel.is_cancelled() {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    mark_task_cancelled(&mut conn, &task_id)?
-                };
-                emit(TaskEvent::Cancelled { task: view });
-            } else {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    let _ = checkpoint_step_failed(
-                        &mut conn,
-                        &task_id,
-                        &advisor_step_id,
-                        err.code,
-                        &err.message,
-                    );
-                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
-                };
-                emit(TaskEvent::Failed {
-                    task: view,
-                    code: err.code.to_string(),
-                    message: err.message.clone(),
-                });
-            }
-            return Err(err);
-        }
-    };
+    let outcome = loop_res.map_err(|err| {
+        let _ = take_proposed_charter_patch(&task_id);
+        fail_or_cancel_agent_step(state, &task_id, &advisor_step_id, &cancel, &emit, err)
+    })?;
 
     unregister_task_token(state, &task_id);
     let recorded_patch = take_proposed_charter_patch(&task_id);
@@ -3740,19 +3581,16 @@ pub async fn run_dataset_architect_with_tools_and_stream(
 
     let role_used = ModelRole::Main;
 
+    // Phase 1a: Pre-hydrate charter, paper_evidence, and dataset_specs on concurrent read pool
     let (
+        project_title,
         out_lang,
         effective_epistemic,
         charter_ctx,
         paper_evidence_ctx,
         dataset_specs_ctx,
-        task_view,
-        step_id,
     ) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let project = research_project_get(&conn, &project_id)?;
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
@@ -3762,15 +3600,10 @@ pub async fn run_dataset_architect_with_tools_and_stream(
             .or_else(|| charter.as_ref().map(|c| c.epistemic_mode))
             .unwrap_or(EpistemicMode::Exploration);
 
-        let project_papers = research_paper_list(
-            &conn,
-            Some(PaperListFilter {
-                project_id: Some(project_id.clone()),
-                limit: Some(200),
-                ..Default::default()
-            }),
-        )?
-        .items;
+        let project_papers: Vec<PaperView> = list_papers_unbounded(&conn, Some(&project_id))?
+            .into_iter()
+            .take(200)
+            .collect();
         let evidence = list_paper_evidence(&conn, &project_id)?;
         let specs = list_dataset_specs(&conn, &project_id)?;
 
@@ -3780,67 +3613,56 @@ pub async fn run_dataset_architect_with_tools_and_stream(
             format_paper_evidence_context(&project_papers, &evidence, &notes_empty, false);
         let dataset_specs_ctx = format_dataset_specs_summary(&specs);
 
-        let task_id = Uuid::now_v7().to_string();
-        let step_id = Uuid::now_v7().to_string();
-        let title = format!("Dataset Architect · {}", project.title);
-        let params_json = serde_json::to_string(&json!({
-            "agentId": "dataset-architect",
-            "projectId": &project_id,
-            "epistemicMode": effective_epistemic.as_str(),
-            "outLang": &out_lang,
-        }))?;
-        let steps = vec![NewTaskStep {
-            id: step_id.clone(),
-            step_key: "dataset_architect".to_string(),
-            ord: 0,
-            title: "Dataset Architect & Curation Specialist".to_string(),
-            step_kind: "agent_loop".to_string(),
-            input_json: json!({
-                "agentId": "dataset-architect",
-                "projectId": &project_id,
-            })
-            .to_string(),
-        }];
-
-        let task_view = create_task_with_steps(
-            &mut conn,
-            &task_id,
-            "agent",
-            Some("dataset-architect"),
-            "research_project",
-            &project_id,
-            &title,
-            &params_json,
-            3_500,
-            2_000,
-            0.0,
-            &steps,
-        )?;
-
         (
+            project.title,
             out_lang,
             effective_epistemic,
             charter_ctx,
             paper_evidence_ctx,
             dataset_specs_ctx,
-            task_view,
-            step_id,
         )
     };
+
+    // Phase 1b: Minimal writer lock ONLY for task + initial step creation
+    let raw_task_id = Uuid::now_v7().to_string();
+    let step_id = Uuid::now_v7().to_string();
+    let title = format!("Dataset Architect · {project_title}");
+    let params_json = serde_json::to_string(&json!({
+        "agentId": "dataset-architect",
+        "projectId": &project_id,
+        "epistemicMode": effective_epistemic.as_str(),
+        "outLang": &out_lang,
+    }))?;
+    let steps = vec![NewTaskStep {
+        id: step_id.clone(),
+        step_key: "dataset_architect".to_string(),
+        ord: 0,
+        title: "Dataset Architect & Curation Specialist".to_string(),
+        step_kind: "agent_loop".to_string(),
+        input_json: json!({
+            "agentId": "dataset-architect",
+            "projectId": &project_id,
+        })
+        .to_string(),
+    }];
+    let task_view = create_and_start_agent_task(
+        state,
+        &raw_task_id,
+        "dataset-architect",
+        &project_id,
+        &title,
+        &params_json,
+        3_500,
+        2_000,
+        &steps,
+        &step_id,
+    )?;
 
     let task_id = task_view.id.clone();
     let cancel = register_resume_token(state, &task_id)?;
     emit(TaskEvent::Started {
         task: task_view.clone(),
     });
-
-    {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-        checkpoint_step_running(&conn, &task_id, &step_id)?;
-    }
     emit(TaskEvent::StepStarted {
         task_id: task_id.clone(),
         step_id: step_id.clone(),
@@ -3850,15 +3672,7 @@ pub async fn run_dataset_architect_with_tools_and_stream(
         total_steps: 1,
     });
 
-    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
-        Some(AgentBudgets {
-            max_turns: req.max_turns.unwrap_or(0),
-            max_tool_calls: req.max_tool_calls.unwrap_or(0),
-            max_total_tokens: 0,
-        })
-    } else {
-        None
-    };
+    let budgets_override = build_budgets_override(req.max_turns, req.max_tool_calls);
 
     let mut goal = req
         .task_goal
@@ -3915,43 +3729,8 @@ pub async fn run_dataset_architect_with_tools_and_stream(
     )
     .await;
 
-    let outcome = match loop_res {
-        Ok(o) => o,
-        Err(err) => {
-            unregister_task_token(state, &task_id);
-            if err.code == "cancelled" || cancel.is_cancelled() {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    mark_task_cancelled(&mut conn, &task_id)?
-                };
-                emit(TaskEvent::Cancelled { task: view });
-            } else {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    let _ = checkpoint_step_failed(
-                        &mut conn,
-                        &task_id,
-                        &step_id,
-                        err.code,
-                        &err.message,
-                    );
-                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
-                };
-                emit(TaskEvent::Failed {
-                    task: view,
-                    code: err.code.to_string(),
-                    message: err.message.clone(),
-                });
-            }
-            return Err(err);
-        }
-    };
+    let outcome = loop_res
+        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &step_id, &cancel, &emit, err))?;
 
     unregister_task_token(state, &task_id);
 
@@ -4036,7 +3815,9 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
         return Err(AppError::invalid_input("projectId cannot be empty"));
     }
 
+    // Phase 1a: Pre-hydrate charter, dataset_specs, result_facts, and experiment_plans on read pool
     let (
+        project_title,
         out_lang,
         role_used,
         effective_epistemic,
@@ -4044,21 +3825,17 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
         dataset_specs_ctx,
         result_facts_summary,
         experiment_plans_ctx,
-        task_view,
-        step_id,
     ) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let project = research_project_get(&conn, &project_id)?;
         let app_settings = settings::get_settings(&conn)?;
         let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
-        let role_used = if resolve_role_target(&conn, state.secrets.as_ref(), ModelRole::Reasoner).is_ok() {
-            ModelRole::Reasoner
-        } else {
-            ModelRole::Main
-        };
+        let role_used =
+            if resolve_role_target(&conn, state.secrets.as_ref(), ModelRole::Reasoner).is_ok() {
+                ModelRole::Reasoner
+            } else {
+                ModelRole::Main
+            };
         let effective_epistemic = req.epistemic_mode.unwrap_or(EpistemicMode::Grounded);
 
         let charter = get_charter(&conn, &project_id)?;
@@ -4071,46 +3848,8 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
         let result_facts_summary = format_result_facts_summary(&facts);
         let experiment_plans_ctx = format_experiment_plans_summary(&plans);
 
-        let task_id = Uuid::now_v7().to_string();
-        let step_id = Uuid::now_v7().to_string();
-        let title = format!("Experiment Analyst · {}", project.title);
-        let params_json = serde_json::to_string(&json!({
-            "agentId": "experiment-analyst",
-            "projectId": &project_id,
-            "planId": &req.plan_id,
-            "roleUsed": role_used,
-            "epistemicMode": effective_epistemic.as_str(),
-            "outLang": &out_lang,
-        }))?;
-        let steps = vec![NewTaskStep {
-            id: step_id.clone(),
-            step_key: "experiment_analyst".to_string(),
-            ord: 0,
-            title: "Experiment Matrix & Empirical Analyst".to_string(),
-            step_kind: "agent_loop".to_string(),
-            input_json: json!({
-                "agentId": "experiment-analyst",
-                "projectId": &project_id,
-            })
-            .to_string(),
-        }];
-
-        let task_view = create_task_with_steps(
-            &mut conn,
-            &task_id,
-            "agent",
-            Some("experiment-analyst"),
-            "research_project",
-            &project_id,
-            &title,
-            &params_json,
-            3_500,
-            2_000,
-            0.0,
-            &steps,
-        )?;
-
         (
+            project.title,
             out_lang,
             role_used,
             effective_epistemic,
@@ -4118,24 +3857,51 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
             dataset_specs_ctx,
             result_facts_summary,
             experiment_plans_ctx,
-            task_view,
-            step_id,
         )
     };
+
+    // Phase 1b: Minimal writer lock ONLY for task + initial step creation
+    let raw_task_id = Uuid::now_v7().to_string();
+    let step_id = Uuid::now_v7().to_string();
+    let title = format!("Experiment Analyst · {project_title}");
+    let params_json = serde_json::to_string(&json!({
+        "agentId": "experiment-analyst",
+        "projectId": &project_id,
+        "planId": &req.plan_id,
+        "roleUsed": role_used,
+        "epistemicMode": effective_epistemic.as_str(),
+        "outLang": &out_lang,
+    }))?;
+    let steps = vec![NewTaskStep {
+        id: step_id.clone(),
+        step_key: "experiment_analyst".to_string(),
+        ord: 0,
+        title: "Experiment Matrix & Empirical Analyst".to_string(),
+        step_kind: "agent_loop".to_string(),
+        input_json: json!({
+            "agentId": "experiment-analyst",
+            "projectId": &project_id,
+        })
+        .to_string(),
+    }];
+    let task_view = create_and_start_agent_task(
+        state,
+        &raw_task_id,
+        "experiment-analyst",
+        &project_id,
+        &title,
+        &params_json,
+        3_500,
+        2_000,
+        &steps,
+        &step_id,
+    )?;
 
     let task_id = task_view.id.clone();
     let cancel = register_resume_token(state, &task_id)?;
     emit(TaskEvent::Started {
         task: task_view.clone(),
     });
-
-    {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-        checkpoint_step_running(&conn, &task_id, &step_id)?;
-    }
     emit(TaskEvent::StepStarted {
         task_id: task_id.clone(),
         step_id: step_id.clone(),
@@ -4145,15 +3911,7 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
         total_steps: 1,
     });
 
-    let budgets_override = if req.max_turns.is_some() || req.max_tool_calls.is_some() {
-        Some(AgentBudgets {
-            max_turns: req.max_turns.unwrap_or(0),
-            max_tool_calls: req.max_tool_calls.unwrap_or(0),
-            max_total_tokens: 0,
-        })
-    } else {
-        None
-    };
+    let budgets_override = build_budgets_override(req.max_turns, req.max_tool_calls);
 
     let mut goal = req
         .task_goal
@@ -4211,43 +3969,8 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
     )
     .await;
 
-    let outcome = match loop_res {
-        Ok(o) => o,
-        Err(err) => {
-            unregister_task_token(state, &task_id);
-            if err.code == "cancelled" || cancel.is_cancelled() {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    mark_task_cancelled(&mut conn, &task_id)?
-                };
-                emit(TaskEvent::Cancelled { task: view });
-            } else {
-                let view = {
-                    let mut conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    let _ = checkpoint_step_failed(
-                        &mut conn,
-                        &task_id,
-                        &step_id,
-                        err.code,
-                        &err.message,
-                    );
-                    finalize_task_failed(&conn, &task_id, err.code, &err.message)?
-                };
-                emit(TaskEvent::Failed {
-                    task: view,
-                    code: err.code.to_string(),
-                    message: err.message.clone(),
-                });
-            }
-            return Err(err);
-        }
-    };
+    let outcome = loop_res
+        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &step_id, &cancel, &emit, err))?;
 
     unregister_task_token(state, &task_id);
 

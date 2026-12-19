@@ -309,10 +309,10 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         8
     );
 
-    // Upgrade v8 -> HEAD (LATEST_SCHEMA_VERSION = 12: includes 0009..0012) via canonical run_migrations
+    // Upgrade v8 -> HEAD (LATEST_SCHEMA_VERSION = 14: includes 0009..0014) via canonical run_migrations
     run_migrations(&mut v8_conn).unwrap();
     run_migrations(&mut v8_conn).unwrap(); // idempotent
-    assert_eq!(LATEST_SCHEMA_VERSION, 12);
+    assert_eq!(LATEST_SCHEMA_VERSION, 14);
     assert_eq!(
         v8_conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)).unwrap(),
         LATEST_SCHEMA_VERSION
@@ -338,7 +338,7 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         assert!(exists, "Expected migrated table {tbl}");
     }
 
-    // Fresh open_memory also starts at HEAD (LATEST_SCHEMA_VERSION = 12)
+    // Fresh open_memory also starts at HEAD (LATEST_SCHEMA_VERSION = 14)
     let mut mem = open_memory().unwrap();
     assert_eq!(
         mem.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)).unwrap(),

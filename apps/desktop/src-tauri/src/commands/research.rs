@@ -213,7 +213,7 @@ pub fn research_citations_export(
     state: State<'_, Arc<AppState>>,
     input: CitationExportInput,
 ) -> AppResult<CitationExportResult> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research::research_citations_export(&conn, input)
 }
 
@@ -248,7 +248,7 @@ pub fn research_note_export_md(
     paper_id: String,
     output_path: String,
 ) -> AppResult<crate::export::ExportResult> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research::research_note_export_md(&conn, &paper_id, &output_path)
 }
 
@@ -286,7 +286,7 @@ pub fn research_compare_matrix_export_csv(
     artifact_id: String,
     output_path: String,
 ) -> AppResult<crate::export::ExportResult> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_read()?;
     research::research_compare_matrix_export_csv(&conn, &artifact_id, &output_path)
 }
 

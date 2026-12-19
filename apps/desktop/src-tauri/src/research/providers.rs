@@ -11,8 +11,8 @@ use tokio::time::sleep;
 use crate::error::{AppError, AppResult};
 use crate::research::download::research_paper_ingest_pdf;
 use crate::research::library::{
-    S2_API_KEY_SECRET_NAME, create_or_dedup_paper, extract_arxiv_id_from_url,
-    find_existing_paper_id, normalize_arxiv_id, normalize_doi,
+    LocalPaperLookupIndex, S2_API_KEY_SECRET_NAME, create_or_dedup_paper,
+    extract_arxiv_id_from_url, normalize_arxiv_id, normalize_doi,
 };
 use crate::research::types::{
     AcademicProviderId, PaperCreateInput, PaperIngestEvent, PaperSearchInput, PaperSearchResponse,
@@ -2106,15 +2106,17 @@ pub async fn search_papers_with_extended_endpoints(
         && let Some(mut cached) = cache.get(&cache_key)
     {
         drop(cache);
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        for r in &mut cached.results {
-            r.in_library_paper_id = find_existing_paper_id(
-                &conn,
-                r.doi.as_deref(),
-                r.arxiv_id.as_deref(),
-                Some(&r.title),
-                r.year,
-            )?;
+        let conn = state.db_read()?;
+        if !cached.results.is_empty() {
+            let lookup = LocalPaperLookupIndex::load(&conn)?;
+            for r in &mut cached.results {
+                r.in_library_paper_id = lookup.find(
+                    r.doi.as_deref(),
+                    r.arxiv_id.as_deref(),
+                    Some(&r.title),
+                    r.year,
+                );
+            }
         }
         return Ok(cached);
     }
@@ -2333,15 +2335,17 @@ pub async fn search_papers_with_extended_endpoints(
 
     // Rehydrate inLibraryPaperId against caller's SQLite DB
     {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        for r in &mut response.results {
-            r.in_library_paper_id = find_existing_paper_id(
-                &conn,
-                r.doi.as_deref(),
-                r.arxiv_id.as_deref(),
-                Some(&r.title),
-                r.year,
-            )?;
+        let conn = state.db_read()?;
+        if !response.results.is_empty() {
+            let lookup = LocalPaperLookupIndex::load(&conn)?;
+            for r in &mut response.results {
+                r.in_library_paper_id = lookup.find(
+                    r.doi.as_deref(),
+                    r.arxiv_id.as_deref(),
+                    Some(&r.title),
+                    r.year,
+                );
+            }
         }
     }
 

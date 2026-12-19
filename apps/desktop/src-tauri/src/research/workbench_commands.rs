@@ -45,6 +45,7 @@ use crate::research::workbench::{
 use crate::settings;
 use crate::skills::template::resolve_out_lang;
 use crate::state::AppState;
+use crate::tasks::types::{AgentStreamEmitter, TaskEmitter};
 use crate::tasks::{ArtifactDetail, TaskEvent, artifact_get};
 
 // ============================================================================
@@ -439,6 +440,17 @@ pub struct DeleteSectionResult {
 // Tauri Commands (19 Workbench & Agent Commands)
 // ============================================================================
 
+fn prepare_research_agent_emitters(
+    app: tauri::AppHandle,
+    state: &State<'_, Arc<AppState>>,
+    on_event: Channel<TaskEvent>,
+) -> (Arc<AppState>, TaskEmitter, Option<AgentStreamEmitter>) {
+    let state_arc = Arc::clone(state.inner());
+    let stream_emit = make_agent_stream_emitter(app.clone());
+    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
+    (state_arc, emit, Some(stream_emit))
+}
+
 // --- Charter ---
 
 #[tauri::command]
@@ -492,10 +504,8 @@ pub async fn research_run_literature_scout(
     input: RunLiteratureScoutInput,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<LiteratureScoutRunResult> {
-    let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_agent_stream_emitter(app.clone());
-    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_literature_scout_with_stream(&state_arc, input, emit, Some(stream_emit)).await
+    let (state_arc, emit, stream_emit) = prepare_research_agent_emitters(app, &state, on_event);
+    run_literature_scout_with_stream(&state_arc, input, emit, stream_emit).await
 }
 
 #[tauri::command]
@@ -671,10 +681,8 @@ pub async fn research_run_claim_auditor(
     input: RunClaimAuditorInput,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ClaimAuditorRunResult> {
-    let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_agent_stream_emitter(app.clone());
-    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_claim_citation_auditor_with_stream(&state_arc, input, emit, Some(stream_emit)).await
+    let (state_arc, emit, stream_emit) = prepare_research_agent_emitters(app, &state, on_event);
+    run_claim_citation_auditor_with_stream(&state_arc, input, emit, stream_emit).await
 }
 
 #[tauri::command]
@@ -698,10 +706,8 @@ pub async fn research_run_manuscript_drafter(
     input: RunManuscriptDrafterInput,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ManuscriptDrafterRunResult> {
-    let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_agent_stream_emitter(app.clone());
-    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_manuscript_drafter_with_stream(&state_arc, input, emit, Some(stream_emit)).await
+    let (state_arc, emit, stream_emit) = prepare_research_agent_emitters(app, &state, on_event);
+    run_manuscript_drafter_with_stream(&state_arc, input, emit, stream_emit).await
 }
 
 #[tauri::command]
@@ -720,10 +726,8 @@ pub async fn research_run_design_advisor(
     input: RunDesignAdvisorInput,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<DesignAdvisorRunResult> {
-    let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_agent_stream_emitter(app.clone());
-    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_design_advisor_with_stream(&state_arc, input, emit, Some(stream_emit)).await
+    let (state_arc, emit, stream_emit) = prepare_research_agent_emitters(app, &state, on_event);
+    run_design_advisor_with_stream(&state_arc, input, emit, stream_emit).await
 }
 
 // --- Stage 3: Dataset Curation Blackboard & Dataset Architect ---
@@ -769,10 +773,8 @@ pub async fn research_run_dataset_architect(
     input: RunDatasetArchitectInput,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<DatasetArchitectRunResult> {
-    let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_agent_stream_emitter(app.clone());
-    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_dataset_architect_with_stream(&state_arc, input, emit, Some(stream_emit)).await
+    let (state_arc, emit, stream_emit) = prepare_research_agent_emitters(app, &state, on_event);
+    run_dataset_architect_with_stream(&state_arc, input, emit, stream_emit).await
 }
 
 // --- Stage 4: Experiment Matrix Blackboard & Experiment Analyst ---
@@ -818,10 +820,8 @@ pub async fn research_run_experiment_analyst(
     input: RunExperimentAnalystInput,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<ExperimentAnalystRunResult> {
-    let state_arc = Arc::clone(state.inner());
-    let stream_emit = make_agent_stream_emitter(app.clone());
-    let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
-    run_experiment_analyst_with_stream(&state_arc, input, emit, Some(stream_emit)).await
+    let (state_arc, emit, stream_emit) = prepare_research_agent_emitters(app, &state, on_event);
+    run_experiment_analyst_with_stream(&state_arc, input, emit, stream_emit).await
 }
 
 // --- Dual-Track Epistemic Guard Validator ---

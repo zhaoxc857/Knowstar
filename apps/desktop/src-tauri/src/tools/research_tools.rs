@@ -16,8 +16,9 @@ use crate::research::library::{
 };
 use crate::research::linter::run_manuscript_linters;
 use crate::research::providers::{
-    ParsedIdentifier, ProviderEndpoints, TtlLruCache, hash_optional_secret,
-    lookup_by_identifier_with_endpoints, parse_paper_identifier, search_papers_with_endpoints,
+    ParsedIdentifier, ProviderEndpoints, TtlLruCache, encode_url_path_identifier,
+    hash_optional_secret, lookup_by_identifier_with_endpoints, parse_paper_identifier,
+    search_papers_with_endpoints,
 };
 use crate::research::types::{
     AcademicProviderId, CitationEdgeKind, CitationGraphFetchInput, PaperSearchInput,
@@ -136,91 +137,6 @@ fn ensure_paper_in_scope(
             )))
         }
         _ => Ok(()),
-    }
-}
-
-fn percent_decode_bytes(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(h), Some(l)) = (
-                (bytes[i + 1] as char).to_digit(16),
-                (bytes[i + 2] as char).to_digit(16),
-            )
-        {
-            out.push(((h << 4) | l) as u8);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    out
-}
-
-fn percent_encode_path_segment(seg: &str) -> String {
-    let mut out = String::with_capacity(seg.len());
-    for &b in seg.as_bytes() {
-        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b':') {
-            out.push(b as char);
-        } else {
-            out.push_str(&format!("%{b:02X}"));
-        }
-    }
-    out
-}
-
-fn encode_identifier_for_url_path(raw: &str, allow_path_slashes: bool) -> AppResult<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return Err(AppError::invalid_input("URL identifier cannot be empty"));
-    }
-    if trimmed.chars().any(|c| c.is_control() || c == '\\') {
-        return Err(AppError::invalid_input(
-            "URL identifier contains forbidden control characters or backslashes",
-        ));
-    }
-
-    let decoded = percent_decode_bytes(trimmed);
-    if decoded
-        .iter()
-        .any(|&b| b < 0x20 || b == 0x7f || b == b'\\')
-    {
-        return Err(AppError::invalid_input(
-            "URL identifier contains encoded control characters or backslashes",
-        ));
-    }
-    for dec_seg in decoded.split(|&b| b == b'/') {
-        if dec_seg == b"." || dec_seg == b".." {
-            return Err(AppError::invalid_input(
-                "URL identifier must not contain '.' or '..' path traversal segments",
-            ));
-        }
-    }
-    for raw_seg in trimmed.split('/') {
-        if raw_seg == "." || raw_seg == ".." {
-            return Err(AppError::invalid_input(
-                "URL identifier must not contain '.' or '..' path traversal segments",
-            ));
-        }
-        if allow_path_slashes && raw_seg.is_empty() {
-            return Err(AppError::invalid_input(
-                "URL identifier contains empty '/' path segment",
-            ));
-        }
-    }
-
-    if allow_path_slashes {
-        let encoded_segments: Vec<String> = trimmed
-            .split('/')
-            .map(percent_encode_path_segment)
-            .collect();
-        Ok(encoded_segments.join("/"))
-    } else {
-        Ok(percent_encode_path_segment(trimmed))
     }
 }
 
@@ -696,7 +612,7 @@ async fn fetch_external_s2_neighbors(
     } else {
         (trimmed.to_string(), false)
     };
-    let encoded_lookup_id = encode_identifier_for_url_path(&s2_lookup_id, allow_slashes)?;
+    let encoded_lookup_id = encode_url_path_identifier(&s2_lookup_id, allow_slashes)?;
 
     let base = endpoints.s2_base_url.trim_end_matches('/');
     let cache_key = S2NeighborsCacheKey {
@@ -888,23 +804,15 @@ impl AgentTool for FetchCitationNeighborsTool {
             let _ = resolve_project_id(ctx, &args)?;
         }
 
-        // Resolve local paper_id if external_id matches a paper in SQLite (short-lived lock)
+        // Resolve local paper_id if external_id matches a paper in SQLite (concurrent read pool)
         let local_paper_id = if let Some(pid) = explicit_paper_id {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             ensure_paper_in_scope(&conn, ctx, &pid)?;
             Some(pid)
         } else if let Some(ref ext) = external_id {
             let doi = normalize_doi(Some(ext));
             let arxiv = normalize_arxiv_id(Some(ext));
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             find_existing_paper_id(&conn, doi.as_deref(), arxiv.as_deref(), None, None)?
                 .filter(|pid| ensure_paper_in_scope(&conn, ctx, pid).is_ok())
         } else {
@@ -1087,11 +995,7 @@ impl AgentTool for ReadPaperSummaryTool {
         }
 
         let result_json = {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
 
             if let Some(ref sid) = screening_id
                 && matches!(
@@ -1432,11 +1336,7 @@ impl AgentTool for RunManuscriptLintersTool {
     async fn execute(&self, ctx: &ToolContext, args: serde_json::Value) -> AppResult<ToolOutput> {
         let project_id = resolve_project_id(ctx, &args)?;
         let report = {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             run_manuscript_linters(&conn, &project_id)?
         };
         let report_val = serde_json::to_value(&report)?;
@@ -1528,11 +1428,7 @@ impl AgentTool for LookupResultFactsTool {
         };
 
         let all_facts = {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             list_result_facts(&conn, &project_id)?
         };
 
@@ -1644,7 +1540,7 @@ async fn check_crossref_retraction_hint(
         return hit;
     }
 
-    let Ok(encoded_doi) = encode_identifier_for_url_path(doi, true) else {
+    let Ok(encoded_doi) = encode_url_path_identifier(doi, true) else {
         return (false, None);
     };
     let url = format!("{base}/{encoded_doi}");
@@ -1771,13 +1667,9 @@ impl AgentTool for VerifyDoiMetadataTool {
             }
         };
 
-        // Check local library first (short-lived DB lock)
+        // Check local library first (concurrent read pool)
         let local_match = {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             let (doi_q, arxiv_q) = match &parsed {
                 ParsedIdentifier::Doi(d) => (Some(d.as_str()), None),
                 ParsedIdentifier::Arxiv(a) => (None, Some(a.as_str())),
@@ -2951,11 +2843,7 @@ impl AgentTool for ListDatasetSpecsTool {
         let status_filter = opt_str(&args, &["status"]).map(str::to_ascii_lowercase);
 
         let mut specs = {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             list_dataset_specs(&conn, &project_id)?
         };
 
@@ -3225,11 +3113,7 @@ impl AgentTool for ListExperimentPlansTool {
         let status_filter = opt_str(&args, &["status"]).map(str::to_ascii_lowercase);
 
         let mut plans = {
-            let conn = ctx
-                .state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = ctx.state.db_read()?;
             list_experiment_plans(&conn, &project_id)?
         };
 
@@ -4907,11 +4791,11 @@ mod tests {
         assert_eq!(p_claims[1].1, "Second prefix claim.");
 
         // 2. URL identifier percent-encoding & path traversal / control char rejection
-        assert!(encode_identifier_for_url_path("10.1000/../admin", true).is_err());
-        assert!(encode_identifier_for_url_path("10.1000/%2e%2e/admin", true).is_err());
-        assert!(encode_identifier_for_url_path("s2_id\r\nX-Inject: 1", false).is_err());
+        assert!(encode_url_path_identifier("10.1000/../admin", true).is_err());
+        assert!(encode_url_path_identifier("10.1000/%2e%2e/admin", true).is_err());
+        assert!(encode_url_path_identifier("s2_id\r\nX-Inject: 1", false).is_err());
         let encoded_sici =
-            encode_identifier_for_url_path("DOI:10.1002/(SICI)1097<1>?a=1#b", true).unwrap();
+            encode_url_path_identifier("DOI:10.1002/(SICI)1097<1>?a=1#b", true).unwrap();
         assert_eq!(encoded_sici, "DOI:10.1002/%28SICI%291097%3C1%3E%3Fa%3D1%23b");
 
         // 3. fetch_citation_neighbors & verify_doi_metadata populate full details into ToolOutput.content

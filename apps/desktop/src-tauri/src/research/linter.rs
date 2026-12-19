@@ -511,19 +511,25 @@ fn check_broken_citations(
     }
 
     if !referenced_chunks.is_empty() {
-        let unique_chunks: Vec<String> = referenced_chunks.into_iter().collect();
-        let placeholders = vec!["?"; unique_chunks.len()].join(", ");
-        let bind: Vec<SqlValue> = unique_chunks.iter().cloned().map(SqlValue::Text).collect();
-        let sql = format!(
-            "SELECT ch.id
-             FROM chunk ch
-             JOIN material m ON m.id = ch.material_id
-             WHERE ch.id IN ({placeholders}) AND m.deleted_at IS NULL"
-        );
-        let mut stmt = conn.prepare(&sql)?;
-        let valid_chunks: HashSet<String> = stmt
-            .query_map(params_from_iter(bind), |r| r.get::<_, String>(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
+        let mut unique_chunks: Vec<String> = referenced_chunks.into_iter().collect();
+        unique_chunks.sort_unstable();
+        unique_chunks.dedup();
+        let mut valid_chunks: HashSet<String> = HashSet::with_capacity(unique_chunks.len());
+        for batch in unique_chunks.chunks(200) {
+            let placeholders = vec!["?"; batch.len()].join(", ");
+            let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+            let sql = format!(
+                "SELECT ch.id
+                 FROM chunk ch
+                 JOIN material m ON m.id = ch.material_id
+                 WHERE ch.id IN ({placeholders}) AND m.deleted_at IS NULL"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))?;
+            for r in rows {
+                valid_chunks.insert(r?);
+            }
+        }
 
         for (sec, line_no, cid, snippet) in chunk_occurrences {
             if !valid_chunks.contains(&cid) {
@@ -2113,5 +2119,81 @@ mod tests {
             "Paper #511 citekey must not be truncated out: {:?}",
             report.issues
         );
+    }
+
+    #[test]
+    fn check_broken_citations_chunks_over_200_chunk_ids_accurately() {
+        let conn = open_memory().unwrap();
+        let proj = research_project_upsert(
+            &conn,
+            ResearchProjectInput {
+                title: "Chunk Citation Batching >200".to_string(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let now = crate::db::now_millis();
+        conn.execute(
+            "INSERT INTO course (id, title, created_at, updated_at) VALUES ('c_lint', 'Lint', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, lang, text_content, created_at, updated_at)
+             VALUES ('m_lint', 'c_lint', 'pdf', 'Doc', '/tmp/doc.pdf', 'sha_lint', 1, 'ready', 'en', 'body', ?1, ?1)",
+            [now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, ord, level, title, page_start, page_end)
+             VALUES ('s_lint', 'm_lint', 0, 1, 'Intro', 1, 1)",
+            [],
+        )
+        .unwrap();
+
+        let mut cite_tokens = Vec::with_capacity(425);
+        for idx in 1..=424 {
+            let cid = format!("ck_valid_{idx:04}");
+            conn.execute(
+                "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+                 VALUES (?1, 'm_lint', 's_lint', ?2, 1, 1, 'evidence', 10)",
+                rusqlite::params![cid, idx],
+            )
+            .unwrap();
+            cite_tokens.push(format!("[[cite:{cid}|p.1]]"));
+        }
+        cite_tokens.push("[[cite:ck_missing_9999|p.1]]".to_string());
+
+        upsert_charter(
+            &conn,
+            ResearchCharterUpsertInput {
+                project_id: proj.id.clone(),
+                target_venue: Some("generic".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        upsert_manuscript_section(
+            &conn,
+            ManuscriptSectionUpsertInput {
+                project_id: proj.id.clone(),
+                ord: Some(0),
+                slug: "survey".to_string(),
+                title: "Survey".to_string(),
+                draft_md: Some(format!("Grounded synthesis {}.", cite_tokens.join(" "))),
+                status: Some(ManuscriptSectionStatus::Draft),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let report = run_manuscript_linters(&conn, &proj.id).unwrap();
+        let broken: Vec<_> = report
+            .issues
+            .iter()
+            .filter(|i| i.code == "broken_chunk_citation")
+            .collect();
+        assert_eq!(broken.len(), 1);
+        assert!(broken[0].message.contains("ck_missing_9999"));
     }
 }
