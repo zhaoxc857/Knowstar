@@ -1,6 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  BookOpen,
   CheckCircle2,
   ClipboardCheck,
   Compass,
@@ -20,8 +21,25 @@ import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
+import {
+  WorkbenchDeepLinkScope,
+  WorkbenchNoticeBanner,
+  WorkbenchShortcutKbd,
+  formatJsonObjectInput,
+  hasAnyOpenDialogOverlay,
+  useConsumeAutoRunToken,
+  useWorkbenchDeepLink,
+} from "@/features/research/workbenchShared";
 import { useErrorText } from "@/lib/errors";
 import { api, type PaperView } from "@/lib/ipc";
+import {
+  invalidateResearchCharterMutation,
+  invalidateResearchEvidenceMutation,
+  invalidateResearchScoutMutation,
+  invalidateResearchTaskOutput,
+} from "@/lib/researchCacheSync";
+import { formatPaperByline } from "@/lib/researchFormatters";
+import { isResearchShortcutBlocked } from "@/lib/researchShortcuts";
 import {
   researchWorkbenchApi,
   type CharterStatus,
@@ -118,11 +136,6 @@ function parseHypothesesFromInput(text: string, invalidJsonMsg: string): unknown
     .filter(Boolean);
 }
 
-function formatProtocolForInput(value: Record<string, unknown> | null | undefined): string {
-  if (!value || Object.keys(value).length === 0) return "";
-  return JSON.stringify(value, null, 2);
-}
-
 function parseProtocolFromInput(
   text: string,
   invalidJsonMsg: string,
@@ -155,7 +168,15 @@ export interface WorkbenchScoutPanelProps {
   onConsumeAutoRunAdvisor?: () => void;
 }
 
-export function WorkbenchScoutPanel({
+export function WorkbenchScoutPanel(props: WorkbenchScoutPanelProps) {
+  return (
+    <WorkbenchDeepLinkScope>
+      <WorkbenchScoutPanelInner {...props} />
+    </WorkbenchDeepLinkScope>
+  );
+}
+
+function WorkbenchScoutPanelInner({
   projectId,
   projectPapers,
   epistemicMode,
@@ -168,6 +189,7 @@ export function WorkbenchScoutPanel({
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const qc = useQueryClient();
+  const { navigateToProjectTarget } = useWorkbenchDeepLink();
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -192,6 +214,8 @@ export function WorkbenchScoutPanel({
   const [approvalNote, setApprovalNote] = useState("");
   const [scoutSummary, setScoutSummary] = useState<string | null>(null);
   const [activeScoutTask, setActiveScoutTask] = useState<WorkbenchTaskView | null>(null);
+  const [activeScreeningId, setActiveScreeningId] = useState<string | null>(null);
+  const screeningRowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
 
   // P2 Research Design Advisor state (Scoping | Red-Team Protocol Critic)
   const [advisorMode, setAdvisorMode] = useState<DesignAdvisorMode>("scoping");
@@ -247,7 +271,7 @@ export function WorkbenchScoutPanel({
       setInclusionCriteria(typeof crit.inclusion === "string" ? crit.inclusion : "");
       setExclusionCriteria(typeof crit.exclusion === "string" ? crit.exclusion : "");
       setHypothesesText(formatHypothesesForInput(c.hypotheses));
-      setProtocolText(formatProtocolForInput(c.protocol));
+      setProtocolText(formatJsonObjectInput(c.protocol));
       setTargetVenue(c.targetVenue || "neurips");
       setCharterStatus(c.status ?? "draft");
     }
@@ -350,7 +374,7 @@ export function WorkbenchScoutPanel({
     },
     onSuccess: async () => {
       setNotice(t("researchWorkbench.scout.charterSaved"));
-      await qc.invalidateQueries({ queryKey: ["researchCharter", projectId] });
+      await invalidateResearchCharterMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -380,10 +404,12 @@ export function WorkbenchScoutPanel({
       setNotice(
         t("researchWorkbench.scout.scoutPausedNotice", { count: res.candidates.length }),
       );
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchScreening", projectId] }),
-        qc.invalidateQueries({ queryKey: ["researchScoutTasks", projectId] }),
-      ]);
+      await invalidateResearchTaskOutput(qc, {
+        skillId: "literature-scout",
+        status: res.task.status,
+        scopeKind: "research_project",
+        scopeId: projectId,
+      });
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -419,55 +445,45 @@ export function WorkbenchScoutPanel({
         setInclusionCriteria(typeof crit.inclusion === "string" ? crit.inclusion : "");
         setExclusionCriteria(typeof crit.exclusion === "string" ? crit.exclusion : "");
         setHypothesesText(formatHypothesesForInput(c.hypotheses));
-        setProtocolText(formatProtocolForInput(c.protocol));
+        setProtocolText(formatJsonObjectInput(c.protocol));
         setTargetVenue(c.targetVenue || "neurips");
         setCharterStatus(c.status ?? "draft");
         setNotice(t("p2Research.designAdvisor.appliedNotice", { mode: res.mode }));
-        await qc.invalidateQueries({ queryKey: ["researchCharter", projectId] });
       } else if (res.charterLocked) {
         setNotice(t("p2Research.designAdvisor.lockedNotice", { mode: res.mode }));
       } else {
         setNotice(t("p2Research.designAdvisor.completedNotice", { mode: res.mode }));
       }
+      await invalidateResearchTaskOutput(qc, {
+        skillId: "research-design-advisor",
+        status: "completed",
+        scopeKind: "research_project",
+        scopeId: projectId,
+      });
     },
     onError: (err) => setActionError(errorText(err)),
   });
 
-  const lastScoutTokenRef = useRef(0);
-  useEffect(() => {
-    if (autoRunScoutToken === 0) {
-      lastScoutTokenRef.current = 0;
-      return;
-    }
-    if (autoRunScoutToken !== lastScoutTokenRef.current && !runScoutMutation.isPending) {
-      lastScoutTokenRef.current = autoRunScoutToken;
-      onConsumeAutoRunScout?.();
-      runScoutMutation.mutate();
-    }
-  }, [autoRunScoutToken, onConsumeAutoRunScout, runScoutMutation]);
+  useConsumeAutoRunToken(
+    autoRunScoutToken,
+    onConsumeAutoRunScout,
+    !runScoutMutation.isPending,
+    () => runScoutMutation.mutate(),
+  );
 
-  const lastAdvisorTokenRef = useRef(0);
-  useEffect(() => {
-    if (autoRunAdvisorToken === 0) {
-      lastAdvisorTokenRef.current = 0;
-      return;
-    }
-    if (
-      autoRunAdvisorToken !== lastAdvisorTokenRef.current &&
-      !runDesignAdvisorMutation.isPending
-    ) {
-      lastAdvisorTokenRef.current = autoRunAdvisorToken;
-      onConsumeAutoRunAdvisor?.();
-      runDesignAdvisorMutation.mutate();
-    }
-  }, [autoRunAdvisorToken, onConsumeAutoRunAdvisor, runDesignAdvisorMutation]);
+  useConsumeAutoRunToken(
+    autoRunAdvisorToken,
+    onConsumeAutoRunAdvisor,
+    !runDesignAdvisorMutation.isPending,
+    () => runDesignAdvisorMutation.mutate(),
+  );
 
   const decideSingleMutation = useMutation({
     mutationFn: (decisions: ScreeningDecisionItem[]) =>
       researchWorkbenchApi.screeningDecide(projectId, decisions),
     onMutate: () => setActionError(null),
     onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: ["researchScreening", projectId] });
+      await invalidateResearchScoutMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -514,12 +530,7 @@ export function WorkbenchScoutPanel({
           seeded: res.seededEvidence.length,
         }),
       );
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchScreening", projectId] }),
-        qc.invalidateQueries({ queryKey: ["researchEvidence", projectId] }),
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-        qc.invalidateQueries({ queryKey: ["researchScoutTasks", projectId] }),
-      ]);
+      await invalidateResearchScoutMutation(qc, projectId, { checkpointApproved: true });
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -538,10 +549,7 @@ export function WorkbenchScoutPanel({
       setPendingDecisions({});
       setApprovalNote("");
       setNotice(t("researchWorkbench.scout.checkpointCancelledNotice"));
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchScreening", projectId] }),
-        qc.invalidateQueries({ queryKey: ["researchScoutTasks", projectId] }),
-      ]);
+      await invalidateResearchScoutMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -565,20 +573,117 @@ export function WorkbenchScoutPanel({
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       setEditingEvidence(null);
-      await qc.invalidateQueries({ queryKey: ["researchEvidence", projectId] });
+      await invalidateResearchEvidenceMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
 
-  const handleScreeningStageClick = (row: ResearchScreening, stage: ScreeningStage) => {
-    if (awaitingTask) {
-      setPendingDecisions((prev) => ({ ...prev, [row.id]: stage }));
-    } else {
-      decideSingleMutation.mutate([
-        { screeningId: row.id, stage, decidedBy: "human" },
-      ]);
+  const handleScreeningStageClick = useCallback(
+    (row: ResearchScreening, stage: ScreeningStage) => {
+      setActiveScreeningId(row.id);
+      if (awaitingTask) {
+        setPendingDecisions((prev) => ({ ...prev, [row.id]: stage }));
+      } else {
+        decideSingleMutation.mutate([
+          { screeningId: row.id, stage, decidedBy: "human" },
+        ]);
+      }
+    },
+    [awaitingTask, decideSingleMutation],
+  );
+
+  const effectiveActiveScreeningId = useMemo(() => {
+    if (filteredScreenings.length === 0) return null;
+    if (activeScreeningId && filteredScreenings.some((r) => r.id === activeScreeningId)) {
+      return activeScreeningId;
     }
-  };
+    return filteredScreenings[0].id;
+  }, [activeScreeningId, filteredScreenings]);
+
+  const isDecisionBusy =
+    decideSingleMutation.isPending ||
+    approveCheckpointMutation.isPending ||
+    cancelCheckpointMutation.isPending ||
+    runScoutMutation.isPending;
+
+  useEffect(() => {
+    if (filteredScreenings.length === 0) return;
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        isResearchShortcutBlocked(event) ||
+        hasAnyOpenDialogOverlay() ||
+        isDecisionBusy
+      ) {
+        return;
+      }
+
+      const currentIdx = Math.max(
+        0,
+        filteredScreenings.findIndex((r) => r.id === effectiveActiveScreeningId),
+      );
+      const currentRow = filteredScreenings[currentIdx];
+      if (!currentRow) return;
+
+      const key = event.key;
+      const lower = key.toLowerCase();
+
+      if (key === "ArrowDown" || lower === "j") {
+        event.preventDefault();
+        const nextRow =
+          filteredScreenings[Math.min(currentIdx + 1, filteredScreenings.length - 1)];
+        if (nextRow) {
+          setActiveScreeningId(nextRow.id);
+          const rowEl = screeningRowRefs.current.get(nextRow.id);
+          if (rowEl && typeof rowEl.scrollIntoView === "function") {
+            rowEl.scrollIntoView({ block: "nearest" });
+          }
+        }
+        return;
+      }
+
+      if (key === "ArrowUp" || lower === "k") {
+        event.preventDefault();
+        const prevRow = filteredScreenings[Math.max(currentIdx - 1, 0)];
+        if (prevRow) {
+          setActiveScreeningId(prevRow.id);
+          const rowEl = screeningRowRefs.current.get(prevRow.id);
+          if (rowEl && typeof rowEl.scrollIntoView === "function") {
+            rowEl.scrollIntoView({ block: "nearest" });
+          }
+        }
+        return;
+      }
+
+      if (key === "1" || lower === "i") {
+        event.preventDefault();
+        handleScreeningStageClick(currentRow, "ta_in");
+        return;
+      }
+      if (key === "2" || lower === "e") {
+        event.preventDefault();
+        handleScreeningStageClick(currentRow, "ta_out");
+        return;
+      }
+      if (key === "3" || lower === "f") {
+        event.preventDefault();
+        handleScreeningStageClick(currentRow, "ft_in");
+        return;
+      }
+      if (key === "4" || lower === "x") {
+        event.preventDefault();
+        handleScreeningStageClick(currentRow, "ft_out");
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [
+    effectiveActiveScreeningId,
+    filteredScreenings,
+    handleScreeningStageClick,
+    isDecisionBusy,
+  ]);
 
   const openEvidenceEditor = (paperId: string, existing?: PaperEvidence) => {
     setEditingEvidence({
@@ -603,24 +708,12 @@ export function WorkbenchScoutPanel({
 
   return (
     <div className="space-y-5" data-testid="workbench-scout-panel">
-      {actionError && (
-        <div
-          role="alert"
-          data-testid="scout-error-banner"
-          className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
-        >
-          {actionError}
-        </div>
-      )}
-      {notice && (
-        <div
-          role="status"
-          data-testid="scout-status-notice"
-          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
-        >
-          {notice}
-        </div>
-      )}
+      <WorkbenchNoticeBanner
+        error={actionError}
+        notice={notice}
+        errorTestId="scout-error-banner"
+        noticeTestId="scout-status-notice"
+      />
 
       {/* 1. Research Charter Editor */}
       <Card data-testid="charter-card">
@@ -1031,35 +1124,51 @@ export function WorkbenchScoutPanel({
             </div>
           )}
 
-          {/* PRISMA Stage Filter Pills */}
-          <div className="flex flex-wrap items-center gap-1.5 text-xs">
-            <button
-              type="button"
-              onClick={() => setStageFilter("all")}
-              className={cn(
-                "rounded-full border px-2.5 py-0.5 font-medium transition-colors",
-                stageFilter === "all"
-                  ? "border-primary bg-primary/10 text-primary"
-                  : "border-border text-muted-foreground hover:text-foreground",
-              )}
-            >
-              {t("researchWorkbench.scout.filterAll")} ({screenings.length})
-            </button>
-            {SCREENING_STAGES.map((st) => (
+          {/* PRISMA Stage Filter Pills & Keyboard Triage Legend */}
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex flex-wrap items-center gap-1.5">
               <button
-                key={st}
                 type="button"
-                onClick={() => setStageFilter(st)}
+                onClick={() => setStageFilter("all")}
                 className={cn(
                   "rounded-full border px-2.5 py-0.5 font-medium transition-colors",
-                  stageFilter === st
+                  stageFilter === "all"
                     ? "border-primary bg-primary/10 text-primary"
                     : "border-border text-muted-foreground hover:text-foreground",
                 )}
               >
-                {t(`researchWorkbench.scout.stages.${st}`)} ({stageCounts[st]})
+                {t("researchWorkbench.scout.filterAll")} ({screenings.length})
               </button>
-            ))}
+              {SCREENING_STAGES.map((st) => (
+                <button
+                  key={st}
+                  type="button"
+                  onClick={() => setStageFilter(st)}
+                  className={cn(
+                    "rounded-full border px-2.5 py-0.5 font-medium transition-colors",
+                    stageFilter === st
+                      ? "border-primary bg-primary/10 text-primary"
+                      : "border-border text-muted-foreground hover:text-foreground",
+                  )}
+                >
+                  {t(`researchWorkbench.scout.stages.${st}`)} ({stageCounts[st]})
+                </button>
+              ))}
+            </div>
+
+            {screenings.length > 0 && (
+              <div
+                data-testid="scout-shortcut-legend"
+                className="flex flex-wrap items-center gap-1.5 text-[11px] text-muted-foreground"
+              >
+                <span className="font-medium">{t("researchFlow.shortcuts.scoutLegendLabel")}:</span>
+                <WorkbenchShortcutKbd label={t("researchFlow.shortcuts.scoutNavigate")} />
+                <WorkbenchShortcutKbd label={t("researchFlow.shortcuts.scoutTaIn")} />
+                <WorkbenchShortcutKbd label={t("researchFlow.shortcuts.scoutTaOut")} />
+                <WorkbenchShortcutKbd label={t("researchFlow.shortcuts.scoutFtIn")} />
+                <WorkbenchShortcutKbd label={t("researchFlow.shortcuts.scoutFtOut")} />
+              </div>
+            )}
           </div>
         </CardHeader>
         <CardContent>
@@ -1093,15 +1202,37 @@ export function WorkbenchScoutPanel({
                   {filteredScreenings.map((row) => {
                     const effectiveStage = pendingDecisions[row.id] ?? row.stage;
                     const isModified = Boolean(pendingDecisions[row.id]);
+                    const isActiveRow = effectiveActiveScreeningId === row.id;
+                    const isIncludedWithPaper =
+                      Boolean(row.paperId) &&
+                      (effectiveStage === "ta_in" || effectiveStage === "ft_in");
+                    const byline = formatPaperByline(
+                      { authors: row.authors, venue: row.venue, year: row.year },
+                      3,
+                    );
                     return (
-                      <tr key={row.id} data-testid={`screening-row-${row.id}`}>
+                      <tr
+                        key={row.id}
+                        ref={(el) => {
+                          if (el) {
+                            screeningRowRefs.current.set(row.id, el);
+                          } else {
+                            screeningRowRefs.current.delete(row.id);
+                          }
+                        }}
+                        data-testid={`screening-row-${row.id}`}
+                        data-active-screening={isActiveRow ? "true" : "false"}
+                        onClick={() => setActiveScreeningId(row.id)}
+                        className={cn(
+                          "transition-colors",
+                          isActiveRow && "bg-primary/5 ring-1 ring-inset ring-primary/40",
+                        )}
+                      >
                         <td className="py-2.5 pr-3 align-top">
                           <div className="font-medium text-foreground">{row.title}</div>
-                          <div className="text-[11px] text-muted-foreground">
-                            {row.authors.slice(0, 3).join(", ")}
-                            {row.year ? ` · ${row.year}` : ""}
-                            {row.venue ? ` · ${row.venue}` : ""}
-                          </div>
+                          {byline && (
+                            <div className="text-[11px] text-muted-foreground">{byline}</div>
+                          )}
                         </td>
                         <td className="py-2.5 pr-3 align-top">
                           {row.queryProvenance ? (
@@ -1127,13 +1258,35 @@ export function WorkbenchScoutPanel({
                         </td>
                         <td className="py-2.5 text-right align-top">
                           <div className="inline-flex flex-wrap justify-end gap-1">
+                            {isIncludedWithPaper && row.paperId && (
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                className="h-6 px-2 text-[11px]"
+                                data-testid={`screening-deep-read-${row.id}`}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  navigateToProjectTarget({
+                                    tab: "reading",
+                                    paperId: row.paperId,
+                                  });
+                                }}
+                              >
+                                <BookOpen className="size-3" />
+                                {t("researchFlow.handoffs.deepReadInProject")}
+                              </Button>
+                            )}
                             <Button
                               type="button"
                               size="sm"
                               variant={effectiveStage === "ta_in" ? "default" : "outline"}
                               className="h-6 px-2 text-[11px]"
                               data-testid={`screening-ta-in-${row.id}`}
-                              onClick={() => handleScreeningStageClick(row, "ta_in")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleScreeningStageClick(row, "ta_in");
+                              }}
                             >
                               <CheckCircle2 className="size-3" />
                               TA In
@@ -1144,7 +1297,10 @@ export function WorkbenchScoutPanel({
                               variant={effectiveStage === "ta_out" ? "destructive" : "outline"}
                               className="h-6 px-2 text-[11px]"
                               data-testid={`screening-ta-out-${row.id}`}
-                              onClick={() => handleScreeningStageClick(row, "ta_out")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleScreeningStageClick(row, "ta_out");
+                              }}
                             >
                               <XCircle className="size-3" />
                               TA Out
@@ -1155,7 +1311,10 @@ export function WorkbenchScoutPanel({
                               variant={effectiveStage === "ft_in" ? "default" : "outline"}
                               className="h-6 px-2 text-[11px]"
                               data-testid={`screening-ft-in-${row.id}`}
-                              onClick={() => handleScreeningStageClick(row, "ft_in")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleScreeningStageClick(row, "ft_in");
+                              }}
                             >
                               FT In
                             </Button>
@@ -1165,7 +1324,10 @@ export function WorkbenchScoutPanel({
                               variant={effectiveStage === "ft_out" ? "destructive" : "outline"}
                               className="h-6 px-2 text-[11px]"
                               data-testid={`screening-ft-out-${row.id}`}
-                              onClick={() => handleScreeningStageClick(row, "ft_out")}
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                handleScreeningStageClick(row, "ft_out");
+                              }}
                             >
                               FT Out
                             </Button>
@@ -1382,16 +1544,53 @@ export function WorkbenchScoutPanel({
                           {ev.limitations ?? "—"}
                         </td>
                         <td className="py-2 text-right align-top">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            data-testid={`evidence-edit-${ev.paperId}`}
-                            className="h-7 px-2 text-xs"
-                            onClick={() => openEvidenceEditor(ev.paperId, ev)}
-                          >
-                            <Edit3 className="size-3.5" />
-                          </Button>
+                          <div className="inline-flex flex-wrap items-center justify-end gap-1">
+                            {ev.paperId && (
+                              <>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  data-testid={`evidence-deep-read-${ev.paperId}`}
+                                  className="h-7 px-2 text-xs"
+                                  onClick={() =>
+                                    navigateToProjectTarget({
+                                      tab: "reading",
+                                      paperId: ev.paperId,
+                                    })
+                                  }
+                                >
+                                  <BookOpen className="size-3.5" />
+                                  {t("researchFlow.handoffs.deepReadInProject")}
+                                </Button>
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="ghost"
+                                  data-testid={`evidence-papers-pool-${ev.paperId}`}
+                                  className="h-7 px-2 text-xs"
+                                  onClick={() =>
+                                    navigateToProjectTarget({
+                                      tab: "papers",
+                                      paperId: ev.paperId,
+                                    })
+                                  }
+                                >
+                                  {t("researchFlow.handoffs.viewInPapersPool")}
+                                </Button>
+                              </>
+                            )}
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              data-testid={`evidence-edit-${ev.paperId}`}
+                              className="h-7 px-2 text-xs"
+                              onClick={() => openEvidenceEditor(ev.paperId, ev)}
+                            >
+                              <Edit3 className="size-3.5" />
+                            </Button>
+                          </div>
                         </td>
                       </tr>
                     );

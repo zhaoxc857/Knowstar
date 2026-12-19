@@ -11,6 +11,7 @@ import type {
   ResearchProjectView,
 } from "@/lib/ipc";
 import type {
+  ClaimAudit,
   ManuscriptSection,
   PaperEvidence,
   ResearchCharter,
@@ -946,5 +947,117 @@ describe("W2-S8 Research Workbench & Hub Regressions", () => {
     fireEvent.click(within(card).getByRole("checkbox"));
     fireEvent.click(screen.getByTestId("library-export-citations-btn"));
     expect(await screen.findByTestId("citation-export-error")).toHaveTextContent("CON.bib");
+  });
+
+  it("Cross-Stage Deep-Links: Manuscript Claim Audit jumps to ?tab=results&fact=N001 (auto-highlighting & clearing focus) and hands off to Experiments & Charter", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const project: ResearchProjectView = {
+      id: PROJECT_ID,
+      title: "Cross-Stage Deep-Link Flow",
+      description: "Verify Manuscript -> Results (?fact=N001) -> Experiments & Scout handoffs",
+      field: "Systems",
+      tags: [],
+      status: "active",
+      paperCount: 1,
+      finishedCount: 1,
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+    };
+
+    const sections: ManuscriptSection[] = [
+      {
+        id: "sec_res",
+        projectId: PROJECT_ID,
+        parentId: null,
+        ord: 0,
+        slug: "results",
+        title: "Results",
+        outline: [],
+        draftMd: "[claim:C1] Throughput reaches {{fact:N001}}.",
+        glossary: {},
+        version: 1,
+        status: "draft",
+        updatedAt: 1700000000000,
+      },
+    ];
+
+    const facts: ResultFact[] = [
+      {
+        id: "fact_n001",
+        projectId: PROJECT_ID,
+        factCode: "N001",
+        metric: "Throughput",
+        value: "1840",
+        uncertainty: "±20",
+        unit: "tok/s",
+        condition: "H100 FP8",
+        sourceFile: "bench.csv",
+        locator: "row:1",
+        sha256: "deadbeefcafebabe",
+        status: "observed",
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+    ];
+
+    const audits: ClaimAudit[] = [
+      {
+        id: "aud_c1",
+        projectId: PROJECT_ID,
+        sectionId: "sec_res",
+        claimCode: "C1",
+        claimText: "Throughput reaches {{fact:N001}}.",
+        claimHash: "abcd1234ef567890",
+        evidenceLinks: ["fact:N001"],
+        auditStatus: "unsupported",
+        auditorNote: "Verify N001 condition against charter scope.",
+        reviewItems: [],
+        updatedAt: 1700000000000,
+      },
+    ];
+
+    mockIPC((cmd) => {
+      if (cmd === "research_project_list") return [project];
+      if (cmd === "research_paper_list") return { items: [BASE_PAPER], total: 1 };
+      if (cmd === "research_artifacts_list") return [];
+      if (cmd === "skill_list") return [];
+      if (cmd === "task_list") return [];
+      if (cmd === "research_charter_get") return null;
+      if (cmd === "research_screening_list") return [];
+      if (cmd === "research_evidence_list") return [];
+      if (cmd === "research_dataset_specs_list") return [];
+      if (cmd === "research_result_facts_list") return facts;
+      if (cmd === "research_experiment_plans_list") return [];
+      if (cmd === "research_manuscript_list") return sections;
+      if (cmd === "research_claim_audits_list") return audits;
+      return undefined;
+    });
+
+    renderWithProviders(<ResearchProjectPage />, {
+      route: `/research/${PROJECT_ID}?tab=manuscript`,
+      path: "/research/:projectId",
+    });
+
+    await screen.findByTestId("claim-audit-C1");
+
+    // 1. Click Inspect Fact N001 on Claim Audit C1 -> switches to Results tab with N001 highlighted
+    fireEvent.click(screen.getByTestId("claim-open-fact-C1-N001"));
+    expect(await screen.findByTestId("results-focused-fact-banner")).toHaveTextContent("N001");
+    expect(screen.getByTestId("fact-row-N001")).toHaveAttribute("data-focused-fact", "true");
+
+    // 2. Click Bind in Experiments on N001 -> switches to Experiments tab with N001 pre-bound on new plan
+    fireEvent.click(screen.getByTestId("bind-fact-experiment-N001"));
+    expect(await screen.findByTestId("experiment-focused-fact-banner")).toHaveTextContent("N001");
+    fireEvent.click(screen.getByTestId("experiment-new-plan-btn"));
+    expect(screen.getByTestId("experiment-interpretation-input")).toHaveValue("{{fact:N001}}");
+    fireEvent.click(screen.getByTestId("experiment-clear-fact-focus-btn"));
+    expect(screen.queryByTestId("experiment-focused-fact-banner")).not.toBeInTheDocument();
+
+    // 3. Return to Manuscript and click Open Charter on unsupported Claim Audit C1 -> switches to Scout tab
+    fireEvent.click(screen.getByTestId("research-stage-5"));
+    await screen.findByTestId("claim-open-scout-C1");
+    fireEvent.click(screen.getByTestId("claim-open-scout-C1"));
+    expect(await screen.findByTestId("workbench-scout-panel")).toBeInTheDocument();
   });
 });

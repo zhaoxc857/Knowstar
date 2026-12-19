@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { open as openDialog } from "@tauri-apps/plugin-dialog";
 import {
@@ -8,6 +8,7 @@ import {
   Edit3,
   FileSpreadsheet,
   FileUp,
+  FlaskConical,
   Hash,
   Loader2,
   Plus,
@@ -17,7 +18,13 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
+import {
+  WorkbenchDeepLinkScope,
+  WorkbenchNoticeBanner,
+  useWorkbenchDeepLink,
+} from "@/features/research/workbenchShared";
 import { useErrorText } from "@/lib/errors";
+import { invalidateResearchResultsMutation } from "@/lib/researchCacheSync";
 import {
   researchWorkbenchApi,
   type ResultFact,
@@ -43,10 +50,22 @@ export interface WorkbenchResultsPanelProps {
   projectId: string;
 }
 
-export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps) {
+export function WorkbenchResultsPanel(props: WorkbenchResultsPanelProps) {
+  return (
+    <WorkbenchDeepLinkScope>
+      <WorkbenchResultsPanelInner {...props} />
+    </WorkbenchDeepLinkScope>
+  );
+}
+
+function WorkbenchResultsPanelInner({ projectId }: WorkbenchResultsPanelProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const qc = useQueryClient();
+  const { searchParams, navigateToProjectTarget, clearFocusParams } = useWorkbenchDeepLink();
+  const focusedFactCode = searchParams.get("fact")?.trim().toUpperCase() || null;
+  const rowRefs = useRef<Map<string, HTMLTableRowElement>>(new Map());
+  const lastRevealedFactRef = useRef<string | null>(null);
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [lastImportReport, setLastImportReport] = useState<ResultFactImportReport | null>(null);
@@ -105,6 +124,32 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
     });
   }, [facts, searchQuery, statusFilter]);
 
+  useEffect(() => {
+    if (!focusedFactCode) {
+      lastRevealedFactRef.current = null;
+      return;
+    }
+    if (facts.length === 0) return;
+    const targetFact = facts.find((f) => f.factCode.toUpperCase() === focusedFactCode);
+    if (!targetFact) return;
+    if (lastRevealedFactRef.current !== focusedFactCode) {
+      lastRevealedFactRef.current = focusedFactCode;
+      if (statusFilter !== "all" && targetFact.status !== statusFilter) {
+        setStatusFilter("all");
+      }
+      if (
+        searchQuery.trim() &&
+        !targetFact.factCode.toLowerCase().includes(searchQuery.trim().toLowerCase())
+      ) {
+        setSearchQuery("");
+      }
+    }
+    const rowEl = rowRefs.current.get(focusedFactCode);
+    if (rowEl && typeof rowEl.scrollIntoView === "function") {
+      rowEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [facts, focusedFactCode, searchQuery, statusFilter]);
+
   const importFileMutation = useMutation({
     mutationFn: async () => {
       const selected = await openDialog({
@@ -118,7 +163,7 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
     onSuccess: async (report) => {
       if (!report) return;
       setLastImportReport(report);
-      await qc.invalidateQueries({ queryKey: ["researchResultFacts", projectId] });
+      await invalidateResearchResultsMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -137,7 +182,7 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
       setPasteModalOpen(false);
       setPasteText("");
       setPasteSourceName("");
-      await qc.invalidateQueries({ queryKey: ["researchResultFacts", projectId] });
+      await invalidateResearchResultsMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -161,7 +206,7 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       setEditingFact(null);
-      await qc.invalidateQueries({ queryKey: ["researchResultFacts", projectId] });
+      await invalidateResearchResultsMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -197,13 +242,29 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
 
   return (
     <div className="space-y-4" data-testid="workbench-results-panel">
-      {actionError && (
+      <WorkbenchNoticeBanner error={actionError} errorTestId="results-error-banner" />
+
+      {focusedFactCode && (
         <div
-          role="alert"
-          data-testid="results-error-banner"
-          className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+          role="status"
+          data-testid="results-focused-fact-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-primary/40 bg-primary/10 px-3 py-2 text-xs text-primary"
         >
-          {actionError}
+          <span className="flex items-center gap-1.5 font-medium">
+            <Hash className="size-3.5 shrink-0" />
+            {t("researchFlow.handoffs.focusedFactBanner", { code: focusedFactCode })}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-testid="results-clear-fact-focus-btn"
+            className="h-6 px-2 text-xs"
+            onClick={() => clearFocusParams(["fact"])}
+          >
+            <X className="size-3" />
+            {t("researchFlow.handoffs.clearFocus")}
+          </Button>
         </div>
       )}
 
@@ -564,8 +625,25 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
                 <tbody className="divide-y divide-border/60">
                   {filteredFacts.map((fact) => {
                     const isCopied = copiedCode === fact.factCode;
+                    const isFocused = focusedFactCode === fact.factCode.toUpperCase();
                     return (
-                      <tr key={fact.id} data-testid={`fact-row-${fact.factCode}`}>
+                      <tr
+                        key={fact.id}
+                        ref={(el) => {
+                          const key = fact.factCode.toUpperCase();
+                          if (el) {
+                            rowRefs.current.set(key, el);
+                          } else {
+                            rowRefs.current.delete(key);
+                          }
+                        }}
+                        data-testid={`fact-row-${fact.factCode}`}
+                        data-focused-fact={isFocused ? "true" : undefined}
+                        className={cn(
+                          "transition-colors",
+                          isFocused && "bg-primary/10 ring-1 ring-inset ring-primary/50",
+                        )}
+                      >
                         <td className="py-2 pr-3 align-middle">
                           <button
                             type="button"
@@ -616,16 +694,34 @@ export function WorkbenchResultsPanel({ projectId }: WorkbenchResultsPanelProps)
                           </div>
                         </td>
                         <td className="py-2 text-right align-middle">
-                          <Button
-                            type="button"
-                            size="sm"
-                            variant="ghost"
-                            data-testid={`edit-fact-${fact.factCode}`}
-                            className="h-7 px-2"
-                            onClick={() => openEditFact(fact)}
-                          >
-                            <Edit3 className="size-3.5" />
-                          </Button>
+                          <div className="inline-flex items-center justify-end gap-1">
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              data-testid={`bind-fact-experiment-${fact.factCode}`}
+                              className="h-7 px-2 text-[11px]"
+                              onClick={() =>
+                                navigateToProjectTarget({
+                                  tab: "experiments",
+                                  factCode: fact.factCode,
+                                })
+                              }
+                            >
+                              <FlaskConical className="size-3.5" />
+                              {t("researchFlow.handoffs.bindInExperiments")}
+                            </Button>
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="ghost"
+                              data-testid={`edit-fact-${fact.factCode}`}
+                              className="h-7 px-2"
+                              onClick={() => openEditFact(fact)}
+                            >
+                              <Edit3 className="size-3.5" />
+                            </Button>
+                          </div>
                         </td>
                       </tr>
                     );

@@ -1,8 +1,7 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
-  CheckCircle2,
   ChevronDown,
   Edit3,
   FlaskConical,
@@ -10,10 +9,9 @@ import {
   Loader2,
   Plus,
   Save,
-  ShieldAlert,
-  ShieldCheck,
   Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ConfirmModal } from "@/components/ConfirmModal";
@@ -23,7 +21,23 @@ import { EmptyState } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
+import {
+  WorkbenchDeepLinkScope,
+  WorkbenchEpistemicBadge,
+  WorkbenchNoticeBanner,
+  asDisplayRecord,
+  asDisplayStringList,
+  formatJsonObjectInput,
+  parseFlexibleStringList,
+  parseJsonObjectOrThrow,
+  useConsumeAutoRunToken,
+  useWorkbenchDeepLink,
+} from "@/features/research/workbenchShared";
 import { useErrorText } from "@/lib/errors";
+import {
+  invalidateResearchExperimentMutation,
+  invalidateResearchTaskOutput,
+} from "@/lib/researchCacheSync";
 import {
   researchWorkbenchApi,
   type EpistemicMode,
@@ -55,89 +69,6 @@ function planStatusBadgeClass(status: ExperimentPlanStatus): string {
   }
 }
 
-function normalizeStringArray(raw: unknown, fallbackRaw?: unknown): string[] {
-  const candidate = raw !== undefined ? raw : fallbackRaw;
-  if (!candidate) return [];
-  let arr: unknown[] | null = null;
-  if (Array.isArray(candidate)) {
-    arr = candidate;
-  } else if (typeof candidate === "string") {
-    const trimmed = candidate.trim();
-    if (!trimmed) return [];
-    if (trimmed.startsWith("[")) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (Array.isArray(parsed)) arr = parsed;
-      } catch {
-        arr = trimmed.split("\n");
-      }
-    } else {
-      arr = trimmed.split("\n");
-    }
-  }
-  if (!arr) return [];
-  return arr
-    .map((item) => (typeof item === "string" ? item.trim() : JSON.stringify(item)))
-    .filter(Boolean);
-}
-
-function normalizeJsonRecord(raw: unknown, fallbackRaw?: unknown): Record<string, unknown> {
-  const candidate = raw !== undefined ? raw : fallbackRaw;
-  if (!candidate) return {};
-  if (typeof candidate === "string") {
-    const trimmed = candidate.trim();
-    if (!trimmed) return {};
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
-  if (typeof candidate === "object" && !Array.isArray(candidate)) {
-    return candidate as Record<string, unknown>;
-  }
-  return {};
-}
-
-function parseLineOrJsonArray(text: string): string[] {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-  if (trimmed.startsWith("[")) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (Array.isArray(parsed)) {
-        return parsed
-          .map((x) => (typeof x === "string" ? x.trim() : JSON.stringify(x)))
-          .filter(Boolean);
-      }
-    } catch {
-      // Fallback to newline split
-    }
-  }
-  return trimmed
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
-}
-
-function parseJsonObjectInput(text: string, errorMessage: string): Record<string, unknown> {
-  const trimmed = text.trim();
-  if (!trimmed) return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    throw new Error(errorMessage);
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(errorMessage);
-  }
-  return parsed as Record<string, unknown>;
-}
-
 interface ExperimentFormDraft {
   id: string | null;
   title: string;
@@ -160,7 +91,15 @@ export interface WorkbenchExperimentPanelProps {
   onConsumeAutoRun?: () => void;
 }
 
-export function WorkbenchExperimentPanel({
+export function WorkbenchExperimentPanel(props: WorkbenchExperimentPanelProps) {
+  return (
+    <WorkbenchDeepLinkScope>
+      <WorkbenchExperimentPanelInner {...props} />
+    </WorkbenchDeepLinkScope>
+  );
+}
+
+function WorkbenchExperimentPanelInner({
   projectId,
   epistemicMode = "grounded",
   onEpistemicReport,
@@ -170,6 +109,8 @@ export function WorkbenchExperimentPanel({
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const qc = useQueryClient();
+  const { searchParams, clearFocusParams } = useWorkbenchDeepLink();
+  const focusedFactCode = searchParams.get("fact")?.trim().toUpperCase() || null;
 
   const [focus, setFocus] = useState("");
   const [actionError, setActionError] = useState<string | null>(null);
@@ -226,33 +167,29 @@ export function WorkbenchExperimentPanel({
           count: res.plans?.length ?? plans.length,
         }),
       );
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchExperimentPlans", projectId] }),
-        qc.invalidateQueries({ queryKey: ["agentMemories"] }),
-      ]);
+      await invalidateResearchTaskOutput(qc, {
+        skillId: "experiment-analyst",
+        status: "completed",
+        scopeKind: "research_project",
+        scopeId: projectId,
+      });
     },
     onError: (err) => setActionError(errorText(err)),
   });
 
-  const lastHandledTokenRef = useRef(0);
-  useEffect(() => {
-    if (autoRunToken === 0) {
-      lastHandledTokenRef.current = 0;
-      return;
-    }
-    if (autoRunToken !== lastHandledTokenRef.current && !runAnalystMutation.isPending) {
-      lastHandledTokenRef.current = autoRunToken;
-      onConsumeAutoRun?.();
-      runAnalystMutation.mutate();
-    }
-  }, [autoRunToken, onConsumeAutoRun, runAnalystMutation]);
+  useConsumeAutoRunToken(
+    autoRunToken,
+    onConsumeAutoRun,
+    !runAnalystMutation.isPending,
+    () => runAnalystMutation.mutate(),
+  );
 
   const upsertMutation = useMutation({
     mutationFn: async (formDraft: ExperimentFormDraft) => {
-      const baselinesArr = parseLineOrJsonArray(formDraft.baselinesText);
-      const ablationsArr = parseLineOrJsonArray(formDraft.ablationsText);
-      const metricsArr = parseLineOrJsonArray(formDraft.metricsText);
-      const statsObj = parseJsonObjectInput(
+      const baselinesArr = parseFlexibleStringList(formDraft.baselinesText);
+      const ablationsArr = parseFlexibleStringList(formDraft.ablationsText);
+      const metricsArr = parseFlexibleStringList(formDraft.metricsText);
+      const statsObj = parseJsonObjectOrThrow(
         formDraft.statsText,
         t("researchExperiment.invalidStatsJsonError"),
       );
@@ -283,7 +220,7 @@ export function WorkbenchExperimentPanel({
     onSuccess: async (saved) => {
       setDraft(null);
       setNotice(t("researchExperiment.savedNotice", { title: saved.title }));
-      await qc.invalidateQueries({ queryKey: ["researchExperimentPlans", projectId] });
+      await invalidateResearchExperimentMutation(qc, projectId);
     },
     onError: (err) =>
       setActionError(err instanceof Error && !("code" in err) ? err.message : errorText(err)),
@@ -298,7 +235,7 @@ export function WorkbenchExperimentPanel({
     onSuccess: async () => {
       setDeleteTarget(null);
       setNotice(t("researchExperiment.deletedNotice"));
-      await qc.invalidateQueries({ queryKey: ["researchExperimentPlans", projectId] });
+      await invalidateResearchExperimentMutation(qc, projectId);
     },
     onError: (err) => {
       setDeleteTarget(null);
@@ -310,6 +247,7 @@ export function WorkbenchExperimentPanel({
     setActionError(null);
     setNotice(null);
     setAdvancedOpen(false);
+    const matchedFocusFact = focusedFactCode ? factByCode.get(focusedFactCode) : undefined;
     setDraft({
       id: null,
       title: "",
@@ -319,8 +257,8 @@ export function WorkbenchExperimentPanel({
       ablationsText: "",
       metricsText: "",
       statsText: "",
-      boundFactCodes: [],
-      interpretationMd: "",
+      boundFactCodes: matchedFocusFact ? [matchedFocusFact.factCode] : [],
+      interpretationMd: matchedFocusFact ? `{{fact:${matchedFocusFact.factCode}}}` : "",
       anomalyNotes: "",
     });
   };
@@ -328,19 +266,18 @@ export function WorkbenchExperimentPanel({
   const openEditDraft = (plan: ResearchExperimentPlan) => {
     setActionError(null);
     setNotice(null);
-    const statsObj = normalizeJsonRecord(plan.statisticalTests, plan.statisticalTestsJson);
-    const statsText = Object.keys(statsObj).length > 0 ? JSON.stringify(statsObj, null, 2) : "";
+    const statsText = formatJsonObjectInput(plan.statisticalTests, plan.statisticalTestsJson);
     setAdvancedOpen(Boolean(statsText || plan.anomalyNotes));
     setDraft({
       id: plan.id,
       title: plan.title,
       hypothesisRef: plan.hypothesisRef ?? "",
       status: plan.status,
-      baselinesText: normalizeStringArray(plan.baselines, plan.baselinesJson).join("\n"),
-      ablationsText: normalizeStringArray(plan.ablations, plan.ablationsJson).join("\n"),
-      metricsText: normalizeStringArray(plan.metrics, plan.metricsJson).join("\n"),
+      baselinesText: asDisplayStringList(plan.baselines, plan.baselinesJson).join("\n"),
+      ablationsText: asDisplayStringList(plan.ablations, plan.ablationsJson).join("\n"),
+      metricsText: asDisplayStringList(plan.metrics, plan.metricsJson).join("\n"),
       statsText,
-      boundFactCodes: normalizeStringArray(plan.boundFactCodes, plan.boundFactCodesJson),
+      boundFactCodes: asDisplayStringList(plan.boundFactCodes, plan.boundFactCodesJson),
       interpretationMd: plan.interpretationMd ?? "",
       anomalyNotes: plan.anomalyNotes ?? "",
     });
@@ -386,24 +323,36 @@ export function WorkbenchExperimentPanel({
 
   return (
     <div className="space-y-4" data-testid="workbench-experiment-panel">
-      {actionError && (
-        <div
-          role="alert"
-          data-testid="experiment-error-banner"
-          className="rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
-        >
-          {actionError}
-        </div>
-      )}
+      <WorkbenchNoticeBanner
+        error={actionError}
+        notice={notice}
+        errorTestId="experiment-error-banner"
+        noticeTestId="experiment-notice-banner"
+        showNoticeIcon
+        rounded="xl"
+      />
 
-      {notice && (
+      {focusedFactCode && (
         <div
           role="status"
-          data-testid="experiment-notice-banner"
-          className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+          data-testid="experiment-focused-fact-banner"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/40 bg-primary/10 px-3 py-2 text-xs text-primary"
         >
-          <CheckCircle2 className="size-3.5 shrink-0" />
-          <span>{notice}</span>
+          <span className="flex items-center gap-1.5 font-medium">
+            <Hash className="size-3.5 shrink-0" />
+            {t("researchFlow.handoffs.focusedFactBanner", { code: focusedFactCode })}
+          </span>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-testid="experiment-clear-fact-focus-btn"
+            className="h-6 px-2 text-xs"
+            onClick={() => clearFocusParams(["fact"])}
+          >
+            <X className="size-3" />
+            {t("researchFlow.handoffs.clearFocus")}
+          </Button>
         </div>
       )}
 
@@ -420,25 +369,10 @@ export function WorkbenchExperimentPanel({
                 {t("researchExperiment.analystCardDesc")}
               </CardDescription>
             </div>
-            {activeEpistemicReport && (
-              <Badge
-                data-testid="experiment-epistemic-badge"
-                className={
-                  activeEpistemicReport.passed
-                    ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                    : "border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300"
-                }
-              >
-                {activeEpistemicReport.passed ? (
-                  <ShieldCheck className="mr-1 size-3" />
-                ) : (
-                  <ShieldAlert className="mr-1 size-3" />
-                )}
-                {activeEpistemicReport.passed
-                  ? t("epistemic.passedBadge")
-                  : t("epistemic.blockedBadge", { errors: activeEpistemicReport.errorCount })}
-              </Badge>
-            )}
+            <WorkbenchEpistemicBadge
+              report={activeEpistemicReport}
+              testId="experiment-epistemic-badge"
+            />
           </div>
         </CardHeader>
         <CardContent className="space-y-3 text-xs">
@@ -758,23 +692,30 @@ export function WorkbenchExperimentPanel({
           ) : (
             <div className="space-y-3" data-testid="experiment-plans-list">
               {plans.map((plan) => {
-                const baselines = normalizeStringArray(plan.baselines, plan.baselinesJson);
-                const ablations = normalizeStringArray(plan.ablations, plan.ablationsJson);
-                const metrics = normalizeStringArray(plan.metrics, plan.metricsJson);
-                const boundCodes = normalizeStringArray(
+                const baselines = asDisplayStringList(plan.baselines, plan.baselinesJson);
+                const ablations = asDisplayStringList(plan.ablations, plan.ablationsJson);
+                const metrics = asDisplayStringList(plan.metrics, plan.metricsJson);
+                const boundCodes = asDisplayStringList(
                   plan.boundFactCodes,
                   plan.boundFactCodesJson,
                 );
-                const statsObj = normalizeJsonRecord(
+                const statsObj = asDisplayRecord(
                   plan.statisticalTests,
                   plan.statisticalTestsJson,
                 );
+                const bindsFocusedFact =
+                  Boolean(focusedFactCode) &&
+                  boundCodes.some((c) => c.toUpperCase() === focusedFactCode);
 
                 return (
                   <div
                     key={plan.id}
                     data-testid={`experiment-plan-card-${plan.id}`}
-                    className="ks-glass-surface space-y-3 rounded-2xl border border-[var(--ks-glass-border)] p-4"
+                    data-focused-fact={bindsFocusedFact ? "true" : undefined}
+                    className={cn(
+                      "ks-glass-surface space-y-3 rounded-2xl border border-[var(--ks-glass-border)] p-4",
+                      bindsFocusedFact && "border-primary/60 ring-1 ring-primary/40",
+                    )}
                   >
                     <div className="flex flex-wrap items-start justify-between gap-2">
                       <div className="min-w-0 flex-1 space-y-1">

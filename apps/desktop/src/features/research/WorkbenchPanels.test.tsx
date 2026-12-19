@@ -1,5 +1,7 @@
+import { QueryClientProvider } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import type {
@@ -8,6 +10,7 @@ import type {
   PaperView,
   ResearchProjectView,
 } from "@/lib/ipc";
+import { invalidateResearchResultsMutation } from "@/lib/researchCacheSync";
 import type {
   ClaimAudit,
   EpistemicValidationReport,
@@ -19,9 +22,10 @@ import type {
   ResearchExperimentPlan,
   ResearchScreening,
   ResultFact,
+  ScreeningStage,
   WorkbenchTaskView,
 } from "@/lib/researchWorkbenchIpc";
-import { renderWithProviders } from "@/test/testUtils";
+import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 import { ResearchProjectPage } from "./ResearchProjectPage";
 import { WorkbenchDatasetPanel } from "./WorkbenchDatasetPanel";
 import { WorkbenchExperimentPanel } from "./WorkbenchExperimentPanel";
@@ -1815,5 +1819,508 @@ describe("Research Workbench Panels", () => {
     // Scoped Project Memories button opens AgentMemoryModal scoped to research_project
     fireEvent.click(screen.getByTestId("project-memories-trigger"));
     expect(await screen.findByTestId("agent-memory-modal")).toBeInTheDocument();
+  });
+
+  it("WorkbenchManuscriptPanel opt-in lint query fires 0 calls on mount, auto-refreshes after invalidation once enabled, and runPolishMutation refreshes researchClaimAudits + lint", async () => {
+    await i18n.changeLanguage("en-US");
+
+    let sections: ManuscriptSection[] = [
+      {
+        id: "sec_1",
+        projectId: PROJECT_ID,
+        parentId: null,
+        ord: 0,
+        slug: "results",
+        title: "Results",
+        outline: [],
+        draftMd: "[claim:C1] Accuracy reaches {{fact:N001}}.",
+        glossary: {},
+        version: 1,
+        status: "audited",
+        updatedAt: 1700000000000,
+      },
+    ];
+    let audits: ClaimAudit[] = [
+      {
+        id: "aud_1",
+        projectId: PROJECT_ID,
+        sectionId: "sec_1",
+        claimCode: "C1",
+        claimText: "Accuracy reaches {{fact:N001}}.",
+        claimHash: "1111222233334444",
+        evidenceLinks: ["fact:N001"],
+        auditStatus: "supported",
+        auditorNote: "Verified against N001.",
+        reviewItems: [],
+        updatedAt: 1700000000000,
+      },
+    ];
+    let factImported = false;
+    let lintCalls = 0;
+
+    mockIPC((cmd) => {
+      if (cmd === "research_charter_get") return null;
+      if (cmd === "research_manuscript_list") return sections;
+      if (cmd === "research_result_facts_list") return [];
+      if (cmd === "research_claim_audits_list") return audits;
+      if (cmd === "research_manuscript_lint") {
+        lintCalls += 1;
+        return {
+          projectId: PROJECT_ID,
+          targetVenue: "neurips",
+          sectionCount: 1,
+          errorCount: factImported ? 0 : 1,
+          warningCount: 0,
+          infoCount: 0,
+          issues: factImported
+            ? []
+            : [
+                {
+                  severity: "error",
+                  code: "unresolved_fact_code",
+                  sectionId: "sec_1",
+                  sectionTitle: "Results",
+                  line: 1,
+                  message: "Fact {{fact:N001}} is not registered yet",
+                  snippet: "{{fact:N001}}",
+                },
+              ],
+        } satisfies ManuscriptLintReport;
+      }
+      if (cmd === "research_polish_manuscript_section") {
+        const polished = "[claim:C1] Empirical accuracy attains {{fact:N001}}.";
+        sections = [{ ...sections[0], draftMd: polished, version: 2, status: "draft" }];
+        // Rust resets polished section claims to unverified
+        audits = [{ ...audits[0], claimText: polished, auditStatus: "unverified" }];
+        return {
+          applied: true,
+          retriesUsed: 0,
+          section: sections[0],
+          originalText: "[claim:C1] Accuracy reaches {{fact:N001}}.",
+          candidateText: polished,
+          invariants: {
+            passed: true,
+            beforeCounts: {
+              chunkCitations: 0,
+              bibCitations: 0,
+              factMarkers: 1,
+              claimMarkers: 1,
+              mathFormulas: 0,
+              numericTokens: 0,
+            },
+            afterCounts: {
+              chunkCitations: 0,
+              bibCitations: 0,
+              factMarkers: 1,
+              claimMarkers: 1,
+              mathFormulas: 0,
+              numericTokens: 0,
+            },
+            violations: [],
+          },
+          violations: [],
+          promptTokens: 80,
+          completionTokens: 30,
+          costCny: 0.002,
+        };
+      }
+      if (cmd === "research_manuscript_compile_artifact") {
+        return {
+          summary: {
+            id: "art_compiled_1",
+            courseId: null,
+            materialId: null,
+            planId: null,
+            taskId: null,
+            skillId: "ks.research.manuscript",
+            stage: "research",
+            outputType: "document",
+            title: "Compiled",
+            outLang: "en-US",
+            detailTier: null,
+            createdAt: 1700000000000,
+            updatedAt: 1700000000000,
+          },
+          contentMd: "## Results",
+          metadataJson: "{}",
+          citations: {},
+        };
+      }
+      return undefined;
+    });
+
+    const qc = createTestQueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+
+    // Mount bare without MemoryRouter to also verify router-safe WorkbenchDeepLinkScope fallback
+    const { container } = render(
+      <QueryClientProvider client={qc}>
+        <WorkbenchManuscriptPanel projectId={PROJECT_ID} onExportCompiledArtifact={vi.fn()} />
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("claim-verdict-C1");
+    expect(screen.getByTestId("claim-verdict-C1")).toHaveTextContent("Supported");
+    expect(container.querySelectorAll("button button")).toHaveLength(0);
+
+    // 1. Initial mount fires ZERO research_manuscript_lint IPC calls, even if invalidated before opt-in
+    expect(lintCalls).toBe(0);
+    await act(async () => {
+      await invalidateResearchResultsMutation(qc, PROJECT_ID);
+    });
+    expect(lintCalls).toBe(0);
+
+    // 2. Opt in by clicking Run Free Rust Linter -> 1 IPC call, renders unresolved_fact_code
+    fireEvent.click(screen.getByTestId("run-rust-linter-btn"));
+    await screen.findByTestId("lint-issue-unresolved_fact_code");
+    expect(lintCalls).toBe(1);
+
+    // 3. Upstream result_fact mutation invalidating ["researchManuscriptLint", projectId] auto-refreshes live lint report!
+    factImported = true;
+    await act(async () => {
+      await invalidateResearchResultsMutation(qc, PROJECT_ID);
+    });
+    await waitFor(() => expect(lintCalls).toBe(2));
+    expect(screen.queryByTestId("lint-issue-unresolved_fact_code")).not.toBeInTheDocument();
+
+    // 4. Guarded Academic Polish invalidates ["researchClaimAudits", projectId] + ["researchManuscriptLint", projectId]
+    invalidateSpy.mockClear();
+    fireEvent.click(screen.getByTestId("run-guarded-polish-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("claim-verdict-C1")).toHaveTextContent("Unverified");
+    });
+    expect(lintCalls).toBe(3);
+    const polishInvalidatedKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey);
+    expect(polishInvalidatedKeys).toContainEqual(["researchClaimAudits", PROJECT_ID]);
+    expect(polishInvalidatedKeys).toContainEqual(["researchManuscriptLint", PROJECT_ID]);
+
+    // 5. Compile manuscript invalidates ["artifacts"] and ["homeDashboardSummary"]
+    invalidateSpy.mockClear();
+    fireEvent.click(screen.getByTestId("export-venue-latex-btn"));
+    await waitFor(() => {
+      const compileKeys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey);
+      expect(compileKeys).toContainEqual(["artifacts"]);
+      expect(compileKeys).toContainEqual(["homeDashboardSummary"]);
+    });
+  });
+
+  it("WorkbenchScoutPanel supports J/K & 1/2/3/4 PRISMA screening shortcuts with input/IME/modal suppression and Evidence -> Reading deep-link", async () => {
+    await i18n.changeLanguage("en-US");
+
+    let screenings: ResearchScreening[] = [
+      {
+        id: "scr_1",
+        projectId: PROJECT_ID,
+        paperId: SAMPLE_PAPER.id,
+        externalId: "doi:10.48550/arxiv.2407.08608",
+        title: "FlashAttention-3: Fast Attention",
+        authors: ["Jay Shah", "Tri Dao"],
+        year: 2024,
+        venue: "NeurIPS",
+        queryProvenance: "openalex:attention",
+        stage: "candidate",
+        reason: "Candidate 1",
+        decidedBy: "agent",
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+      {
+        id: "scr_2",
+        projectId: PROJECT_ID,
+        paperId: null,
+        externalId: "doi:10.1000/cand2",
+        title: "Candidate Two",
+        authors: ["Alice"],
+        year: 2023,
+        venue: "ICML",
+        queryProvenance: "openalex:attention",
+        stage: "candidate",
+        reason: "Candidate 2",
+        decidedBy: "agent",
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+      {
+        id: "scr_3",
+        projectId: PROJECT_ID,
+        paperId: null,
+        externalId: "doi:10.1000/cand3",
+        title: "Candidate Three",
+        authors: ["Carol"],
+        year: 2025,
+        venue: "ICLR",
+        queryProvenance: "openalex:attention",
+        stage: "candidate",
+        reason: "Candidate 3",
+        decidedBy: "agent",
+        createdAt: 1700000000000,
+        updatedAt: 1700000000000,
+      },
+    ];
+    const evidence: PaperEvidence[] = [
+      {
+        id: "ev_1",
+        projectId: PROJECT_ID,
+        paperId: SAMPLE_PAPER.id,
+        problem: "Long-context attention latency",
+        method: "Warp-specialized kernels",
+        assumptions: null,
+        datasets: "LongBench",
+        baselines: "FA-2",
+        metrics: [],
+        limitations: null,
+        riskOfBias: null,
+        verifiedByHuman: true,
+        updatedAt: 1700000000000,
+      },
+    ];
+    const decidedCalls: Array<Array<{ screeningId: string; stage: string }>> = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_charter_get") return null;
+      if (cmd === "research_screening_list") return screenings;
+      if (cmd === "research_evidence_list") return evidence;
+      if (cmd === "task_list") return [];
+      if (cmd === "research_screening_decide") {
+        const { input } = args as {
+          input: { decisions: Array<{ screeningId: string; stage: ScreeningStage }> };
+        };
+        decidedCalls.push(input.decisions);
+        for (const d of input.decisions) {
+          screenings = screenings.map((s) =>
+            s.id === d.screeningId ? { ...s, stage: d.stage, decidedBy: "human" } : s,
+          );
+        }
+        return screenings;
+      }
+      return undefined;
+    });
+
+    function LocationProbe() {
+      const loc = useLocation();
+      return <div data-testid="router-search-probe">{loc.search}</div>;
+    }
+
+    const { container } = renderWithProviders(
+      <>
+        <WorkbenchScoutPanel projectId={PROJECT_ID} projectPapers={[SAMPLE_PAPER]} />
+        <LocationProbe />
+      </>,
+      { route: `/research/${PROJECT_ID}?tab=scout`, path: "/research/:projectId" },
+    );
+
+    await screen.findByTestId("scout-shortcut-legend");
+    expect(container.querySelectorAll("button button")).toHaveLength(0);
+    expect(screen.getByTestId("screening-row-scr_1")).toHaveAttribute(
+      "data-active-screening",
+      "true",
+    );
+
+    // 1. Press '1' -> scr_1 marked ta_in; 'j' moves focus to scr_2; '2' marks scr_2 ta_out
+    fireEvent.keyDown(window, { key: "1" });
+    await waitFor(() =>
+      expect(decidedCalls).toContainEqual([
+        expect.objectContaining({ screeningId: "scr_1", stage: "ta_in" }),
+      ]),
+    );
+
+    fireEvent.keyDown(window, { key: "j" });
+    expect(screen.getByTestId("screening-row-scr_2")).toHaveAttribute(
+      "data-active-screening",
+      "true",
+    );
+
+    fireEvent.keyDown(window, { key: "2" });
+    await waitFor(() =>
+      expect(decidedCalls).toContainEqual([
+        expect.objectContaining({ screeningId: "scr_2", stage: "ta_out" }),
+      ]),
+    );
+
+    // 2. ArrowDown moves to scr_3 -> '3' marks ft_in -> '4' marks ft_out
+    fireEvent.keyDown(window, { key: "ArrowDown" });
+    expect(screen.getByTestId("screening-row-scr_3")).toHaveAttribute(
+      "data-active-screening",
+      "true",
+    );
+    fireEvent.keyDown(window, { key: "3" });
+    await waitFor(() =>
+      expect(decidedCalls).toContainEqual([
+        expect.objectContaining({ screeningId: "scr_3", stage: "ft_in" }),
+      ]),
+    );
+    fireEvent.keyDown(window, { key: "4" });
+    await waitFor(() =>
+      expect(decidedCalls).toContainEqual([
+        expect.objectContaining({ screeningId: "scr_3", stage: "ft_out" }),
+      ]),
+    );
+
+    // 3. Guard checks: shortcuts inside <input>, IME composing, or open [role="dialog"] MUST be ignored
+    const countBeforeGuards = decidedCalls.length;
+    const promptInput = screen.getByTestId("scout-custom-prompt-input");
+    fireEvent.keyDown(promptInput, { key: "1" });
+    fireEvent.keyDown(window, { key: "1", isComposing: true, keyCode: 229 });
+
+    const modal = document.createElement("div");
+    modal.setAttribute("role", "dialog");
+    document.body.appendChild(modal);
+    fireEvent.keyDown(window, { key: "1" });
+    modal.remove();
+    expect(decidedCalls).toHaveLength(countBeforeGuards);
+
+    // 4. Evidence row Deep Read button navigates to ?tab=reading&paperId=paper_1
+    fireEvent.click(screen.getByTestId(`evidence-deep-read-${SAMPLE_PAPER.id}`));
+    expect(screen.getByTestId("router-search-probe")).toHaveTextContent(
+      `?tab=reading&paperId=${SAMPLE_PAPER.id}`,
+    );
+  });
+
+  it("WorkbenchManuscriptPanel supports Ctrl+S save inside textarea, Ctrl+Shift+L lint shortcut, and Lint/Claim click-to-jump", async () => {
+    await i18n.changeLanguage("en-US");
+
+    let sections: ManuscriptSection[] = [
+      {
+        id: "sec_intro",
+        projectId: PROJECT_ID,
+        parentId: null,
+        ord: 0,
+        slug: "intro",
+        title: "Introduction",
+        outline: [],
+        draftMd: "Intro paragraph.",
+        glossary: {},
+        version: 1,
+        status: "draft",
+        updatedAt: 1700000000000,
+      },
+      {
+        id: "sec_exp",
+        projectId: PROJECT_ID,
+        parentId: null,
+        ord: 1,
+        slug: "experiments",
+        title: "Experiments",
+        outline: [],
+        draftMd: "Setup line 1.\n[claim:C2] Latency drops to {{fact:N001}} ms.\nConclusion line 3.",
+        glossary: {},
+        version: 1,
+        status: "draft",
+        updatedAt: 1700000000000,
+      },
+    ];
+    const audits: ClaimAudit[] = [
+      {
+        id: "aud_c2",
+        projectId: PROJECT_ID,
+        sectionId: "sec_exp",
+        claimCode: "C2",
+        claimText: "Latency drops to {{fact:N001}} ms.",
+        claimHash: "aaaa1111bbbb2222",
+        evidenceLinks: ["fact:N001"],
+        auditStatus: "overclaimed",
+        auditorNote: "Check charter scope.",
+        reviewItems: [],
+        updatedAt: 1700000000000,
+      },
+    ];
+    const savedDrafts: string[] = [];
+    let lintCalls = 0;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_charter_get") return null;
+      if (cmd === "research_manuscript_list") return sections;
+      if (cmd === "research_result_facts_list") return [];
+      if (cmd === "research_claim_audits_list") return audits;
+      if (cmd === "research_manuscript_upsert") {
+        const { input } = args as { input: { id?: string; draftMd?: string } };
+        savedDrafts.push(input.draftMd ?? "");
+        sections = sections.map((s) =>
+          s.id === input.id
+            ? { ...s, draftMd: input.draftMd ?? s.draftMd, version: s.version + 1 }
+            : s,
+        );
+        return sections.find((s) => s.id === input.id) ?? sections[0];
+      }
+      if (cmd === "research_manuscript_lint") {
+        lintCalls += 1;
+        return {
+          projectId: PROJECT_ID,
+          targetVenue: "neurips",
+          sectionCount: 2,
+          errorCount: 1,
+          warningCount: 0,
+          infoCount: 0,
+          issues: [
+            {
+              severity: "error",
+              code: "unbound_metric_literal",
+              sectionId: "sec_exp",
+              sectionTitle: "Experiments",
+              line: 2,
+              message: "Check line 2 metric binding",
+              snippet: "{{fact:N001}}",
+            },
+          ],
+        } satisfies ManuscriptLintReport;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <WorkbenchManuscriptPanel projectId={PROJECT_ID} onExportCompiledArtifact={vi.fn()} />,
+    );
+
+    const textarea = (await screen.findByDisplayValue("Intro paragraph.")) as HTMLTextAreaElement;
+    expect(screen.getByTestId("manuscript-save-kbd")).toBeInTheDocument();
+    expect(screen.getByTestId("manuscript-lint-kbd")).toBeInTheDocument();
+
+    // 1. Type inside section-draft-textarea and press Ctrl+S -> prevents default & saves section
+    fireEvent.change(textarea, { target: { value: "Updated intro via Ctrl+S." } });
+    const saveAllowed = fireEvent.keyDown(textarea, { key: "s", ctrlKey: true });
+    expect(saveAllowed).toBe(false); // defaultPrevented === true
+    await waitFor(() => expect(savedDrafts).toEqual(["Updated intro via Ctrl+S."]));
+
+    // Suppressed while modal overlay is open or IME composing
+    const modal = document.createElement("div");
+    modal.setAttribute("aria-modal", "true");
+    document.body.appendChild(modal);
+    fireEvent.keyDown(textarea, { key: "s", ctrlKey: true });
+    modal.remove();
+    fireEvent.keyDown(textarea, { key: "s", ctrlKey: true, isComposing: true, keyCode: 229 });
+    expect(savedDrafts).toHaveLength(1);
+
+    // 2. Press Ctrl+Shift+L inside textarea -> triggers opt-in Manuscript Lint
+    const lintAllowed = fireEvent.keyDown(textarea, {
+      key: "L",
+      ctrlKey: true,
+      shiftKey: true,
+    });
+    expect(lintAllowed).toBe(false);
+    await screen.findByTestId("lint-issue-unbound_metric_literal");
+    expect(lintCalls).toBe(1);
+
+    // 3. Click Jump to Line 2 on Lint Issue -> switches to sec_exp and selects line 2 snippet
+    fireEvent.click(screen.getByTestId("lint-jump-unbound_metric_literal"));
+    const expTextarea = (await screen.findByTestId(
+      "section-draft-textarea",
+    )) as HTMLTextAreaElement;
+    await waitFor(() => expect(expTextarea.value).toContain("[claim:C2]"));
+    expect(document.activeElement).toBe(expTextarea);
+    expect(
+      expTextarea.value.slice(expTextarea.selectionStart, expTextarea.selectionEnd),
+    ).toBe("{{fact:N001}}");
+
+    // 4. Switch back to sec_intro, then click Locate Claim on Claim Audit C2 -> jumps to sec_exp & selects [claim:C2]
+    fireEvent.click(screen.getByTestId("section-tree-item-sec_intro"));
+    await screen.findByDisplayValue("Updated intro via Ctrl+S.");
+    fireEvent.click(screen.getByTestId("claim-locate-C2"));
+    const jumpedTextarea = (await screen.findByTestId(
+      "section-draft-textarea",
+    )) as HTMLTextAreaElement;
+    await waitFor(() => expect(jumpedTextarea.value).toContain("[claim:C2]"));
+    expect(
+      jumpedTextarea.value.slice(jumpedTextarea.selectionStart, jumpedTextarea.selectionEnd),
+    ).toBe("[claim:C2]");
   });
 });

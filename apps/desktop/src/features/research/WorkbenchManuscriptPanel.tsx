@@ -24,8 +24,24 @@ import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
+import {
+  WorkbenchDeepLinkScope,
+  WorkbenchNoticeBanner,
+  WorkbenchShortcutKbd,
+  extractReferencedFactCodes,
+  hasAnyOpenDialogOverlay,
+  useConsumeAutoRunToken,
+  useWorkbenchDeepLink,
+} from "@/features/research/workbenchShared";
 import { useErrorText } from "@/lib/errors";
 import type { AcademicVenue, ArtifactSummary } from "@/lib/ipc";
+import {
+  invalidateResearchManuscriptCompileMutation,
+  invalidateResearchManuscriptPolishMutation,
+  invalidateResearchManuscriptSectionMutation,
+  invalidateResearchTaskOutput,
+} from "@/lib/researchCacheSync";
+import { isModKey, isResearchShortcutBlocked } from "@/lib/researchShortcuts";
 import {
   normalizeAcademicVenue,
   researchWorkbenchApi,
@@ -142,6 +158,51 @@ function buildOrderedSectionTree(sections: ManuscriptSection[]): OrderedSectionI
   return out;
 }
 
+function computeDraftSelectionBounds(
+  text: string,
+  opts: { line?: number | null; token?: string | null },
+): { start: number; end: number; approxLine: number } {
+  const lines = text.split("\n");
+  const token = opts.token?.trim() || null;
+
+  if (opts.line && opts.line >= 1) {
+    const lineIdx = Math.min(
+      Math.max(0, Math.floor(opts.line) - 1),
+      Math.max(0, lines.length - 1),
+    );
+    let lineStart = 0;
+    for (let i = 0; i < lineIdx; i += 1) {
+      lineStart += (lines[i]?.length ?? 0) + 1;
+    }
+    const lineText = lines[lineIdx] ?? "";
+    if (token) {
+      const inLineIdx = lineText.indexOf(token);
+      if (inLineIdx >= 0) {
+        return {
+          start: lineStart + inLineIdx,
+          end: lineStart + inLineIdx + token.length,
+          approxLine: lineIdx + 1,
+        };
+      }
+    }
+    return {
+      start: lineStart,
+      end: lineStart + lineText.length,
+      approxLine: lineIdx + 1,
+    };
+  }
+
+  if (token) {
+    const idx = text.indexOf(token);
+    if (idx >= 0) {
+      const approxLine = text.slice(0, idx).split("\n").length;
+      return { start: idx, end: idx + token.length, approxLine };
+    }
+  }
+
+  return { start: 0, end: 0, approxLine: 1 };
+}
+
 export interface WorkbenchManuscriptPanelProps {
   projectId: string;
   onExportCompiledArtifact: (artifact: ArtifactSummary, venue: AcademicVenue) => void;
@@ -151,7 +212,15 @@ export interface WorkbenchManuscriptPanelProps {
   onConsumeAutoRunAuditor?: () => void;
 }
 
-export function WorkbenchManuscriptPanel({
+export function WorkbenchManuscriptPanel(props: WorkbenchManuscriptPanelProps) {
+  return (
+    <WorkbenchDeepLinkScope>
+      <WorkbenchManuscriptPanelInner {...props} />
+    </WorkbenchDeepLinkScope>
+  );
+}
+
+function WorkbenchManuscriptPanelInner({
   projectId,
   onExportCompiledArtifact,
   epistemicMode,
@@ -162,6 +231,7 @@ export function WorkbenchManuscriptPanel({
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const qc = useQueryClient();
+  const { searchParams, navigateToProjectTarget } = useWorkbenchDeepLink();
 
   const [actionError, setActionError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -182,9 +252,16 @@ export function WorkbenchManuscriptPanel({
     { kind: "select"; section: ManuscriptSection } | { kind: "new" } | null
   >(null);
   const draftTextareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const pendingEditorFocusRef = useRef<{
+    sectionId: string;
+    line?: number | null;
+    token?: string | null;
+  } | null>(null);
+  const lastHandledUrlFocusRef = useRef<string>("");
 
-  // Linter & Claim Auditor state
-  const [lintReport, setLintReport] = useState<ManuscriptLintReport | null>(null);
+  // Linter (opt-in React Query cache) & Claim Auditor state
+  const [lintEnabledProjectId, setLintEnabledProjectId] = useState<string | null>(null);
+  const lintRequested = Boolean(projectId) && lintEnabledProjectId === projectId;
   const [forceRecheck, setForceRecheck] = useState(false);
   const [lastAuditRun, setLastAuditRun] = useState<ClaimAuditorRunResult | null>(null);
 
@@ -215,6 +292,21 @@ export function WorkbenchManuscriptPanel({
     queryKey: ["researchClaimAudits", projectId],
     queryFn: async () => (await researchWorkbenchApi.claimAuditsList(projectId)) ?? [],
   });
+
+  const lintQuery = useQuery({
+    queryKey: ["researchManuscriptLint", projectId],
+    queryFn: async () => (await researchWorkbenchApi.manuscriptLint(projectId)) ?? null,
+    enabled: lintRequested,
+  });
+
+  useEffect(() => {
+    if (lintQuery.error) {
+      setActionError(errorText(lintQuery.error));
+    }
+  }, [errorText, lintQuery.error]);
+
+  const lintReport = lintQuery.data ?? null;
+  const isLintRunning = lintQuery.isFetching;
 
   const sections = useMemo(() => sectionsQuery.data ?? [], [sectionsQuery.data]);
   const orderedTree = useMemo(() => buildOrderedSectionTree(sections), [sections]);
@@ -384,7 +476,7 @@ export function WorkbenchManuscriptPanel({
       setSelectedSectionId(saved.id);
       applySectionToForm(saved);
       setNotice(t("researchWorkbench.manuscript.sectionSaved", { version: saved.version }));
-      await qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] });
+      await invalidateResearchManuscriptSectionMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -400,10 +492,7 @@ export function WorkbenchManuscriptPanel({
         setSelectedSectionId(null);
         setBaselineSection(null);
       }
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] }),
-        qc.invalidateQueries({ queryKey: ["researchClaimAudits", projectId] }),
-      ]);
+      await invalidateResearchManuscriptSectionMutation(qc, projectId);
     },
     onError: (err) => {
       setDeleteTarget(null);
@@ -411,17 +500,19 @@ export function WorkbenchManuscriptPanel({
     },
   });
 
-  const runLintMutation = useMutation({
-    mutationFn: () => researchWorkbenchApi.manuscriptLint(projectId),
-    onMutate: () => {
-      setActionError(null);
-      setNotice(null);
-    },
-    onSuccess: (report) => {
-      setLintReport(report);
-    },
-    onError: (err) => setActionError(errorText(err)),
-  });
+  const handleTriggerLint = useCallback(async () => {
+    if (sections.length === 0 || lintQuery.isFetching) return;
+    setActionError(null);
+    setNotice(null);
+    if (!lintRequested) {
+      setLintEnabledProjectId(projectId);
+      return;
+    }
+    const res = await lintQuery.refetch();
+    if (res.error) {
+      setActionError(errorText(res.error));
+    }
+  }, [errorText, lintQuery, lintRequested, projectId, sections.length]);
 
   const runAuditorMutation = useMutation({
     mutationFn: () =>
@@ -440,7 +531,6 @@ export function WorkbenchManuscriptPanel({
     },
     onSuccess: async (res) => {
       setLastAuditRun(res);
-      setLintReport(res.lintReport);
       if (res.outcome?.epistemicReport) {
         onEpistemicReport?.(res.outcome.epistemicReport);
       }
@@ -454,23 +544,26 @@ export function WorkbenchManuscriptPanel({
               skipped: res.skippedClaimsCount,
             }),
       );
-      await qc.invalidateQueries({ queryKey: ["researchClaimAudits", projectId] });
+      await invalidateResearchTaskOutput(qc, {
+        skillId: "claim-citation-auditor",
+        status: "completed",
+        scopeKind: "research_project",
+        scopeId: projectId,
+      });
+      qc.setQueryData<ManuscriptLintReport | null>(
+        ["researchManuscriptLint", projectId],
+        res.lintReport,
+      );
     },
     onError: (err) => setActionError(errorText(err)),
   });
 
-  const lastAuditorTokenRef = useRef(0);
-  useEffect(() => {
-    if (autoRunAuditorToken === 0) {
-      lastAuditorTokenRef.current = 0;
-      return;
-    }
-    if (autoRunAuditorToken !== lastAuditorTokenRef.current && !runAuditorMutation.isPending) {
-      lastAuditorTokenRef.current = autoRunAuditorToken;
-      onConsumeAutoRunAuditor?.();
-      runAuditorMutation.mutate();
-    }
-  }, [autoRunAuditorToken, onConsumeAutoRunAuditor, runAuditorMutation]);
+  useConsumeAutoRunToken(
+    autoRunAuditorToken,
+    onConsumeAutoRunAuditor,
+    !runAuditorMutation.isPending,
+    () => runAuditorMutation.mutate(),
+  );
 
   const compileExportMutation = useMutation({
     mutationFn: () =>
@@ -481,7 +574,7 @@ export function WorkbenchManuscriptPanel({
       }),
     onMutate: () => setActionError(null),
     onSuccess: async (compiled) => {
-      await qc.invalidateQueries({ queryKey: ["researchArtifacts"] });
+      await invalidateResearchManuscriptCompileMutation(qc, projectId);
       onExportCompiledArtifact(compiled.summary, targetVenue);
     },
     onError: (err) => setActionError(errorText(err)),
@@ -518,7 +611,7 @@ export function WorkbenchManuscriptPanel({
     if (selectedSectionIdRef.current === saved.id) {
       applySectionToForm(saved);
     }
-    await qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] });
+    await invalidateResearchManuscriptSectionMutation(qc, projectId);
     return saved;
   };
 
@@ -559,17 +652,22 @@ export function WorkbenchManuscriptPanel({
       if (selectedSectionIdRef.current === res.section.id) {
         applySectionToForm(res.section);
       }
-      setLintReport(res.lintReport);
       setNotice(
         t("p2Research.drafter.draftSuccessNotice", {
           version: res.section.version,
           claims: res.unverifiedClaims.length,
         }),
       );
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] }),
-        qc.invalidateQueries({ queryKey: ["researchClaimAudits", projectId] }),
-      ]);
+      await invalidateResearchTaskOutput(qc, {
+        skillId: "manuscript-drafter",
+        status: "completed",
+        scopeKind: "research_project",
+        scopeId: projectId,
+      });
+      qc.setQueryData<ManuscriptLintReport | null>(
+        ["researchManuscriptLint", projectId],
+        res.lintReport,
+      );
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -610,11 +708,156 @@ export function WorkbenchManuscriptPanel({
             version: res.section.version,
           }),
         );
-        await qc.invalidateQueries({ queryKey: ["researchManuscript", projectId] });
+        await invalidateResearchManuscriptPolishMutation(qc, projectId);
       }
     },
     onError: (err) => setActionError(errorText(err)),
   });
+
+  const applyFocusToDraftTextarea = useCallback(
+    (text: string, opts: { line?: number | null; token?: string | null }) => {
+      const el = draftTextareaRef.current;
+      if (!el) return;
+      const { start, end, approxLine } = computeDraftSelectionBounds(text, opts);
+      el.focus();
+      try {
+        el.setSelectionRange(start, end);
+      } catch {
+        // Ignore if selection range is unsupported
+      }
+      el.scrollTop = Math.max(0, (approxLine - 2) * 20);
+      if (typeof el.scrollIntoView === "function") {
+        el.scrollIntoView({ block: "nearest" });
+      }
+    },
+    [],
+  );
+
+  const jumpToManuscriptLocation = useCallback(
+    (
+      targetSection: ManuscriptSection,
+      opts: { line?: number | null; token?: string | null },
+    ) => {
+      if (!creatingNew && selectedSectionId === targetSection.id) {
+        applyFocusToDraftTextarea(draftMd, opts);
+        return;
+      }
+      pendingEditorFocusRef.current = {
+        sectionId: targetSection.id,
+        line: opts.line,
+        token: opts.token,
+      };
+      if (isDirty) {
+        setPendingSwitch({ kind: "select", section: targetSection });
+        return;
+      }
+      performSelectExistingSection(targetSection);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [applyFocusToDraftTextarea, creatingNew, draftMd, isDirty, selectedSectionId],
+  );
+
+  useEffect(() => {
+    const pending = pendingEditorFocusRef.current;
+    if (!pending || creatingNew || !activeSection) return;
+    if (activeSection.id !== pending.sectionId) return;
+    if (baselineSection?.id !== activeSection.id) return;
+    pendingEditorFocusRef.current = null;
+    applyFocusToDraftTextarea(draftMd, {
+      line: pending.line,
+      token: pending.token,
+    });
+  }, [activeSection, applyFocusToDraftTextarea, baselineSection?.id, creatingNew, draftMd]);
+
+  // Hydrate URL deep-link params (?section=...&line=...&claim=...)
+  const urlSectionParam = searchParams.get("section")?.trim() || null;
+  const urlClaimParam = searchParams.get("claim")?.trim() || null;
+  const urlLineRaw = searchParams.get("line");
+  const urlLineParam = urlLineRaw ? Number.parseInt(urlLineRaw, 10) : null;
+
+  useEffect(() => {
+    if (!urlSectionParam && !urlClaimParam && !urlLineParam) {
+      lastHandledUrlFocusRef.current = "";
+      return;
+    }
+    if (sections.length === 0) return;
+
+    const focusKey = `${urlSectionParam ?? ""}|${urlClaimParam ?? ""}|${urlLineParam ?? ""}`;
+    if (lastHandledUrlFocusRef.current === focusKey) return;
+
+    let targetSec: ManuscriptSection | null = null;
+    if (urlSectionParam) {
+      targetSec =
+        sections.find((s) => s.id === urlSectionParam || s.slug === urlSectionParam) ?? null;
+    }
+    if (!targetSec && urlClaimParam) {
+      const claimAudit = audits.find(
+        (a) => a.claimCode.toUpperCase() === urlClaimParam.toUpperCase(),
+      );
+      if (claimAudit?.sectionId) {
+        targetSec = sections.find((s) => s.id === claimAudit.sectionId) ?? null;
+      }
+      if (!targetSec) {
+        targetSec =
+          sections.find((s) => s.draftMd.includes(`[claim:${urlClaimParam}]`)) ?? null;
+      }
+    }
+    if (!targetSec) {
+      targetSec = activeSection ?? orderedTree[0]?.section ?? sections[0] ?? null;
+    }
+    if (!targetSec) return;
+
+    lastHandledUrlFocusRef.current = focusKey;
+    jumpToManuscriptLocation(targetSec, {
+      line: Number.isFinite(urlLineParam) && (urlLineParam ?? 0) >= 1 ? urlLineParam : null,
+      token: urlClaimParam ? `[claim:${urlClaimParam}]` : null,
+    });
+  }, [
+    activeSection,
+    audits,
+    jumpToManuscriptLocation,
+    orderedTree,
+    sections,
+    urlClaimParam,
+    urlLineParam,
+    urlSectionParam,
+  ]);
+
+  // Conflict-free Manuscript keyboard shortcuts: Ctrl/Cmd+S (Save) & Ctrl/Cmd+Shift+L (Lint)
+  const handleSaveSectionShortcut = useCallback(() => {
+    if (!(creatingNew || activeSection)) return;
+    if (!title.trim() || saveSectionMutation.isPending) return;
+    saveSectionMutation.mutate();
+  }, [activeSection, creatingNew, saveSectionMutation, title]);
+
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (
+        isResearchShortcutBlocked(event, {
+          allowInEditable: true,
+          allowModKey: true,
+        }) ||
+        hasAnyOpenDialogOverlay()
+      ) {
+        return;
+      }
+      if (!isModKey(event)) return;
+
+      const lower = event.key.toLowerCase();
+      if (!event.shiftKey && lower === "s") {
+        event.preventDefault();
+        handleSaveSectionShortcut();
+        return;
+      }
+      if (event.shiftKey && lower === "l") {
+        event.preventDefault();
+        void handleTriggerLint();
+      }
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [handleSaveSectionShortcut, handleTriggerLint]);
 
   const insertFactPlaceholder = (factCode: string) => {
     const token = `{{fact:${factCode}}}`;
@@ -670,15 +913,21 @@ export function WorkbenchManuscriptPanel({
               size="sm"
               variant="outline"
               data-testid="run-rust-linter-btn"
-              disabled={runLintMutation.isPending || sections.length === 0}
-              onClick={() => runLintMutation.mutate()}
+              title={t("researchFlow.shortcuts.manuscriptLintHint")}
+              disabled={isLintRunning || sections.length === 0}
+              onClick={() => void handleTriggerLint()}
             >
-              {runLintMutation.isPending ? (
+              {isLintRunning ? (
                 <Loader2 className="size-3.5 animate-spin" />
               ) : (
                 <FileCode2 className="size-3.5" />
               )}
               {t("researchWorkbench.manuscript.runLinterBtn")}
+              <WorkbenchShortcutKbd
+                label={t("researchFlow.shortcuts.manuscriptLintKeyBadge")}
+                testId="manuscript-lint-kbd"
+                className="ml-1"
+              />
             </Button>
             <Button
               type="button"
@@ -724,24 +973,12 @@ export function WorkbenchManuscriptPanel({
         </CardContent>
       </Card>
 
-      {actionError && (
-        <div
-          role="alert"
-          data-testid="manuscript-error-banner"
-          className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
-        >
-          {actionError}
-        </div>
-      )}
-      {notice && (
-        <div
-          role="status"
-          data-testid="manuscript-status-notice"
-          className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
-        >
-          {notice}
-        </div>
-      )}
+      <WorkbenchNoticeBanner
+        error={actionError}
+        notice={notice}
+        errorTestId="manuscript-error-banner"
+        noticeTestId="manuscript-status-notice"
+      />
 
       {/* Main Split: Section Tree (Left) + Editor (Right) */}
       <div className="grid gap-4 lg:grid-cols-12">
@@ -843,6 +1080,7 @@ export function WorkbenchManuscriptPanel({
                 type="button"
                 size="sm"
                 data-testid="save-section-btn"
+                title={t("researchFlow.shortcuts.manuscriptSaveHint")}
                 disabled={!title.trim() || saveSectionMutation.isPending}
                 onClick={() => saveSectionMutation.mutate()}
               >
@@ -852,6 +1090,11 @@ export function WorkbenchManuscriptPanel({
                   <Save className="size-3.5" />
                 )}
                 {t("researchWorkbench.manuscript.saveSectionBtn")}
+                <WorkbenchShortcutKbd
+                  label={t("researchFlow.shortcuts.manuscriptSaveKeyBadge")}
+                  testId="manuscript-save-kbd"
+                  className="ml-1 border-primary-foreground/30 bg-primary-foreground/15 text-primary-foreground"
+                />
               </Button>
             )}
           </CardHeader>
@@ -1216,32 +1459,115 @@ export function WorkbenchManuscriptPanel({
               </div>
             ) : (
               <ul className="space-y-2 text-xs" data-testid="lint-issues-list">
-                {lintReport.issues.map((issue, idx) => (
-                  <li
-                    key={`${issue.code}-${issue.sectionId ?? "global"}-${idx}`}
-                    data-testid={`lint-issue-${issue.code}`}
-                    className={cn("rounded-md border p-2.5", lintSeverityClass(issue.severity))}
-                  >
-                    <div className="flex flex-wrap items-center gap-2 font-medium">
-                      {issue.severity === "error" ? (
-                        <XCircle className="size-3.5 shrink-0" />
-                      ) : issue.severity === "warning" ? (
-                        <AlertTriangle className="size-3.5 shrink-0" />
-                      ) : (
-                        <Info className="size-3.5 shrink-0" />
+                {lintReport.issues.map((issue, idx) => {
+                  const issueSection = issue.sectionId
+                    ? sections.find((s) => s.id === issue.sectionId) ?? null
+                    : null;
+                  const issueFactCodes = extractReferencedFactCodes(
+                    issue.message,
+                    issue.snippet,
+                  );
+                  const isFactIssue =
+                    issue.code.toLowerCase().includes("fact") || issueFactCodes.length > 0;
+                  const isCharterOrVenueIssue =
+                    issue.code.startsWith("venue_checklist") ||
+                    issue.code.includes("charter") ||
+                    issue.code.includes("venue");
+
+                  return (
+                    <li
+                      key={`${issue.code}-${issue.sectionId ?? "global"}-${idx}`}
+                      data-testid={`lint-issue-${issue.code}`}
+                      className={cn("rounded-md border p-2.5", lintSeverityClass(issue.severity))}
+                    >
+                      <div className="flex flex-wrap items-center gap-2 font-medium">
+                        {issue.severity === "error" ? (
+                          <XCircle className="size-3.5 shrink-0" />
+                        ) : issue.severity === "warning" ? (
+                          <AlertTriangle className="size-3.5 shrink-0" />
+                        ) : (
+                          <Info className="size-3.5 shrink-0" />
+                        )}
+                        <span className="font-mono text-[11px]">{issue.code}</span>
+                        {issue.sectionTitle && <span>· {issue.sectionTitle}</span>}
+                        {issue.line && <span>(L{issue.line})</span>}
+                      </div>
+                      <p className="mt-1 text-xs">{issue.message}</p>
+                      {issue.snippet && (
+                        <pre className="ks-glass-field mt-1 overflow-x-auto rounded-lg px-2 py-1 font-mono text-[11px] text-foreground">
+                          {issue.snippet}
+                        </pre>
                       )}
-                      <span className="font-mono text-[11px]">{issue.code}</span>
-                      {issue.sectionTitle && <span>· {issue.sectionTitle}</span>}
-                      {issue.line && <span>(L{issue.line})</span>}
-                    </div>
-                    <p className="mt-1 text-xs">{issue.message}</p>
-                    {issue.snippet && (
-                      <pre className="ks-glass-field mt-1 overflow-x-auto rounded-lg px-2 py-1 font-mono text-[11px] text-foreground">
-                        {issue.snippet}
-                      </pre>
-                    )}
-                  </li>
-                ))}
+                      {(issueSection || isFactIssue || isCharterOrVenueIssue) && (
+                        <div className="mt-2 flex flex-wrap items-center gap-1.5">
+                          {issueSection && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`lint-jump-${issue.code}`}
+                              className="h-6 px-2 text-[11px]"
+                              onClick={() =>
+                                jumpToManuscriptLocation(issueSection, {
+                                  line: issue.line,
+                                  token: issue.snippet,
+                                })
+                              }
+                            >
+                              {issue.line
+                                ? t("researchFlow.handoffs.jumpToSectionLine", {
+                                    line: issue.line,
+                                  })
+                                : t("researchFlow.handoffs.jumpToSection")}
+                            </Button>
+                          )}
+                          {issueFactCodes.map((code) => (
+                            <Button
+                              key={code}
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`lint-open-fact-${code}`}
+                              className="h-6 px-2 text-[11px]"
+                              onClick={() =>
+                                navigateToProjectTarget({
+                                  tab: "results",
+                                  factCode: code,
+                                })
+                              }
+                            >
+                              {t("researchFlow.handoffs.openFactInResults", { code })}
+                            </Button>
+                          ))}
+                          {isFactIssue && issueFactCodes.length === 0 && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`lint-open-results-${issue.code}`}
+                              className="h-6 px-2 text-[11px]"
+                              onClick={() => navigateToProjectTarget({ tab: "results" })}
+                            >
+                              {t("researchFlow.handoffs.openResultsLedger")}
+                            </Button>
+                          )}
+                          {isCharterOrVenueIssue && (
+                            <Button
+                              type="button"
+                              size="sm"
+                              variant="outline"
+                              data-testid={`lint-open-charter-${issue.code}`}
+                              className="h-6 px-2 text-[11px]"
+                              onClick={() => navigateToProjectTarget({ tab: "scout" })}
+                            >
+                              {t("researchFlow.handoffs.openCharterInScout")}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
               </ul>
             )}
           </CardContent>
@@ -1290,46 +1616,117 @@ export function WorkbenchManuscriptPanel({
             </p>
           ) : (
             <div className="space-y-2.5" data-testid="claim-audits-list">
-              {audits.map((audit) => (
-                <div
-                  key={audit.id}
-                  data-testid={`claim-audit-${audit.claimCode}`}
-                  className="space-y-1.5 rounded-lg border border-border p-3 text-xs"
-                >
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex flex-wrap items-center gap-2">
-                      <Badge className="bg-muted font-mono text-[11px]">
-                        {audit.claimCode}
-                      </Badge>
-                      <Badge
-                        data-testid={`claim-verdict-${audit.claimCode}`}
-                        className={cn("text-[11px]", verdictBadgeClass(audit.auditStatus))}
-                      >
-                        {t(`researchWorkbench.manuscript.verdicts.${audit.auditStatus}`)}
-                      </Badge>
-                    </div>
-                    <span
-                      title={audit.claimHash}
-                      className="font-mono text-[10px] text-muted-foreground"
-                    >
-                      SHA-256: {audit.claimHash.slice(0, 10)}
-                    </span>
-                  </div>
-                  <p className="font-medium text-foreground">{audit.claimText}</p>
-                  {audit.auditorNote && (
-                    <p className="text-muted-foreground">{audit.auditorNote}</p>
-                  )}
-                  {Array.isArray(audit.evidenceLinks) && audit.evidenceLinks.length > 0 && (
-                    <div className="flex flex-wrap gap-1 pt-0.5">
-                      {audit.evidenceLinks.map((link, idx) => (
-                        <Badge key={idx} className="bg-muted/60 font-mono text-[10px]">
-                          {typeof link === "string" ? link : JSON.stringify(link)}
+              {audits.map((audit) => {
+                const auditSection =
+                  (audit.sectionId
+                    ? sections.find((s) => s.id === audit.sectionId)
+                    : null) ??
+                  sections.find((s) => s.draftMd.includes(`[claim:${audit.claimCode}]`)) ??
+                  null;
+                const auditFactCodes = extractReferencedFactCodes(
+                  audit.claimText,
+                  audit.evidenceLinks,
+                  audit.auditorNote,
+                );
+                const showCharterOrEvidenceLink =
+                  audit.auditStatus === "unsupported" ||
+                  audit.auditStatus === "overclaimed" ||
+                  audit.auditStatus === "contradicted" ||
+                  /charter|evidence|prisma|scope|venue/i.test(audit.auditorNote ?? "");
+
+                return (
+                  <div
+                    key={audit.id}
+                    data-testid={`claim-audit-${audit.claimCode}`}
+                    className="space-y-1.5 rounded-lg border border-border p-3 text-xs"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2">
+                        <Badge className="bg-muted font-mono text-[11px]">
+                          {audit.claimCode}
                         </Badge>
-                      ))}
+                        <Badge
+                          data-testid={`claim-verdict-${audit.claimCode}`}
+                          className={cn("text-[11px]", verdictBadgeClass(audit.auditStatus))}
+                        >
+                          {t(`researchWorkbench.manuscript.verdicts.${audit.auditStatus}`)}
+                        </Badge>
+                      </div>
+                      <span
+                        title={audit.claimHash}
+                        className="font-mono text-[10px] text-muted-foreground"
+                      >
+                        SHA-256: {audit.claimHash.slice(0, 10)}
+                      </span>
                     </div>
-                  )}
-                </div>
-              ))}
+                    <p className="font-medium text-foreground">{audit.claimText}</p>
+                    {audit.auditorNote && (
+                      <p className="text-muted-foreground">{audit.auditorNote}</p>
+                    )}
+                    {Array.isArray(audit.evidenceLinks) && audit.evidenceLinks.length > 0 && (
+                      <div className="flex flex-wrap gap-1 pt-0.5">
+                        {audit.evidenceLinks.map((link, idx) => (
+                          <Badge key={idx} className="bg-muted/60 font-mono text-[10px]">
+                            {typeof link === "string" ? link : JSON.stringify(link)}
+                          </Badge>
+                        ))}
+                      </div>
+                    )}
+                    {(auditSection ||
+                      auditFactCodes.length > 0 ||
+                      showCharterOrEvidenceLink) && (
+                      <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                        {auditSection && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid={`claim-locate-${audit.claimCode}`}
+                            className="h-6 px-2 text-[11px]"
+                            onClick={() =>
+                              jumpToManuscriptLocation(auditSection, {
+                                token: `[claim:${audit.claimCode}]`,
+                              })
+                            }
+                          >
+                            {t("researchFlow.handoffs.locateClaimInDraft")}
+                          </Button>
+                        )}
+                        {auditFactCodes.map((code) => (
+                          <Button
+                            key={code}
+                            type="button"
+                            size="sm"
+                            variant="outline"
+                            data-testid={`claim-open-fact-${audit.claimCode}-${code}`}
+                            className="h-6 px-2 text-[11px]"
+                            onClick={() =>
+                              navigateToProjectTarget({
+                                tab: "results",
+                                factCode: code,
+                              })
+                            }
+                          >
+                            {t("researchFlow.handoffs.openFactInResults", { code })}
+                          </Button>
+                        ))}
+                        {showCharterOrEvidenceLink && (
+                          <Button
+                            type="button"
+                            size="sm"
+                            variant="ghost"
+                            data-testid={`claim-open-scout-${audit.claimCode}`}
+                            className="h-6 px-2 text-[11px]"
+                            onClick={() => navigateToProjectTarget({ tab: "scout" })}
+                          >
+                            {t("researchFlow.handoffs.openCharterInScout")}
+                          </Button>
+                        )}
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
             </div>
           )}
         </CardContent>
@@ -1366,7 +1763,10 @@ export function WorkbenchManuscriptPanel({
             ? "当前章节存在未保存的编辑内容，切换或新建章节将丢失这些修改。"
             : "You have unsaved edits in the current section. Switching or creating a new section will discard them.",
         })}
-        onCancel={() => setPendingSwitch(null)}
+        onCancel={() => {
+          pendingEditorFocusRef.current = null;
+          setPendingSwitch(null);
+        }}
         onConfirm={() => {
           const next = pendingSwitch;
           setPendingSwitch(null);

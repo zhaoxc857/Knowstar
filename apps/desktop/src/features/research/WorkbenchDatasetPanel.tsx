@@ -1,7 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  CheckCircle2,
   ChevronDown,
   Database,
   Edit3,
@@ -9,7 +8,6 @@ import {
   Lock,
   Plus,
   Save,
-  ShieldAlert,
   ShieldCheck,
   Sparkles,
   Trash2,
@@ -23,7 +21,21 @@ import { EmptyState } from "@/components/common";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
+import {
+  WorkbenchEpistemicBadge,
+  WorkbenchNoticeBanner,
+  asDisplayRecord,
+  asDisplayStringList,
+  formatJsonObjectInput,
+  parseFlexibleStringList,
+  parseJsonObjectOrThrow,
+  useConsumeAutoRunToken,
+} from "@/features/research/workbenchShared";
 import { useErrorText } from "@/lib/errors";
+import {
+  invalidateResearchDatasetMutation,
+  invalidateResearchTaskOutput,
+} from "@/lib/researchCacheSync";
 import {
   researchWorkbenchApi,
   type DatasetArchitectRunResult,
@@ -70,94 +82,6 @@ function roleBadgeClass(role: DatasetRole): string {
     case "evaluation":
       return "border-indigo-500/40 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300";
   }
-}
-
-function normalizeJsonRecord(raw: unknown, fallbackRaw?: unknown): Record<string, unknown> {
-  const candidate = raw !== undefined ? raw : fallbackRaw;
-  if (!candidate) return {};
-  if (typeof candidate === "string") {
-    const trimmed = candidate.trim();
-    if (!trimmed) return {};
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      return parsed && typeof parsed === "object" && !Array.isArray(parsed)
-        ? (parsed as Record<string, unknown>)
-        : {};
-    } catch {
-      return {};
-    }
-  }
-  if (typeof candidate === "object" && !Array.isArray(candidate)) {
-    return candidate as Record<string, unknown>;
-  }
-  return {};
-}
-
-function normalizeStringArray(raw: unknown, fallbackRaw?: unknown): string[] {
-  const candidate = raw !== undefined ? raw : fallbackRaw;
-  if (!candidate) return [];
-  let arr: unknown[] | null = null;
-  if (Array.isArray(candidate)) {
-    arr = candidate;
-  } else if (typeof candidate === "string") {
-    const trimmed = candidate.trim();
-    if (!trimmed) return [];
-    if (trimmed.startsWith("[")) {
-      try {
-        const parsed = JSON.parse(trimmed) as unknown;
-        if (Array.isArray(parsed)) arr = parsed;
-      } catch {
-        arr = trimmed.split("\n");
-      }
-    } else {
-      arr = trimmed.split("\n");
-    }
-  }
-  if (!arr) return [];
-  return arr
-    .map((item) => (typeof item === "string" ? item.trim() : JSON.stringify(item)))
-    .filter(Boolean);
-}
-
-function formatObjectForInput(obj: Record<string, unknown>): string {
-  if (!obj || Object.keys(obj).length === 0) return "";
-  return JSON.stringify(obj, null, 2);
-}
-
-function parseJsonObjectInput(text: string, errorMessage: string): Record<string, unknown> {
-  const trimmed = text.trim();
-  if (!trimmed) return {};
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(trimmed);
-  } catch {
-    throw new Error(errorMessage);
-  }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(errorMessage);
-  }
-  return parsed as Record<string, unknown>;
-}
-
-function parseLineOrJsonArrayInput(text: string): string[] {
-  const trimmed = text.trim();
-  if (!trimmed) return [];
-  if (trimmed.startsWith("[")) {
-    try {
-      const parsed = JSON.parse(trimmed) as unknown;
-      if (Array.isArray(parsed)) {
-        return parsed
-          .map((x) => (typeof x === "string" ? x.trim() : JSON.stringify(x)))
-          .filter(Boolean);
-      }
-    } catch {
-      // Fallback to newline split
-    }
-  }
-  return trimmed
-    .split("\n")
-    .map((line) => line.trim())
-    .filter(Boolean);
 }
 
 interface DatasetSpecFormDraft {
@@ -236,38 +160,34 @@ export function WorkbenchDatasetPanel({
           count: res.specs?.length ?? specs.length,
         }),
       );
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchDatasetSpecs", projectId] }),
-        qc.invalidateQueries({ queryKey: ["agentMemories"] }),
-      ]);
+      await invalidateResearchTaskOutput(qc, {
+        skillId: "dataset-architect",
+        status: "completed",
+        scopeKind: "research_project",
+        scopeId: projectId,
+      });
     },
     onError: (err) => setActionError(errorText(err)),
   });
 
-  const lastHandledTokenRef = useRef(0);
-  useEffect(() => {
-    if (autoRunToken === 0) {
-      lastHandledTokenRef.current = 0;
-      return;
-    }
-    if (autoRunToken !== lastHandledTokenRef.current && !runArchitectMutation.isPending) {
-      lastHandledTokenRef.current = autoRunToken;
-      onConsumeAutoRun?.();
-      runArchitectMutation.mutate();
-    }
-  }, [autoRunToken, onConsumeAutoRun, runArchitectMutation]);
+  useConsumeAutoRunToken(
+    autoRunToken,
+    onConsumeAutoRun,
+    !runArchitectMutation.isPending,
+    () => runArchitectMutation.mutate(),
+  );
 
   const upsertMutation = useMutation({
     mutationFn: async (formDraft: DatasetSpecFormDraft) => {
-      const schemaObj = parseJsonObjectInput(
+      const schemaObj = parseJsonObjectOrThrow(
         formDraft.schemaText,
         t("researchDataset.invalidJsonError"),
       );
-      const splitObj = parseJsonObjectInput(
+      const splitObj = parseJsonObjectOrThrow(
         formDraft.splitText,
         t("researchDataset.invalidJsonError"),
       );
-      const leakageArr = parseLineOrJsonArrayInput(formDraft.leakageText);
+      const leakageArr = parseFlexibleStringList(formDraft.leakageText);
       return researchWorkbenchApi.datasetSpecUpsert({
         id: formDraft.id,
         projectId,
@@ -294,7 +214,7 @@ export function WorkbenchDatasetPanel({
     onSuccess: async (saved) => {
       setDraft(null);
       setNotice(t("researchDataset.savedNotice", { name: saved.name }));
-      await qc.invalidateQueries({ queryKey: ["researchDatasetSpecs", projectId] });
+      await invalidateResearchDatasetMutation(qc, projectId);
     },
     onError: (err) =>
       setActionError(err instanceof Error && !("code" in err) ? err.message : errorText(err)),
@@ -302,9 +222,9 @@ export function WorkbenchDatasetPanel({
 
   const quickStatusMutation = useMutation({
     mutationFn: ({ spec, nextStatus }: { spec: ResearchDatasetSpec; nextStatus: DatasetSpecStatus }) => {
-      const schemaObj = normalizeJsonRecord(spec.schema, spec.schemaJson);
-      const splitObj = normalizeJsonRecord(spec.splitStrategy, spec.splitStrategyJson);
-      const leakageArr = normalizeStringArray(spec.leakageChecks, spec.leakageChecksJson);
+      const schemaObj = asDisplayRecord(spec.schema, spec.schemaJson);
+      const splitObj = asDisplayRecord(spec.splitStrategy, spec.splitStrategyJson);
+      const leakageArr = asDisplayStringList(spec.leakageChecks, spec.leakageChecksJson);
       return researchWorkbenchApi.datasetSpecUpsert({
         id: spec.id,
         projectId,
@@ -330,7 +250,7 @@ export function WorkbenchDatasetPanel({
     },
     onSuccess: async (saved) => {
       setNotice(t("researchDataset.savedNotice", { name: saved.name }));
-      await qc.invalidateQueries({ queryKey: ["researchDatasetSpecs", projectId] });
+      await invalidateResearchDatasetMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -344,7 +264,7 @@ export function WorkbenchDatasetPanel({
     onSuccess: async () => {
       setDeleteTarget(null);
       setNotice(t("researchDataset.deletedNotice"));
-      await qc.invalidateQueries({ queryKey: ["researchDatasetSpecs", projectId] });
+      await invalidateResearchDatasetMutation(qc, projectId);
     },
     onError: (err) => {
       setDeleteTarget(null);
@@ -386,11 +306,9 @@ export function WorkbenchDatasetPanel({
       sourceProvenance: spec.sourceProvenance ?? "",
       sampleSizeTarget: spec.sampleSizeTarget ?? "",
       license: spec.license ?? "",
-      schemaText: formatObjectForInput(normalizeJsonRecord(spec.schema, spec.schemaJson)),
-      splitText: formatObjectForInput(
-        normalizeJsonRecord(spec.splitStrategy, spec.splitStrategyJson),
-      ),
-      leakageText: normalizeStringArray(spec.leakageChecks, spec.leakageChecksJson).join("\n"),
+      schemaText: formatJsonObjectInput(spec.schema, spec.schemaJson),
+      splitText: formatJsonObjectInput(spec.splitStrategy, spec.splitStrategyJson),
+      leakageText: asDisplayStringList(spec.leakageChecks, spec.leakageChecksJson).join("\n"),
       qualityRubric: spec.qualityRubric ?? "",
       biasNotes: spec.biasNotes ?? "",
     });
@@ -425,26 +343,14 @@ export function WorkbenchDatasetPanel({
 
   return (
     <div className="space-y-4" data-testid="workbench-dataset-panel">
-      {actionError && (
-        <div
-          role="alert"
-          data-testid="dataset-error-banner"
-          className="rounded-xl border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
-        >
-          {actionError}
-        </div>
-      )}
-
-      {notice && (
-        <div
-          role="status"
-          data-testid="dataset-notice-banner"
-          className="flex items-center gap-2 rounded-xl border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
-        >
-          <CheckCircle2 className="size-3.5 shrink-0" />
-          <span>{notice}</span>
-        </div>
-      )}
+      <WorkbenchNoticeBanner
+        error={actionError}
+        notice={notice}
+        errorTestId="dataset-error-banner"
+        noticeTestId="dataset-notice-banner"
+        showNoticeIcon
+        rounded="xl"
+      />
 
       {/* Stage 3 Specialized Agent Runner: Dataset Architect */}
       <Card data-testid="dataset-architect-card">
@@ -459,25 +365,10 @@ export function WorkbenchDatasetPanel({
                 {t("researchDataset.architectCardDesc")}
               </CardDescription>
             </div>
-            {activeEpistemicReport && (
-              <Badge
-                data-testid="dataset-epistemic-badge"
-                className={
-                  activeEpistemicReport.passed
-                    ? "border-emerald-500/40 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
-                    : "border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300"
-                }
-              >
-                {activeEpistemicReport.passed ? (
-                  <ShieldCheck className="mr-1 size-3" />
-                ) : (
-                  <ShieldAlert className="mr-1 size-3" />
-                )}
-                {activeEpistemicReport.passed
-                  ? t("epistemic.passedBadge")
-                  : t("epistemic.blockedBadge", { errors: activeEpistemicReport.errorCount })}
-              </Badge>
-            )}
+            <WorkbenchEpistemicBadge
+              report={activeEpistemicReport}
+              testId="dataset-epistemic-badge"
+            />
           </div>
         </CardHeader>
         <CardContent className="space-y-3 text-xs">
@@ -793,9 +684,9 @@ export function WorkbenchDatasetPanel({
             <div className="space-y-3" data-testid="dataset-specs-list">
               {specs.map((spec) => {
                 const isFrozen = spec.status === "frozen";
-                const schemaObj = normalizeJsonRecord(spec.schema, spec.schemaJson);
-                const splitObj = normalizeJsonRecord(spec.splitStrategy, spec.splitStrategyJson);
-                const leakageChecks = normalizeStringArray(
+                const schemaObj = asDisplayRecord(spec.schema, spec.schemaJson);
+                const splitObj = asDisplayRecord(spec.splitStrategy, spec.splitStrategyJson);
+                const leakageChecks = asDisplayStringList(
                   spec.leakageChecks,
                   spec.leakageChecksJson,
                 );
