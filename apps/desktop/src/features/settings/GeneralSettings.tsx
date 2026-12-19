@@ -28,7 +28,13 @@ import { useSettings } from "@/app/useSettings";
 import { dispatchOpenOnboarding } from "@/features/onboarding/OnboardingModal";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
 import { useErrorText } from "@/lib/errors";
-import { api, type SidecarProgress, type Theme } from "@/lib/ipc";
+import {
+  exportCancelDownload,
+  exportDownloadTools,
+  type ExportToolDownloadProgress,
+  type ExportToolName,
+} from "@/lib/exportToolsIpc";
+import { api, isAppError, type SidecarProgress, type Theme } from "@/lib/ipc";
 
 const THEMES: Theme[] = ["system", "light", "dark"];
 
@@ -50,6 +56,11 @@ export function GeneralSettings() {
   const [modelProgress, setModelProgress] = useState<SidecarProgress | null>(null);
   const [modelNotice, setModelNotice] = useState<string | null>(null);
   const [modelError, setModelError] = useState<string | null>(null);
+  const [downloadingExportTools, setDownloadingExportTools] = useState(false);
+  const [exportToolsProgress, setExportToolsProgress] =
+    useState<ExportToolDownloadProgress | null>(null);
+  const [exportToolsNotice, setExportToolsNotice] = useState<string | null>(null);
+  const [exportToolsError, setExportToolsError] = useState<string | null>(null);
 
   const toolsQuery = useQuery({
     queryKey: ["exportTools"],
@@ -201,6 +212,67 @@ export function GeneralSettings() {
   };
 
   const tools = toolsQuery.data;
+  const missingExportTools: ExportToolName[] = tools
+    ? [
+        ...(!tools.pandocAvailable ? (["pandoc"] as const) : []),
+        ...(!tools.typstAvailable ? (["typst"] as const) : []),
+      ]
+    : [];
+  const exportToolsPercent = Math.min(
+    100,
+    Math.max(0, Math.round(exportToolsProgress?.percent ?? 0)),
+  );
+  const activeExportToolLabel =
+    exportToolsProgress?.tool === "typst"
+      ? "Typst"
+      : exportToolsProgress?.tool === "pandoc"
+        ? "Pandoc"
+        : missingExportTools[0] === "typst"
+          ? "Typst"
+          : "Pandoc";
+
+  const handleDownloadExportTools = async () => {
+    if (downloadingExportTools || missingExportTools.length === 0) return;
+    setDownloadingExportTools(true);
+    setExportToolsError(null);
+    setExportToolsNotice(null);
+    setExportToolsProgress({
+      tool: missingExportTools[0],
+      stage: "downloading",
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+    });
+    try {
+      const updated = await exportDownloadTools(
+        { tools: missingExportTools, force: false },
+        (ev) => {
+          setExportToolsProgress(ev);
+        },
+      );
+      qc.setQueryData(["exportTools"], updated);
+      await qc.invalidateQueries({ queryKey: ["exportTools"] });
+      setExportToolsNotice(t("export.toolsStatus.downloadSuccess"));
+    } catch (err) {
+      if (isAppError(err) && err.code === "cancelled") {
+        setExportToolsNotice(t("export.toolsStatus.downloadCancelled"));
+      } else {
+        setExportToolsError(errorText(err));
+      }
+    } finally {
+      setDownloadingExportTools(false);
+      setExportToolsProgress(null);
+    }
+  };
+
+  const handleCancelExportToolsDownload = async () => {
+    try {
+      await exportCancelDownload();
+    } catch {
+      // Rejection handled by exportDownloadTools promise
+    }
+  };
+
   const sidecarInfo = sidecarQuery.data;
   const allModelsReady = Boolean(sidecarInfo?.bgeM3Ready && sidecarInfo?.rapidocrReady);
   const hasMissingModels = Boolean(
@@ -385,39 +457,150 @@ export function GeneralSettings() {
           {tools && (
             <div
               data-testid="settings-export-tools-status"
-              className="flex flex-wrap gap-4 rounded-lg border border-border bg-muted/30 px-3 py-2 text-xs"
+              className="space-y-3 rounded-lg border border-border bg-muted/30 px-3 py-2.5 text-xs"
             >
-              <span className="inline-flex items-center gap-1">
-                {tools.pandocAvailable ? (
-                  <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                ) : (
-                  <XCircle className="size-3.5 text-destructive" />
-                )}
-                {tools.pandocAvailable
-                  ? t("export.toolsStatus.pandocReady")
-                  : t("export.toolsStatus.pandocMissing")}
-                {tools.pandocPath && (
-                  <code className="ml-1 text-[11px] text-muted-foreground">
-                    {tools.pandocPath}
-                  </code>
-                )}
-              </span>
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-wrap gap-4">
+                  <span className="inline-flex items-center gap-1">
+                    {tools.pandocAvailable ? (
+                      <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <XCircle className="size-3.5 text-destructive" />
+                    )}
+                    {tools.pandocAvailable
+                      ? t("export.toolsStatus.pandocReady")
+                      : t("export.toolsStatus.pandocMissing")}
+                    {tools.pandocPath && (
+                      <code className="ml-1 text-[11px] text-muted-foreground">
+                        {tools.pandocPath}
+                      </code>
+                    )}
+                  </span>
 
-              <span className="inline-flex items-center gap-1">
-                {tools.typstAvailable ? (
-                  <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
-                ) : (
-                  <XCircle className="size-3.5 text-destructive" />
+                  <span className="inline-flex items-center gap-1">
+                    {tools.typstAvailable ? (
+                      <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
+                    ) : (
+                      <XCircle className="size-3.5 text-destructive" />
+                    )}
+                    {tools.typstAvailable
+                      ? t("export.toolsStatus.typstReady")
+                      : t("export.toolsStatus.typstMissing")}
+                    {tools.typstPath && (
+                      <code className="ml-1 text-[11px] text-muted-foreground">
+                        {tools.typstPath}
+                      </code>
+                    )}
+                  </span>
+                </div>
+
+                {missingExportTools.length > 0 && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    data-testid="settings-download-export-tools"
+                    disabled={downloadingExportTools}
+                    onClick={() => void handleDownloadExportTools()}
+                    className="h-7 px-2.5 text-xs"
+                  >
+                    {downloadingExportTools ? (
+                      <Loader2 className="size-3.5 animate-spin" />
+                    ) : (
+                      <Download className="size-3.5" />
+                    )}
+                    {downloadingExportTools
+                      ? t("settings.general.exportToolsDownloading", {
+                          tool: activeExportToolLabel,
+                          percent: exportToolsPercent,
+                        })
+                      : t("settings.general.exportToolsDownloadBtn")}
+                  </Button>
                 )}
-                {tools.typstAvailable
-                  ? t("export.toolsStatus.typstReady")
-                  : t("export.toolsStatus.typstMissing")}
-                {tools.typstPath && (
-                  <code className="ml-1 text-[11px] text-muted-foreground">
-                    {tools.typstPath}
-                  </code>
-                )}
-              </span>
+              </div>
+
+              {downloadingExportTools && (
+                <div className="space-y-1.5 pt-1">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-muted-foreground">
+                      {exportToolsProgress?.stage === "verifying"
+                        ? t("export.toolsStatus.verifying", {
+                            tool: activeExportToolLabel,
+                          })
+                        : exportToolsProgress?.totalBytes != null &&
+                            exportToolsProgress.totalBytes > 0
+                          ? t("export.toolsStatus.downloadingBytes", {
+                              doneMb: (
+                                exportToolsProgress.downloadedBytes /
+                                (1024 * 1024)
+                              ).toFixed(1),
+                              totalMb: (
+                                exportToolsProgress.totalBytes /
+                                (1024 * 1024)
+                              ).toFixed(1),
+                              percent: exportToolsPercent,
+                            })
+                          : t("export.toolsStatus.downloading", {
+                              tool: activeExportToolLabel,
+                              percent: exportToolsPercent,
+                            })}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="settings-cancel-export-tools-download"
+                      onClick={() => void handleCancelExportToolsDownload()}
+                      className="h-6 px-2 text-[11px]"
+                    >
+                      <X className="size-3" />
+                      {t("export.toolsStatus.cancelDownload")}
+                    </Button>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={exportToolsPercent}
+                      data-testid="settings-export-tools-progress"
+                      className="h-full rounded-full bg-primary transition-[width] duration-150"
+                      style={{ width: `${exportToolsPercent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
+
+              {exportToolsNotice && !downloadingExportTools && (
+                <div
+                  role="status"
+                  data-testid="settings-export-tools-success"
+                  className="rounded-md border border-emerald-500/30 bg-emerald-500/10 p-2 text-xs text-emerald-700 dark:text-emerald-300"
+                >
+                  {exportToolsNotice}
+                </div>
+              )}
+
+              {exportToolsError && !downloadingExportTools && (
+                <div
+                  role="alert"
+                  data-testid="settings-export-tools-error"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
+                >
+                  <span>{exportToolsError}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="settings-retry-export-tools-download"
+                    onClick={() => void handleDownloadExportTools()}
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    <RotateCcw className="size-3" />
+                    {t("export.toolsStatus.retryDownload")}
+                  </Button>
+                </div>
+              )}
             </div>
           )}
         </CardContent>

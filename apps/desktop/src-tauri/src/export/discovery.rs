@@ -62,7 +62,7 @@ fn exe_suffix() -> &'static str {
 const MAX_FONT_SCAN_DEPTH: usize = 4;
 const WIN_X64_PANDOC_FALLBACK: &str = "pandoc-x86_64-pc-windows-msvc.exe";
 
-fn bundled_candidates_for_target(
+fn runtime_bundled_candidates_for_target(
     tool_name: &str,
     resource_dir: Option<&Path>,
     triple: &str,
@@ -102,23 +102,85 @@ fn bundled_candidates_for_target(
         out.push(exe_dir.join(&plain));
     }
 
-    #[cfg(any(debug_assertions, test))]
-    {
-        let dev_bins = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
-        out.push(dev_bins.join(&suffixed));
-        if arm64_pandoc_fallback {
-            out.push(dev_bins.join(WIN_X64_PANDOC_FALLBACK));
-        }
-        out.push(dev_bins.join(&plain));
-    }
-
     out
 }
 
-fn bundled_candidates(tool_name: &str, resource_dir: Option<&Path>) -> Vec<PathBuf> {
-    bundled_candidates_for_target(
+fn dev_manifest_candidates_for_target(
+    tool_name: &str,
+    triple: &str,
+    ext: &str,
+    is_windows_arm64: bool,
+) -> Vec<PathBuf> {
+    #[cfg(any(debug_assertions, test))]
+    {
+        let suffixed = format!("{tool_name}-{triple}{ext}");
+        let plain = format!("{tool_name}{ext}");
+        let arm64_pandoc_fallback = is_windows_arm64 && tool_name == "pandoc";
+        let dev_bins = Path::new(env!("CARGO_MANIFEST_DIR")).join("binaries");
+        let mut out = vec![dev_bins.join(suffixed)];
+        if arm64_pandoc_fallback {
+            out.push(dev_bins.join(WIN_X64_PANDOC_FALLBACK));
+        }
+        out.push(dev_bins.join(plain));
+        out
+    }
+    #[cfg(not(any(debug_assertions, test)))]
+    {
+        let _ = (tool_name, triple, ext, is_windows_arm64);
+        Vec::new()
+    }
+}
+
+#[cfg(test)]
+fn bundled_candidates_for_target(
+    tool_name: &str,
+    resource_dir: Option<&Path>,
+    triple: &str,
+    ext: &str,
+    is_windows_arm64: bool,
+) -> Vec<PathBuf> {
+    let mut out = runtime_bundled_candidates_for_target(
         tool_name,
         resource_dir,
+        triple,
+        ext,
+        is_windows_arm64,
+    );
+    out.extend(dev_manifest_candidates_for_target(
+        tool_name,
+        triple,
+        ext,
+        is_windows_arm64,
+    ));
+    out
+}
+
+fn app_data_candidates_for_target(
+    tool_name: &str,
+    data_dir: Option<&Path>,
+    triple: &str,
+    ext: &str,
+    is_windows_arm64: bool,
+) -> Vec<PathBuf> {
+    let Some(base_data_dir) = data_dir else {
+        return Vec::new();
+    };
+    let bin_dir = base_data_dir.join("binaries");
+    let suffixed = format!("{tool_name}-{triple}{ext}");
+    let plain = format!("{tool_name}{ext}");
+
+    let mut out = vec![bin_dir.join(suffixed)];
+    if is_windows_arm64 && tool_name == "pandoc" {
+        out.push(bin_dir.join(WIN_X64_PANDOC_FALLBACK));
+    }
+    out.push(bin_dir.join(plain));
+    out
+}
+
+pub fn app_data_candidates(tool_name: &str, data_dir: Option<&Path>) -> Vec<PathBuf> {
+    app_data_candidates_for_target(
+        tool_name,
+        data_dir,
         current_target_triple(),
         exe_suffix(),
         cfg!(all(target_os = "windows", target_arch = "aarch64")),
@@ -169,12 +231,17 @@ fn find_in_path(tool_name: &str) -> Option<PathBuf> {
     None
 }
 
-fn resolve_tool_path(
+fn resolve_tool_path_with_data_dir(
     tool_name: &str,
     override_path: Option<&str>,
     resource_dir: Option<&Path>,
+    data_dir: Option<&Path>,
 ) -> AppResult<PathBuf> {
-    // Strict override semantics: when user configures a custom path, do NOT fall back to PATH.
+    let triple = current_target_triple();
+    let ext = exe_suffix();
+    let is_windows_arm64 = cfg!(all(target_os = "windows", target_arch = "aarch64"));
+
+    // 1. Strict override semantics: when user configures a custom path, NEVER fall back.
     if let Some(custom) = normalize_optional_path(override_path) {
         let p = PathBuf::from(custom);
         if p.is_file() {
@@ -183,12 +250,40 @@ fn resolve_tool_path(
         return Err(AppError::export_tool_missing(tool_name));
     }
 
-    for candidate in bundled_candidates(tool_name, resource_dir) {
+    // 2. Bundled release resources (`resource_dir/binaries/...` and `exe_dir/binaries/...`).
+    for candidate in runtime_bundled_candidates_for_target(
+        tool_name,
+        resource_dir,
+        triple,
+        ext,
+        is_windows_arm64,
+    ) {
         if candidate.is_file() {
             return Ok(candidate);
         }
     }
 
+    // 3. On-demand downloaded binaries in `{data_dir}/binaries/...`.
+    for candidate in app_data_candidates_for_target(
+        tool_name,
+        data_dir,
+        triple,
+        ext,
+        is_windows_arm64,
+    ) {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    // 4. Local workspace `src-tauri/binaries/...` (debug/test builds only).
+    for candidate in dev_manifest_candidates_for_target(tool_name, triple, ext, is_windows_arm64) {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+
+    // 5. System PATH + OS well-known installation paths.
     if let Some(found) = find_in_path(tool_name) {
         return Ok(found);
     }
@@ -203,11 +298,37 @@ fn resolve_tool_path(
 }
 
 pub fn resolve_pandoc(settings: &AppSettings, resource_dir: Option<&Path>) -> AppResult<PathBuf> {
-    resolve_tool_path("pandoc", settings.pandoc_path.as_deref(), resource_dir)
+    resolve_pandoc_with_data_dir(settings, resource_dir, None)
+}
+
+pub fn resolve_pandoc_with_data_dir(
+    settings: &AppSettings,
+    resource_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> AppResult<PathBuf> {
+    resolve_tool_path_with_data_dir(
+        "pandoc",
+        settings.pandoc_path.as_deref(),
+        resource_dir,
+        data_dir,
+    )
 }
 
 pub fn resolve_typst(settings: &AppSettings, resource_dir: Option<&Path>) -> AppResult<PathBuf> {
-    resolve_tool_path("typst", settings.typst_path.as_deref(), resource_dir)
+    resolve_typst_with_data_dir(settings, resource_dir, None)
+}
+
+pub fn resolve_typst_with_data_dir(
+    settings: &AppSettings,
+    resource_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> AppResult<PathBuf> {
+    resolve_tool_path_with_data_dir(
+        "typst",
+        settings.typst_path.as_deref(),
+        resource_dir,
+        data_dir,
+    )
 }
 
 pub async fn probe_version(path: &Path) -> Option<String> {
@@ -383,8 +504,16 @@ pub async fn check_tools(
     settings: &AppSettings,
     resource_dir: Option<&Path>,
 ) -> ExportToolsStatus {
-    let pandoc_path = resolve_pandoc(settings, resource_dir).ok();
-    let typst_path = resolve_typst(settings, resource_dir).ok();
+    check_tools_with_data_dir(settings, resource_dir, None).await
+}
+
+pub async fn check_tools_with_data_dir(
+    settings: &AppSettings,
+    resource_dir: Option<&Path>,
+    data_dir: Option<&Path>,
+) -> ExportToolsStatus {
+    let pandoc_path = resolve_pandoc_with_data_dir(settings, resource_dir, data_dir).ok();
+    let typst_path = resolve_typst_with_data_dir(settings, resource_dir, data_dir).ok();
 
     let pandoc_probe = async {
         match pandoc_path {
@@ -504,5 +633,104 @@ mod tests {
         scan_font_dir_files(&dir.path().join("fonts"), &mut found);
         assert!(found.contains("Noto Sans SC"));
         assert!(!found.contains("WenQuanYi"));
+    }
+
+    #[tokio::test]
+    async fn discovery_priority_orders_override_then_bundled_then_app_data_and_keeps_strict_override_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let res_dir = dir.path().join("resources");
+        let data_dir = dir.path().join("app_data");
+        let custom_dir = dir.path().join("custom");
+        std::fs::create_dir_all(res_dir.join("binaries")).unwrap();
+        std::fs::create_dir_all(data_dir.join("binaries")).unwrap();
+        std::fs::create_dir_all(&custom_dir).unwrap();
+
+        let triple = current_target_triple();
+        let ext = exe_suffix();
+        let pandoc_filename = format!("pandoc-{triple}{ext}");
+        let typst_filename = format!("typst-{triple}{ext}");
+
+        let data_pandoc = data_dir.join("binaries").join(&pandoc_filename);
+        let data_typst = data_dir.join("binaries").join(&typst_filename);
+        std::fs::write(&data_pandoc, b"app-data-pandoc").unwrap();
+        std::fs::write(&data_typst, b"app-data-typst").unwrap();
+
+        // 1. When bundled `resource_dir` is empty, `{data_dir}/binaries` wins over dev/PATH!
+        let default_settings = AppSettings::default();
+        assert_eq!(
+            resolve_pandoc_with_data_dir(&default_settings, Some(&res_dir), Some(&data_dir))
+                .unwrap(),
+            data_pandoc
+        );
+        assert_eq!(
+            resolve_typst_with_data_dir(&default_settings, Some(&res_dir), Some(&data_dir))
+                .unwrap(),
+            data_typst
+        );
+
+        let status =
+            check_tools_with_data_dir(&default_settings, Some(&res_dir), Some(&data_dir)).await;
+        assert!(status.pandoc_available);
+        assert_eq!(
+            status.pandoc_path.as_deref(),
+            Some(data_pandoc.to_string_lossy().as_ref())
+        );
+        assert!(status.typst_available);
+        assert_eq!(
+            status.typst_path.as_deref(),
+            Some(data_typst.to_string_lossy().as_ref())
+        );
+
+        // 2. When bundled `resource_dir/binaries/` also has the binary, bundled wins over `data_dir`!
+        let bundled_pandoc = res_dir.join("binaries").join(&pandoc_filename);
+        std::fs::write(&bundled_pandoc, b"bundled-pandoc").unwrap();
+        assert_eq!(
+            resolve_pandoc_with_data_dir(&default_settings, Some(&res_dir), Some(&data_dir))
+                .unwrap(),
+            bundled_pandoc
+        );
+
+        // 3. Valid custom override wins over BOTH bundled and `data_dir`!
+        let custom_pandoc = custom_dir.join(format!("my-pandoc{ext}"));
+        std::fs::write(&custom_pandoc, b"custom-pandoc").unwrap();
+        let valid_override = AppSettings {
+            pandoc_path: Some(custom_pandoc.to_string_lossy().into_owned()),
+            ..AppSettings::default()
+        };
+        assert_eq!(
+            resolve_pandoc_with_data_dir(&valid_override, Some(&res_dir), Some(&data_dir)).unwrap(),
+            custom_pandoc
+        );
+
+        // 4. Missing custom override MUST strictly error without falling back to bundled or `data_dir`!
+        let missing_override = AppSettings {
+            pandoc_path: Some(
+                custom_dir
+                    .join("nonexistent-pandoc")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..AppSettings::default()
+        };
+        let err =
+            resolve_pandoc_with_data_dir(&missing_override, Some(&res_dir), Some(&data_dir))
+                .unwrap_err();
+        assert_eq!(err.code, "export_tool_missing");
+
+        // 5. Windows ARM64 `app_data_candidates` includes x86_64 pandoc emulation fallback.
+        let arm64_cands = app_data_candidates_for_target(
+            "pandoc",
+            Some(&data_dir),
+            "aarch64-pc-windows-msvc",
+            ".exe",
+            true,
+        );
+        assert!(
+            arm64_cands.contains(
+                &data_dir
+                    .join("binaries")
+                    .join("pandoc-x86_64-pc-windows-msvc.exe")
+            )
+        );
     }
 }

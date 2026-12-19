@@ -48,6 +48,7 @@
     ],
     "windows": {
       "nsis": {
+        "compression": "lzma",
         "languages": [
           "SimpChinese",
           "English"

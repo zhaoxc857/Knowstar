@@ -341,4 +341,146 @@ describe("GeneralSettings", () => {
     });
     expect(attempts).toBe(2);
   });
+
+  it("downloads missing export toolchain from GeneralSettings with progress, cancel, retry, and status refresh", async () => {
+    const settings: AppSettings = {
+      uiLang: "en-US",
+      outputLang: null,
+      theme: "system",
+      roles: {},
+      pandocPath: null,
+      typstPath: null,
+    };
+    let toolsStatus: ExportToolsStatus = {
+      pandocAvailable: true,
+      pandocPath: "C:\\AppData\\KnowStar\\binaries\\pandoc.exe",
+      pandocVersion: "pandoc 3.10.1",
+      typstAvailable: false,
+      typstPath: null,
+      typstVersion: null,
+      fontsAvailable: true,
+      cjkFonts: ["Noto Sans SC"],
+    };
+
+    let attempts = 0;
+    let cancelCalls = 0;
+    const requestedTools: Array<string[] | null> = [];
+    let emitProgress:
+      | ((ev: {
+          tool: string;
+          stage: string;
+          downloadedBytes: number;
+          totalBytes: number | null;
+          percent: number;
+        }) => void)
+      | null = null;
+    let finishDownload: (() => void) | null = null;
+    let rejectDownload: ((err: unknown) => void) | null = null;
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "export_check_tools") return toolsStatus;
+      if (cmd === "export_cancel_download") {
+        cancelCalls += 1;
+        rejectDownload?.({ code: "cancelled", message: "Download cancelled" });
+        return true;
+      }
+      if (cmd === "export_download_tools") {
+        attempts += 1;
+        const payload = args as {
+          tools?: string[] | null;
+          onEvent?: {
+            onmessage?: (ev: {
+              tool: string;
+              stage: string;
+              downloadedBytes: number;
+              totalBytes: number | null;
+              percent: number;
+            }) => void;
+          };
+        };
+        requestedTools.push(payload.tools ?? null);
+        if (attempts === 1) {
+          throw { code: "invalid_input", message: "SHA-256 mismatch for typst" };
+        }
+        return new Promise((resolve, reject) => {
+          emitProgress = (ev) => payload.onEvent?.onmessage?.(ev);
+          rejectDownload = reject;
+          finishDownload = () => {
+            toolsStatus = {
+              ...toolsStatus,
+              typstAvailable: true,
+              typstPath: "C:\\AppData\\KnowStar\\binaries\\typst.exe",
+              typstVersion: "typst 0.15.1",
+            };
+            resolve(toolsStatus);
+          };
+        });
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<GeneralSettings />);
+
+    const downloadBtn = await screen.findByTestId("settings-download-export-tools");
+    expect(downloadBtn).toHaveTextContent("Download Missing Export Tools");
+
+    // Attempt 1 fails with SHA-256 error -> shows error + Retry button
+    fireEvent.click(downloadBtn);
+    expect(await screen.findByTestId("settings-export-tools-error")).toHaveTextContent(
+      "SHA-256 mismatch for typst",
+    );
+    expect(requestedTools[0]).toEqual(["typst"]);
+
+    // Attempt 2 via Retry -> progress bar updates -> user cancels
+    fireEvent.click(screen.getByTestId("settings-retry-export-tools-download"));
+    const bar = await screen.findByTestId("settings-export-tools-progress");
+    expect(bar).toHaveAttribute("aria-valuenow", "0");
+
+    await waitFor(() => expect(emitProgress).not.toBeNull());
+    act(() => {
+      emitProgress?.({
+        tool: "typst",
+        stage: "downloading",
+        downloadedBytes: 11 * 1024 * 1024,
+        totalBytes: 22 * 1024 * 1024,
+        percent: 50,
+      });
+    });
+    expect(screen.getByTestId("settings-export-tools-progress")).toHaveAttribute(
+      "aria-valuenow",
+      "50",
+    );
+
+    fireEvent.click(screen.getByTestId("settings-cancel-export-tools-download"));
+    await waitFor(() => expect(cancelCalls).toBe(1));
+    await waitFor(() =>
+      expect(
+        screen.queryByTestId("settings-export-tools-progress"),
+      ).not.toBeInTheDocument(),
+    );
+
+    // Attempt 3 -> completes cleanly and removes missing-tools CTA
+    fireEvent.click(screen.getByTestId("settings-download-export-tools"));
+    await screen.findByTestId("settings-export-tools-progress");
+    await act(async () => {
+      finishDownload?.();
+    });
+
+    expect(await screen.findByTestId("settings-export-tools-success")).toHaveTextContent(
+      "Export tools installed and ready.",
+    );
+    await waitFor(() => {
+      expect(
+        screen.queryByTestId("settings-download-export-tools"),
+      ).not.toBeInTheDocument();
+    });
+    expect(screen.getByTestId("settings-export-tools-status")).toHaveTextContent(
+      "Typst ready",
+    );
+  });
 });

@@ -284,7 +284,12 @@ jobs:
           security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
           rm -f "$CERT_PATH"
 
-      - name: Fetch Typst & Pandoc export binaries and build Python sidecar (${{ matrix.variant }})
+      - name: Fetch Pandoc & Typst export binaries (Full variant only)
+        if: matrix.variant == 'full'
+        shell: bash
+        run: uv run python scripts/fetch-export-bins.py --verify-sha256
+
+      - name: Build Python sidecar (${{ matrix.variant }})
         working-directory: sidecar
         shell: bash
         env:
@@ -293,17 +298,17 @@ jobs:
           BUNDLE_VARIANT: ${{ matrix.variant }}
         run: |
           uv sync
-          uv run python ../scripts/fetch-export-bins.py
           uv run pytest
           uv run python build.py
           # Defensive cleanup: ensure tauri.release.conf.json bundles only sidecar/dist/ks-sidecar/
           rm -rf ../apps/desktop/src-tauri/sidecar/ks-sidecar
           if [[ "$BUNDLE_VARIANT" == "full" ]]; then
-            echo "Full bundle mode: downloading offline bge-m3 + RapidOCR ONNX models into sidecar bundle..."
-            uv run python scripts/download_models.py --models-dir dist/ks-sidecar/models
+            echo "Full bundle mode: downloading offline bge-m3 ONNX model into sidecar bundle..."
+            uv run python scripts/download_models.py --only bge-m3 --models-dir dist/ks-sidecar/models
           else
-            echo "Lite bundle mode: omitting bundled ONNX weights (~580 MB downloaded on first run via sidecar_download_models)."
+            echo "Lite bundle mode: omitting bundled Pandoc/Typst and ONNX weights (downloaded on demand in-app)."
             rm -rf dist/ks-sidecar/models
+            rm -f ../apps/desktop/src-tauri/binaries/pandoc* ../apps/desktop/src-tauri/binaries/typst*
           fi
 
       - name: Configure Windows Authenticode signing (conditional)
@@ -389,6 +394,9 @@ jobs:
           '
 
           BASE_ARGS="--config src-tauri/tauri.release.conf.json"
+          if [ "$BUNDLE_VARIANT" = "full" ]; then
+            BASE_ARGS="$BASE_ARGS --config src-tauri/tauri.full.conf.json"
+          fi
           if [ -n "${WIN_SIGN_CONF:-}" ]; then
             BASE_ARGS="$BASE_ARGS --config $WIN_SIGN_CONF"
           fi
@@ -569,8 +577,8 @@ jobs:
 
           ### 🪶 轻量版 (Lite) vs 完整离线版 (Full) / Lite vs Full Installers
           本次发布构建模式 / Bundle Mode: **\`${BUNDLE_MODE}\`**
-          - **轻量版 Lite（默认推荐，约 120–200 MB）**：文件名 \`KnowStar_*_x64-setup.exe\` / \`KnowStar_*_aarch64.dmg\` / \`KnowStar_*_x64.dmg\` / \`KnowStar_*_amd64.deb\`。安装包轻量快速下载，首次启动引导或「设置 → 通用」中可一键按需下载离线 AI 模型（\`bge-m3\` 向量模型 + \`RapidOCR\` 扫描件识别模型，共约 580 MB，支持断点续传与镜像自动切换）。
-          - **完整离线版 Full（约 1 GB，当发布包含 \`*-full-*\` 资产时提供）**：文件名含 \`-full\`（如 \`KnowStar_*_x64-full-setup.exe\` / \`KnowStar_*_aarch64-full.dmg\`），已预置全部 \`bge-m3\` + \`RapidOCR\` 离线 ONNX 模型权重，适合完全离线/内网环境开箱即用。
+          - **轻量版 Lite（默认推荐，约 40–65 MB）**：文件名 \`KnowStar_*_x64-setup.exe\` / \`KnowStar_*_aarch64.dmg\` / \`KnowStar_*_x64.dmg\` / \`KnowStar_*_amd64.deb\`。安装包轻量极速下载，导出 DOCX/PDF 时可一键按需下载 \`Pandoc\` / \`Typst\` 工具链（强 SHA-256 校验），首次启动引导或「设置 → 通用」中可一键按需下载离线 \`bge-m3\` 向量模型（支持断点续传与镜像自动切换）。
+          - **完整离线版 Full（约 1 GB，当发布包含 \`*-full-*\` 资产时提供）**：文件名含 \`-full\`（如 \`KnowStar_*_x64-full-setup.exe\` / \`KnowStar_*_aarch64-full.dmg\`），已预置 \`Pandoc\` + \`Typst\` 导出工具链与 \`bge-m3\` 离线 ONNX 模型权重，适合完全离线/内网环境开箱即用。
 
           ### 📦 各平台安装包说明 / Platform Installers
           - **Windows 10 / 11 (x64)**：下载 \`KnowStar_*_x64-setup.exe\`（或 \`*-full-setup.exe\`）双击安装（内置中英双语向导）

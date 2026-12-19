@@ -10,7 +10,9 @@ use crate::research::bibtex::AcademicBibliography;
 use crate::settings::AppSettings;
 use crate::tasks::ResolvedChunk;
 
-use super::discovery::{apply_no_window, bundled_font_dirs, resolve_pandoc, resolve_typst};
+use super::discovery::{
+    apply_no_window, bundled_font_dirs, resolve_pandoc_with_data_dir, resolve_typst_with_data_dir,
+};
 use super::preprocess::{
     PreprocessTarget, materialize_data_uri_images_for_pandoc,
     preprocess_knowstar_doc_with_options,
@@ -521,8 +523,8 @@ pub async fn export_pdf_with_options(
     allowed_asset_root: Option<&Path>,
     mermaid_images: Option<&HashMap<String, String>>,
 ) -> AppResult<ExportResult> {
-    let pandoc_bin = resolve_pandoc(settings, resource_dir)?;
-    let typst_bin = resolve_typst(settings, resource_dir)?;
+    let pandoc_bin = resolve_pandoc_with_data_dir(settings, resource_dir, allowed_asset_root)?;
+    let typst_bin = resolve_typst_with_data_dir(settings, resource_dir, allowed_asset_root)?;
 
     let preprocessed = preprocess_knowstar_doc_with_options(
         content_md,
@@ -746,6 +748,7 @@ pub async fn export_pdf_with_options(
 mod tests {
     use tempfile::tempdir;
 
+    use super::super::discovery::{resolve_pandoc, resolve_typst};
     use super::*;
 
     #[tokio::test]

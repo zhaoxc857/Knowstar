@@ -2,11 +2,20 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use tauri::State;
+use tauri::ipc::Channel;
 
-use crate::error::AppResult;
+use crate::binaries::export_tools::{
+    ExportToolDownloadProgress, ExportToolKind, download_export_tools,
+};
+use crate::binaries::{JOB_EXPORT_TOOLS, cancel_download_job, register_download_job};
+use crate::error::{AppError, AppResult};
 use crate::export::anki::{ExportAnkiRequest, ExportAnkiResult};
+use crate::export::discovery::{
+    probe_version, resolve_pandoc_with_data_dir, resolve_typst_with_data_dir,
+};
 use crate::export::mindmap::{ExportMindmapRequest, ExportMindmapResult};
 use crate::export::obsidian::{ObsidianPushRequest, ObsidianPushResult};
+use crate::settings::get_settings;
 use crate::state::AppState;
 
 #[tauri::command]
@@ -23,6 +32,102 @@ pub async fn export_check_tools(
     state: State<'_, Arc<AppState>>,
 ) -> AppResult<crate::export::ExportToolsStatus> {
     crate::export::export_check_tools(state.inner()).await
+}
+
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn export_download_tools(
+    state: State<'_, Arc<AppState>>,
+    tools: Option<Vec<String>>,
+    force: Option<bool>,
+    on_event: Channel<ExportToolDownloadProgress>,
+) -> AppResult<crate::export::ExportToolsStatus> {
+    export_download_tools_inner(state.inner(), tools, force.unwrap_or(false), move |ev| {
+        let _ = on_event.send(ev);
+    })
+    .await
+}
+
+#[allow(dead_code)]
+pub async fn export_download_tools_inner(
+    state: &AppState,
+    tools: Option<Vec<String>>,
+    force: bool,
+    on_progress: impl Fn(ExportToolDownloadProgress) + Send + Sync,
+) -> AppResult<crate::export::ExportToolsStatus> {
+    let requested = parse_requested_export_tools(tools)?;
+
+    let to_download = if force {
+        requested
+    } else {
+        let settings = {
+            let conn = state
+                .db
+                .lock()
+                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            get_settings(&conn)?
+        };
+        let mut missing = Vec::with_capacity(requested.len());
+        for kind in requested {
+            let resolved = match kind {
+                ExportToolKind::Pandoc => resolve_pandoc_with_data_dir(
+                    &settings,
+                    state.resource_dir.as_deref(),
+                    Some(&state.data_dir),
+                ),
+                ExportToolKind::Typst => resolve_typst_with_data_dir(
+                    &settings,
+                    state.resource_dir.as_deref(),
+                    Some(&state.data_dir),
+                ),
+            };
+            let healthy = match resolved {
+                Ok(path) => probe_version(&path).await.is_some(),
+                Err(_) => false,
+            };
+            if !healthy {
+                missing.push(kind);
+            }
+        }
+        missing
+    };
+
+    if !to_download.is_empty() {
+        let job = register_download_job(JOB_EXPORT_TOOLS);
+        download_export_tools(&state.data_dir, to_download, force, job.token(), on_progress)
+            .await?;
+    }
+
+    crate::export::export_check_tools(state).await
+}
+
+fn parse_requested_export_tools(tools: Option<Vec<String>>) -> AppResult<Vec<ExportToolKind>> {
+    let Some(raw_list) = tools else {
+        return Ok(vec![ExportToolKind::Pandoc, ExportToolKind::Typst]);
+    };
+    let mut out = Vec::new();
+    for raw in raw_list {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let kind = ExportToolKind::parse(&raw)?;
+        if !out.contains(&kind) {
+            out.push(kind);
+        }
+    }
+    if out.is_empty() {
+        Ok(vec![ExportToolKind::Pandoc, ExportToolKind::Typst])
+    } else {
+        Ok(out)
+    }
+}
+
+#[allow(dead_code)]
+#[tauri::command]
+pub async fn export_cancel_download(
+    _state: State<'_, Arc<AppState>>,
+) -> AppResult<bool> {
+    Ok(cancel_download_job(JOB_EXPORT_TOOLS))
 }
 
 #[tauri::command]

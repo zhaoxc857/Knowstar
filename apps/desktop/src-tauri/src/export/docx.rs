@@ -10,7 +10,7 @@ use crate::research::bibtex::AcademicBibliography;
 use crate::settings::AppSettings;
 use crate::tasks::ResolvedChunk;
 
-use super::discovery::{apply_no_window, resolve_pandoc};
+use super::discovery::{apply_no_window, resolve_pandoc_with_data_dir};
 use super::preprocess::{
     CollectedAsset, PreprocessTarget, materialize_data_uri_images_for_pandoc,
     preprocess_knowstar_doc_with_bib, preprocess_knowstar_doc_with_options,
@@ -121,7 +121,7 @@ pub async fn export_docx_with_options(
     allowed_asset_root: Option<&Path>,
     mermaid_images: Option<&HashMap<String, String>>,
 ) -> AppResult<ExportResult> {
-    let pandoc_bin = resolve_pandoc(settings, resource_dir)?;
+    let pandoc_bin = resolve_pandoc_with_data_dir(settings, resource_dir, allowed_asset_root)?;
 
     let try_citeproc = include_citations && bibliography.is_some_and(|b| !b.is_empty());
 
@@ -334,6 +334,7 @@ mod tests {
     use tempfile::tempdir;
     use zip::ZipArchive;
 
+    use super::super::discovery::resolve_pandoc;
     use super::*;
 
     #[tokio::test]

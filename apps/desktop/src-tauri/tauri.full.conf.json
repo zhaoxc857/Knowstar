@@ -1,0 +1,10 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "binaries/*": "binaries/",
+      "sidecar": null,
+      "../../../sidecar/dist/ks-sidecar/": "sidecar/"
+    }
+  }
+}

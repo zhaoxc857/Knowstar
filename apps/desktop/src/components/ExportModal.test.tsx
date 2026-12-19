@@ -1,6 +1,6 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { save } from "@tauri-apps/plugin-dialog";
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import type {
@@ -680,5 +680,164 @@ describe("ExportModal", () => {
       initSpy.mockRestore();
       vi.stubGlobal("Image", origImage);
     }
+  });
+
+  it("supports 1-click export toolchain download with live MB/% progress, cancel, error retry, and auto-enables submit", async () => {
+    let status: ExportToolsStatus = {
+      pandocAvailable: false,
+      pandocPath: null,
+      pandocVersion: null,
+      typstAvailable: false,
+      typstPath: null,
+      typstVersion: null,
+      fontsAvailable: true,
+      cjkFonts: ["Noto Sans SC"],
+    };
+
+    const requestedToolsHistory: Array<string[] | null> = [];
+    let cancelCalls = 0;
+    let attempt = 0;
+    let emitProgress:
+      | ((ev: {
+          tool: string;
+          stage: string;
+          downloadedBytes: number;
+          totalBytes: number | null;
+          percent: number;
+        }) => void)
+      | null = null;
+    let finishDownload: (() => void) | null = null;
+    let rejectDownload: ((err: unknown) => void) | null = null;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "export_check_tools") return status;
+      if (cmd === "export_cancel_download") {
+        cancelCalls += 1;
+        rejectDownload?.({ code: "cancelled", message: "Download cancelled" });
+        return true;
+      }
+      if (cmd === "export_download_tools") {
+        attempt += 1;
+        const payload = args as {
+          tools?: string[] | null;
+          force?: boolean;
+          onEvent?: {
+            onmessage?: (ev: {
+              tool: string;
+              stage: string;
+              downloadedBytes: number;
+              totalBytes: number | null;
+              percent: number;
+            }) => void;
+          };
+        };
+        requestedToolsHistory.push(payload.tools ?? null);
+        if (attempt === 1) {
+          throw { code: "network", message: "Mirror connection reset" };
+        }
+        return new Promise((resolve, reject) => {
+          emitProgress = (ev) => payload.onEvent?.onmessage?.(ev);
+          rejectDownload = reject;
+          finishDownload = () => {
+            status = {
+              pandocAvailable: true,
+              pandocPath: "C:\\AppData\\KnowStar\\binaries\\pandoc-x86_64-pc-windows-msvc.exe",
+              pandocVersion: "pandoc 3.10.1",
+              typstAvailable: true,
+              typstPath: "C:\\AppData\\KnowStar\\binaries\\typst-x86_64-pc-windows-msvc.exe",
+              typstVersion: "typst 0.15.1",
+              fontsAvailable: true,
+              cjkFonts: ["Noto Sans SC"],
+            };
+            resolve(status);
+          };
+        });
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <ExportModal isOpen onClose={vi.fn()} artifacts={[SAMPLE_ARTIFACT]} />,
+    );
+
+    await screen.findByText("未检测到 Pandoc（DOCX / PDF 需要）");
+
+    // Switch to DOCX -> CTA specifically requests Pandoc (~42 MB)
+    fireEvent.click(screen.getByTestId("export-format-docx"));
+    expect(screen.getByTestId("export-tool-missing-banner")).toBeInTheDocument();
+    expect(screen.getByTestId("export-download-tools-btn")).toHaveTextContent(
+      "一键下载 Pandoc（约 42 MB）",
+    );
+    expect(screen.getByTestId("export-submit-btn")).toBeDisabled();
+
+    // Switch to PDF -> CTA requests full PDF toolchain (Pandoc + Typst)
+    fireEvent.click(screen.getByTestId("export-format-pdf"));
+    expect(screen.getByTestId("export-download-tools-btn")).toHaveTextContent(
+      "一键下载 PDF 导出组件（约 64 MB）",
+    );
+
+    // Attempt 1: network error -> shows error + Retry button
+    fireEvent.click(screen.getByTestId("export-download-tools-btn"));
+    expect(await screen.findByTestId("export-download-tools-error")).toHaveTextContent(
+      "Mirror connection reset",
+    );
+    expect(requestedToolsHistory[0]).toEqual(["pandoc", "typst"]);
+
+    // Attempt 2: click Retry -> emits progress, then user clicks Cancel
+    fireEvent.click(screen.getByTestId("export-retry-download-btn"));
+    const progress1 = await screen.findByTestId("export-download-tools-progress");
+    expect(progress1).toHaveAttribute("aria-valuenow", "0");
+
+    await waitFor(() => expect(emitProgress).not.toBeNull());
+    act(() => {
+      emitProgress?.({
+        tool: "pandoc",
+        stage: "downloading",
+        downloadedBytes: 21 * 1024 * 1024,
+        totalBytes: 42 * 1024 * 1024,
+        percent: 50,
+      });
+    });
+    expect(screen.getByTestId("export-download-tools-progress")).toHaveAttribute(
+      "aria-valuenow",
+      "50",
+    );
+    expect(screen.getByTestId("export-tool-missing-banner")).toHaveTextContent(
+      "21.0 / 42.0 MB",
+    );
+
+    fireEvent.click(screen.getByTestId("export-cancel-download-btn"));
+    await waitFor(() => expect(cancelCalls).toBe(1));
+    await waitFor(() =>
+      expect(screen.getByTestId("export-download-tools-btn")).toBeInTheDocument(),
+    );
+
+    // Attempt 3: re-trigger download -> verifying stage -> finishes and auto-enables Export button!
+    fireEvent.click(screen.getByTestId("export-download-tools-btn"));
+    await screen.findByTestId("export-download-tools-progress");
+    act(() => {
+      emitProgress?.({
+        tool: "typst",
+        stage: "verifying",
+        downloadedBytes: 22 * 1024 * 1024,
+        totalBytes: 22 * 1024 * 1024,
+        percent: 100,
+      });
+    });
+    expect(screen.getByTestId("export-tool-missing-banner")).toHaveTextContent(
+      "正在校验 SHA-256 并安装 Typst",
+    );
+
+    await act(async () => {
+      finishDownload?.();
+    });
+
+    await waitFor(() =>
+      expect(screen.queryByTestId("export-tool-missing-banner")).not.toBeInTheDocument(),
+    );
+    expect(screen.getByTestId("export-download-tools-success")).toBeInTheDocument();
+    expect(screen.getByText("Pandoc 就绪")).toBeInTheDocument();
+    expect(screen.getByText("Typst 就绪")).toBeInTheDocument();
+    expect(screen.getByTestId("export-submit-btn")).not.toBeDisabled();
   });
 });

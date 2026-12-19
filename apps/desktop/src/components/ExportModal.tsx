@@ -1,13 +1,15 @@
 import { useEffect, useId, useState } from "react";
 import { createPortal } from "react-dom";
-import { useMutation, useQuery } from "@tanstack/react-query";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
   AlertTriangle,
   CheckCircle2,
   Download,
   FolderOpen,
+  Loader2,
   RefreshCw,
+  RotateCcw,
   Send,
   X,
   XCircle,
@@ -21,7 +23,14 @@ import { Input, Label } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { collectArtifactMermaidImages } from "@/lib/exportMermaid";
 import {
+  exportCancelDownload,
+  exportDownloadTools,
+  type ExportToolDownloadProgress,
+  type ExportToolName,
+} from "@/lib/exportToolsIpc";
+import {
   api,
+  isAppError,
   type AcademicVenue,
   type ArtifactSummary,
   type ExportFormat,
@@ -223,6 +232,7 @@ function ExportDialogInner({
   onExport,
 }: Omit<ExportDialogProps, "isOpen" | "sessionKey">) {
   const { t } = useTranslation();
+  const qc = useQueryClient();
   const errorText = useErrorText();
   const titleId = useId();
   const pathInputId = useId();
@@ -246,6 +256,11 @@ function ExportDialogInner({
   const [useWikilinkEmbeds, setUseWikilinkEmbeds] = useState(true);
   const [obsidianResult, setObsidianResult] = useState<ObsidianPushResult | null>(null);
   const [obsidianError, setObsidianError] = useState<string | null>(null);
+  const [downloadingTools, setDownloadingTools] = useState(false);
+  const [toolDownloadProgress, setToolDownloadProgress] =
+    useState<ExportToolDownloadProgress | null>(null);
+  const [toolDownloadError, setToolDownloadError] = useState<string | null>(null);
+  const [toolDownloadNotice, setToolDownloadNotice] = useState<string | null>(null);
 
   const canPushToObsidian = Boolean(
     obsidianContext &&
@@ -341,7 +356,8 @@ function ExportDialogInner({
     onError: (err) => setObsidianError(errorText(err)),
   });
 
-  const anyPending = exportMutation.isPending || obsidianPushMutation.isPending;
+  const anyPending =
+    exportMutation.isPending || obsidianPushMutation.isPending || downloadingTools;
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -413,6 +429,80 @@ function ExportDialogInner({
   const anyToolMissing = Boolean(
     tools && (!tools.pandocAvailable || !tools.typstAvailable),
   );
+  const missingToolsForFormat: ExportToolName[] =
+    format === "docx"
+      ? tools && !tools.pandocAvailable
+        ? ["pandoc"]
+        : []
+      : format === "pdf"
+        ? [
+            ...(tools && !tools.pandocAvailable ? (["pandoc"] as const) : []),
+            ...(tools && !tools.typstAvailable ? (["typst"] as const) : []),
+          ]
+        : [];
+
+  const downloadCtaLabel =
+    format === "docx" ||
+    (missingToolsForFormat.length === 1 && missingToolsForFormat[0] === "pandoc")
+      ? t("export.toolsStatus.downloadDocxBtn")
+      : missingToolsForFormat.length === 1 && missingToolsForFormat[0] === "typst"
+        ? t("export.toolsStatus.downloadTypstBtn")
+        : t("export.toolsStatus.downloadPdfBtn");
+
+  const toolDownloadPercent = Math.min(
+    100,
+    Math.max(0, Math.round(toolDownloadProgress?.percent ?? 0)),
+  );
+  const activeToolLabel =
+    toolDownloadProgress?.tool === "typst"
+      ? "Typst"
+      : toolDownloadProgress?.tool === "pandoc"
+        ? "Pandoc"
+        : missingToolsForFormat[0] === "typst"
+          ? "Typst"
+          : "Pandoc";
+
+  const handleDownloadTools = async () => {
+    if (downloadingTools || missingToolsForFormat.length === 0) return;
+    setDownloadingTools(true);
+    setToolDownloadError(null);
+    setToolDownloadNotice(null);
+    setToolDownloadProgress({
+      tool: missingToolsForFormat[0],
+      stage: "downloading",
+      downloadedBytes: 0,
+      totalBytes: null,
+      percent: 0,
+    });
+    try {
+      const updated = await exportDownloadTools(
+        { tools: missingToolsForFormat, force: false },
+        (ev) => {
+          setToolDownloadProgress(ev);
+        },
+      );
+      qc.setQueryData(["exportTools"], updated);
+      await qc.invalidateQueries({ queryKey: ["exportTools"] });
+      setToolDownloadNotice(t("export.toolsStatus.downloadSuccess"));
+    } catch (err) {
+      if (isAppError(err) && err.code === "cancelled") {
+        setToolDownloadNotice(t("export.toolsStatus.downloadCancelled"));
+      } else {
+        setToolDownloadError(errorText(err));
+      }
+    } finally {
+      setDownloadingTools(false);
+      setToolDownloadProgress(null);
+    }
+  };
+
+  const handleCancelDownloadTools = async () => {
+    try {
+      await exportCancelDownload();
+    } catch {
+      // Cancellation error is surfaced via exportDownloadTools rejection
+    }
+  };
 
   const handleSelectFormat = (next: ExportFormat) => {
     if (anyPending) return;
@@ -420,6 +510,8 @@ function ExportDialogInner({
     setOutputPath((prev) => replaceKnownExtension(prev, FORMAT_EXTENSIONS[next]));
     setErrorMsg(null);
     setExportResult(null);
+    setToolDownloadError(null);
+    setToolDownloadNotice(null);
   };
 
   const handleBrowse = async () => {
@@ -865,10 +957,113 @@ function ExportDialogInner({
           {toolsMissingForSelectedFormat && (
             <div
               data-testid={ids.toolMissingBanner}
-              className="flex items-start gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+              className="space-y-2.5 rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
             >
-              <XCircle className="mt-0.5 size-4 shrink-0" />
-              <span>{t("export.toolsStatus.missingSelected")}</span>
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="flex items-start gap-2">
+                  <XCircle className="mt-0.5 size-4 shrink-0" />
+                  <span>{t("export.toolsStatus.missingSelected")}</span>
+                </div>
+                {!downloadingTools && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="default"
+                    data-testid="export-download-tools-btn"
+                    onClick={() => void handleDownloadTools()}
+                    className="h-7 shrink-0 px-2.5 text-xs"
+                  >
+                    <Download className="size-3.5" />
+                    {downloadCtaLabel}
+                  </Button>
+                )}
+              </div>
+
+              {downloadingTools && (
+                <div className="space-y-1.5 rounded-md border border-border/60 bg-background/80 p-2.5 text-foreground">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-medium">
+                      <Loader2 className="size-3.5 animate-spin text-primary" />
+                      {toolDownloadProgress?.stage === "verifying"
+                        ? t("export.toolsStatus.verifying", { tool: activeToolLabel })
+                        : t("export.toolsStatus.downloading", {
+                            tool: activeToolLabel,
+                            percent: toolDownloadPercent,
+                          })}
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      data-testid="export-cancel-download-btn"
+                      onClick={() => void handleCancelDownloadTools()}
+                      className="h-6 px-2 text-[11px]"
+                    >
+                      <X className="size-3" />
+                      {t("export.toolsStatus.cancelDownload")}
+                    </Button>
+                  </div>
+                  <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
+                    <div
+                      role="progressbar"
+                      aria-valuemin={0}
+                      aria-valuemax={100}
+                      aria-valuenow={toolDownloadPercent}
+                      data-testid="export-download-tools-progress"
+                      className="h-full rounded-full bg-primary transition-[width] duration-150"
+                      style={{ width: `${toolDownloadPercent}%` }}
+                    />
+                  </div>
+                  {toolDownloadProgress?.totalBytes != null &&
+                    toolDownloadProgress.totalBytes > 0 && (
+                      <p className="text-[11px] text-muted-foreground">
+                        {t("export.toolsStatus.downloadingBytes", {
+                          doneMb: (
+                            toolDownloadProgress.downloadedBytes /
+                            (1024 * 1024)
+                          ).toFixed(1),
+                          totalMb: (
+                            toolDownloadProgress.totalBytes /
+                            (1024 * 1024)
+                          ).toFixed(1),
+                          percent: toolDownloadPercent,
+                        })}
+                      </p>
+                    )}
+                </div>
+              )}
+
+              {toolDownloadError && !downloadingTools && (
+                <div
+                  role="alert"
+                  data-testid="export-download-tools-error"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-background/80 p-2 text-xs text-destructive"
+                >
+                  <span>{toolDownloadError}</span>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    data-testid="export-retry-download-btn"
+                    onClick={() => void handleDownloadTools()}
+                    className="h-6 px-2 text-[11px]"
+                  >
+                    <RotateCcw className="size-3" />
+                    {t("export.toolsStatus.retryDownload")}
+                  </Button>
+                </div>
+              )}
+            </div>
+          )}
+
+          {toolDownloadNotice && !toolsMissingForSelectedFormat && (
+            <div
+              role="status"
+              data-testid="export-download-tools-success"
+              className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+            >
+              <CheckCircle2 className="size-4 shrink-0" />
+              <span>{toolDownloadNotice}</span>
             </div>
           )}
 

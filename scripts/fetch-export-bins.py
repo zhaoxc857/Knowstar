@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-Cross-platform fetcher for KnowStar M2-D export binaries (Typst v0.15.1 & Pandoc 3.10.1).
-Places target-triple suffixed binaries into apps/desktop/src-tauri/binaries/.
+Cross-platform fetcher for KnowStar M2-D / R1 export binaries (Typst v0.15.1 & Pandoc 3.10.1).
+Places target-triple suffixed binaries into apps/desktop/src-tauri/binaries/ with unconditional
+SHA-256 verification against all 11 official release archive digests.
 """
 
 from __future__ import annotations
@@ -27,9 +28,28 @@ TYPST_VERSION = "0.15.1"
 PANDOC_VERSION = "3.10.1"
 
 PINNED_SHA256: dict[str, str] = {
+    # Typst 0.15.1 (6 official target archives)
     "typst-x86_64-pc-windows-msvc.zip": "19ce3551153c2fe7ee9fa2f95208310c8f4d3209fedb699e0333faf8913f6736",
     "typst-aarch64-pc-windows-msvc.zip": "4ab28e1b71ec3184d38d580ab797f499b6770d952b6b19167be5cea5c2662e14",
+    "typst-aarch64-apple-darwin.tar.xz": "48f62ed034aa3a7978309579ac6ca00045e2ef0da73114e8af27cfd8e74dc05a",
+    "typst-x86_64-apple-darwin.tar.xz": "7f9fdd9584866245de9a79e0add8f9236fae6f40a8a45e2c4771ccc14db4e0fa",
+    "typst-x86_64-unknown-linux-musl.tar.xz": "a6d077d0a95eed5a2eba715b2dae06be954f624ccbf85758a03f389ded33118c",
+    "typst-aarch64-unknown-linux-musl.tar.xz": "5aa8d74a3d906e60ea12a66ac2f37f8eef1b14cbad7182a745e393a10c23dcee",
+    # Pandoc 3.10.1 (5 official target archives covering all 6 triples)
     "pandoc-3.10.1-windows-x86_64.zip": "4725a1883e2171c2e181e6fd45003acb59ca4e9cbe031fdd3b79ef0d697d36aa",
+    "pandoc-3.10.1-arm64-macOS.zip": "8607160694a70ed9aa63776caa44acef3afb729c379c7c283724b7e27455bfda",
+    "pandoc-3.10.1-x86_64-macOS.zip": "76430dd0ce5305fc4b91d8c0d5c22a00c8d2197ad3cef3937f65048f087164f7",
+    "pandoc-3.10.1-linux-amd64.tar.gz": "72948bf5784f560d5ad1876709daca27e0667f262da727bb33f77b58e52df2f5",
+    "pandoc-3.10.1-linux-arm64.tar.gz": "cd3963da375793a4804c65ae538b4f7b9c23f87cac7f6c74a1cf5e2fff7e8d59",
+}
+
+SUPPORTED_TARGETS: dict[str, tuple[str, str]] = {
+    "x86_64-pc-windows-msvc": ("windows", ".exe"),
+    "aarch64-pc-windows-msvc": ("windows", ".exe"),
+    "aarch64-apple-darwin": ("darwin", ""),
+    "x86_64-apple-darwin": ("darwin", ""),
+    "x86_64-unknown-linux-gnu": ("linux", ""),
+    "aarch64-unknown-linux-gnu": ("linux", ""),
 }
 
 
@@ -50,9 +70,32 @@ def detect_target_triple() -> tuple[str, str, str]:
     raise RuntimeError(f"Unsupported OS/architecture: {sys_name}/{machine}")
 
 
-def is_valid_binary(path: Path) -> bool:
-    if not path.is_file():
+def resolve_target_triple(explicit_target: str = "") -> tuple[str, str, str]:
+    cleaned = explicit_target.strip()
+    if not cleaned:
+        return detect_target_triple()
+    if cleaned not in SUPPORTED_TARGETS:
+        raise RuntimeError(
+            f"Unsupported --target {cleaned!r}; expected one of {sorted(SUPPORTED_TARGETS)}"
+        )
+    os_kind, ext = SUPPORTED_TARGETS[cleaned]
+    return cleaned, os_kind, ext
+
+
+def build_candidate_urls(canonical_url: str) -> list[str]:
+    mirror = os.environ.get("KS_GITHUB_MIRROR_PREFIX", "").strip().rstrip("/")
+    if mirror:
+        mirrored = f"{mirror}/{canonical_url}"
+        if mirrored != canonical_url:
+            return [mirrored, canonical_url]
+    return [canonical_url]
+
+
+def is_valid_binary(path: Path, can_execute_on_host: bool = True) -> bool:
+    if not path.is_file() or path.stat().st_size == 0:
         return False
+    if not can_execute_on_host:
+        return True
     try:
         proc = subprocess.run(
             [str(path), "--version"],
@@ -67,70 +110,64 @@ def is_valid_binary(path: Path) -> bool:
 
 
 def download_file(
-    url: str,
+    canonical_url: str,
     dest: Path,
-    max_attempts: int = 4,
+    max_attempts_per_url: int = 3,
     base_delay: float = 2.0,
 ) -> str:
     last_err: Exception | None = None
-    for attempt in range(1, max_attempts + 1):
-        try:
-            if dest.exists():
-                dest.unlink()
-            print(f"Downloading {url} (attempt {attempt}/{max_attempts}) ...")
-            req = urllib.request.Request(url, headers={"User-Agent": "KnowStar-FetchBins/1.0"})
-            sha = hashlib.sha256()
-            with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as fh:
-                while True:
-                    chunk = resp.read(65536)
-                    if not chunk:
-                        break
-                    fh.write(chunk)
-                    sha.update(chunk)
-            digest = sha.hexdigest()
-            print(f"SHA256 ({dest.name}): {digest}")
-            return digest
-        except (urllib.error.URLError, OSError, TimeoutError) as exc:
-            last_err = exc
-            if attempt >= max_attempts:
-                break
-            delay = base_delay * (2 ** (attempt - 1))
-            print(
-                f"Warning: download attempt {attempt}/{max_attempts} failed ({exc}); retrying in {delay:.1f}s ...",
-                file=sys.stderr,
-            )
-            time.sleep(delay)
-    raise RuntimeError(f"Failed to download {url} after {max_attempts} attempts: {last_err}")
+    urls = build_candidate_urls(canonical_url)
+    for url in urls:
+        for attempt in range(1, max_attempts_per_url + 1):
+            try:
+                if dest.exists():
+                    dest.unlink()
+                print(f"Downloading {url} (attempt {attempt}/{max_attempts_per_url}) ...")
+                req = urllib.request.Request(url, headers={"User-Agent": "KnowStar-FetchBins/1.0"})
+                sha = hashlib.sha256()
+                with urllib.request.urlopen(req, timeout=120) as resp, dest.open("wb") as fh:
+                    while True:
+                        chunk = resp.read(65536)
+                        if not chunk:
+                            break
+                        fh.write(chunk)
+                        sha.update(chunk)
+                digest = sha.hexdigest()
+                print(f"SHA256 ({dest.name}): {digest}")
+                return digest
+            except (urllib.error.URLError, OSError, TimeoutError) as exc:
+                last_err = exc
+                if attempt >= max_attempts_per_url:
+                    print(
+                        f"Warning: exhausted {max_attempts_per_url} attempts for {url} ({exc}).",
+                        file=sys.stderr,
+                    )
+                    break
+                delay = base_delay * (2 ** (attempt - 1))
+                print(
+                    f"Warning: download attempt {attempt}/{max_attempts_per_url} failed ({exc}); retrying in {delay:.1f}s ...",
+                    file=sys.stderr,
+                )
+                time.sleep(delay)
+    raise RuntimeError(f"Failed to download {canonical_url}: {last_err}")
 
 
 def verify_sha256(
     asset_name: str,
     actual_sha256: str,
     explicit_sha256: str = "",
-    strict: bool = False,
-    skip: bool = False,
 ) -> None:
-    if skip:
-        print(f"Warning: skipping SHA256 verification for {asset_name} (--skip-sha256).", file=sys.stderr)
-        return
-
     expected = (explicit_sha256 or PINNED_SHA256.get(asset_name, "")).strip().lower()
     actual = actual_sha256.strip().lower()
-    if expected:
-        if actual != expected:
-            raise RuntimeError(
-                f"SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
-            )
-        print(f"Verified SHA256 ({asset_name}): OK")
-    elif strict:
+    if not expected:
         raise RuntimeError(
-            f"No pinned or explicit SHA256 available for {asset_name}; pass --typst-sha256 / --pandoc-sha256."
+            f"No pinned or explicit SHA256 digest configured for {asset_name}; refusing unverified archive."
         )
-    else:
-        print(
-            f"Warning: no pinned SHA256 recorded for {asset_name}; skipping strict hash check.",
-            file=sys.stderr,
+    if actual != expected:
+        raise RuntimeError(
+            f"SHA256 mismatch for {asset_name}: expected {expected}, got {actual}"
         )
+    print(f"Verified SHA256 ({asset_name}): OK")
 
 
 def _resolve_safe_member_dest(extract_root: Path, member_name: str) -> Path:
@@ -256,15 +293,24 @@ def extract_binary(archive: Path, binary_name: str, extract_dir: Path) -> Path:
     raise FileNotFoundError(f"Could not find {binary_name} inside {archive.name}")
 
 
-def install_binary(src: Path, dest: Path) -> None:
+def install_binary(src: Path, dest: Path, verify_exec: bool = True) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(src, dest)
-    if os.name != "nt":
-        mode = dest.stat().st_mode
-        dest.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-    out = subprocess.check_output([str(dest), "--version"], text=True, timeout=10)
-    first_line = out.splitlines()[0] if out else ""
-    print(f"Installed {first_line} -> {dest}")
+    tmp_dest = dest.parent / f".{dest.name}.tmp.{os.getpid()}"
+    try:
+        shutil.copy2(src, tmp_dest)
+        if os.name != "nt":
+            mode = tmp_dest.stat().st_mode
+            tmp_dest.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+        if verify_exec:
+            out = subprocess.check_output([str(tmp_dest), "--version"], text=True, timeout=10)
+            first_line = out.splitlines()[0] if out else ""
+        else:
+            first_line = f"{dest.name} (cross-target)"
+        os.replace(tmp_dest, dest)
+        print(f"Installed {first_line} -> {dest}")
+    finally:
+        if tmp_dest.exists():
+            tmp_dest.unlink(missing_ok=True)
 
 
 def typst_asset(triple: str, os_kind: str) -> str:
@@ -288,26 +334,26 @@ def pandoc_asset(triple: str, os_kind: str) -> tuple[str, str]:
 def main() -> int:
     parser = argparse.ArgumentParser(description="Fetch Typst and Pandoc binaries for KnowStar.")
     parser.add_argument("--only", choices=["all", "typst", "pandoc"], default="all")
+    parser.add_argument(
+        "--target",
+        default="",
+        help="Optional explicit Rust target triple (defaults to host platform).",
+    )
     parser.add_argument("--force", action="store_true")
     parser.add_argument(
         "--verify-sha256",
         action="store_true",
-        help="Fail closed if an archive does not have a pinned or explicit SHA256 checksum.",
-    )
-    parser.add_argument(
-        "--skip-sha256",
-        action="store_true",
-        help="Explicitly skip SHA256 checksum verification.",
+        help="Verify SHA-256 checksums (enabled unconditionally for all archives).",
     )
     parser.add_argument(
         "--typst-sha256",
         default=os.environ.get("KNOWSTAR_TYPST_SHA256", ""),
-        help="Optional explicit SHA256 checksum for the Typst archive.",
+        help="Optional explicit SHA256 checksum override for the Typst archive.",
     )
     parser.add_argument(
         "--pandoc-sha256",
         default=os.environ.get("KNOWSTAR_PANDOC_SHA256", ""),
-        help="Optional explicit SHA256 checksum for the Pandoc archive.",
+        help="Optional explicit SHA256 checksum override for the Pandoc archive.",
     )
     args = parser.parse_args()
 
@@ -315,48 +361,40 @@ def main() -> int:
     bin_dir = repo_root / "apps" / "desktop" / "src-tauri" / "binaries"
     bin_dir.mkdir(parents=True, exist_ok=True)
 
-    triple, os_kind, ext = detect_target_triple()
+    host_triple, host_os, _ = detect_target_triple()
+    triple, os_kind, ext = resolve_target_triple(args.target)
+    can_exec = (triple == host_triple) or (
+        host_os == "windows" and os_kind == "windows" and host_triple == "aarch64-pc-windows-msvc"
+    )
 
     with tempfile.TemporaryDirectory(prefix="knowstar-bins-") as tmp:
         tmp_path = Path(tmp)
 
         if args.only in ("all", "typst"):
             dest = bin_dir / f"typst-{triple}{ext}"
-            if not args.force and is_valid_binary(dest):
+            if not args.force and is_valid_binary(dest, can_execute_on_host=can_exec):
                 print(f"Typst already present and valid at {dest}")
             else:
                 asset = typst_asset(triple, os_kind)
                 url = f"https://github.com/typst/typst/releases/download/v{TYPST_VERSION}/{asset}"
                 archive = tmp_path / asset
                 digest = download_file(url, archive)
-                verify_sha256(
-                    asset,
-                    digest,
-                    explicit_sha256=args.typst_sha256,
-                    strict=args.verify_sha256,
-                    skip=args.skip_sha256,
-                )
+                verify_sha256(asset, digest, explicit_sha256=args.typst_sha256)
                 found = extract_binary(archive, f"typst{ext}", tmp_path / "typst")
-                install_binary(found, dest)
+                install_binary(found, dest, verify_exec=can_exec)
 
         if args.only in ("all", "pandoc"):
             asset, target_triple = pandoc_asset(triple, os_kind)
             dest = bin_dir / f"pandoc-{target_triple}{ext}"
-            if not args.force and is_valid_binary(dest):
+            if not args.force and is_valid_binary(dest, can_execute_on_host=can_exec):
                 print(f"Pandoc already present and valid at {dest}")
             else:
                 url = f"https://github.com/jgm/pandoc/releases/download/{PANDOC_VERSION}/{asset}"
                 archive = tmp_path / asset
                 digest = download_file(url, archive)
-                verify_sha256(
-                    asset,
-                    digest,
-                    explicit_sha256=args.pandoc_sha256,
-                    strict=args.verify_sha256,
-                    skip=args.skip_sha256,
-                )
+                verify_sha256(asset, digest, explicit_sha256=args.pandoc_sha256)
                 found = extract_binary(archive, f"pandoc{ext}", tmp_path / "pandoc")
-                install_binary(found, dest)
+                install_binary(found, dest, verify_exec=can_exec)
 
     return 0
 

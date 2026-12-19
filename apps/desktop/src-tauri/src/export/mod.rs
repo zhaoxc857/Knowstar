@@ -176,7 +176,12 @@ pub async fn export_check_tools(state: &AppState) -> AppResult<ExportToolsStatus
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         get_settings(&conn)?
     };
-    Ok(discovery::check_tools(&settings, state.resource_dir.as_deref()).await)
+    Ok(discovery::check_tools_with_data_dir(
+        &settings,
+        state.resource_dir.as_deref(),
+        Some(&state.data_dir),
+    )
+    .await)
 }
 
 pub(crate) fn collect_linked_academic_bibliography(
@@ -420,11 +425,23 @@ pub async fn export_artifact_with_mermaid(
     // Validate required external tools BEFORE creating any directories or touching output_path.
     match req.format {
         ExportFormat::Docx => {
-            discovery::resolve_pandoc(&settings, state.resource_dir.as_deref())?;
+            discovery::resolve_pandoc_with_data_dir(
+                &settings,
+                state.resource_dir.as_deref(),
+                Some(&state.data_dir),
+            )?;
         }
         ExportFormat::Pdf => {
-            discovery::resolve_pandoc(&settings, state.resource_dir.as_deref())?;
-            discovery::resolve_typst(&settings, state.resource_dir.as_deref())?;
+            discovery::resolve_pandoc_with_data_dir(
+                &settings,
+                state.resource_dir.as_deref(),
+                Some(&state.data_dir),
+            )?;
+            discovery::resolve_typst_with_data_dir(
+                &settings,
+                state.resource_dir.as_deref(),
+                Some(&state.data_dir),
+            )?;
         }
         _ => {}
     }
