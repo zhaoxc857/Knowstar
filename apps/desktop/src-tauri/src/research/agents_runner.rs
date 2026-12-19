@@ -327,18 +327,21 @@ fn build_budgets_override(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn create_and_start_agent_task(
-    state: &AppState,
-    task_id: &str,
-    agent_id: &str,
-    project_id: &str,
-    title: &str,
-    params_json: &str,
+struct AgentTaskStartSpec<'a> {
+    task_id: &'a str,
+    agent_id: &'a str,
+    project_id: &'a str,
+    title: &'a str,
+    params_json: &'a str,
     est_prompt_tokens: i64,
     est_completion_tokens: i64,
-    steps: &[NewTaskStep],
-    running_step_id: &str,
+    steps: &'a [NewTaskStep],
+    running_step_id: &'a str,
+}
+
+fn create_and_start_agent_task(
+    state: &AppState,
+    spec: AgentTaskStartSpec<'_>,
 ) -> AppResult<TaskView> {
     let mut conn = state
         .db
@@ -346,19 +349,19 @@ fn create_and_start_agent_task(
         .map_err(|_| AppError::db("DB lock poisoned"))?;
     let task_view = create_task_with_steps(
         &mut conn,
-        task_id,
+        spec.task_id,
         "agent",
-        Some(agent_id),
+        Some(spec.agent_id),
         "research_project",
-        project_id,
-        title,
-        params_json,
-        est_prompt_tokens,
-        est_completion_tokens,
+        spec.project_id,
+        spec.title,
+        spec.params_json,
+        spec.est_prompt_tokens,
+        spec.est_completion_tokens,
         0.0,
-        steps,
+        spec.steps,
     )?;
-    checkpoint_step_running(&conn, task_id, running_step_id)?;
+    checkpoint_step_running(&conn, spec.task_id, spec.running_step_id)?;
     Ok(task_view)
 }
 
@@ -506,15 +509,17 @@ pub async fn run_literature_scout_with_tools_and_stream(
     let title = format!("Literature Scout · {project_title}");
     let task_view = create_and_start_agent_task(
         state,
-        &raw_task_id,
-        "literature-scout",
-        &project_id,
-        &title,
-        &params_json,
-        4_000,
-        2_000,
-        &steps,
-        &agent_step_id,
+        AgentTaskStartSpec {
+            task_id: &raw_task_id,
+            agent_id: "literature-scout",
+            project_id: &project_id,
+            title: &title,
+            params_json: &params_json,
+            est_prompt_tokens: 4_000,
+            est_completion_tokens: 2_000,
+            steps: &steps,
+            running_step_id: &agent_step_id,
+        },
     )?;
 
     let task_id = task_view.id.clone();
@@ -2035,15 +2040,17 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
     ];
     let task_view = create_and_start_agent_task(
         state,
-        &raw_task_id,
-        "manuscript-drafter",
-        &project_id,
-        &title,
-        &params_json,
-        4_500,
-        2_500,
-        &steps,
-        &draft_step_id,
+        AgentTaskStartSpec {
+            task_id: &raw_task_id,
+            agent_id: "manuscript-drafter",
+            project_id: &project_id,
+            title: &title,
+            params_json: &params_json,
+            est_prompt_tokens: 4_500,
+            est_completion_tokens: 2_500,
+            steps: &steps,
+            running_step_id: &draft_step_id,
+        },
     )?;
 
     let task_id = task_view.id.clone();
@@ -3272,15 +3279,17 @@ pub async fn run_design_advisor_with_tools_and_stream(
     }];
     let task_view = create_and_start_agent_task(
         state,
-        &raw_task_id,
-        "research-design-advisor",
-        &project_id,
-        &title,
-        &params_json,
-        3_500,
-        2_000,
-        &steps,
-        &advisor_step_id,
+        AgentTaskStartSpec {
+            task_id: &raw_task_id,
+            agent_id: "research-design-advisor",
+            project_id: &project_id,
+            title: &title,
+            params_json: &params_json,
+            est_prompt_tokens: 3_500,
+            est_completion_tokens: 2_000,
+            steps: &steps,
+            running_step_id: &advisor_step_id,
+        },
     )?;
 
     let task_id = task_view.id.clone();
@@ -3647,15 +3656,17 @@ pub async fn run_dataset_architect_with_tools_and_stream(
     }];
     let task_view = create_and_start_agent_task(
         state,
-        &raw_task_id,
-        "dataset-architect",
-        &project_id,
-        &title,
-        &params_json,
-        3_500,
-        2_000,
-        &steps,
-        &step_id,
+        AgentTaskStartSpec {
+            task_id: &raw_task_id,
+            agent_id: "dataset-architect",
+            project_id: &project_id,
+            title: &title,
+            params_json: &params_json,
+            est_prompt_tokens: 3_500,
+            est_completion_tokens: 2_000,
+            steps: &steps,
+            running_step_id: &step_id,
+        },
     )?;
 
     let task_id = task_view.id.clone();
@@ -3886,15 +3897,17 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
     }];
     let task_view = create_and_start_agent_task(
         state,
-        &raw_task_id,
-        "experiment-analyst",
-        &project_id,
-        &title,
-        &params_json,
-        3_500,
-        2_000,
-        &steps,
-        &step_id,
+        AgentTaskStartSpec {
+            task_id: &raw_task_id,
+            agent_id: "experiment-analyst",
+            project_id: &project_id,
+            title: &title,
+            params_json: &params_json,
+            est_prompt_tokens: 3_500,
+            est_completion_tokens: 2_000,
+            steps: &steps,
+            running_step_id: &step_id,
+        },
     )?;
 
     let task_id = task_view.id.clone();

@@ -2208,6 +2208,20 @@ describe("Research Workbench Panels", () => {
         status: "draft",
         updatedAt: 1700000000000,
       },
+      {
+        id: "sec_locked",
+        projectId: PROJECT_ID,
+        parentId: null,
+        ord: 2,
+        slug: "conclusion",
+        title: "Conclusion",
+        outline: [],
+        draftMd: "Locked final conclusion.",
+        glossary: {},
+        version: 2,
+        status: "locked",
+        updatedAt: 1700000000000,
+      },
     ];
     const audits: ClaimAudit[] = [
       {
@@ -2275,19 +2289,47 @@ describe("Research Workbench Panels", () => {
     expect(screen.getByTestId("manuscript-save-kbd")).toBeInTheDocument();
     expect(screen.getByTestId("manuscript-lint-kbd")).toBeInTheDocument();
 
+    // 0. Pressing Ctrl+S on a clean (!isDirty) section still suppresses browser Save As without invoking manuscriptUpsert
+    const cleanSaveAllowed = fireEvent.keyDown(textarea, { key: "s", ctrlKey: true });
+    expect(cleanSaveAllowed).toBe(false);
+    expect(savedDrafts).toHaveLength(0);
+
     // 1. Type inside section-draft-textarea and press Ctrl+S -> prevents default & saves section
     fireEvent.change(textarea, { target: { value: "Updated intro via Ctrl+S." } });
     const saveAllowed = fireEvent.keyDown(textarea, { key: "s", ctrlKey: true });
     expect(saveAllowed).toBe(false); // defaultPrevented === true
     await waitFor(() => expect(savedDrafts).toEqual(["Updated intro via Ctrl+S."]));
 
+    // Pressing Ctrl+S again right after save (!isDirty) or on a clean locked section MUST NOT invoke manuscriptUpsert
+    fireEvent.keyDown(textarea, { key: "s", ctrlKey: true });
+    expect(savedDrafts).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("section-tree-item-sec_locked"));
+    const lockedTextarea = (await screen.findByDisplayValue(
+      "Locked final conclusion.",
+    )) as HTMLTextAreaElement;
+    const lockedSaveAllowed = fireEvent.keyDown(lockedTextarea, { key: "s", ctrlKey: true });
+    expect(lockedSaveAllowed).toBe(false);
+    expect(savedDrafts).toHaveLength(1);
+
+    // Switch back to sec_intro for remaining checks
+    fireEvent.click(screen.getByTestId("section-tree-item-sec_intro"));
+    const activeIntroTextarea = (await screen.findByDisplayValue(
+      "Updated intro via Ctrl+S.",
+    )) as HTMLTextAreaElement;
+
     // Suppressed while modal overlay is open or IME composing
     const modal = document.createElement("div");
     modal.setAttribute("aria-modal", "true");
     document.body.appendChild(modal);
-    fireEvent.keyDown(textarea, { key: "s", ctrlKey: true });
+    fireEvent.keyDown(activeIntroTextarea, { key: "s", ctrlKey: true });
     modal.remove();
-    fireEvent.keyDown(textarea, { key: "s", ctrlKey: true, isComposing: true, keyCode: 229 });
+    fireEvent.keyDown(activeIntroTextarea, {
+      key: "s",
+      ctrlKey: true,
+      isComposing: true,
+      keyCode: 229,
+    });
     expect(savedDrafts).toHaveLength(1);
 
     // 2. Press Ctrl+Shift+L inside textarea -> triggers opt-in Manuscript Lint

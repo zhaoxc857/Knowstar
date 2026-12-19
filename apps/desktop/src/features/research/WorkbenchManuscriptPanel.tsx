@@ -425,16 +425,19 @@ function WorkbenchManuscriptPanelInner({
     performStartNewSection();
   };
 
-  const performSelectExistingSection = (sec: ManuscriptSection) => {
-    setCreatingNew(false);
-    selectedSectionIdRef.current = sec.id;
-    setSelectedSectionId(sec.id);
-    applySectionToForm(sec);
-    setLastDrafterRun(null);
-    setLastPolishResult(null);
-    setShowRejectedCandidate(false);
-    setActionError(null);
-  };
+  const performSelectExistingSection = useCallback(
+    (sec: ManuscriptSection) => {
+      setCreatingNew(false);
+      selectedSectionIdRef.current = sec.id;
+      setSelectedSectionId(sec.id);
+      applySectionToForm(sec);
+      setLastDrafterRun(null);
+      setLastPolishResult(null);
+      setShowRejectedCandidate(false);
+      setActionError(null);
+    },
+    [applySectionToForm],
+  );
 
   const selectExistingSection = (sec: ManuscriptSection) => {
     if (!creatingNew && selectedSectionId === sec.id) return;
@@ -753,8 +756,14 @@ function WorkbenchManuscriptPanelInner({
       }
       performSelectExistingSection(targetSection);
     },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-    [applyFocusToDraftTextarea, creatingNew, draftMd, isDirty, selectedSectionId],
+    [
+      applyFocusToDraftTextarea,
+      creatingNew,
+      draftMd,
+      isDirty,
+      performSelectExistingSection,
+      selectedSectionId,
+    ],
   );
 
   useEffect(() => {
@@ -826,9 +835,10 @@ function WorkbenchManuscriptPanelInner({
   // Conflict-free Manuscript keyboard shortcuts: Ctrl/Cmd+S (Save) & Ctrl/Cmd+Shift+L (Lint)
   const handleSaveSectionShortcut = useCallback(() => {
     if (!(creatingNew || activeSection)) return;
+    if (!isDirty) return;
     if (!title.trim() || saveSectionMutation.isPending) return;
     saveSectionMutation.mutate();
-  }, [activeSection, creatingNew, saveSectionMutation, title]);
+  }, [activeSection, creatingNew, isDirty, saveSectionMutation, title]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {

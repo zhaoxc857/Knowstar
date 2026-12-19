@@ -157,20 +157,23 @@ function PaperImportModalBody({
       "";
   const zoteroCollections = zoteroInspectQuery.data?.collections ?? [];
 
-  const persistZoteroDirSetting = async (dirPath: string) => {
-    const trimmed = dirPath.trim();
-    if (!trimmed) return;
-    try {
-      const current = await api.settingsGet();
-      if (current && (current.zoteroDataDir ?? null) !== trimmed) {
-        const next = { ...current, zoteroDataDir: trimmed };
-        await api.settingsSet(next);
-        qc.setQueryData(SETTINGS_KEY, next);
+  const persistZoteroDirSetting = useCallback(
+    async (dirPath: string) => {
+      const trimmed = dirPath.trim();
+      if (!trimmed) return;
+      try {
+        const current = await api.settingsGet();
+        if (current && (current.zoteroDataDir ?? null) !== trimmed) {
+          const next = { ...current, zoteroDataDir: trimmed };
+          await api.settingsSet(next);
+          qc.setQueryData(SETTINGS_KEY, next);
+        }
+      } catch {
+        // Ignore outside configured settings context (e.g. partial mocks)
       }
-    } catch {
-      // Ignore outside configured settings context (e.g. partial mocks)
-    }
-  };
+    },
+    [qc],
+  );
 
   const projectIdOrNull = targetProjectId.trim() || null;
 
@@ -366,13 +369,13 @@ function PaperImportModalBody({
       submittingRef.current = false;
       setBusy(false);
     }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [
     busy,
     effectiveZoteroDir,
     errorText,
     invalidateResearch,
     onImported,
+    persistZoteroDirSetting,
     projectIdOrNull,
     zoteroCollection,
     zoteroCollectionId,
