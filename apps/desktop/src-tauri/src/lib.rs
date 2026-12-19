@@ -1,6 +1,7 @@
 pub mod agents;
 pub mod appearance;
 pub mod backup;
+pub mod binaries;
 pub mod commands;
 pub mod db;
 pub mod db_pool;
@@ -15,6 +16,8 @@ pub mod interactive;
 pub mod learning;
 pub mod llm;
 pub mod materials;
+pub mod ocr;
+pub mod parsers;
 pub mod providers;
 pub mod rag;
 pub mod research;

@@ -818,6 +818,9 @@
       "autoDetectPlaceholder": "Auto-detect",
       "browseBinary": "Browse",
       "clearBinary": "Clear",
+      "exportToolsDownloadBtn": "Download Missing Export Tools",
+      "exportToolsDownloading": "Downloading {{tool}} ({{percent}}%)…",
+      "exportToolsReadyHint": "Installed in app data or detected on system",
       "ecosystemTitle": "External Knowledge Base & Ecosystem",
       "ecosystemDesc": "Configure your local Obsidian Vault and Zotero data directory for one-click note push, incremental sync, and library inspection.",
       "obsidianVaultPath": "Default Obsidian Vault folder",
@@ -1422,7 +1425,18 @@
       "fontsReady": "CJK fonts ready",
       "fontsMissing": "Noto CJK fonts not found; PDF will fall back to system fonts",
       "missingSelected": "Required binary for this format is missing. Configure its path in Settings → General or install Pandoc/Typst.",
-      "goSettings": "Open settings"
+      "goSettings": "Open settings",
+      "downloadBtn": "Download Missing Tools",
+      "downloadDocxBtn": "Download Pandoc (~42 MB)",
+      "downloadPdfBtn": "Download PDF Toolchain (~64 MB)",
+      "downloadTypstBtn": "Download Typst (~22 MB)",
+      "downloading": "Downloading {{tool}} ({{percent}}%)…",
+      "downloadingBytes": "{{doneMb}} / {{totalMb}} MB ({{percent}}%)",
+      "verifying": "Verifying SHA-256 & installing {{tool}}…",
+      "cancelDownload": "Cancel",
+      "retryDownload": "Retry Download",
+      "downloadSuccess": "Export tools installed and ready.",
+      "downloadCancelled": "Download cancelled."
     }
   },
   "preview": {

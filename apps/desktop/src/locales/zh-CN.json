@@ -818,6 +818,9 @@
       "autoDetectPlaceholder": "自动检测",
       "browseBinary": "浏览",
       "clearBinary": "清除",
+      "exportToolsDownloadBtn": "一键下载缺失导出组件",
+      "exportToolsDownloading": "正在下载 {{tool}}（{{percent}}%）…",
+      "exportToolsReadyHint": "已安装于应用数据目录或已在系统中检测到",
       "ecosystemTitle": "外部知识库与学术生态联动",
       "ecosystemDesc": "配置本机 Obsidian Vault 与 Zotero 数据目录，实现笔记一键推送、增量双向同步与文献馆藏直连。",
       "obsidianVaultPath": "Obsidian Vault 默认目录",
@@ -1422,7 +1425,18 @@
       "fontsReady": "CJK 字体就绪",
       "fontsMissing": "未检测到 Noto CJK 字体，PDF 将回退使用系统默认字体",
       "missingSelected": "当前所选格式缺少必要工具，请在“设置 → 通用”中配置路径或运行二进制获取脚本。",
-      "goSettings": "前往设置"
+      "goSettings": "前往设置",
+      "downloadBtn": "一键下载缺失组件",
+      "downloadDocxBtn": "一键下载 Pandoc（约 42 MB）",
+      "downloadPdfBtn": "一键下载 PDF 导出组件（约 64 MB）",
+      "downloadTypstBtn": "一键下载 Typst（约 22 MB）",
+      "downloading": "正在下载 {{tool}}（{{percent}}%）…",
+      "downloadingBytes": "{{doneMb}} / {{totalMb}} MB（{{percent}}%）",
+      "verifying": "正在校验 SHA-256 并安装 {{tool}}…",
+      "cancelDownload": "取消下载",
+      "retryDownload": "重试下载",
+      "downloadSuccess": "导出工具组件已安装就绪。",
+      "downloadCancelled": "下载已取消。"
     }
   },
   "preview": {
