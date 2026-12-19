@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { EmptyState, PageHeader } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import {
+  buildPracticeTabSearchParams,
   invalidateMaterialScopeQueries,
   LearningWorkspacePanels,
   LearningWorkspaceTabs,
@@ -329,11 +330,7 @@ export function CourseDetailPage() {
         materials={materials}
         searchParams={searchParams}
         onOpenPractice={(opts?: OpenPracticeOptions) => {
-          const next: Record<string, string> = { tab: "practice" };
-          if (opts?.source) next.source = opts.source;
-          if (opts?.questionId) next.questionId = opts.questionId;
-          if (opts?.kpId) next.kpId = opts.kpId;
-          setSearchParams(next, { replace: true });
+          setSearchParams(buildPracticeTabSearchParams(opts), { replace: true });
         }}
       />
 

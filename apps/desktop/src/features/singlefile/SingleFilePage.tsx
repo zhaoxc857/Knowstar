@@ -17,6 +17,7 @@ import { useTranslation } from "react-i18next";
 import { EmptyState, PageHeader } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import {
+  buildPracticeTabSearchParams,
   invalidateMaterialScopeQueries,
   LearningWorkspacePanels,
   LearningWorkspaceTabs,
@@ -31,6 +32,7 @@ import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type Material } from "@/lib/ipc";
+import { invalidateAfterMaterialOrCourseMutation } from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
 
 const SINGLE_FILE_TABS = ["files", ...SHARED_LEARNING_WORKSPACE_TABS] as const;
@@ -95,10 +97,7 @@ export function SingleFilePage() {
       setPromoteTitle("");
       setPromoteDesc("");
       setActionError(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
-      ]);
+      await invalidateAfterMaterialOrCourseMutation(qc);
       navigate(`/courses/${course.id}`);
     },
     onError: (err) => setActionError(errorText(err)),
@@ -141,10 +140,7 @@ export function SingleFilePage() {
       setBundleMaterials(null);
       setBundleTitle("");
       setActionError(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
-      ]);
+      await invalidateAfterMaterialOrCourseMutation(qc);
       navigate(`/courses/${course.id}?openReviewDoc=1`);
     },
     onError: (err) => setActionError(errorText(err)),
@@ -634,13 +630,10 @@ export function SingleFilePage() {
                   searchParams={searchParams}
                   panelKey={activeMaterial.id}
                   onOpenPractice={(opts?: OpenPracticeOptions) =>
-                    updateWorkspaceParams({
-                      tab: "practice",
-                      materialId: activeMaterial.id,
-                      source: opts?.source ?? null,
-                      questionId: opts?.questionId ?? null,
-                      kpId: opts?.kpId ?? null,
-                    })
+                    setSearchParams(
+                      buildPracticeTabSearchParams(opts, { materialId: activeMaterial.id }),
+                      { replace: true },
+                    )
                   }
                 />
               )}

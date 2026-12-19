@@ -14,13 +14,12 @@ import {
   type OpenQuickClipOptions,
 } from "@/features/home/HomeCommandHero";
 import { useErrorText } from "@/lib/errors";
-import { api, type DeepSeekBalanceInfo, type LearningStage } from "@/lib/ipc";
+import { api, type DeepSeekBalanceInfo } from "@/lib/ipc";
+import { buildPlanTaskDeepLink, formatLocalDateYmd } from "@/lib/learningNavigation";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
-function stageToTab(stage: LearningStage): string {
-  return stage === "learn" ? "generate" : stage;
-}
+export { formatLocalDateYmd };
 
 function startOfTodayLocalMs(): number {
   const now = new Date();
@@ -32,13 +31,6 @@ function pickPrimaryDeepSeekBalance(
 ): DeepSeekBalanceInfo | null {
   if (!infos || infos.length === 0) return null;
   return infos.find((b) => b.currency === "CNY") ?? infos[0];
-}
-
-export function formatLocalDateYmd(d = new Date()): string {
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
 }
 
 interface QuickClipDialogState {
@@ -212,6 +204,24 @@ export function HomePage() {
   const materialsCount = summary ? summary.materialsCount : materials.length;
   const plansCount = summary ? summary.plansCount : plans.length;
   const artifactsCount = summary ? summary.artifactsCount : artifacts.length;
+  const dueReviewCardsCount = summary?.dueReviewCardsCount ?? 0;
+
+  const primaryReviewHref = useMemo(() => {
+    if (courses.length > 0) {
+      return `/courses/${encodeURIComponent(courses[0].id)}?tab=review`;
+    }
+    if (plans.length > 0) {
+      return `/plans/${encodeURIComponent(plans[0].id)}?tab=review`;
+    }
+    return "/review-studio";
+  }, [courses, plans]);
+
+  const primaryArtifactsHref = useMemo(() => {
+    if (courses.length > 0) {
+      return `/courses/${encodeURIComponent(courses[0].id)}?tab=artifacts`;
+    }
+    return "/review-studio";
+  }, [courses]);
 
   const usage = usageQuery.data;
   const todayTokens = usage
@@ -263,6 +273,9 @@ export function HomePage() {
       <HomeBentoWidgets
         completedTodayCount={completedCount}
         totalTodayCount={todayTasks.length}
+        dueReviewCardsCount={dueReviewCardsCount}
+        primaryReviewHref={primaryReviewHref}
+        primaryArtifactsHref={primaryArtifactsHref}
         coursesCount={coursesCount}
         materialsCount={materialsCount}
         plansCount={plansCount}
@@ -374,7 +387,7 @@ export function HomePage() {
                   </label>
 
                   <Link
-                    to={`/plans/${task.planId}?tab=${stageToTab(task.stage)}`}
+                    to={buildPlanTaskDeepLink(task.planId, task.stage, task.kpId)}
                     className={buttonVariants({ variant: "ghost", size: "sm" })}
                   >
                     <ExternalLink className="size-3.5" />

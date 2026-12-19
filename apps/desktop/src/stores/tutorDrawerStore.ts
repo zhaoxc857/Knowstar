@@ -14,11 +14,38 @@ export interface TutorContext {
   label?: string | null;
 }
 
+export const SMART_SKILL_STORAGE_KEY = "knowstar.smartSkillMode";
+
+function readPersistedSmartSkillMode(fallback = false): boolean {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) {
+      return fallback;
+    }
+    const raw = window.localStorage.getItem(SMART_SKILL_STORAGE_KEY);
+    if (raw === "true") return true;
+    if (raw === "false") return false;
+    return false;
+  } catch {
+    return fallback;
+  }
+}
+
+function writePersistedSmartSkillMode(enabled: boolean): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem(SMART_SKILL_STORAGE_KEY, enabled ? "true" : "false");
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
+
 interface TutorDrawerState {
   isOpen: boolean;
   context: TutorContext;
   selectedSessionId: string | null;
   draftPrompt: string;
+  smartSkillMode: boolean;
   openTutor: (
     ctx?: TutorContext,
     opts?: { sessionId?: string | null; draftPrompt?: string },
@@ -27,6 +54,8 @@ interface TutorDrawerState {
   setContext: (ctx: TutorContext) => void;
   selectSession: (sessionId: string | null) => void;
   setDraftPrompt: (prompt: string) => void;
+  setSmartSkillMode: (enabled: boolean) => void;
+  hydrateSmartSkillMode: () => void;
 }
 
 const DEFAULT_CONTEXT: TutorContext = {
@@ -58,6 +87,7 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
   context: DEFAULT_CONTEXT,
   selectedSessionId: null,
   draftPrompt: "",
+  smartSkillMode: readPersistedSmartSkillMode(),
   openTutor: (ctx, opts) =>
     set((state) => {
       const nextContext = ctx ?? state.context;
@@ -73,10 +103,20 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
         context: nextContext,
         selectedSessionId: nextSessionId,
         draftPrompt: opts?.draftPrompt ?? state.draftPrompt,
+        smartSkillMode: readPersistedSmartSkillMode(state.smartSkillMode),
       };
     }),
   closeTutor: () => set({ isOpen: false }),
   setContext: (context) => set({ context }),
   selectSession: (selectedSessionId) => set({ selectedSessionId }),
   setDraftPrompt: (draftPrompt) => set({ draftPrompt }),
+  setSmartSkillMode: (enabled) => {
+    writePersistedSmartSkillMode(enabled);
+    set({ smartSkillMode: enabled });
+  },
+  hydrateSmartSkillMode: () =>
+    set((state) => {
+      const next = readPersistedSmartSkillMode(state.smartSkillMode);
+      return state.smartSkillMode === next ? state : { smartSkillMode: next };
+    }),
 }));

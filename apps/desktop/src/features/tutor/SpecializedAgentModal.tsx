@@ -43,6 +43,7 @@ import {
 } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
 import type { ResolvedChunk, TutorMessage } from "@/lib/ipc";
+import { invalidateAfterAgentTurn } from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
 import { AgentMemoryModal } from "@/components/AgentMemoryModal";
 import { CitationList } from "./CitationList";
@@ -237,15 +238,7 @@ export function SpecializedAgentModal({
   const isTransferDefense = isFeynman && Boolean(defenseMode || snapshot?.defenseMode);
 
   const invalidateLearningQueries = useCallback(async () => {
-    await Promise.all([
-      qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-      qc.invalidateQueries({ queryKey: ["knowledgePoints"] }),
-      qc.invalidateQueries({ queryKey: ["mistakes"] }),
-      qc.invalidateQueries({ queryKey: ["flashcards"] }),
-      qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
-      qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
-      qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-    ]);
+    await invalidateAfterAgentTurn(qc);
   }, [qc]);
 
   const handleSnapshotUpdate = useCallback(
@@ -286,7 +279,7 @@ export function SpecializedAgentModal({
         selectedText: selectedText ?? null,
         learnerDraft: learnerDraftRef.current ?? null,
         defenseMode: defenseMode || undefined,
-        transferContext: transferContextRef.current ?? null,
+        transferContext: transferContextRef.current?.trim() || null,
         ...(epistemicRef.current.explicit ? { epistemicMode: epistemicRef.current.mode } : {}),
         outLang: langRef.current,
         generateOpening: true,

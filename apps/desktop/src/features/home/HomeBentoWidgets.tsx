@@ -43,6 +43,9 @@ import { cn } from "@/lib/utils";
 export interface HomeBentoWidgetsProps {
   completedTodayCount: number;
   totalTodayCount: number;
+  dueReviewCardsCount?: number;
+  primaryReviewHref?: string;
+  primaryArtifactsHref?: string;
   coursesCount: number;
   materialsCount: number;
   plansCount: number;
@@ -67,6 +70,9 @@ function formatCompactTokensLocal(tokens: number): string {
 export function HomeBentoWidgets({
   completedTodayCount,
   totalTodayCount,
+  dueReviewCardsCount = 0,
+  primaryReviewHref = "/review-studio",
+  primaryArtifactsHref = "/review-studio",
   coursesCount,
   materialsCount,
   plansCount,
@@ -391,6 +397,25 @@ export function HomeBentoWidgets({
                   />
                 </svg>
               </div>
+
+              {dueReviewCardsCount > 0 && (
+                <div className="pt-0.5">
+                  <button
+                    type="button"
+                    data-testid="bento-due-reviews-btn"
+                    onClick={() => navigate(primaryReviewHref)}
+                    className="ks-glass-pill inline-flex max-w-full items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 transition-colors hover:border-emerald-500/55 hover:bg-emerald-500/18 dark:text-emerald-300"
+                  >
+                    <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                    <span className="truncate tabular-nums">
+                      {t("home.bento.dueReviewsAction", {
+                        count: dueReviewCardsCount,
+                        defaultValue: "{{count}} 张到期闪卡 · 去复习",
+                      })}
+                    </span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 
@@ -656,34 +681,54 @@ export function HomeBentoWidgets({
                 </div>
 
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
-                  <span className="inline-flex items-center gap-1">
+                  <button
+                    type="button"
+                    data-testid="bento-library-seg-courses"
+                    onClick={() => navigate("/courses")}
+                    className="inline-flex items-center gap-1 transition-colors hover:text-foreground hover:underline"
+                  >
                     <span className="size-1.5 rounded-full bg-sky-500" />
                     {t("home.bento.librarySegCourses", {
                       count: coursesCount,
                       defaultValue: "课程 {{count}}",
                     })}
-                  </span>
-                  <span className="inline-flex items-center gap-1">
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="bento-library-seg-materials"
+                    onClick={() => navigate("/files")}
+                    className="inline-flex items-center gap-1 transition-colors hover:text-foreground hover:underline"
+                  >
                     <span className="size-1.5 rounded-full bg-indigo-500" />
                     {t("home.bento.librarySegMaterials", {
                       count: materialsCount,
                       defaultValue: "资料 {{count}}",
                     })}
-                  </span>
-                  <span className="inline-flex items-center gap-1">
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="bento-library-seg-plans"
+                    onClick={() => navigate("/plans")}
+                    className="inline-flex items-center gap-1 transition-colors hover:text-foreground hover:underline"
+                  >
                     <span className="size-1.5 rounded-full bg-emerald-500" />
                     {t("home.bento.librarySegPlans", {
                       count: plansCount,
                       defaultValue: "计划 {{count}}",
                     })}
-                  </span>
-                  <span className="inline-flex items-center gap-1">
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="bento-library-seg-artifacts"
+                    onClick={() => navigate(primaryArtifactsHref)}
+                    className="inline-flex items-center gap-1 transition-colors hover:text-foreground hover:underline"
+                  >
                     <span className="size-1.5 rounded-full bg-purple-500" />
                     {t("home.bento.librarySegArtifacts", {
                       count: artifactsCount,
                       defaultValue: "文档 {{count}}",
                     })}
-                  </span>
+                  </button>
                 </div>
               </div>
             </div>

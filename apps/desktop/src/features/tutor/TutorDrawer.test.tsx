@@ -72,10 +72,12 @@ describe("TutorDrawer", () => {
     cleanup();
     vi.restoreAllMocks();
     eventHandlers.clear();
+    window.localStorage.removeItem("knowstar.smartSkillMode");
     useTutorDrawerStore.setState({
       isOpen: false,
       selectedSessionId: null,
       draftPrompt: "",
+      smartSkillMode: false,
       context: {
         scopeType: "global",
         scopeId: null,
@@ -1112,5 +1114,140 @@ describe("TutorDrawer", () => {
 
     await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
     expect(sendSpy.mock.calls[0]?.[0]?.addonSkillIds).toBeUndefined();
+  });
+
+  it("hydrates pre-mount smartSkillMode, syncs reactively via useTutorDrawerStore without CustomEvent, and invalidates homeDashboardSummary on save-to-note", async () => {
+    window.localStorage.setItem("knowstar.smartSkillMode", "true");
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const session: TutorSession = {
+      id: "sess_sync_note",
+      title: "Sync & Note",
+      scopeType: "course",
+      scopeId: "c1",
+      materialId: null,
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({
+      session,
+      messages: [
+        {
+          id: "u_n1",
+          sessionId: session.id,
+          role: "user",
+          content: "Explain SVD",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 0,
+          tokenOut: 0,
+          createdAt: "2026-12-03T10:00:00.000Z",
+        },
+        {
+          id: "a_n1",
+          sessionId: session.id,
+          role: "assistant",
+          content: "SVD factors any matrix into U Sigma V^T.",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 10,
+          tokenOut: 12,
+          createdAt: "2026-12-03T10:00:01.000Z",
+        },
+      ],
+    });
+    vi.spyOn(api, "tutorSaveToNote").mockResolvedValue({
+      summary: {
+        id: "art_note_1",
+        courseId: "c1",
+        materialId: null,
+        planId: null,
+        taskId: null,
+        skillId: "tutor.note",
+        stage: "learn",
+        outputType: "markdown",
+        title: "SVD Tutor Note",
+        outLang: "en-US",
+        detailTier: "standard",
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      contentMd: "# SVD Tutor Note",
+      sectionIds: [],
+      citations: {},
+      metadataJson: "{}",
+    });
+
+    const qc = createTestQueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const dispatchSpy = vi.spyOn(window, "dispatchEvent");
+
+    useTutorDrawerStore.getState().openTutor(
+      { scopeType: "course", scopeId: "c1", label: "Linear Algebra" },
+      { sessionId: session.id },
+    );
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/"]}>
+          <Routes>
+            <Route path="/" element={<TutorDrawer />} />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const toggle = (await screen.findByTestId("smart-skill-toggle")) as HTMLInputElement;
+    expect(toggle.checked).toBe(true);
+    expect(useTutorDrawerStore.getState().smartSkillMode).toBe(true);
+
+    // Toggling inside TutorDrawer updates store & localStorage without firing any CustomEvent
+    dispatchSpy.mockClear();
+    fireEvent.click(toggle);
+    expect(toggle.checked).toBe(false);
+    expect(useTutorDrawerStore.getState().smartSkillMode).toBe(false);
+    expect(window.localStorage.getItem("knowstar.smartSkillMode")).toBe("false");
+    expect(
+      dispatchSpy.mock.calls.some(
+        ([ev]) => ev instanceof CustomEvent && ev.type === "knowstar:smart-skill-mode",
+      ),
+    ).toBe(false);
+
+    // Store mutation from sibling surface (e.g. PlaygroundPage) updates TutorDrawer immediately
+    act(() => {
+      useTutorDrawerStore.getState().setSmartSkillMode(true);
+    });
+    expect(toggle.checked).toBe(true);
+
+    // Cross-window StorageEvent hydrates store reactively
+    act(() => {
+      window.localStorage.setItem("knowstar.smartSkillMode", "false");
+      window.dispatchEvent(
+        new StorageEvent("storage", { key: "knowstar.smartSkillMode", newValue: "false" }),
+      );
+    });
+    expect(toggle.checked).toBe(false);
+
+    // Saving Tutor session to note invalidates artifacts, researchArtifacts, AND homeDashboardSummary
+    const saveBtn = await screen.findByTestId("tutor-save-to-note-btn");
+    invalidateSpy.mockClear();
+    fireEvent.click(saveBtn);
+
+    expect(await screen.findByTestId("tutor-saved-note-banner")).toHaveTextContent(
+      "SVD Tutor Note",
+    );
+    const invalidatedRoots = invalidateSpy.mock.calls.map(
+      ([arg]) => (arg as { queryKey?: unknown[] })?.queryKey?.[0],
+    );
+    expect(invalidatedRoots).toContain("artifacts");
+    expect(invalidatedRoots).toContain("researchArtifacts");
+    expect(invalidatedRoots).toContain("homeDashboardSummary");
   });
 });

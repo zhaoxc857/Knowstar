@@ -8,6 +8,7 @@ import { PracticePanel } from "@/features/practice/PracticePanel";
 import { PreviewPanel } from "@/features/preview/PreviewPanel";
 import { ReviewPanel } from "@/features/review/ReviewPanel";
 import type { Material, QuestionSource } from "@/lib/ipc";
+import { LEARNING_MATERIAL_SCOPE_QUERY_KEYS } from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
 
 export const SHARED_LEARNING_WORKSPACE_TABS = [
@@ -30,33 +31,33 @@ export interface OpenPracticeOptions {
   kpId?: string | null;
 }
 
-const MATERIAL_SCOPE_QUERY_KEYS = [
-  "materials",
-  "material",
-  "courses",
-  "knowledgePoints",
-  "artifacts",
-  "artifact",
-  "questions",
-  "question",
-  "attempts",
-  "mistakes",
-  "reviewDueCards",
-  "flashcards",
-  "knowledgeGraph",
-  "prereqCheck",
-  "plans",
-  "planSchedule",
-  "planDailyTasks",
-  "todayTasks",
-  "homeTodayTasks",
-  "tutorSessions",
-  "tutorSession",
-] as const;
+export function buildPracticeTabSearchParams(
+  opts?: OpenPracticeOptions,
+  extra?: Record<string, string | null | undefined>,
+): Record<string, string> {
+  const next: Record<string, string> = { tab: "practice" };
+  if (extra) {
+    for (const [key, value] of Object.entries(extra)) {
+      const trimmed = value?.trim();
+      if (trimmed) {
+        next[key] = trimmed;
+      }
+    }
+  }
+  const source = opts?.source?.trim();
+  const questionId = opts?.questionId?.trim();
+  const kpId = opts?.kpId?.trim();
+  if (source) next.source = source;
+  if (questionId) next.questionId = questionId;
+  if (kpId) next.kpId = kpId;
+  return next;
+}
 
 export async function invalidateMaterialScopeQueries(qc: QueryClient): Promise<void> {
   await Promise.all(
-    MATERIAL_SCOPE_QUERY_KEYS.map((key) => qc.invalidateQueries({ queryKey: [key] })),
+    LEARNING_MATERIAL_SCOPE_QUERY_KEYS.map((key) =>
+      qc.invalidateQueries({ queryKey: [key] }),
+    ),
   );
 }
 

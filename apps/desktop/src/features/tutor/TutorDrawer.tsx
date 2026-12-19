@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Brain, ExternalLink, MessageSquarePlus, Quote, Sparkles, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
@@ -15,30 +15,12 @@ import { api, type ResolvedChunk, type TutorSession } from "@/lib/ipc";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { AgentMemoryModal } from "@/components/AgentMemoryModal";
 import { TutorChatPane, type QuickPromptItem } from "./TutorChatPane";
+import {
+  toAddonSelectorScopeKind,
+  useDeleteTutorSessionMutation,
+  useSmartSkillModeSync,
+} from "./tutorSessionHelpers";
 import { useTutorStream } from "./useTutorStream";
-
-const SMART_SKILL_STORAGE_KEY = "knowstar.smartSkillMode";
-
-function loadSmartSkillMode(): boolean {
-  try {
-    return (
-      typeof window !== "undefined" &&
-      window.localStorage?.getItem(SMART_SKILL_STORAGE_KEY) === "true"
-    );
-  } catch {
-    return false;
-  }
-}
-
-function persistSmartSkillMode(enabled: boolean): void {
-  try {
-    if (typeof window !== "undefined") {
-      window.localStorage?.setItem(SMART_SKILL_STORAGE_KEY, enabled ? "true" : "false");
-    }
-  } catch {
-    // Ignore storage access errors
-  }
-}
 
 export function TutorDrawer() {
   const { t } = useTranslation();
@@ -62,7 +44,7 @@ export function TutorDrawer() {
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
   const [drawerError, setDrawerError] = useState<string | null>(null);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
-  const [smartSkillMode, setSmartSkillMode] = useState<boolean>(loadSmartSkillMode);
+  const { smartSkillMode, setSmartSkillMode } = useSmartSkillModeSync();
 
   const stream = useTutorStream();
 
@@ -127,19 +109,15 @@ export function TutorDrawer() {
     enabled: isOpen && Boolean(effectiveSessionId),
   });
 
-  const deleteMutation = useMutation({
-    mutationFn: (sessionId: string) => api.tutorSessionDelete(sessionId),
-    onMutate: () => setDrawerError(null),
-    onSuccess: async (_void, deletedId) => {
-      if (effectiveSessionId === deletedId) {
-        stream.resetStream();
-        selectSession(null);
-      }
-      await qc.invalidateQueries({ queryKey: ["tutorSessions"] });
-      qc.removeQueries({ queryKey: ["tutorSession", deletedId] });
-      setConfirmDeleteSession(null);
+  const deleteMutation = useDeleteTutorSessionMutation({
+    activeSessionId: effectiveSessionId,
+    onMutateClearError: () => setDrawerError(null),
+    onDeletedActive: () => {
+      stream.resetStream();
+      selectSession(null);
     },
-    onError: (err) => setDrawerError(errorText(err)),
+    onAfterDelete: () => setConfirmDeleteSession(null),
+    onErrorMessage: (msg) => setDrawerError(msg),
   });
 
   const { resetStream } = stream;
@@ -199,17 +177,6 @@ export function TutorDrawer() {
     }
     return items;
   }, [context.artifactId, context.materialId, context.mistakeId, context.page, context.selectionText, t]);
-
-  useEffect(() => {
-    if (isOpen) {
-      setSmartSkillMode(loadSmartSkillMode());
-    }
-  }, [isOpen]);
-
-  const handleSmartSkillModeChange = (enabled: boolean) => {
-    setSmartSkillMode(enabled);
-    persistSmartSkillMode(enabled);
-  };
 
   if (!isOpen) return null;
 
@@ -453,7 +420,7 @@ export function TutorDrawer() {
           modelLabel={mainModel?.model ?? null}
           quickPrompts={quickPrompts}
           smartSkillMode={smartSkillMode}
-          onSmartSkillModeChange={handleSmartSkillModeChange}
+          onSmartSkillModeChange={setSmartSkillMode}
           draftPrompt={draftPrompt}
           onDraftPromptConsumed={() => setDraftPrompt("")}
           onBeforeNavigateArtifact={closeTutor}
@@ -464,15 +431,7 @@ export function TutorDrawer() {
           composerExtra={
             <SkillAddonSelector
               stage="tutor"
-              scopeKind={
-                context.scopeType === "course" ||
-                context.scopeType === "plan" ||
-                context.scopeType === "material" ||
-                context.scopeType === "paper" ||
-                context.scopeType === "research_project"
-                  ? context.scopeType
-                  : undefined
-              }
+              scopeKind={toAddonSelectorScopeKind(context.scopeType)}
               selectedIds={addonSkillIds}
               onChange={setAddonSkillIds}
               compact

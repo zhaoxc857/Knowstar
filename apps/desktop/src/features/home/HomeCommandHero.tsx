@@ -619,35 +619,83 @@ export function HomeCommandHero({
                 </button>
               ) : (
                 <div className="space-y-0.5">
-                  {searchResults.map((item, idx) => (
-                    <button
-                      key={`${item.kind}:${item.id}`}
-                      type="button"
-                      data-testid={`home-composer-result-${item.kind}-${item.id}`}
-                      onMouseEnter={() => setActiveIndex(idx)}
-                      onClick={() => {
-                        setQuery("");
-                        setDropdownDismissed(false);
-                        navigate(item.to);
-                      }}
-                      className={cn(
-                        "flex w-full min-w-0 items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-xs transition-colors",
-                        idx === safeActiveIndex
-                          ? "bg-accent/70 text-foreground"
-                          : "text-foreground/90 hover:bg-accent/40",
-                      )}
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-2">
-                        {renderKindBadge(item.kind)}
-                        <span className="truncate font-medium">{item.title}</span>
+                  {searchResults.map((item, idx) => {
+                    const hasQuickTabs = item.kind === "course" || item.kind === "plan";
+                    return (
+                      <div
+                        key={`${item.kind}:${item.id}`}
+                        onMouseEnter={() => setActiveIndex(idx)}
+                        className={cn(
+                          "flex w-full min-w-0 items-center justify-between gap-2 rounded-xl px-2 py-1.5 text-xs transition-colors",
+                          idx === safeActiveIndex
+                            ? "bg-accent/70 text-foreground"
+                            : "text-foreground/90 hover:bg-accent/40",
+                        )}
+                      >
+                        <button
+                          type="button"
+                          data-testid={`home-composer-result-${item.kind}-${item.id}`}
+                          onClick={() => {
+                            setQuery("");
+                            setDropdownDismissed(false);
+                            navigate(item.to);
+                          }}
+                          className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-1 py-0.5 text-left"
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-2">
+                            {renderKindBadge(item.kind)}
+                            <span className="truncate font-medium">{item.title}</span>
+                          </div>
+                          {item.subtitle && (
+                            <span className="max-w-[140px] shrink-0 truncate text-[11px] text-muted-foreground">
+                              {item.subtitle}
+                            </span>
+                          )}
+                        </button>
+
+                        {hasQuickTabs && (
+                          <div className="flex shrink-0 items-center gap-1">
+                            {(
+                              [
+                                {
+                                  tab: "practice",
+                                  label: t("home.hero.quickTabs.practice", {
+                                    defaultValue: "练习",
+                                  }),
+                                },
+                                {
+                                  tab: "review",
+                                  label: t("home.hero.quickTabs.review", {
+                                    defaultValue: "复习",
+                                  }),
+                                },
+                                {
+                                  tab: "mistakes",
+                                  label: t("home.hero.quickTabs.mistakes", {
+                                    defaultValue: "错题",
+                                  }),
+                                },
+                              ] as const
+                            ).map((chip) => (
+                              <button
+                                key={chip.tab}
+                                type="button"
+                                data-testid={`home-composer-chip-${item.kind}-${item.id}-${chip.tab}`}
+                                onClick={() => {
+                                  setQuery("");
+                                  setDropdownDismissed(false);
+                                  navigate(`${item.to}?tab=${chip.tab}`);
+                                }}
+                                className="ks-glass-pill rounded-full border px-2 py-0.5 text-[10px] font-medium text-foreground/85 transition-colors hover:border-primary/45 hover:text-primary"
+                              >
+                                {chip.label}
+                              </button>
+                            ))}
+                          </div>
+                        )}
                       </div>
-                      {item.subtitle && (
-                        <span className="max-w-[160px] shrink-0 truncate text-[11px] text-muted-foreground">
-                          {item.subtitle}
-                        </span>
-                      )}
-                    </button>
-                  ))}
+                    );
+                  })}
                 </div>
               )}
             </div>

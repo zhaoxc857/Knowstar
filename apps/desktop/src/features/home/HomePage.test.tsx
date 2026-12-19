@@ -1,7 +1,8 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { Route } from "react-router";
+import { Route, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { buildPracticeTabSearchParams } from "@/components/learning/LearningWorkspaceTabs";
 import { QUICK_CLIP_PREFILL_EVENT } from "@/components/QuickClipModal";
 import { UI_STYLE_STORAGE_KEY } from "@/stores/uiStyleStore";
 import { HomePage, formatLocalDateYmd } from "@/features/home/HomePage";
@@ -14,8 +15,14 @@ import type {
   PlanDailyTaskView,
   StudyPlan,
 } from "@/lib/ipc";
+import { buildPlanTaskDeepLink, stageToTab } from "@/lib/learningNavigation";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
+
+function RouteProbe({ testId }: { testId: string }) {
+  const loc = useLocation();
+  return <div data-testid={testId}>{`${loc.pathname}${loc.search}`}</div>;
+}
 
 describe("HomePage Study Plans & Today's Tasks view", () => {
   afterEach(() => {
@@ -594,5 +601,286 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     });
     expect(await screen.findByTestId("home-composer-result-material-m-recent-1")).toBeInTheDocument();
     expect(screen.getByTestId("home-composer-result-artifact-a-recent-1")).toBeInTheDocument();
+  });
+
+  it("surfaces dueReviewCardsCount pill in todayPulse, preserves singleton '今日任务', and navigates to course/plan/studio review destination", async () => {
+    const course: Course = {
+      id: "c-review",
+      title: "Probability Theory",
+      description: null,
+      isImplicit: false,
+      materialCount: 2,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const plan: StudyPlan = {
+      id: "p-review",
+      title: "Probability Final Plan",
+      goal: null,
+      deadline: null,
+      courseId: null,
+      materialIds: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    let activeCourses: Course[] = [course];
+    let activePlans: StudyPlan[] = [plan];
+    let dueCount = 0;
+
+    mockIPC((cmd) => {
+      if (cmd === "home_dashboard_summary") {
+        return {
+          coursesCount: activeCourses.length,
+          materialsCount: 2,
+          plansCount: activePlans.length,
+          artifactsCount: 1,
+          papersCount: 0,
+          researchProjectsCount: 0,
+          activeTasksCount: 0,
+          dueReviewCardsCount: dueCount,
+          recentMaterials: [],
+          recentArtifacts: [],
+          recentPapers: [],
+        };
+      }
+      if (cmd === "course_list") return activeCourses;
+      if (cmd === "plan_list") return activePlans;
+      if (cmd === "home_today_tasks") return [];
+      return undefined;
+    });
+
+    // 1. Hidden when dueReviewCardsCount === 0
+    const zeroRender = renderWithProviders(<HomePage />);
+    await screen.findByTestId("bento-widget-todayPulse");
+    expect(screen.queryByTestId("bento-due-reviews-btn")).not.toBeInTheDocument();
+    zeroRender.unmount();
+
+    // 2. When dueReviewCardsCount > 0 and course exists -> jumps to /courses/:id?tab=review
+    dueCount = 7;
+    const courseRender = renderWithProviders(<HomePage />, {
+      path: "/",
+      extraRoutes: [
+        <Route
+          key="course-dest"
+          path="/courses/:courseId"
+          element={<RouteProbe testId="due-review-dest" />}
+        />,
+      ],
+    });
+    const dueBtn = await screen.findByTestId("bento-due-reviews-btn");
+    expect(dueBtn.tagName).toBe("BUTTON");
+    expect(dueBtn).toHaveTextContent("7 张到期闪卡 · 去复习");
+    expect(screen.getAllByText("今日任务")).toHaveLength(1);
+    fireEvent.click(dueBtn);
+    expect(await screen.findByTestId("due-review-dest")).toHaveTextContent(
+      "/courses/c-review?tab=review",
+    );
+    courseRender.unmount();
+
+    // 3. When no explicit course exists -> falls back to /plans/:id?tab=review, then /review-studio
+    activeCourses = [];
+    const planRender = renderWithProviders(<HomePage />, {
+      path: "/",
+      extraRoutes: [
+        <Route
+          key="plan-dest"
+          path="/plans/:planId"
+          element={<RouteProbe testId="due-review-plan-dest" />}
+        />,
+      ],
+    });
+    fireEvent.click(await screen.findByTestId("bento-due-reviews-btn"));
+    expect(await screen.findByTestId("due-review-plan-dest")).toHaveTextContent(
+      "/plans/p-review?tab=review",
+    );
+    planRender.unmount();
+
+    activePlans = [];
+    renderWithProviders(<HomePage />, {
+      path: "/",
+      extraRoutes: [
+        <Route
+          key="studio-dest"
+          path="/review-studio"
+          element={<RouteProbe testId="due-review-studio-dest" />}
+        />,
+      ],
+    });
+    fireEvent.click(await screen.findByTestId("bento-due-reviews-btn"));
+    expect(await screen.findByTestId("due-review-studio-dest")).toHaveTextContent(
+      "/review-studio",
+    );
+  });
+
+  it("preserves kpId deep-links on practice Today's Tasks and shares navigation/search-param helpers", async () => {
+    expect(stageToTab("learn")).toBe("generate");
+    expect(stageToTab("practice")).toBe("practice");
+    expect(buildPlanTaskDeepLink("p1", "practice", "kp-eigen")).toBe(
+      "/plans/p1?tab=practice&kpId=kp-eigen",
+    );
+    expect(buildPlanTaskDeepLink("p1", "review", "kp-eigen")).toBe("/plans/p1?tab=review");
+    expect(buildPlanTaskDeepLink("p1", "learn", null)).toBe("/plans/p1?tab=generate");
+    expect(
+      buildPracticeTabSearchParams(
+        { source: "variant", questionId: "q9", kpId: "kp2" },
+        { materialId: "m7" },
+      ),
+    ).toEqual({
+      tab: "practice",
+      materialId: "m7",
+      source: "variant",
+      questionId: "q9",
+      kpId: "kp2",
+    });
+
+    const tasks: PlanDailyTaskView[] = [
+      {
+        id: "dt-prac",
+        planId: "p-la",
+        planTitle: "Linear Algebra Sprint",
+        courseId: "c-la",
+        kpId: "kp-svd",
+        kpTitle: "SVD",
+        stage: "practice",
+        title: "Practice: SVD",
+        scheduledDate: "2026-12-19",
+        ord: 0,
+        completed: false,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ];
+
+    mockIPC((cmd) => {
+      if (cmd === "home_today_tasks") return tasks;
+      if (cmd === "plan_list") return [];
+      if (cmd === "course_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<HomePage />, {
+      path: "/",
+      extraRoutes: [
+        <Route
+          key="plan-dest"
+          path="/plans/:planId"
+          element={<RouteProbe testId="task-plan-dest" />}
+        />,
+      ],
+    });
+
+    const row = await screen.findByTestId("today-task-dt-prac");
+    const openLink = row.querySelector("a")!;
+    expect(openLink.getAttribute("href")).toBe("/plans/p-la?tab=practice&kpId=kp-svd");
+    fireEvent.click(openLink);
+    expect(await screen.findByTestId("task-plan-dest")).toHaveTextContent(
+      "/plans/p-la?tab=practice&kpId=kp-svd",
+    );
+  });
+
+  it("navigates via libraryTelemetry asset segments and Command Composer course/plan workspace tab chips", async () => {
+    const course: Course = {
+      id: "c-alg",
+      title: "Algorithms Studio",
+      description: "Graph & DP",
+      isImplicit: false,
+      materialCount: 3,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const plan: StudyPlan = {
+      id: "p-alg",
+      title: "Algorithms Sprint",
+      goal: "DP mastery",
+      deadline: null,
+      courseId: "c-alg",
+      materialIds: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    mockIPC((cmd) => {
+      if (cmd === "home_dashboard_summary") {
+        return {
+          coursesCount: 1,
+          materialsCount: 3,
+          plansCount: 1,
+          artifactsCount: 2,
+          papersCount: 0,
+          researchProjectsCount: 0,
+          activeTasksCount: 0,
+          dueReviewCardsCount: 0,
+          recentMaterials: [],
+          recentArtifacts: [],
+          recentPapers: [],
+        };
+      }
+      if (cmd === "course_list") return [course];
+      if (cmd === "plan_list") return [plan];
+      if (cmd === "home_today_tasks") return [];
+      return undefined;
+    });
+
+    // 1. libraryTelemetry deep-links (/courses, /files, /plans, /courses/:id?tab=artifacts)
+    const segTargets: Array<[string, string, string]> = [
+      ["bento-library-seg-courses", "/courses", "/courses"],
+      ["bento-library-seg-materials", "/files", "/files"],
+      ["bento-library-seg-plans", "/plans", "/plans"],
+      ["bento-library-seg-artifacts", "/courses/:courseId", "/courses/c-alg?tab=artifacts"],
+    ];
+
+    for (const [testId, routePath, expectedLoc] of segTargets) {
+      const view = renderWithProviders(<HomePage />, {
+        path: "/",
+        extraRoutes: [
+          <Route
+            key={testId}
+            path={routePath}
+            element={<RouteProbe testId={`dest-${testId}`} />}
+          />,
+        ],
+      });
+      const segBtn = await screen.findByTestId(testId);
+      expect(segBtn.tagName).toBe("BUTTON");
+      await waitFor(() =>
+        expect(screen.getByTestId("home-context-courses")).toHaveTextContent("1"),
+      );
+      fireEvent.click(segBtn);
+      expect(await screen.findByTestId(`dest-${testId}`)).toHaveTextContent(expectedLoc);
+      view.unmount();
+    }
+
+    // 2. Command Composer course & plan quick workspace-tab chips (?tab=practice, ?tab=review, ?tab=mistakes)
+    renderWithProviders(<HomePage />, {
+      path: "/",
+      extraRoutes: [
+        <Route
+          key="course-tab"
+          path="/courses/:courseId"
+          element={<RouteProbe testId="composer-chip-dest" />}
+        />,
+        <Route
+          key="plan-tab"
+          path="/plans/:planId"
+          element={<RouteProbe testId="composer-chip-plan-dest" />}
+        />,
+      ],
+    });
+
+    const input = await screen.findByTestId("home-command-input");
+    fireEvent.change(input, { target: { value: "Algorithms" } });
+    await screen.findByTestId("home-composer-results");
+
+    const coursePracticeChip = screen.getByTestId("home-composer-chip-course-c-alg-practice");
+    const planMistakesChip = screen.getByTestId("home-composer-chip-plan-p-alg-mistakes");
+    expect(coursePracticeChip.tagName).toBe("BUTTON");
+    expect(coursePracticeChip.parentElement?.closest("button")).toBeNull();
+    expect(planMistakesChip.tagName).toBe("BUTTON");
+
+    fireEvent.click(planMistakesChip);
+    expect(await screen.findByTestId("composer-chip-plan-dest")).toHaveTextContent(
+      "/plans/p-alg?tab=mistakes",
+    );
   });
 });

@@ -5,6 +5,7 @@ import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState, PageHeader } from "@/components/common";
 import {
+  buildPracticeTabSearchParams,
   LearningWorkspacePanels,
   LearningWorkspaceTabs,
   SHARED_LEARNING_WORKSPACE_TABS,
@@ -210,11 +211,7 @@ export function PlanDetailPage() {
         materials={linkedMaterials}
         searchParams={searchParams}
         onOpenPractice={(opts?: OpenPracticeOptions) => {
-          const next: Record<string, string> = { tab: "practice" };
-          if (opts?.source) next.source = opts.source;
-          if (opts?.questionId) next.questionId = opts.questionId;
-          if (opts?.kpId) next.kpId = opts.kpId;
-          setSearchParams(next, { replace: true });
+          setSearchParams(buildPracticeTabSearchParams(opts), { replace: true });
         }}
       />
 

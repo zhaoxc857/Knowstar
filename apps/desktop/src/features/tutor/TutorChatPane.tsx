@@ -8,6 +8,7 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type ArtifactDetail, type ResolvedChunk, type TutorMessage, type Usage } from "@/lib/ipc";
+import { invalidateAfterArtifactMutation } from "@/lib/learningCacheSync";
 import { CitationList } from "./CitationList";
 import { normalizeTutorCitations, parseCitationsJson, toCitationMap } from "./citationNormalize";
 import type { PendingTutorTurn } from "./useTutorStream";
@@ -315,10 +316,7 @@ export function TutorChatPane({
     },
     onSuccess: async (detail) => {
       setSavedNoteArtifact(detail);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["artifacts"] }),
-        qc.invalidateQueries({ queryKey: ["researchArtifacts"] }),
-      ]);
+      await invalidateAfterArtifactMutation(qc, { includeResearch: true });
     },
     onError: (err) => setSaveNoteError(errorText(err)),
   });

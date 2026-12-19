@@ -1,6 +1,8 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
-import { Route } from "react-router";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { QueryClientProvider } from "@tanstack/react-query";
+import { MemoryRouter, Route, Routes } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { TutorDrawer } from "@/features/tutor/TutorDrawer";
 import { agentApi, type AgentSessionStartInput } from "@/lib/agentIpc";
 import {
   api,
@@ -10,7 +12,8 @@ import {
   type TutorMessage,
   type TutorSession,
 } from "@/lib/ipc";
-import { renderWithProviders } from "@/test/testUtils";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 import { PlaygroundPage } from "./PlaygroundPage";
 
 const eventHandlers = new Map<string, Set<(event: { payload: unknown }) => void>>();
@@ -90,8 +93,16 @@ function makeMessage(id: string, sessionId: string, role: "user" | "assistant", 
 
 describe("PlaygroundPage", () => {
   afterEach(() => {
+    cleanup();
     vi.restoreAllMocks();
     eventHandlers.clear();
+    window.localStorage.removeItem("knowstar.smartSkillMode");
+    useTutorDrawerStore.setState({
+      isOpen: false,
+      selectedSessionId: null,
+      draftPrompt: "",
+      smartSkillMode: false,
+    });
   });
 
   it("lists persisted sessions, switches between them, and deletes via ConfirmModal", async () => {
@@ -559,5 +570,117 @@ describe("PlaygroundPage", () => {
     // Context jump navigates directly to selected course
     fireEvent.click(screen.getByTestId("playground-coaches-context-jump"));
     expect(await screen.findByTestId("coach-course-destination")).toBeInTheDocument();
+  });
+
+  it("synchronizes smartSkillMode bidirectionally between PlaygroundPage and TutorDrawer in real time without CustomEvent polling and invalidates 6-stage caches after agent turn", async () => {
+    window.localStorage.setItem("knowstar.smartSkillMode", "true");
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    vi.spyOn(agentApi, "sessionStart").mockImplementation(async (input) => ({
+      session: makeSession(`agent_${input.agentId}`, "Socratic Turn"),
+      agentId: input.agentId,
+      agentName: input.agentId,
+      messages: [],
+      phase: "opening",
+      phaseTitle: "Opening",
+      hintLevel: 0,
+      maxHintLevel: 4,
+      turnCount: 1,
+      completed: true,
+      revealUnlocked: false,
+      canUnlockReveal: false,
+      toolEvents: [
+        {
+          toolName: "create_gap_flashcards",
+          summary: "Created 1 flashcard",
+          isError: false,
+        },
+      ],
+      summary: "Session complete",
+      mistakeId: null,
+      flawedRule: null,
+      invariantRule: null,
+      mistakeResolved: false,
+      verifiedByAttemptId: null,
+      defenseMode: false,
+    }));
+
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" });
+
+    const qc = createTestQueryClient();
+    const invalidateSpy = vi.spyOn(qc, "invalidateQueries");
+    const dispatchSpy = vi.spyOn(window, "dispatchEvent");
+
+    render(
+      <QueryClientProvider client={qc}>
+        <MemoryRouter initialEntries={["/playground"]}>
+          <Routes>
+            <Route
+              path="/playground"
+              element={
+                <>
+                  <PlaygroundPage />
+                  <TutorDrawer />
+                </>
+              }
+            />
+          </Routes>
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+
+    const drawer = await screen.findByTestId("tutor-drawer");
+    await screen.findByPlaceholderText(/Ask something|输入问题/);
+    await within(drawer).findByText("deepseek-chat");
+    const toggles = await screen.findAllByTestId("smart-skill-toggle");
+    expect(toggles).toHaveLength(2);
+    const drawerToggle = within(drawer).getByTestId("smart-skill-toggle") as HTMLInputElement;
+    const pgToggle = toggles.find((el) => el !== drawerToggle) as HTMLInputElement;
+
+    // Pre-mount localStorage value ("true") hydrated immediately on both surfaces
+    expect(pgToggle.checked).toBe(true);
+    expect(drawerToggle.checked).toBe(true);
+
+    // Toggle off in TutorDrawer while PlaygroundPage stays mounted -> instant sync, zero CustomEvent
+    dispatchSpy.mockClear();
+    fireEvent.click(drawerToggle);
+    expect(drawerToggle.checked).toBe(false);
+    expect(pgToggle.checked).toBe(false);
+    expect(window.localStorage.getItem("knowstar.smartSkillMode")).toBe("false");
+
+    // Toggle on in PlaygroundPage while TutorDrawer stays open -> instant sync, zero CustomEvent
+    fireEvent.click(pgToggle);
+    expect(pgToggle.checked).toBe(true);
+    expect(drawerToggle.checked).toBe(true);
+    expect(window.localStorage.getItem("knowstar.smartSkillMode")).toBe("true");
+    expect(
+      dispatchSpy.mock.calls.some(
+        ([ev]) => ev instanceof CustomEvent && ev.type === "knowstar:smart-skill-mode",
+      ),
+    ).toBe(false);
+
+    // Launching & completing specialized agent invalidates questions, planSchedule, homeDashboardSummary, agentMemories
+    invalidateSpy.mockClear();
+    fireEvent.click(screen.getByTestId("playground-coach-socratic-coach"));
+    expect(await screen.findByTestId("agent-completed-banner")).toBeInTheDocument();
+
+    const invalidatedRoots = invalidateSpy.mock.calls.map(
+      ([arg]) => (arg as { queryKey?: unknown[] })?.queryKey?.[0],
+    );
+    expect(invalidatedRoots).toEqual(
+      expect.arrayContaining([
+        "knowledgeGraph",
+        "knowledgePoints",
+        "mistakes",
+        "questions",
+        "flashcards",
+        "reviewDueCards",
+        "prereqCheck",
+        "todayTasks",
+        "planSchedule",
+        "homeDashboardSummary",
+        "agentMemories",
+      ]),
+    );
   });
 });

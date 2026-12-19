@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Brain,
   ExternalLink,
@@ -21,6 +21,11 @@ import { Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { TutorChatPane } from "@/features/tutor/TutorChatPane";
+import {
+  toAddonSelectorScopeKind,
+  useDeleteTutorSessionMutation,
+  useSmartSkillModeSync,
+} from "@/features/tutor/tutorSessionHelpers";
 import { useTutorStream } from "@/features/tutor/useTutorStream";
 import type { LearningAgentId } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
@@ -32,7 +37,6 @@ import {
   type TutorSession,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
-import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 const ROLES: ModelRole[] = ["main", "reasoner", "vision", "fast"];
 const PLAYGROUND_SCOPES: readonly ("global" | "course" | "plan" | "material")[] = [
@@ -46,31 +50,6 @@ function isDraftableScope(
   sc: TutorScopeType,
 ): sc is "global" | "course" | "plan" | "material" {
   return sc === "global" || sc === "course" || sc === "plan" || sc === "material";
-}
-
-const SMART_SKILL_STORAGE_KEY = "knowstar.smartSkillMode";
-const SMART_SKILL_EVENT = "knowstar:smart-skill-mode";
-
-function loadSmartSkillMode(): boolean {
-  try {
-    return (
-      typeof window !== "undefined" &&
-      window.localStorage?.getItem(SMART_SKILL_STORAGE_KEY) === "true"
-    );
-  } catch {
-    return false;
-  }
-}
-
-function persistSmartSkillMode(enabled: boolean): void {
-  try {
-    if (typeof window !== "undefined") {
-      window.localStorage?.setItem(SMART_SKILL_STORAGE_KEY, enabled ? "true" : "false");
-      window.dispatchEvent(new CustomEvent(SMART_SKILL_EVENT, { detail: enabled }));
-    }
-  } catch {
-    // Ignore storage access errors
-  }
 }
 
 const COACH_LAUNCHERS: ReadonlyArray<{
@@ -121,38 +100,8 @@ export function PlaygroundPage() {
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
-  const [smartSkillMode, setSmartSkillMode] = useState<boolean>(loadSmartSkillMode);
+  const { smartSkillMode, setSmartSkillMode } = useSmartSkillModeSync();
   const [activeCoach, setActiveCoach] = useState<LearningAgentId | null>(null);
-  const tutorDrawerOpen = useTutorDrawerStore((s) => s.isOpen);
-
-  useEffect(() => {
-    setSmartSkillMode(loadSmartSkillMode());
-  }, [tutorDrawerOpen]);
-
-  useEffect(() => {
-    if (typeof window === "undefined") return;
-    const syncFromStorage = () => {
-      setSmartSkillMode(loadSmartSkillMode());
-    };
-    const handleStorage = (e: StorageEvent) => {
-      if (e.key === null || e.key === SMART_SKILL_STORAGE_KEY) {
-        syncFromStorage();
-      }
-    };
-    window.addEventListener("storage", handleStorage);
-    window.addEventListener("focus", syncFromStorage);
-    window.addEventListener(SMART_SKILL_EVENT, syncFromStorage);
-    return () => {
-      window.removeEventListener("storage", handleStorage);
-      window.removeEventListener("focus", syncFromStorage);
-      window.removeEventListener(SMART_SKILL_EVENT, syncFromStorage);
-    };
-  }, []);
-
-  const handleSmartSkillModeChange = (enabled: boolean) => {
-    setSmartSkillMode(enabled);
-    persistSmartSkillMode(enabled);
-  };
 
   const stream = useTutorStream();
   const modelRef = settings?.roles[role];
@@ -201,26 +150,22 @@ export function PlaygroundPage() {
     enabled: activeSession?.scopeType === "research_project",
   });
 
-  const deleteMutation = useMutation({
-    mutationFn: (sessionId: string) => api.tutorSessionDelete(sessionId),
-    onMutate: () => setPageError(null),
-    onSuccess: async (_void, deletedId) => {
-      if (sessionIdParam === deletedId) {
-        stream.resetStream();
-        setSearchParams(
-          (prev) => {
-            const next = new URLSearchParams(prev);
-            next.delete("sessionId");
-            return next;
-          },
-          { replace: true },
-        );
-      }
-      await qc.invalidateQueries({ queryKey: ["tutorSessions"] });
-      qc.removeQueries({ queryKey: ["tutorSession", deletedId] });
-      setConfirmDeleteSession(null);
+  const deleteMutation = useDeleteTutorSessionMutation({
+    activeSessionId: sessionIdParam,
+    onMutateClearError: () => setPageError(null),
+    onDeletedActive: () => {
+      stream.resetStream();
+      setSearchParams(
+        (prev) => {
+          const next = new URLSearchParams(prev);
+          next.delete("sessionId");
+          return next;
+        },
+        { replace: true },
+      );
     },
-    onError: (err) => setPageError(errorText(err)),
+    onAfterDelete: () => setConfirmDeleteSession(null),
+    onErrorMessage: (msg) => setPageError(msg),
   });
 
   const detailError =
@@ -672,24 +617,14 @@ export function PlaygroundPage() {
             modelLabel={modelRef?.model ?? null}
             placeholder={t("playground.placeholder")}
             smartSkillMode={smartSkillMode}
-            onSmartSkillModeChange={handleSmartSkillModeChange}
+            onSmartSkillModeChange={setSmartSkillMode}
             onSend={handleSend}
             onCancel={stream.cancelStream}
             onNavigateCitation={handleNavigateCitation}
             composerExtra={
               <SkillAddonSelector
                 stage="tutor"
-                scopeKind={
-                  activeSession?.scopeType === "paper" ||
-                  activeSession?.scopeType === "research_project" ||
-                  activeSession?.scopeType === "course" ||
-                  activeSession?.scopeType === "plan" ||
-                  activeSession?.scopeType === "material"
-                    ? activeSession.scopeType
-                    : draftScopeType === "global"
-                      ? undefined
-                      : draftScopeType
-                }
+                scopeKind={toAddonSelectorScopeKind(displayedScopeType)}
                 selectedIds={addonSkillIds}
                 onChange={setAddonSkillIds}
                 compact

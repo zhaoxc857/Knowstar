@@ -8,21 +8,13 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
 import { api, type LearningStage, type PlanDailyTaskView, type StudyPlan } from "@/lib/ipc";
+import { buildPlanTaskDeepLink, formatLocalDateYmd } from "@/lib/learningNavigation";
 import { cn } from "@/lib/utils";
+
+export { formatLocalDateYmd };
 
 export interface PlanSchedulePanelProps {
   plan: StudyPlan;
-}
-
-function stageToTab(stage: LearningStage): string {
-  return stage === "learn" ? "generate" : stage;
-}
-
-export function formatLocalDateYmd(d = new Date()): string {
-  const year = d.getFullYear();
-  const month = String(d.getMonth() + 1).padStart(2, "0");
-  const day = String(d.getDate()).padStart(2, "0");
-  return `${year}-${month}-${day}`;
 }
 
 function stageBadgeClass(stage: LearningStage): string {
@@ -194,7 +186,7 @@ export function PlanSchedulePanel({ plan }: PlanSchedulePanelProps) {
                     </label>
 
                     <Link
-                      to={`/plans/${plan.id}?tab=${stageToTab(task.stage)}`}
+                      to={buildPlanTaskDeepLink(plan.id, task.stage, task.kpId)}
                       className={buttonVariants({ variant: "ghost", size: "sm" })}
                     >
                       <ExternalLink className="size-3.5" />
