@@ -127,7 +127,7 @@ export function getKsMediaUrl(
 }
 
 export type ModelRole = "main" | "reasoner" | "vision" | "fast";
-export type ProviderKind = "deepseek" | "openai_compatible" | "anthropic" | "gemini";
+export type ProviderKind = "deepseek" | "openai_compatible" | "anthropic" | "gemini" | "local";
 
 export interface ModelRef {
   providerId: string;
@@ -236,6 +236,24 @@ export function isAppError(e: unknown): e is AppError {
 export const DEEPSEEK_BASE_URL = "https://api.deepseek.com";
 export const ANTHROPIC_BASE_URL = "https://api.anthropic.com";
 export const GEMINI_BASE_URL = "https://generativelanguage.googleapis.com";
+export const OLLAMA_BASE_URL = "http://127.0.0.1:11434/v1";
+export const LM_STUDIO_BASE_URL = "http://127.0.0.1:1234/v1";
+export const VLLM_BASE_URL = "http://127.0.0.1:8000/v1";
+export const LLAMA_CPP_BASE_URL = "http://127.0.0.1:8080/v1";
+
+export function isLoopbackBaseUrl(baseUrl: string): boolean {
+  return /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(?::\d+)?(\/|$)/i.test(baseUrl.trim());
+}
+
+export function isProviderReady(
+  provider: Pick<ProviderView, "kind" | "hasKey" | "baseUrl">,
+): boolean {
+  return (
+    provider.hasKey ||
+    provider.kind === "local" ||
+    (provider.kind === "openai_compatible" && isLoopbackBaseUrl(provider.baseUrl))
+  );
+}
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),

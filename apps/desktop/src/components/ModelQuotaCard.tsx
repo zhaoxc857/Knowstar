@@ -2,7 +2,7 @@ import { useQuery } from "@tanstack/react-query";
 import { RefreshCw, Wallet } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
-import { api, type DeepSeekBalanceInfo } from "@/lib/ipc";
+import { api, isProviderReady, type DeepSeekBalanceInfo } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
 function startOfTodayMs(): number {
@@ -45,8 +45,8 @@ export function ModelQuotaCard({ compact = false }: { compact?: boolean }) {
   const deepseekProvider = (providersQuery.data ?? []).find(
     (p) => p.kind === "deepseek" && p.hasKey,
   );
-  const hasAnyKeyedProvider = (providersQuery.data ?? []).some((p) => p.hasKey);
-  const nonDeepseekOnly = !deepseekProvider && hasAnyKeyedProvider;
+  const hasAnyReadyProvider = (providersQuery.data ?? []).some((p) => isProviderReady(p));
+  const nonDeepseekOnly = !deepseekProvider && hasAnyReadyProvider;
 
   const balanceQuery = useQuery({
     queryKey: ["providerBalance", deepseekProvider?.id],

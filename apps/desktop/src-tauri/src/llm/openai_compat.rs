@@ -30,11 +30,20 @@ use crate::providers::{ProviderKind, guess_model_caps};
 struct ModelsResponse {
     #[serde(default)]
     data: Vec<ModelEntry>,
+    #[serde(default)]
+    models: Vec<LocalTagModelEntry>,
 }
 
 #[derive(Debug, Deserialize)]
 struct ModelEntry {
     id: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct LocalTagModelEntry {
+    name: Option<String>,
+    model: Option<String>,
+    id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize)]
@@ -498,6 +507,13 @@ fn normalize_base_url(base_url: &str) -> &str {
     base_url.trim().trim_end_matches('/')
 }
 
+const LOCAL_NON_STREAM_TIMEOUT: Duration = Duration::from_secs(300);
+const LOCAL_SSE_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+
+fn is_http_404(err: &AppError) -> bool {
+    err.code == "http" && err.message.starts_with("HTTP 404")
+}
+
 fn auth_headers(api_key: &str) -> Vec<(String, String)> {
     let trimmed = api_key.trim();
     if trimmed.is_empty() {
@@ -603,6 +619,70 @@ impl OpenAICompatibleProvider {
             limiter: Arc::new(Semaphore::new(8)),
             retry: RetryConfig::no_retry(),
         }
+    }
+
+    fn non_stream_timeout(&self, default_secs: u64) -> Duration {
+        if self.kind == ProviderKind::Local {
+            LOCAL_NON_STREAM_TIMEOUT
+        } else {
+            Duration::from_secs(default_secs)
+        }
+    }
+
+    fn stream_idle_timeout(&self) -> Duration {
+        if self.kind == ProviderKind::Local {
+            LOCAL_SSE_IDLE_TIMEOUT
+        } else {
+            crate::llm::transport::SSE_CHUNK_IDLE_TIMEOUT
+        }
+    }
+
+    fn local_v1_fallback_base(&self) -> Option<String> {
+        if self.kind != ProviderKind::Local {
+            return None;
+        }
+        let base = normalize_base_url(&self.base_url);
+        if base.ends_with("/v1") || base.contains("/v1/") {
+            None
+        } else {
+            Some(format!("{base}/v1"))
+        }
+    }
+
+    fn local_root_base(&self) -> Option<String> {
+        if self.kind != ProviderKind::Local {
+            return None;
+        }
+        let base = normalize_base_url(&self.base_url);
+        Some(base.strip_suffix("/v1").unwrap_or(base).to_string())
+    }
+
+    fn parse_models_payload(&self, body: &[u8]) -> AppResult<Vec<ModelInfo>> {
+        let parsed: ModelsResponse = serde_json::from_slice(body)
+            .map_err(|e| AppError::http(format!("Invalid models response payload: {e}")))?;
+
+        let mut seen = HashSet::new();
+        let mut models = Vec::with_capacity(parsed.data.len() + parsed.models.len());
+        for entry in parsed.data {
+            let id = entry.id.trim().to_string();
+            if !id.is_empty() && seen.insert(id.clone()) {
+                let caps = self.capabilities(&id);
+                models.push(ModelInfo { id, caps });
+            }
+        }
+        for entry in parsed.models {
+            let raw = entry
+                .id
+                .or(entry.name)
+                .or(entry.model)
+                .unwrap_or_default();
+            let id = raw.trim().to_string();
+            if !id.is_empty() && seen.insert(id.clone()) {
+                let caps = self.capabilities(&id);
+                models.push(ModelInfo { id, caps });
+            }
+        }
+        Ok(models)
     }
 
     fn parse_non_stream_response(
@@ -717,35 +797,47 @@ impl ChatProvider for OpenAICompatibleProvider {
 
     async fn list_models(&self) -> AppResult<Vec<ModelInfo>> {
         let cancel = CancellationToken::new();
+        let fetch_url = |url: String| async {
+            send_with_retry_limited(
+                self.transport.as_ref(),
+                &self.limiter,
+                TransportRequest {
+                    method: TransportMethod::Get,
+                    url,
+                    headers: auth_headers(&self.api_key),
+                    body: None,
+                    timeout: Some(Duration::from_secs(20)),
+                },
+                &self.retry,
+                &cancel,
+            )
+            .await
+        };
 
-        let url = format!("{}/models", normalize_base_url(&self.base_url));
-        let resp = send_with_retry_limited(
-            self.transport.as_ref(),
-            &self.limiter,
-            TransportRequest {
-                method: TransportMethod::Get,
-                url,
-                headers: auth_headers(&self.api_key),
-                body: None,
-                timeout: Some(Duration::from_secs(20)),
-            },
-            &self.retry,
-            &cancel,
-        )
-        .await?;
-
-        let parsed: ModelsResponse = serde_json::from_slice(&resp.body)
-            .map_err(|e| AppError::http(format!("Invalid models response payload: {e}")))?;
-
-        let mut seen = HashSet::new();
-        let mut models = Vec::with_capacity(parsed.data.len());
-        for entry in parsed.data {
-            if seen.insert(entry.id.clone()) {
-                let caps = self.capabilities(&entry.id);
-                models.push(ModelInfo { id: entry.id, caps });
+        let primary_url = format!("{}/models", normalize_base_url(&self.base_url));
+        let resp = match fetch_url(primary_url).await {
+            Ok(r) => r,
+            Err(err) if is_http_404(&err) && self.kind == ProviderKind::Local => {
+                let v1_res = match self.local_v1_fallback_base() {
+                    Some(v1_base) => Some(fetch_url(format!("{v1_base}/models")).await),
+                    None => None,
+                };
+                match v1_res {
+                    Some(Ok(r)) => r,
+                    Some(Err(e)) if !is_http_404(&e) => return Err(e),
+                    _ => {
+                        if let Some(root) = self.local_root_base() {
+                            fetch_url(format!("{root}/api/tags")).await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
             }
-        }
-        Ok(models)
+            Err(err) => return Err(err),
+        };
+
+        self.parse_models_payload(&resp.body)
     }
 
     async fn chat_stream(
@@ -754,13 +846,8 @@ impl ChatProvider for OpenAICompatibleProvider {
         cancel: CancellationToken,
         tx: mpsc::UnboundedSender<ChatEvent>,
     ) -> AppResult<Option<Usage>> {
-        self.chat_stream_with_idle_timeout(
-            req,
-            cancel,
-            tx,
-            crate::llm::transport::SSE_CHUNK_IDLE_TIMEOUT,
-        )
-        .await
+        self.chat_stream_with_idle_timeout(req, cancel, tx, self.stream_idle_timeout())
+            .await
     }
 
     async fn complete_text(
@@ -768,10 +855,11 @@ impl ChatProvider for OpenAICompatibleProvider {
         req: TextCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
-        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let primary_url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
         let is_reasoning = is_openai_native_reasoning_model(&req.model);
+        let req_timeout = self.non_stream_timeout(180);
 
-        let build_req = |use_json_format: bool| -> AppResult<TransportRequest> {
+        let build_req = |target_url: &str, use_json_format: bool| -> AppResult<TransportRequest> {
             let body = serde_json::to_value(TextBody {
                 model: &req.model,
                 messages: &req.messages,
@@ -793,23 +881,57 @@ impl ChatProvider for OpenAICompatibleProvider {
             })?;
             Ok(TransportRequest {
                 method: TransportMethod::Post,
-                url: url.clone(),
+                url: target_url.to_string(),
                 headers: auth_headers(&self.api_key),
                 body: Some(body),
-                timeout: Some(Duration::from_secs(180)),
+                timeout: Some(req_timeout),
             })
         };
 
+        let mut active_url = primary_url;
         let resp = match send_with_retry_limited(
             self.transport.as_ref(),
             &self.limiter,
-            build_req(req.json_mode)?,
+            build_req(&active_url, req.json_mode)?,
             &self.retry,
             &cancel,
         )
         .await
         {
             Ok(r) => r,
+            Err(err)
+                if is_http_404(&err)
+                    && let Some(v1_base) = self.local_v1_fallback_base() =>
+            {
+                active_url = format!("{v1_base}/chat/completions");
+                match send_with_retry_limited(
+                    self.transport.as_ref(),
+                    &self.limiter,
+                    build_req(&active_url, req.json_mode)?,
+                    &self.retry,
+                    &cancel,
+                )
+                .await
+                {
+                    Ok(r) => r,
+                    Err(e2)
+                        if req.json_mode
+                            && e2.code == "http"
+                            && (e2.message.starts_with("HTTP 400")
+                                || e2.message.starts_with("HTTP 422")) =>
+                    {
+                        send_with_retry_limited(
+                            self.transport.as_ref(),
+                            &self.limiter,
+                            build_req(&active_url, false)?,
+                            &self.retry,
+                            &cancel,
+                        )
+                        .await?
+                    }
+                    Err(e2) => return Err(e2),
+                }
+            }
             Err(err)
                 if req.json_mode
                     && err.code == "http"
@@ -819,7 +941,7 @@ impl ChatProvider for OpenAICompatibleProvider {
                 send_with_retry_limited(
                     self.transport.as_ref(),
                     &self.limiter,
-                    build_req(false)?,
+                    build_req(&active_url, false)?,
                     &self.retry,
                     &cancel,
                 )
@@ -838,6 +960,7 @@ impl ChatProvider for OpenAICompatibleProvider {
     ) -> AppResult<CompletionResponse> {
         let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
         let is_reasoning = is_openai_native_reasoning_model(&req.model);
+        let req_timeout = self.non_stream_timeout(120);
         let body = serde_json::to_value(MultimodalBody {
             model: &req.model,
             messages: &req.messages,
@@ -847,20 +970,34 @@ impl ChatProvider for OpenAICompatibleProvider {
             max_completion_tokens: if is_reasoning { req.max_tokens } else { None },
         })?;
 
-        let resp = send_with_retry_limited(
-            self.transport.as_ref(),
-            &self.limiter,
-            TransportRequest {
-                method: TransportMethod::Post,
-                url,
-                headers: auth_headers(&self.api_key),
-                body: Some(body),
-                timeout: Some(Duration::from_secs(120)),
-            },
-            &self.retry,
-            &cancel,
-        )
-        .await?;
+        let cancel_ref = &cancel;
+        let send_to = |target_url: String, payload: serde_json::Value| async move {
+            send_with_retry_limited(
+                self.transport.as_ref(),
+                &self.limiter,
+                TransportRequest {
+                    method: TransportMethod::Post,
+                    url: target_url,
+                    headers: auth_headers(&self.api_key),
+                    body: Some(payload),
+                    timeout: Some(req_timeout),
+                },
+                &self.retry,
+                cancel_ref,
+            )
+            .await
+        };
+
+        let resp = match send_to(url, body.clone()).await {
+            Ok(r) => r,
+            Err(err)
+                if is_http_404(&err)
+                    && let Some(v1_base) = self.local_v1_fallback_base() =>
+            {
+                send_to(format!("{v1_base}/chat/completions"), body).await?
+            }
+            Err(err) => return Err(err),
+        };
 
         self.parse_non_stream_response(&resp.body, "multimodal")
     }
@@ -872,6 +1009,7 @@ impl ChatProvider for OpenAICompatibleProvider {
     ) -> AppResult<ToolCompletionResponse> {
         let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
         let is_reasoning = is_openai_native_reasoning_model(&req.model);
+        let req_timeout = self.non_stream_timeout(180);
 
         let mut body = serde_json::json!({
             "model": req.model,
@@ -895,20 +1033,34 @@ impl ChatProvider for OpenAICompatibleProvider {
             body["tool_choice"] = build_openai_tool_choice(&req.tool_choice);
         }
 
-        let resp = send_with_retry_limited(
-            self.transport.as_ref(),
-            &self.limiter,
-            TransportRequest {
-                method: TransportMethod::Post,
-                url,
-                headers: auth_headers(&self.api_key),
-                body: Some(body),
-                timeout: Some(Duration::from_secs(180)),
-            },
-            &self.retry,
-            &cancel,
-        )
-        .await?;
+        let cancel_ref = &cancel;
+        let send_to = |target_url: String, payload: serde_json::Value| async move {
+            send_with_retry_limited(
+                self.transport.as_ref(),
+                &self.limiter,
+                TransportRequest {
+                    method: TransportMethod::Post,
+                    url: target_url,
+                    headers: auth_headers(&self.api_key),
+                    body: Some(payload),
+                    timeout: Some(req_timeout),
+                },
+                &self.retry,
+                cancel_ref,
+            )
+            .await
+        };
+
+        let resp = match send_to(url, body.clone()).await {
+            Ok(r) => r,
+            Err(err)
+                if is_http_404(&err)
+                    && let Some(v1_base) = self.local_v1_fallback_base() =>
+            {
+                send_to(format!("{v1_base}/chat/completions"), body).await?
+            }
+            Err(err) => return Err(err),
+        };
 
         self.parse_tool_response(&resp.body)
     }
@@ -919,13 +1071,8 @@ impl ChatProvider for OpenAICompatibleProvider {
         cancel: CancellationToken,
         tx: mpsc::UnboundedSender<ToolStreamEvent>,
     ) -> AppResult<ToolCompletionResponse> {
-        self.stream_with_tools_idle_timeout(
-            req,
-            cancel,
-            tx,
-            crate::llm::transport::SSE_CHUNK_IDLE_TIMEOUT,
-        )
-        .await
+        self.stream_with_tools_idle_timeout(req, cancel, tx, self.stream_idle_timeout())
+            .await
     }
 }
 
@@ -1138,10 +1285,10 @@ impl OpenAICompatibleProvider {
         tx: mpsc::UnboundedSender<ChatEvent>,
         idle_timeout: Duration,
     ) -> AppResult<Option<Usage>> {
-        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let primary_url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
         let is_reasoning = is_openai_native_reasoning_model(&req.model);
 
-        let build_stream_req = |include_stream_opts: bool| -> AppResult<TransportRequest> {
+        let build_stream_req = |target_url: &str, include_stream_opts: bool| -> AppResult<TransportRequest> {
             let body = serde_json::to_value(ChatCompletionRequest {
                 model: &req.model,
                 messages: &req.messages,
@@ -1155,24 +1302,58 @@ impl OpenAICompatibleProvider {
             })?;
             Ok(TransportRequest {
                 method: TransportMethod::Post,
-                url: url.clone(),
+                url: target_url.to_string(),
                 headers: auth_headers(&self.api_key),
                 body: Some(body),
                 timeout: None,
             })
         };
 
+        let mut active_url = primary_url;
         let (mut stream, mut _stream_permit, mut used_stream_opts) =
             match send_stream_with_retry_limited(
                 self.transport.as_ref(),
                 &self.limiter,
-                build_stream_req(true)?,
+                build_stream_req(&active_url, true)?,
                 &self.retry,
                 &cancel,
             )
             .await
             {
                 Ok((s, p)) => (s, p, true),
+                Err(err)
+                    if is_http_404(&err)
+                        && let Some(v1_base) = self.local_v1_fallback_base() =>
+                {
+                    active_url = format!("{v1_base}/chat/completions");
+                    match send_stream_with_retry_limited(
+                        self.transport.as_ref(),
+                        &self.limiter,
+                        build_stream_req(&active_url, true)?,
+                        &self.retry,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok((s, p)) => (s, p, true),
+                        Err(e2)
+                            if e2.code == "http"
+                                && (e2.message.starts_with("HTTP 400")
+                                    || e2.message.starts_with("HTTP 422")) =>
+                        {
+                            let (s, p) = send_stream_with_retry_limited(
+                                self.transport.as_ref(),
+                                &self.limiter,
+                                build_stream_req(&active_url, false)?,
+                                &self.retry,
+                                &cancel,
+                            )
+                            .await?;
+                            (s, p, false)
+                        }
+                        Err(e2) => return Err(e2),
+                    }
+                }
                 Err(err)
                     if err.code == "http"
                         && (err.message.starts_with("HTTP 400")
@@ -1181,7 +1362,7 @@ impl OpenAICompatibleProvider {
                     let (s, p) = send_stream_with_retry_limited(
                         self.transport.as_ref(),
                         &self.limiter,
-                        build_stream_req(false)?,
+                        build_stream_req(&active_url, false)?,
                         &self.retry,
                         &cancel,
                     )
@@ -1246,7 +1427,7 @@ impl OpenAICompatibleProvider {
                                 let (s, p) = send_stream_with_retry_limited(
                                     self.transport.as_ref(),
                                     &self.limiter,
-                                    build_stream_req(false)?,
+                                    build_stream_req(&active_url, false)?,
                                     &self.retry,
                                     &cancel,
                                 )
@@ -1312,10 +1493,10 @@ impl OpenAICompatibleProvider {
             return Err(AppError::cancelled("Cancelled"));
         }
 
-        let url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
+        let primary_url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
         let is_reasoning = is_openai_native_reasoning_model(&req.model);
 
-        let build_stream_req = |include_stream_opts: bool| -> TransportRequest {
+        let build_stream_req = |target_url: &str, include_stream_opts: bool| -> TransportRequest {
             let mut body = serde_json::json!({
                 "model": req.model,
                 "messages": build_openai_tool_messages(&req.messages),
@@ -1342,24 +1523,58 @@ impl OpenAICompatibleProvider {
             }
             TransportRequest {
                 method: TransportMethod::Post,
-                url: url.clone(),
+                url: target_url.to_string(),
                 headers: auth_headers(&self.api_key),
                 body: Some(body),
                 timeout: None,
             }
         };
 
+        let mut active_url = primary_url;
         let (mut stream, mut _stream_permit, mut used_stream_opts) =
             match send_stream_with_retry_limited(
                 self.transport.as_ref(),
                 &self.limiter,
-                build_stream_req(true),
+                build_stream_req(&active_url, true),
                 &self.retry,
                 &cancel,
             )
             .await
             {
                 Ok((s, p)) => (s, p, true),
+                Err(err)
+                    if is_http_404(&err)
+                        && let Some(v1_base) = self.local_v1_fallback_base() =>
+                {
+                    active_url = format!("{v1_base}/chat/completions");
+                    match send_stream_with_retry_limited(
+                        self.transport.as_ref(),
+                        &self.limiter,
+                        build_stream_req(&active_url, true),
+                        &self.retry,
+                        &cancel,
+                    )
+                    .await
+                    {
+                        Ok((s, p)) => (s, p, true),
+                        Err(e2)
+                            if e2.code == "http"
+                                && (e2.message.starts_with("HTTP 400")
+                                    || e2.message.starts_with("HTTP 422")) =>
+                        {
+                            let (s, p) = send_stream_with_retry_limited(
+                                self.transport.as_ref(),
+                                &self.limiter,
+                                build_stream_req(&active_url, false),
+                                &self.retry,
+                                &cancel,
+                            )
+                            .await?;
+                            (s, p, false)
+                        }
+                        Err(e2) => return Err(e2),
+                    }
+                }
                 Err(err)
                     if err.code == "http"
                         && (err.message.starts_with("HTTP 400")
@@ -1368,7 +1583,7 @@ impl OpenAICompatibleProvider {
                     let (s, p) = send_stream_with_retry_limited(
                         self.transport.as_ref(),
                         &self.limiter,
-                        build_stream_req(false),
+                        build_stream_req(&active_url, false),
                         &self.retry,
                         &cancel,
                     )
@@ -1462,7 +1677,7 @@ impl OpenAICompatibleProvider {
                                 let (s, p) = send_stream_with_retry_limited(
                                     self.transport.as_ref(),
                                     &self.limiter,
-                                    build_stream_req(false),
+                                    build_stream_req(&active_url, false),
                                     &self.retry,
                                     &cancel,
                                 )
@@ -2259,5 +2474,86 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.code, "cancelled");
+    }
+
+    #[tokio::test]
+    async fn local_provider_falls_back_to_v1_and_ollama_tags_without_auth_header() {
+        let server = MockServer::start().await;
+
+        // Simulate bare Ollama root URL (no /v1 suffix configured):
+        // GET /models -> 404, GET /v1/models -> 404, GET /api/tags -> 200 Ollama payload
+        Mock::given(method("GET"))
+            .and(path("/models"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("404 page not found"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/v1/models"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("404 page not found"))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/api/tags"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "models": [
+                    { "name": "qwen2.5:14b" },
+                    { "name": "gemma3:12b" },
+                    { "name": "deepseek-r1:8b" }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        // POST /chat/completions -> 404, POST /v1/chat/completions -> 200
+        Mock::given(method("POST"))
+            .and(path("/chat/completions"))
+            .respond_with(ResponseTemplate::new(404).set_body_string("404 page not found"))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices": [{
+                    "message": { "role": "assistant", "content": "Local Ollama OK" }
+                }],
+                "usage": { "prompt_tokens": 12, "completion_tokens": 4 }
+            })))
+            .mount(&server)
+            .await;
+
+        let provider = OpenAICompatibleProvider::new(
+            "local-ollama".to_string(),
+            ProviderKind::Local,
+            server.uri(),
+            String::new(),
+            HashMap::new(),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
+            Arc::new(Semaphore::new(4)),
+            RetryConfig::no_retry(),
+        );
+
+        let models = provider.list_models().await.unwrap();
+        let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+        assert_eq!(ids, vec!["qwen2.5:14b", "gemma3:12b", "deepseek-r1:8b"]);
+        assert!(models[1].caps.vision);
+        assert!(models[2].caps.reasoning);
+
+        let out = provider
+            .complete_text(
+                TextCompletionRequest {
+                    model: "qwen2.5:14b".to_string(),
+                    messages: vec![ChatMessage {
+                        role: ChatRole::User,
+                        content: "ping".to_string(),
+                    }],
+                    json_mode: false,
+                    temperature: Some(0.1),
+                    max_tokens: Some(32),
+                },
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(out.content, "Local Ollama OK");
     }
 }

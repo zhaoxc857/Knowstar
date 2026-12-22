@@ -1,6 +1,6 @@
 import { useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { CheckCircle2, Cpu, Download, KeyRound, Pencil, Plug, Plus, ShieldAlert, Trash2, XCircle } from "lucide-react";
+import { CheckCircle2, Cpu, Download, HardDrive, KeyRound, Pencil, Plug, Plus, ShieldAlert, Trash2, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
@@ -13,12 +13,18 @@ import {
   api,
   DEEPSEEK_BASE_URL,
   GEMINI_BASE_URL,
+  isProviderReady,
+  LLAMA_CPP_BASE_URL,
+  LM_STUDIO_BASE_URL,
+  OLLAMA_BASE_URL,
+  VLLM_BASE_URL,
   type ModelCaps,
   type ModelRole,
   type ProviderInput,
   type ProviderKind,
   type ProviderView,
 } from "@/lib/ipc";
+import { cn } from "@/lib/utils";
 
 const PROVIDERS_KEY = ["providers"] as const;
 const SETTINGS_KEY = ["settings"] as const;
@@ -47,6 +53,12 @@ const PROVIDER_PRESETS: Record<
     urlPlaceholder: GEMINI_BASE_URL,
     keyPlaceholder: "AIza...",
   },
+  local: {
+    name: "Ollama",
+    baseUrl: OLLAMA_BASE_URL,
+    urlPlaceholder: OLLAMA_BASE_URL,
+    keyPlaceholder: "",
+  },
   openai_compatible: {
     name: "",
     baseUrl: "",
@@ -54,6 +66,30 @@ const PROVIDER_PRESETS: Record<
     keyPlaceholder: "sk-...",
   },
 };
+
+const LOCAL_RUNTIME_PRESETS = [
+  { id: "ollama", name: "Ollama", labelKey: "settings.models.localPresets.ollama", baseUrl: OLLAMA_BASE_URL },
+  { id: "lmstudio", name: "LM Studio", labelKey: "settings.models.localPresets.lmstudio", baseUrl: LM_STUDIO_BASE_URL },
+  { id: "vllm", name: "vLLM", labelKey: "settings.models.localPresets.vllm", baseUrl: VLLM_BASE_URL },
+  { id: "llamacpp", name: "llama.cpp", labelKey: "settings.models.localPresets.llamacpp", baseUrl: LLAMA_CPP_BASE_URL },
+] as const;
+
+function guessClientModelCaps(modelId: string): ModelCaps {
+  const lower = modelId.trim().toLowerCase();
+  const tokens = lower.split(/[^a-z0-9]+/).filter(Boolean);
+  if (tokens.some((tok) => tok.startsWith("embed") || tok === "bge" || tok.startsWith("rerank"))) {
+    return { vision: false, json: false, tools: false, reasoning: false };
+  }
+  const vision =
+    tokens.some((tok) => ["vl", "vision", "llava", "pixtral", "moondream", "internvl", "4o", "omni"].includes(tok)) ||
+    (tokens.includes("minicpm") && tokens.includes("v")) ||
+    lower.includes("gemma3") ||
+    lower.includes("gemma-3");
+  const reasoning = tokens.some((tok) =>
+    ["r1", "reasoner", "reasoning", "think", "thinking", "qwq", "magistral", "o1", "o3", "o4"].includes(tok),
+  );
+  return { vision, json: true, tools: true, reasoning };
+}
 
 function formatContextWindow(tokens?: number | null): string | null {
   if (!tokens || tokens <= 0) return null;
@@ -131,7 +167,7 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
   const save = useMutation({
     mutationFn: async (input: ProviderInput) => {
       const saved = await api.providerUpsert({ ...input, apiKey: input.apiKey?.trim() || undefined });
-      if (saved.hasKey && saved.models.length === 0) {
+      if (isProviderReady(saved) && saved.models.length === 0) {
         await api.providerFetchModels(saved.id).catch(() => undefined);
       }
       return saved;
@@ -171,8 +207,45 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
             <option value="deepseek">{t("settings.models.kinds.deepseek")}</option>
             <option value="anthropic">{t("settings.models.kinds.anthropic")}</option>
             <option value="gemini">{t("settings.models.kinds.gemini")}</option>
+            <option value="local">{t("settings.models.kinds.local")}</option>
             <option value="openai_compatible">{t("settings.models.kinds.openai_compatible")}</option>
           </Select>
+
+          {form.kind === "local" && (
+            <>
+              <Label>{t("settings.models.localRuntimeLabel")}</Label>
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap gap-1.5">
+                  {LOCAL_RUNTIME_PRESETS.map((preset) => {
+                    const active = form.baseUrl.trim().replace(/\/+$/, "") === preset.baseUrl;
+                    return (
+                      <button
+                        key={preset.id}
+                        type="button"
+                        data-testid={`local-preset-${preset.id}`}
+                        onClick={() =>
+                          setForm((prev) => ({
+                            ...prev,
+                            name: preset.name,
+                            baseUrl: preset.baseUrl,
+                          }))
+                        }
+                        className={cn(
+                          "rounded-md border px-2.5 py-1 text-xs font-medium transition-colors",
+                          active
+                            ? "border-primary bg-primary/10 text-primary"
+                            : "border-border bg-background hover:bg-accent/60",
+                        )}
+                      >
+                        {t(preset.labelKey)}
+                      </button>
+                    );
+                  })}
+                </div>
+                <p className="text-xs text-muted-foreground">{t("settings.models.localRuntimeHint")}</p>
+              </div>
+            </>
+          )}
 
           <Label htmlFor="p-name">{t("settings.models.name")}</Label>
           <Input id="p-name" required value={form.name} onChange={(e) => setForm({ ...form, name: e.target.value })} />
@@ -193,11 +266,21 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
               id="p-key"
               type="password"
               autoComplete="off"
-              placeholder={initial?.hasKey ? t("settings.models.apiKeySet") : PROVIDER_PRESETS[form.kind].keyPlaceholder}
+              placeholder={
+                initial?.hasKey
+                  ? t("settings.models.apiKeySet")
+                  : form.kind === "local"
+                    ? t("settings.models.localApiKeyPlaceholder")
+                    : PROVIDER_PRESETS[form.kind].keyPlaceholder
+              }
               value={form.apiKey}
               onChange={(e) => setForm({ ...form, apiKey: e.target.value })}
             />
-            <p className="mt-1 text-xs text-muted-foreground">{t("settings.models.apiKeyHint")}</p>
+            <p className="mt-1 text-xs text-muted-foreground">
+              {form.kind === "local"
+                ? t("settings.models.localApiKeyHint")
+                : t("settings.models.apiKeyHint")}
+            </p>
           </div>
 
           <div className="flex items-center gap-2 sm:col-start-2">
@@ -220,6 +303,7 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
   const qc = useQueryClient();
   const errorText = useErrorText();
   const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [manualModelId, setManualModelId] = useState("");
   const pendingCapsCountRef = useRef(0);
   const latestCapsRef = useRef<Record<string, ModelCaps>>({});
   const refresh = () => qc.invalidateQueries({ queryKey: PROVIDERS_KEY });
@@ -280,16 +364,39 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
     setCaps.mutate({ model: modelId, caps: nextCaps });
   };
 
-  const error = test.error ?? fetchModels.error ?? remove.error ?? setCaps.error;
+  const addManualModel = useMutation({
+    mutationFn: async (rawId: string) => {
+      const trimmed = rawId.trim();
+      const existingModel = provider.models.find((m) => m.id === trimmed);
+      const caps = existingModel?.caps ?? guessClientModelCaps(trimmed);
+      await api.providerSetModelCaps(provider.id, trimmed, caps);
+    },
+    onSuccess: async () => {
+      setManualModelId("");
+      await refresh();
+    },
+  });
+
+  const error = test.error ?? fetchModels.error ?? remove.error ?? setCaps.error ?? addManualModel.error;
 
   return (
     <Card>
       <CardHeader className="flex-row flex-wrap items-start justify-between gap-4">
         <div className="min-w-0">
-          <CardTitle className="flex items-center gap-2">
+          <CardTitle className="flex flex-wrap items-center gap-2">
             {provider.name}
             <Badge>{t(`settings.models.kinds.${provider.kind}`)}</Badge>
-            {provider.hasKey && <KeyRound className="size-4 text-emerald-500" />}
+            {provider.hasKey ? (
+              <KeyRound className="size-4 text-emerald-500" />
+            ) : isProviderReady(provider) ? (
+              <Badge
+                data-testid={`provider-keyless-badge-${provider.id}`}
+                className="gap-1 text-emerald-600 dark:text-emerald-400"
+              >
+                <HardDrive className="size-3" />
+                {t("settings.models.localKeylessBadge")}
+              </Badge>
+            ) : null}
           </CardTitle>
           <CardDescription className="mt-1 truncate">{provider.baseUrl}</CardDescription>
         </div>
@@ -327,7 +434,37 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
           </p>
         )}
         <div>
-          <div className="mb-2 text-sm font-medium">{t("settings.models.models")}</div>
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+            <div className="text-sm font-medium">{t("settings.models.models")}</div>
+            <div className="flex items-center gap-1.5">
+              <Input
+                data-testid={`manual-model-input-${provider.id}`}
+                aria-label={t("settings.models.addModelPlaceholder")}
+                className="h-7 w-52 font-mono text-xs"
+                placeholder={t("settings.models.addModelPlaceholder")}
+                value={manualModelId}
+                onChange={(e) => setManualModelId(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && manualModelId.trim()) {
+                    e.preventDefault();
+                    addManualModel.mutate(manualModelId);
+                  }
+                }}
+              />
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                data-testid={`manual-model-add-${provider.id}`}
+                className="h-7 px-2.5 text-xs"
+                disabled={!manualModelId.trim() || addManualModel.isPending}
+                onClick={() => addManualModel.mutate(manualModelId)}
+              >
+                <Plus className="size-3" />
+                {t("settings.models.addModelBtn")}
+              </Button>
+            </div>
+          </div>
           {provider.models.length === 0 ? (
             <p className="text-sm text-muted-foreground">{t("settings.models.noModels")}</p>
           ) : (

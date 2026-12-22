@@ -497,7 +497,7 @@ impl LlmGateway {
         let transport = Arc::clone(&self.transport);
         let retry = self.retry.clone();
         match cfg.kind {
-            ProviderKind::Deepseek | ProviderKind::OpenaiCompatible => {
+            ProviderKind::Deepseek | ProviderKind::OpenaiCompatible | ProviderKind::Local => {
                 Arc::new(OpenAICompatibleProvider::new(
                     cfg.id.clone(),
                     cfg.kind,

@@ -18,6 +18,7 @@ pub enum ProviderKind {
     OpenaiCompatible,
     Anthropic,
     Gemini,
+    Local,
 }
 
 impl ProviderKind {
@@ -27,6 +28,7 @@ impl ProviderKind {
             Self::OpenaiCompatible => "openai_compatible",
             Self::Anthropic => "anthropic",
             Self::Gemini => "gemini",
+            Self::Local => "local",
         }
     }
 
@@ -36,6 +38,7 @@ impl ProviderKind {
             "openai_compatible" => Ok(Self::OpenaiCompatible),
             "anthropic" => Ok(Self::Anthropic),
             "gemini" => Ok(Self::Gemini),
+            "local" => Ok(Self::Local),
             other => Err(AppError::db(format!("Unknown provider kind: {other}"))),
         }
     }
@@ -88,6 +91,11 @@ pub fn is_loopback_base_url(base_url: &str) -> bool {
         parsed.host_str(),
         Some(h) if h.eq_ignore_ascii_case("localhost") || h == "127.0.0.1" || h == "[::1]"
     )
+}
+
+pub fn provider_allows_keyless(kind: ProviderKind, base_url: &str) -> bool {
+    kind == ProviderKind::Local
+        || (kind == ProviderKind::OpenaiCompatible && is_loopback_base_url(base_url))
 }
 
 fn validate_and_normalize_base_url(raw: &str) -> AppResult<String> {
@@ -171,7 +179,24 @@ pub fn default_context_window_for_model(model_id: &str) -> Option<u32> {
         || tokens.contains(&"o4")
     {
         Some(200_000)
-    } else if id.contains("gpt-4o") || id.contains("gpt-4-turbo") || id.contains("qwen") {
+    } else if id.contains("gpt-4o")
+        || id.contains("gpt-4-turbo")
+        || id.contains("qwen")
+        || id.contains("llama-3.1")
+        || id.contains("llama3.1")
+        || id.contains("llama-3.2")
+        || id.contains("llama3.2")
+        || id.contains("llama-3.3")
+        || id.contains("llama3.3")
+        || id.contains("llama-4")
+        || id.contains("llama4")
+        || id.contains("gemma-3")
+        || id.contains("gemma3")
+        || id.contains("mistral")
+        || id.contains("ministral")
+        || id.contains("glm-4")
+        || id.contains("glm4")
+    {
         Some(128_000)
     } else if id.contains("deepseek") {
         Some(64_000)
@@ -217,6 +242,11 @@ pub fn guess_model_caps(model_id: &str) -> ModelCaps {
         || tokens.contains(&"omni")
         || tokens.contains(&"pixtral")
         || tokens.contains(&"llava")
+        || tokens.contains(&"moondream")
+        || tokens.contains(&"internvl")
+        || (tokens.contains(&"minicpm") && tokens.contains(&"v"))
+        || has_model_prefix_or_segment(&id, "gemma3")
+        || has_model_prefix_or_segment(&id, "gemma-3")
         || has_model_prefix_or_segment(&id, "gpt-4.1")
         || has_model_prefix_or_segment(&id, "gpt-5")
         || tokens.contains(&"gemini")
@@ -227,7 +257,16 @@ pub fn guess_model_caps(model_id: &str) -> ModelCaps {
     let reasoning = tokens.iter().any(|t| {
         matches!(
             *t,
-            "reasoner" | "r1" | "think" | "thinking" | "qwq" | "o1" | "o3" | "o4"
+            "reasoner"
+                | "reasoning"
+                | "r1"
+                | "think"
+                | "thinking"
+                | "qwq"
+                | "magistral"
+                | "o1"
+                | "o3"
+                | "o4"
         )
     }) || has_model_prefix_or_segment(&id, "gpt-5")
         || has_model_prefix_or_segment(&id, "gemini-2.5")
@@ -490,8 +529,7 @@ pub fn get_provider_config(
         .optional()?;
     let (kind_raw, base_url) = row.ok_or_else(|| AppError::provider_not_found(id))?;
     let kind = ProviderKind::from_db(&kind_raw)?;
-    let allows_keyless_local =
-        kind == ProviderKind::OpenaiCompatible && is_loopback_base_url(&base_url);
+    let allows_keyless_local = provider_allows_keyless(kind, &base_url);
     let stored_key = match secrets.get(id) {
         Ok(opt) => opt.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
         Err(err) if allows_keyless_local => {
@@ -786,6 +824,9 @@ pub(crate) fn estimate_usage_cost_cny(
     completion_tokens: u64,
     created_at_ms: i64,
 ) -> f64 {
+    if provider_kind == Some("local") {
+        return 0.0;
+    }
     let model_lower = model.to_ascii_lowercase();
     let is_deepseek =
         provider_kind == Some("deepseek") || model_lower.contains("deepseek");
@@ -1716,5 +1757,84 @@ mod tests {
         delete_provider(&conn, &secrets, &p2.id).unwrap();
         let reloaded = get_settings(&conn).unwrap();
         assert!(!reloaded.role_fallbacks.contains_key("main"));
+    }
+
+    #[test]
+    fn local_provider_supports_keyless_lan_optional_token_zero_cost_and_open_weights_caps() {
+        let conn = open_memory().unwrap();
+        let secrets = MemoryStore::new();
+
+        // Keyless local provider works on both loopback and LAN/Docker endpoints
+        for url in [
+            "http://127.0.0.1:11434/v1/",
+            "http://192.168.1.88:11434/v1",
+            "http://host.docker.internal:8000/v1",
+        ] {
+            let created = upsert_provider(
+                &conn,
+                &secrets,
+                ProviderInput {
+                    id: None,
+                    name: "Ollama LAN".to_string(),
+                    kind: ProviderKind::Local,
+                    base_url: url.to_string(),
+                    api_key: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(created.kind, ProviderKind::Local);
+            assert!(!created.has_key);
+            let cfg = get_provider_config(&conn, &secrets, &created.id).unwrap();
+            assert_eq!(cfg.kind, ProviderKind::Local);
+            assert_eq!(cfg.api_key, "");
+        }
+
+        // Optional Bearer token is preserved when supplied for auth-protected local vLLM/llama.cpp
+        let authed_local = upsert_provider(
+            &conn,
+            &secrets,
+            ProviderInput {
+                id: None,
+                name: "vLLM Local".to_string(),
+                kind: ProviderKind::Local,
+                base_url: "http://127.0.0.1:8000/v1".to_string(),
+                api_key: Some("local-vllm-token".to_string()),
+            },
+        )
+        .unwrap();
+        assert!(authed_local.has_key);
+        let authed_cfg = get_provider_config(&conn, &secrets, &authed_local.id).unwrap();
+        assert_eq!(authed_cfg.api_key, "local-vllm-token");
+
+        // Local models always estimate ¥0.00 cost even if model name contains "deepseek" or "qwen"
+        let ts = 352_800_i64 * 1000;
+        assert_eq!(
+            estimate_usage_cost_cny(Some("local"), "deepseek-r1:14b", 2_000_000, 2_000_000, ts),
+            0.0
+        );
+        record_usage(
+            &conn,
+            &authed_local.id,
+            "deepseek-r1:32b",
+            ModelRole::Reasoner,
+            &Usage {
+                prompt_tokens: 500_000,
+                completion_tokens: 500_000,
+            },
+        )
+        .unwrap();
+        let summary = get_usage_summary(&conn, Some(0)).unwrap();
+        assert_eq!(summary.total_cost_cny, 0.0);
+
+        // Open-weights local model capability & context window guessing
+        let gemma3 = guess_model_caps("gemma3:12b");
+        assert!(gemma3.vision);
+        assert_eq!(gemma3.context_window, Some(128_000));
+
+        let phi_r = guess_model_caps("phi4-reasoning:14b");
+        assert!(phi_r.reasoning);
+
+        let llama33 = guess_model_caps("llama3.3:70b");
+        assert_eq!(llama33.context_window, Some(128_000));
     }
 }

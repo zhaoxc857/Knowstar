@@ -42,7 +42,7 @@ import { TaskDrawer } from "@/components/TaskDrawer";
 import { OnboardingModal, OPEN_ONBOARDING_EVENT } from "@/features/onboarding/OnboardingModal";
 import { TutorDrawer } from "@/features/tutor/TutorDrawer";
 import { Button } from "@/components/ui/button";
-import { api } from "@/lib/ipc";
+import { api, isProviderReady } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
@@ -167,7 +167,7 @@ export function AppShell() {
   const shouldAutoOpenOnboarding =
     settings?.onboardingCompleted === false &&
     providersQuery.isSuccess &&
-    !providersQuery.data.some((p) => p.hasKey);
+    !providersQuery.data.some((p) => isProviderReady(p));
 
   useEffect(() => {
     if (shouldAutoOpenOnboarding && !dismissedAutoOnboarding) {

@@ -24,6 +24,8 @@ import {
   api,
   DEEPSEEK_BASE_URL,
   GEMINI_BASE_URL,
+  isProviderReady,
+  OLLAMA_BASE_URL,
   type AppSettings,
   type ImportEvent,
   type Material,
@@ -47,7 +49,7 @@ export interface OnboardingModalProps {
   onClose: () => void;
 }
 
-type OnboardingPreset = "deepseek" | "anthropic" | "gemini" | "custom";
+type OnboardingPreset = "deepseek" | "anthropic" | "gemini" | "local" | "custom";
 
 const ONBOARDING_PRESETS: Record<
   Exclude<OnboardingPreset, "custom">,
@@ -71,14 +73,21 @@ const ONBOARDING_PRESETS: Record<
     baseUrl: GEMINI_BASE_URL,
     modelId: "gemini-2.5-flash",
   },
+  local: {
+    kind: "local",
+    name: "Ollama",
+    baseUrl: OLLAMA_BASE_URL,
+    modelId: "qwen2.5:7b",
+  },
 };
 
-const PRESET_NAMES = new Set(["DeepSeek", "Anthropic", "Gemini"]);
-const PRESET_URLS = new Set([DEEPSEEK_BASE_URL, ANTHROPIC_BASE_URL, GEMINI_BASE_URL]);
+const PRESET_NAMES = new Set(["DeepSeek", "Anthropic", "Gemini", "Ollama"]);
+const PRESET_URLS = new Set([DEEPSEEK_BASE_URL, ANTHROPIC_BASE_URL, GEMINI_BASE_URL, OLLAMA_BASE_URL]);
 const PRESET_MODELS = new Set([
   "deepseek-chat",
   "claude-sonnet-4-20250514",
   "gemini-2.5-flash",
+  "qwen2.5:7b",
 ]);
 
 const THEMES: Theme[] = ["system", "light", "dark"];
@@ -390,7 +399,18 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
         ? lastUpsertedProviderRef.current
         : undefined);
 
-    if (!trimmedName || !trimmedUrl || (!trimmedKey && !existing?.hasKey) || !trimmedModel) {
+    const requiresKey = !isProviderReady({
+      kind,
+      hasKey: Boolean(existing?.hasKey),
+      baseUrl: trimmedUrl,
+    });
+
+    if (
+      !trimmedName ||
+      !trimmedUrl ||
+      (requiresKey && !trimmedKey) ||
+      (!trimmedModel && kind !== "local")
+    ) {
       setModelError(t("errors.invalid_input"));
       return false;
     }
@@ -409,6 +429,21 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
         fetchedModels && fetchedModels.length > 0
           ? { ...saved, models: fetchedModels }
           : saved;
+      const resolvedModel =
+        kind === "local" &&
+        fetchedModels &&
+        fetchedModels.length > 0 &&
+        (!trimmedModel ||
+          (!fetchedModels.some((m) => m.id === trimmedModel) && PRESET_MODELS.has(trimmedModel)))
+          ? fetchedModels[0].id
+          : trimmedModel;
+      if (!resolvedModel) {
+        setModelError(t("errors.invalid_input"));
+        return false;
+      }
+      if (resolvedModel !== modelId) {
+        setModelId(resolvedModel);
+      }
       lastUpsertedProviderRef.current = hydratedSaved;
       qc.setQueryData<ProviderView[]>(["providers"], (prev) => {
         const list = prev ?? [];
@@ -425,7 +460,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
           ...base,
           roles: {
             ...base.roles,
-            main: { providerId: saved.id, model: trimmedModel },
+            main: { providerId: saved.id, model: resolvedModel },
           },
         };
         qc.setQueryData(SETTINGS_KEY, next);
@@ -661,6 +696,15 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 <Button
                   type="button"
                   size="sm"
+                  variant={preset === "local" ? "default" : "outline"}
+                  data-testid="onboarding-preset-local"
+                  onClick={() => selectPreset("local")}
+                >
+                  {t("onboarding.presetLocal")}
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
                   variant={preset === "custom" ? "default" : "outline"}
                   data-testid="onboarding-preset-custom"
                   onClick={() => selectPreset("custom")}
@@ -728,7 +772,11 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                     setModelConfigDirty(true);
                     setApiKey(e.target.value);
                   }}
-                  placeholder={t("onboarding.apiKeyPlaceholder")}
+                  placeholder={
+                    preset === "local"
+                      ? t("onboarding.apiKeyLocalPlaceholder")
+                      : t("onboarding.apiKeyPlaceholder")
+                  }
                 />
               </div>
 

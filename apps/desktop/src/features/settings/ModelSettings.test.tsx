@@ -6,6 +6,10 @@ import {
   api,
   DEEPSEEK_BASE_URL,
   GEMINI_BASE_URL,
+  LLAMA_CPP_BASE_URL,
+  LM_STUDIO_BASE_URL,
+  OLLAMA_BASE_URL,
+  VLLM_BASE_URL,
   type AppSettings,
   type ProviderView,
 } from "@/lib/ipc";
@@ -50,9 +54,80 @@ describe("ModelSettings", () => {
     expect(nameInput.value).toBe("Gemini");
     expect(urlInput.value).toBe(GEMINI_BASE_URL);
 
+    fireEvent.change(kindSelect, { target: { value: "local" } });
+    expect(nameInput.value).toBe("Ollama");
+    expect(urlInput.value).toBe(OLLAMA_BASE_URL);
+
+    fireEvent.click(screen.getByTestId("local-preset-lmstudio"));
+    expect(nameInput.value).toBe("LM Studio");
+    expect(urlInput.value).toBe(LM_STUDIO_BASE_URL);
+
+    fireEvent.click(screen.getByTestId("local-preset-vllm"));
+    expect(nameInput.value).toBe("vLLM");
+    expect(urlInput.value).toBe(VLLM_BASE_URL);
+
+    fireEvent.click(screen.getByTestId("local-preset-llamacpp"));
+    expect(nameInput.value).toBe("llama.cpp");
+    expect(urlInput.value).toBe(LLAMA_CPP_BASE_URL);
+
     fireEvent.change(kindSelect, { target: { value: "openai_compatible" } });
     expect(nameInput.value).toBe("");
     expect(urlInput.value).toBe("");
+  });
+
+  it("creates keyless local Ollama provider, auto-fetches local models without API key, and supports manual model ID entry", async () => {
+    const localProvider: ProviderView = {
+      id: "p-local-ollama",
+      name: "Ollama",
+      kind: "local",
+      baseUrl: OLLAMA_BASE_URL,
+      hasKey: false,
+      models: [
+        {
+          id: "qwen2.5:14b",
+          caps: { vision: false, json: true, tools: true, reasoning: false, contextWindow: 128_000 },
+        },
+      ],
+    };
+
+    vi.spyOn(api, "providersList").mockResolvedValueOnce([]).mockResolvedValue([localProvider]);
+    vi.spyOn(api, "settingsGet").mockResolvedValue(DEFAULT_SETTINGS);
+    const upsertSpy = vi.spyOn(api, "providerUpsert").mockResolvedValue({
+      ...localProvider,
+      models: [],
+    });
+    const fetchSpy = vi.spyOn(api, "providerFetchModels").mockResolvedValue(localProvider.models);
+    const setCapsSpy = vi.spyOn(api, "providerSetModelCaps").mockResolvedValue();
+
+    renderWithProviders(<ModelSettings />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "添加服务商" }));
+    fireEvent.change(screen.getByLabelText("类型"), { target: { value: "local" } });
+    fireEvent.click(screen.getByRole("button", { name: "保存" }));
+
+    await waitFor(() =>
+      expect(upsertSpy).toHaveBeenCalledWith({
+        name: "Ollama",
+        kind: "local",
+        baseUrl: OLLAMA_BASE_URL,
+        apiKey: undefined,
+      }),
+    );
+    await waitFor(() => expect(fetchSpy).toHaveBeenCalledWith("p-local-ollama"));
+    expect(await screen.findByTestId("provider-keyless-badge-p-local-ollama")).toHaveTextContent("本地免密");
+
+    const manualInput = screen.getByTestId("manual-model-input-p-local-ollama");
+    fireEvent.change(manualInput, { target: { value: "deepseek-r1:14b" } });
+    fireEvent.click(screen.getByTestId("manual-model-add-p-local-ollama"));
+
+    await waitFor(() =>
+      expect(setCapsSpy).toHaveBeenCalledWith("p-local-ollama", "deepseek-r1:14b", {
+        vision: false,
+        json: true,
+        tools: true,
+        reasoning: true,
+      }),
+    );
   });
 
   it("creates Anthropic provider, auto-fetches models, and renders context window badges", async () => {

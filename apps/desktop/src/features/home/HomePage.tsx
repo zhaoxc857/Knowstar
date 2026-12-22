@@ -243,9 +243,11 @@ export function HomePage() {
     if (activeMainModel) {
       return activeMainModel;
     }
-    const keyedProvider = (providersQuery.data ?? []).find((p) => p.hasKey);
-    if (keyedProvider) {
-      return keyedProvider.name;
+    const readyProvider = (providersQuery.data ?? []).find(
+      (p) => p.hasKey || p.kind === "local",
+    );
+    if (readyProvider) {
+      return readyProvider.name;
     }
     return t("common.none");
   }, [activeMainModel, balanceQuery.data?.balanceInfos, deepseekProvider, providersQuery.data, t]);

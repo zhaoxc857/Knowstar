@@ -230,7 +230,10 @@ pub async fn provider_balance(
         let conn = state.db_read()?;
         providers::get_provider_config(&conn, state.secrets.as_ref(), &id)?
     };
-    if matches!(cfg.kind, ProviderKind::Anthropic | ProviderKind::Gemini) {
+    if matches!(
+        cfg.kind,
+        ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::Local
+    ) {
         return Err(AppError::invalid_input(
             "Balance check is only supported for DeepSeek providers",
         ));

@@ -8,6 +8,7 @@ import i18n from "@/i18n";
 import {
   ANTHROPIC_BASE_URL,
   GEMINI_BASE_URL,
+  OLLAMA_BASE_URL,
   type AppSettings,
   type ProviderView,
 } from "@/lib/ipc";
@@ -475,5 +476,73 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
     });
     expect(await screen.findByTestId("onboarding-models-ready")).toBeInTheDocument();
     expect(downloadAttempts).toBe(2);
+  });
+
+  it("supports keyless Local (Ollama) preset in Step 2 and auto-binds discovered local model", async () => {
+    let settings: AppSettings = {
+      uiLang: "zh-CN",
+      outputLang: null,
+      theme: "light",
+      roles: {},
+      onboardingCompleted: false,
+    };
+    let upsertedInput: Record<string, unknown> | null = null;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "settings_set") {
+        settings = (args as { settings: AppSettings }).settings;
+        return undefined;
+      }
+      if (cmd === "providers_list") return [];
+      if (cmd === "provider_upsert") {
+        const input = (args as { input: Record<string, unknown> }).input;
+        upsertedInput = input;
+        return {
+          id: "prov-local-1",
+          name: String(input.name),
+          kind: "local",
+          baseUrl: String(input.baseUrl),
+          hasKey: false,
+          models: [],
+        } satisfies ProviderView;
+      }
+      if (cmd === "provider_fetch_models") {
+        return [
+          {
+            id: "llama3.3:latest",
+            caps: { vision: false, json: true, tools: true, reasoning: false, contextWindow: 128_000 },
+          },
+        ];
+      }
+      if (cmd === "provider_test") {
+        return { latencyMs: 6, modelCount: 1 };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<OnboardingModal isOpen onClose={vi.fn()} />);
+
+    await screen.findByTestId("onboarding-step-1");
+    fireEvent.click(screen.getByTestId("onboarding-next-btn"));
+    await screen.findByTestId("onboarding-step-2");
+
+    fireEvent.click(screen.getByTestId("onboarding-preset-local"));
+    expect(screen.getByTestId("onboarding-provider-name")).toHaveValue("Ollama");
+    expect(screen.getByTestId("onboarding-base-url")).toHaveValue(OLLAMA_BASE_URL);
+
+    // Save & Test without entering any API key
+    fireEvent.click(screen.getByTestId("onboarding-test-save-btn"));
+    expect(await screen.findByTestId("onboarding-test-success")).toBeInTheDocument();
+    expect(upsertedInput).toMatchObject({
+      name: "Ollama",
+      kind: "local",
+      baseUrl: OLLAMA_BASE_URL,
+    });
+    expect(upsertedInput).not.toHaveProperty("apiKey");
+    expect(settings.roles.main).toEqual({
+      providerId: "prov-local-1",
+      model: "llama3.3:latest",
+    });
   });
 });

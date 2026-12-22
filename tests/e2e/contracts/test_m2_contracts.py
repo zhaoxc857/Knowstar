@@ -107,7 +107,7 @@ def test_m2a_provider_kind_gateway_traits_and_errors() -> None:
     providers_rs = (SRC_TAURI / "src" / "providers.rs").read_text(encoding="utf-8")
     ipc_ts = (DESKTOP_DIR / "src" / "lib" / "ipc.ts").read_text(encoding="utf-8")
 
-    for kind in ("deepseek", "openai_compatible", "anthropic", "gemini"):
+    for kind in ("deepseek", "openai_compatible", "anthropic", "gemini", "local"):
         assert f'"{kind}"' in providers_rs, f"Missing ProviderKind '{kind}' in providers.rs"
         assert f'"{kind}"' in ipc_ts, f"Missing ProviderKind '{kind}' in ipc.ts"
 
