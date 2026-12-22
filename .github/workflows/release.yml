@@ -154,7 +154,10 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            tesseract-ocr-chi-sim
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4
         with:
@@ -222,7 +225,10 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
-            xdg-utils
+            xdg-utils \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            tesseract-ocr-chi-sim
 
       - uses: pnpm/action-setup@v4
       - uses: actions/setup-node@v4

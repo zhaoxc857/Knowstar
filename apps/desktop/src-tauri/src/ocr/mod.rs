@@ -24,6 +24,7 @@ use serde_json::{Value, json};
 
 use crate::error::{AppError, AppResult};
 
+#[cfg(any(target_os = "windows", test))]
 pub(crate) const MISSING_WINDOWS_OCR_PACK_MESSAGE: &str = "Windows OCR language pack is not installed. Install Chinese/English OCR under Windows Settings → Time & language → Language & region (or configure a Vision LLM in Settings → Models).";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -153,12 +154,17 @@ impl From<NativeOcrError> for AppError {
 }
 
 pub(crate) struct DecodedOcrImage {
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub rgba_bytes: Vec<u8>,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub width: u32,
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
     pub height: u32,
     pub orig_width: u32,
     pub orig_height: u32,
+    #[cfg(target_os = "windows")]
     pub scale_back_x: f64,
+    #[cfg(target_os = "windows")]
     pub scale_back_y: f64,
 }
 
@@ -185,53 +191,70 @@ pub(crate) fn decode_image_rgba_for_ocr(
         )));
     }
 
-    let (working_img, scale_back_x, scale_back_y) = match max_dim {
-        Some(limit) if limit > 0 && orig_width.max(orig_height) > limit => {
-            let scale = (limit as f64) / (orig_width.max(orig_height) as f64);
-            let new_w = ((orig_width as f64 * scale).floor() as u32).clamp(1, limit);
-            let new_h = ((orig_height as f64 * scale).floor() as u32).clamp(1, limit);
-            let resized = dyn_img.resize_exact(new_w, new_h, FilterType::Triangle);
-            (
-                resized,
-                (orig_width as f64) / (new_w as f64),
-                (orig_height as f64) / (new_h as f64),
-            )
-        }
-        _ if orig_width.min(orig_height) < 300 && orig_width.max(orig_height) <= 1200 => {
-            let new_w = orig_width.saturating_mul(2);
-            let new_h = orig_height.saturating_mul(2);
-            let upscaled = dyn_img.resize_exact(new_w, new_h, FilterType::Triangle);
-            (upscaled, 0.5, 0.5)
-        }
-        _ => (dyn_img, 1.0, 1.0),
-    };
-
-    let mut rgba = working_img.to_rgba8();
-    let width = rgba.width();
-    let height = rgba.height();
-
-    // Composite translucent pixels onto white so dark text on transparent PNG screenshots
-    // maintains high contrast instead of turning black-on-black under premultiplied alpha.
-    for px in rgba.chunks_exact_mut(4) {
-        let a = u16::from(px[3]);
-        if a < 255 {
-            let inv_a = 255 - a;
-            px[0] = ((u16::from(px[0]) * a + 255 * inv_a + 127) / 255) as u8;
-            px[1] = ((u16::from(px[1]) * a + 255 * inv_a + 127) / 255) as u8;
-            px[2] = ((u16::from(px[2]) * a + 255 * inv_a + 127) / 255) as u8;
-            px[3] = 255;
-        }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        let _ = (max_dim, FilterType::Triangle);
+        Ok(DecodedOcrImage {
+            orig_width,
+            orig_height,
+        })
     }
 
-    Ok(DecodedOcrImage {
-        rgba_bytes: rgba.into_raw(),
-        width,
-        height,
-        orig_width,
-        orig_height,
-        scale_back_x,
-        scale_back_y,
-    })
+    #[cfg(any(target_os = "windows", target_os = "macos"))]
+    {
+        let (working_img, scale_back_x, scale_back_y) = match max_dim {
+            Some(limit) if limit > 0 && orig_width.max(orig_height) > limit => {
+                let scale = (limit as f64) / (orig_width.max(orig_height) as f64);
+                let new_w = ((orig_width as f64 * scale).floor() as u32).clamp(1, limit);
+                let new_h = ((orig_height as f64 * scale).floor() as u32).clamp(1, limit);
+                let resized = dyn_img.resize_exact(new_w, new_h, FilterType::Triangle);
+                (
+                    resized,
+                    (orig_width as f64) / (new_w as f64),
+                    (orig_height as f64) / (new_h as f64),
+                )
+            }
+            _ if orig_width.min(orig_height) < 300 && orig_width.max(orig_height) <= 1200 => {
+                let new_w = orig_width.saturating_mul(2);
+                let new_h = orig_height.saturating_mul(2);
+                let upscaled = dyn_img.resize_exact(new_w, new_h, FilterType::Triangle);
+                (upscaled, 0.5, 0.5)
+            }
+            _ => (dyn_img, 1.0, 1.0),
+        };
+
+        let mut rgba = working_img.to_rgba8();
+        let width = rgba.width();
+        let height = rgba.height();
+
+        // Composite translucent pixels onto white so dark text on transparent PNG screenshots
+        // maintains high contrast instead of turning black-on-black under premultiplied alpha.
+        for px in rgba.chunks_exact_mut(4) {
+            let a = u16::from(px[3]);
+            if a < 255 {
+                let inv_a = 255 - a;
+                px[0] = ((u16::from(px[0]) * a + 255 * inv_a + 127) / 255) as u8;
+                px[1] = ((u16::from(px[1]) * a + 255 * inv_a + 127) / 255) as u8;
+                px[2] = ((u16::from(px[2]) * a + 255 * inv_a + 127) / 255) as u8;
+                px[3] = 255;
+            }
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        let _ = (scale_back_x, scale_back_y);
+
+        Ok(DecodedOcrImage {
+            rgba_bytes: rgba.into_raw(),
+            width,
+            height,
+            orig_width,
+            orig_height,
+            #[cfg(target_os = "windows")]
+            scale_back_x,
+            #[cfg(target_os = "windows")]
+            scale_back_y,
+        })
+    }
 }
 
 fn is_cjk_no_space_char(ch: char) -> bool {
@@ -901,9 +924,11 @@ pub fn inject_pdf_ocr_pages(doctree: &mut Value, pages: &[(PendingOcrPage, OcrPa
 mod tests {
     use super::*;
     use image::{ImageBuffer, Rgba, RgbaImage};
+    #[cfg(target_os = "windows")]
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
 
+    #[cfg(target_os = "windows")]
     fn sidecar_ocr_fixture_path() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../../sidecar/tests/fixtures/ocr_sample.png")

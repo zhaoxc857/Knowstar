@@ -76,7 +76,10 @@ jobs:
             libssl-dev \
             libayatana-appindicator3-dev \
             librsvg2-dev \
-            patchelf
+            patchelf \
+            tesseract-ocr \
+            tesseract-ocr-eng \
+            tesseract-ocr-chi-sim
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: clippy, rustfmt

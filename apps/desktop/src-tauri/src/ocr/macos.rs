@@ -18,9 +18,6 @@ const VN_REQUEST_TEXT_RECOGNITION_LEVEL_ACCURATE: isize = 0;
 const CG_BITMAP_INFO_RGBA8_PREMULTIPLIED: u32 = 1 | (2 << 12);
 const CG_RENDERING_INTENT_DEFAULT: i32 = 0;
 
-#[cfg(target_pointer_width = "32")]
-type CGFloat = f32;
-#[cfg(target_pointer_width = "64")]
 type CGFloat = f64;
 
 #[repr(C)]
@@ -337,10 +334,10 @@ pub(super) fn recognize_image_native(
 
                 // Vision normalized coordinates use bottom-left origin in [0, 1].
                 let rect: CGRect = msg_send![obs_obj, boundingBox];
-                let nx = rect.origin.x as f64;
-                let ny = rect.origin.y as f64;
-                let nw = (rect.size.width as f64).max(0.0);
-                let nh = (rect.size.height as f64).max(0.0);
+                let nx = rect.origin.x;
+                let ny = rect.origin.y;
+                let nw = rect.size.width.max(0.0);
+                let nh = rect.size.height.max(0.0);
 
                 let x0 = (nx * orig_w).clamp(0.0, orig_w);
                 let y0 = ((1.0 - ny - nh) * orig_h).clamp(0.0, orig_h);
