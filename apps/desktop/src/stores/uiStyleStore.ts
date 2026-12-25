@@ -1,6 +1,9 @@
 import { useEffect, useState, useSyncExternalStore } from "react";
 
 export const UI_STYLE_STORAGE_KEY = "knowstar.uiStyle.v1";
+// The floating window must never write a stale copy of the main window's layout.
+export const POMODORO_STORAGE_KEY = "knowstar.pomodoro.v1";
+export const SHORT_BREAK_MINUTES = 5;
 export const UI_STYLE_CHANGE_EVENT = "knowstar:ui-style-change";
 export const FOCUS_TELEMETRY_STORAGE_KEY = "knowstar.focusTelemetry.v1";
 const FOCUS_TELEMETRY_CHANGE_EVENT = "knowstar:focus-telemetry-change";
@@ -17,9 +20,11 @@ export type BentoWidgetId =
   | "modelQuota"
   | "activePipeline";
 export type PomodoroPresetMinutes = 25 | 45 | 15;
+export type PomodoroPhase = "focus" | "break";
 export type PomodoroStatus = "idle" | "running" | "paused" | "completed";
 
 export interface PomodoroState {
+  phase: PomodoroPhase;
   presetMinutes: PomodoroPresetMinutes;
   status: PomodoroStatus;
   remainingMs: number;
@@ -47,6 +52,7 @@ export interface FocusDayRecord {
 
 export interface FocusTelemetryState {
   version: 1;
+  lastPomodoroEndAtMs?: number;
   byDate: Record<string, FocusDayRecord>;
   pendingCompletionMinutes: number | null;
   pendingCompletionDateYmd: string;
@@ -74,6 +80,7 @@ export const DEFAULT_UI_STYLE_STATE: UiStylePersistedState = {
   chromeLayout: "docked",
   enabledWidgets: { ...DEFAULT_ENABLED_WIDGETS },
   pomodoro: {
+    phase: "focus",
     presetMinutes: 25,
     status: "idle",
     remainingMs: 25 * 60 * 1000,
@@ -118,6 +125,36 @@ function sanitizePomodoroStatus(value: unknown): PomodoroStatus {
     value === "idle"
     ? value
     : "idle";
+}
+
+function durationMs(phase: PomodoroPhase, minutes: PomodoroPresetMinutes): number {
+  return (phase === "break" ? SHORT_BREAK_MINUTES : minutes) * 60_000;
+}
+
+function parsePomodoro(value: unknown): PomodoroState {
+  const raw = isPlainRecord(value) ? value : {};
+  const phase = raw.phase === "break" ? "break" : "focus";
+  const presetMinutes = sanitizePresetMinutes(raw.presetMinutes);
+  const duration = durationMs(phase, presetMinutes);
+  const target = typeof raw.targetEndAtMs === "number" &&
+    Number.isSafeInteger(raw.targetEndAtMs) && raw.targetEndAtMs > 0
+    ? raw.targetEndAtMs : null;
+  let status = sanitizePomodoroStatus(raw.status);
+  if (status === "running" && target === null) status = "paused";
+  const remaining = typeof raw.remainingMs === "number" && Number.isFinite(raw.remainingMs)
+    ? Math.max(0, Math.min(duration, Math.round(raw.remainingMs)))
+    : duration;
+  return {
+    phase,
+    presetMinutes,
+    status,
+    remainingMs: status === "completed" ? 0 : status === "idle" ? duration : remaining,
+    targetEndAtMs: status === "running" ? target : null,
+    completedSessionsToday: typeof raw.completedSessionsToday === "number" &&
+      Number.isSafeInteger(raw.completedSessionsToday) && raw.completedSessionsToday >= 0
+        ? raw.completedSessionsToday : 0,
+    lastSessionDateYmd: typeof raw.lastSessionDateYmd === "string" ? raw.lastSessionDateYmd : "",
+  };
 }
 
 function parseUiStylePersistedState(raw: string | null): UiStylePersistedState {
@@ -166,48 +203,13 @@ function parseUiStylePersistedState(raw: string | null): UiStylePersistedState {
           : DEFAULT_ENABLED_WIDGETS.activePipeline,
     };
 
-    const rawPomodoro = isPlainRecord(parsed.pomodoro) ? parsed.pomodoro : {};
-    const presetMinutes = sanitizePresetMinutes(rawPomodoro.presetMinutes);
-    let status = sanitizePomodoroStatus(rawPomodoro.status);
-    const defaultRemainingMs = presetMinutes * 60 * 1000;
-    const remainingMs =
-      typeof rawPomodoro.remainingMs === "number" &&
-      Number.isFinite(rawPomodoro.remainingMs) &&
-      rawPomodoro.remainingMs >= 0
-        ? Math.round(rawPomodoro.remainingMs)
-        : defaultRemainingMs;
-    const targetEndAtMs =
-      typeof rawPomodoro.targetEndAtMs === "number" &&
-      Number.isFinite(rawPomodoro.targetEndAtMs)
-        ? Math.round(rawPomodoro.targetEndAtMs)
-        : null;
-    if (status === "running" && targetEndAtMs === null) {
-      status = "paused";
-    }
-    const completedSessionsToday =
-      typeof rawPomodoro.completedSessionsToday === "number" &&
-      Number.isFinite(rawPomodoro.completedSessionsToday) &&
-      rawPomodoro.completedSessionsToday >= 0
-        ? Math.floor(rawPomodoro.completedSessionsToday)
-        : 0;
-    const lastSessionDateYmd =
-      typeof rawPomodoro.lastSessionDateYmd === "string"
-        ? rawPomodoro.lastSessionDateYmd
-        : "";
-
     return {
       version: 1,
       widgetStyle,
       chromeLayout,
       enabledWidgets,
-      pomodoro: {
-        presetMinutes,
-        status,
-        remainingMs,
-        targetEndAtMs: status === "running" ? targetEndAtMs : null,
-        completedSessionsToday,
-        lastSessionDateYmd,
-      },
+      // Existing installations stored the timer here before it had a window.
+      pomodoro: parsePomodoro(parsed.pomodoro),
     };
   } catch {
     return {
@@ -247,6 +249,7 @@ function dispatchWindowEvent(eventName: string): void {
 
 const UNINITIALIZED = Symbol("uninitialized");
 let cachedRawStorage: string | null | typeof UNINITIALIZED = UNINITIALIZED;
+let cachedTimerRaw: string | null | typeof UNINITIALIZED = UNINITIALIZED;
 let cachedZenPeek = false;
 let cachedSnapshot: UiStyleSnapshot = {
   ...DEFAULT_UI_STYLE_STATE,
@@ -257,11 +260,20 @@ let cachedSnapshot: UiStyleSnapshot = {
 
 export function getUiStyleSnapshot(): UiStyleSnapshot {
   const raw = readRawStorage(UI_STYLE_STORAGE_KEY);
+  const timerRaw = readRawStorage(POMODORO_STORAGE_KEY);
   const zenPeek = readZenPeekFromDataset();
-  if (raw === cachedRawStorage && zenPeek === cachedZenPeek) {
+  if (raw === cachedRawStorage && timerRaw === cachedTimerRaw && zenPeek === cachedZenPeek) {
     return cachedSnapshot;
   }
   const persisted = parseUiStylePersistedState(raw);
+  if (timerRaw !== null) {
+    try {
+      persisted.pomodoro = parsePomodoro(JSON.parse(timerRaw));
+    } catch {
+      persisted.pomodoro = { ...DEFAULT_UI_STYLE_STATE.pomodoro };
+    }
+  }
+  cachedTimerRaw = timerRaw;
   cachedRawStorage = raw;
   cachedZenPeek = zenPeek;
   cachedSnapshot = {
@@ -285,7 +297,7 @@ function subscribeUiStyle(onStoreChange: () => void): () => void {
     onStoreChange();
   };
   const handleStorage = (event: StorageEvent) => {
-    if (event.key === null || event.key === UI_STYLE_STORAGE_KEY) {
+    if (event.key === null || event.key === UI_STYLE_STORAGE_KEY || event.key === POMODORO_STORAGE_KEY) {
       handleChange();
     }
   };
@@ -309,7 +321,10 @@ function writePersistedState(
     pomodoro: { ...current.pomodoro },
   };
   const nextPersisted = updater(prevPersisted);
-  const serialized = JSON.stringify(nextPersisted);
+  const serialized = JSON.stringify({
+    ...nextPersisted,
+    pomodoro: cachedTimerRaw === null ? nextPersisted.pomodoro : undefined,
+  });
   try {
     if (typeof window !== "undefined") {
       window.localStorage?.setItem(UI_STYLE_STORAGE_KEY, serialized);
@@ -392,6 +407,9 @@ export function parseFocusTelemetryState(raw: string | null): FocusTelemetryStat
     return {
       version: 1,
       byDate,
+      ...(typeof parsed.lastPomodoroEndAtMs === "number" && Number.isSafeInteger(parsed.lastPomodoroEndAtMs)
+        ? { lastPomodoroEndAtMs: parsed.lastPomodoroEndAtMs }
+        : {}),
       pendingCompletionMinutes: pendingCompletionDateYmd ? pendingCompletionMinutes : null,
       pendingCompletionDateYmd: pendingCompletionMinutes ? pendingCompletionDateYmd : "",
     };
@@ -423,6 +441,7 @@ function writeFocusTelemetryState(
 ): FocusTelemetryState {
   const prev = getFocusTelemetrySnapshot();
   const rawNext = updater(prev);
+  if (rawNext === prev) return prev;
   const dateKeys = Object.keys(rawNext.byDate).sort();
   let nextByDate = rawNext.byDate;
   if (dateKeys.length > MAX_STORED_FOCUS_DAYS) {
@@ -436,16 +455,17 @@ function writeFocusTelemetryState(
     byDate: nextByDate,
   };
   const serialized = JSON.stringify(next);
-  cachedFocusRaw = serialized;
   cachedFocusSnapshot = next;
   try {
-    if (typeof window !== "undefined") {
-      window.localStorage?.setItem(FOCUS_TELEMETRY_STORAGE_KEY, serialized);
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.setItem(FOCUS_TELEMETRY_STORAGE_KEY, serialized);
+      cachedFocusRaw = serialized;
     }
   } catch {
     // Ignore storage quota errors while preserving in-memory snapshot
   }
   dispatchWindowEvent(FOCUS_TELEMETRY_CHANGE_EVENT);
+  pomodoroChannel?.postMessage(FOCUS_TELEMETRY_STORAGE_KEY);
   return next;
 }
 
@@ -471,14 +491,20 @@ export function recordFocusSessionCompletion(
   minutes: number,
   nowMs = Date.now(),
   sessionDelta = 1,
+  pomodoroEndAtMs?: number,
 ): FocusTelemetryState {
   const safeMinutes = Math.max(1, Math.round(minutes));
   const safeSessions = Math.max(1, Math.floor(sessionDelta));
   const todayYmd = formatLocalYmd(new Date(nowMs));
   return writeFocusTelemetryState((prev) => {
+    // More than one WebView may observe the same absolute deadline.
+    if (pomodoroEndAtMs !== undefined && prev.lastPomodoroEndAtMs === pomodoroEndAtMs) {
+      return prev;
+    }
     const existing = prev.byDate[todayYmd] ?? { minutes: 0, sessions: 0 };
     return {
-      version: 1,
+      ...prev,
+      ...(pomodoroEndAtMs !== undefined ? { lastPomodoroEndAtMs: pomodoroEndAtMs } : {}),
       byDate: {
         ...prev.byDate,
         [todayYmd]: {
@@ -512,6 +538,7 @@ export function dismissPendingFocusCompletion(): FocusTelemetryState {
 const pomodoroTickListeners = new Set<() => void>();
 let pomodoroTickerId: number | null = null;
 let pomodoroTickNowMs = 0;
+let pomodoroChannel: BroadcastChannel | null = null;
 
 function notifyPomodoroTickListeners(): void {
   for (const listener of pomodoroTickListeners) {
@@ -560,14 +587,44 @@ function syncPomodoroTicker(): void {
   }
 }
 
+function refreshPomodoroWindow(): void {
+  pomodoroTickNowMs = Date.now();
+  completeExpiredPomodoroIfNeeded(pomodoroTickNowMs);
+  dispatchWindowEvent(UI_STYLE_CHANGE_EVENT);
+  dispatchWindowEvent(FOCUS_TELEMETRY_CHANGE_EVENT);
+  notifyPomodoroTickListeners();
+}
+
 function subscribePomodoroTick(onStoreChange: () => void): () => void {
   pomodoroTickListeners.add(onStoreChange);
+  if (pomodoroTickListeners.size === 1) {
+    // Treat messages as invalidations, never as snapshots: a late notification
+    // must read the latest persisted deadline rather than restore an old one.
+    if (typeof window.BroadcastChannel === "function") {
+      try {
+        pomodoroChannel = new window.BroadcastChannel(POMODORO_STORAGE_KEY);
+        pomodoroChannel.onmessage = refreshPomodoroWindow;
+      } catch {
+        // The storage event remains available in restricted WebViews.
+      }
+    }
+    window.addEventListener("focus", refreshPomodoroWindow);
+    window.addEventListener("pageshow", refreshPomodoroWindow);
+    document.addEventListener("visibilitychange", refreshPomodoroWindow);
+  }
   const unsubscribeStyle = subscribeUiStyle(() => {
     syncPomodoroTicker();
   });
   syncPomodoroTicker();
   return () => {
     pomodoroTickListeners.delete(onStoreChange);
+    if (pomodoroTickListeners.size === 0) {
+      pomodoroChannel?.close();
+      pomodoroChannel = null;
+      window.removeEventListener("focus", refreshPomodoroWindow);
+      window.removeEventListener("pageshow", refreshPomodoroWindow);
+      document.removeEventListener("visibilitychange", refreshPomodoroWindow);
+    }
     unsubscribeStyle();
     syncPomodoroTicker();
   };
@@ -638,136 +695,109 @@ export function resetBentoWidgets(): UiStyleSnapshot {
   }));
 }
 
-export function selectPomodoroPreset(
-  presetMinutes: PomodoroPresetMinutes,
-): UiStyleSnapshot {
-  const next = writePersistedState((prev) => ({
-    ...prev,
-    pomodoro: {
-      ...prev.pomodoro,
-      presetMinutes,
-      status: "idle",
-      remainingMs: presetMinutes * 60 * 1000,
-      targetEndAtMs: null,
-    },
-  }));
-  syncPomodoroTicker();
-  return next;
+function writePomodoro(pomodoro: PomodoroState, now = Date.now()): UiStyleSnapshot {
+  const current = getUiStyleSnapshot();
+  const serialized = JSON.stringify(pomodoro);
+  try {
+    window.localStorage.setItem(POMODORO_STORAGE_KEY, serialized);
+    cachedTimerRaw = serialized;
+  } catch {
+    // Keep the current window usable when persistence is unavailable.
+  }
+  cachedSnapshot = { ...current, pomodoro };
+  pomodoroTickNowMs = pomodoroTickListeners.size ? now : 0;
+  dispatchWindowEvent(UI_STYLE_CHANGE_EVENT);
+  pomodoroChannel?.postMessage(POMODORO_STORAGE_KEY);
+  notifyPomodoroTickListeners();
+  return cachedSnapshot;
+}
+
+function idleTimer(
+  previous: PomodoroState,
+  phase: PomodoroPhase,
+  minutes = previous.presetMinutes,
+): PomodoroState {
+  return {
+    ...previous,
+    phase,
+    presetMinutes: minutes,
+    status: "idle",
+    remainingMs: durationMs(phase, minutes),
+    targetEndAtMs: null,
+  };
+}
+
+export function selectPomodoroPreset(minutes: PomodoroPresetMinutes): UiStyleSnapshot {
+  completeExpiredPomodoroIfNeeded();
+  return writePomodoro(idleTimer(getUiStyleSnapshot().pomodoro, "focus", minutes));
+}
+
+export function selectPomodoroPhase(phase: PomodoroPhase): UiStyleSnapshot {
+  completeExpiredPomodoroIfNeeded();
+  return writePomodoro(idleTimer(getUiStyleSnapshot().pomodoro, phase));
+}
+
+function nextPhase(pomodoro: PomodoroState): PomodoroPhase {
+  if (pomodoro.status !== "completed") return pomodoro.phase;
+  return pomodoro.phase === "focus" ? "break" : "focus";
 }
 
 export function startPausePomodoro(nowMs?: number): UiStyleSnapshot {
-  const safeNowMs =
-    typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
-  const next = writePersistedState((prev) => {
-    const p = prev.pomodoro;
-    const todayYmd = formatLocalYmd(new Date(safeNowMs));
-    const sessionsToday =
-      p.lastSessionDateYmd === todayYmd ? p.completedSessionsToday : 0;
-
-    if (p.status === "running") {
-      const remaining =
-        p.targetEndAtMs !== null
-          ? Math.max(0, p.targetEndAtMs - safeNowMs)
-          : p.remainingMs;
-      return {
-        ...prev,
-        pomodoro: {
-          ...p,
-          status: "paused",
-          remainingMs: remaining,
-          targetEndAtMs: null,
-          completedSessionsToday: sessionsToday,
-          lastSessionDateYmd: todayYmd,
-        },
-      };
-    }
-
-    const baseRemaining =
-      p.status === "completed" || p.remainingMs <= 0
-        ? p.presetMinutes * 60 * 1000
-        : p.remainingMs;
-
-    return {
-      ...prev,
-      pomodoro: {
-        ...p,
-        status: "running",
-        remainingMs: baseRemaining,
-        targetEndAtMs: safeNowMs + baseRemaining,
-        completedSessionsToday: sessionsToday,
-        lastSessionDateYmd: todayYmd,
-      },
-    };
-  });
-
-  if (pomodoroTickListeners.size > 0) {
-    pomodoroTickNowMs = safeNowMs;
-    syncPomodoroTicker();
-    notifyPomodoroTickListeners();
+  const now = typeof nowMs === "number" && Number.isFinite(nowMs) ? nowMs : Date.now();
+  if (completeExpiredPomodoroIfNeeded(now)) return getUiStyleSnapshot();
+  const { pomodoro } = getUiStyleSnapshot();
+  if (pomodoro.status === "running") {
+    return writePomodoro({
+      ...pomodoro,
+      status: "paused",
+      remainingMs: getLivePomodoroRemainingMs(pomodoro, now),
+      targetEndAtMs: null,
+    }, now);
   }
-  return next;
+  // An expired timer stays at 00:00 until the user explicitly starts the next phase.
+  const phase = nextPhase(pomodoro);
+  const remainingMs = pomodoro.status === "paused" && pomodoro.remainingMs > 0
+    ? pomodoro.remainingMs
+    : durationMs(phase, pomodoro.presetMinutes);
+  const today = formatLocalYmd(new Date(now));
+  return writePomodoro({
+    ...pomodoro,
+    phase,
+    status: "running",
+    remainingMs,
+    targetEndAtMs: now + remainingMs,
+    completedSessionsToday: pomodoro.lastSessionDateYmd === today ? pomodoro.completedSessionsToday : 0,
+    lastSessionDateYmd: today,
+  }, now);
 }
 
 export function resetPomodoro(): UiStyleSnapshot {
-  const next = writePersistedState((prev) => ({
-    ...prev,
-    pomodoro: {
-      ...prev.pomodoro,
-      status: "idle",
-      remainingMs: prev.pomodoro.presetMinutes * 60 * 1000,
-      targetEndAtMs: null,
-    },
-  }));
-  syncPomodoroTicker();
-  return next;
+  completeExpiredPomodoroIfNeeded();
+  const { pomodoro } = getUiStyleSnapshot();
+  return writePomodoro(idleTimer(pomodoro, pomodoro.phase));
 }
 
 export function completeExpiredPomodoroIfNeeded(nowMs = Date.now()): boolean {
-  const snapshot = getUiStyleSnapshot();
-  const { pomodoro } = snapshot;
-  if (
-    pomodoro.status !== "running" ||
-    pomodoro.targetEndAtMs === null ||
-    pomodoro.targetEndAtMs > nowMs
-  ) {
-    return false;
-  }
+  const { pomodoro } = getUiStyleSnapshot();
+  const endAt = pomodoro.targetEndAtMs;
+  if (pomodoro.status !== "running" || endAt === null || endAt > nowMs) return false;
 
-  let completed = false;
-  let completedPresetMinutes: PomodoroPresetMinutes = pomodoro.presetMinutes;
-  writePersistedState((prev) => {
-    if (
-      prev.pomodoro.status !== "running" ||
-      prev.pomodoro.targetEndAtMs === null ||
-      prev.pomodoro.targetEndAtMs > nowMs
-    ) {
-      return prev;
-    }
-    completed = true;
-    completedPresetMinutes = prev.pomodoro.presetMinutes;
-    const todayYmd = formatLocalYmd(new Date(nowMs));
-    const priorCount =
-      prev.pomodoro.lastSessionDateYmd === todayYmd
-        ? prev.pomodoro.completedSessionsToday
-        : 0;
-    return {
-      ...prev,
-      pomodoro: {
-        ...prev.pomodoro,
-        status: "completed",
-        remainingMs: 0,
-        targetEndAtMs: null,
-        completedSessionsToday: priorCount + 1,
-        lastSessionDateYmd: todayYmd,
-      },
-    };
-  });
-
-  if (completed) {
-    recordFocusSessionCompletion(completedPresetMinutes, nowMs, 1);
-    syncPomodoroTicker();
+  // After sleep or a restart, credit the actual finishing day, not the reopening day.
+  const endedOn = formatLocalYmd(new Date(endAt));
+  const count = pomodoro.lastSessionDateYmd === endedOn ? pomodoro.completedSessionsToday : 0;
+  const isFocus = pomodoro.phase === "focus";
+  writePomodoro({
+    ...pomodoro,
+    status: "completed",
+    remainingMs: 0,
+    targetEndAtMs: null,
+    completedSessionsToday: count + (isFocus ? 1 : 0),
+    lastSessionDateYmd: endedOn,
+  }, nowMs);
+  if (isFocus) {
+    recordFocusSessionCompletion(pomodoro.presetMinutes, endAt, 1, endAt);
   }
-  return completed;
+  return true;
 }
 
 function getLivePomodoroRemainingMs(
@@ -775,7 +805,7 @@ function getLivePomodoroRemainingMs(
   nowMs = Date.now(),
 ): number {
   if (pomodoro.status === "running" && pomodoro.targetEndAtMs !== null) {
-    return Math.max(0, pomodoro.targetEndAtMs - nowMs);
+    return Math.max(0, Math.min(pomodoro.remainingMs, pomodoro.targetEndAtMs - nowMs));
   }
   return Math.max(0, pomodoro.remainingMs);
 }
@@ -807,6 +837,9 @@ export function useUiStyleStore(): UiStyleSnapshot {
 
 export interface LivePomodoroCountdown {
   pomodoro: PomodoroState;
+  nextPhase: PomodoroPhase;
+  durationMs: number;
+  progressPct: number;
   isRunning: boolean;
   remainingMs: number;
   formattedClock: string;
@@ -826,12 +859,16 @@ export function usePomodoroCountdown(): LivePomodoroCountdown {
 
   const effectiveNowMs = tickerNowMs > 0 ? tickerNowMs : mountNowMs;
   const remainingMs = getLivePomodoroRemainingMs(pomodoro, effectiveNowMs);
+  const duration = durationMs(pomodoro.phase, pomodoro.presetMinutes);
   const todayYmd = formatLocalYmd(new Date(effectiveNowMs));
   const todayCompletedSessions =
     pomodoro.lastSessionDateYmd === todayYmd ? pomodoro.completedSessionsToday : 0;
 
   return {
     pomodoro,
+    nextPhase: nextPhase(pomodoro),
+    durationMs: duration,
+    progressPct: Math.min(100, Math.max(0, (1 - remainingMs / duration) * 100)),
     isRunning: pomodoro.status === "running",
     remainingMs,
     formattedClock: formatPomodoroClock(remainingMs),

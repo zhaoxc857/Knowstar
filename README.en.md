@@ -235,6 +235,10 @@ See the [OpenAI open-source integration guide](https://developers.openai.com/siw
 
 Defense-in-depth boundaries include **OS Keychain API secret storage**, **hard RBAC per-agent tool allowlists**, **frozen dataset write locks**, **zero-IPC `ks-sandbox://` widget isolation**, **TOCTOU-safe `ks-media://` canonical path containment**, and **per-hop DNS-pinned SSRF protection** for OA PDF downloads.
 
+### Use the floating timer
+
+Choose a 15, 25 or 45 minute focus session on the home screen. Starting a session opens a draggable, always-on-top clock. Closing it keeps the timer running. Click the countdown in the top bar or the window button on the home card to bring it back. After a focus session, you can start a five-minute break.
+
 <a id="repository-layout--development"></a>
 ## Repository Layout &amp; Development
 

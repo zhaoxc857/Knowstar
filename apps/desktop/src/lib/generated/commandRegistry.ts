@@ -81,6 +81,7 @@ export const TAURI_COMMANDS = [
   "plan_generate_schedule",
   "plan_list",
   "plan_upsert",
+  "pomodoro_window_set_visible",
   "practice_generate",
   "practice_import_exam",
   "preview_prereq_check",

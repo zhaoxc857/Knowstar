@@ -259,6 +259,8 @@ export function isProviderReady(
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
+  pomodoroWindowSetVisible: (visible: boolean) =>
+    invoke<void>("pomodoro_window_set_visible", { visible }),
   settingsGet: () => invoke<AppSettings>("settings_get"),
   settingsSet: (settings: AppSettings) => invoke<void>("settings_set", { settings }),
   appearanceGet: () => invoke<AppearanceSettings>("appearance_get"),

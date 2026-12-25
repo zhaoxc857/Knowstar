@@ -19,6 +19,7 @@ import {
 import {
   setChromeLayout,
   startPausePomodoro,
+  POMODORO_STORAGE_KEY,
   UI_STYLE_STORAGE_KEY,
 } from "@/stores/uiStyleStore";
 import { renderWithProviders } from "@/test/testUtils";
@@ -55,6 +56,7 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     window.localStorage?.removeItem("knowstar.sidebarCollapsed");
     window.localStorage?.removeItem("knowstar.learningSubnavOpen");
     window.localStorage?.removeItem(UI_STYLE_STORAGE_KEY);
+    window.localStorage?.removeItem(POMODORO_STORAGE_KEY);
     window.localStorage?.removeItem(TUTOR_PANEL_WIDTH_STORAGE_KEY);
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
     useTutorDrawerStore.setState({ isOpen: false, panelWidth: DEFAULT_TUTOR_PANEL_WIDTH });

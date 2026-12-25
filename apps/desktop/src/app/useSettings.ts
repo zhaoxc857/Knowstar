@@ -48,9 +48,10 @@ export function useSettings() {
   }, [resolvedTheme]);
 
   useEffect(() => {
-    if (settings && i18n.language !== settings.uiLang) {
+    if (!settings) return;
+    document.documentElement.lang = settings.uiLang;
+    if (i18n.language !== settings.uiLang) {
       void i18n.changeLanguage(settings.uiLang);
-      document.documentElement.lang = settings.uiLang;
     }
   }, [settings]);
 

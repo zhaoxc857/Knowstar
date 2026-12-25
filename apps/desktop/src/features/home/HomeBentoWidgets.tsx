@@ -3,14 +3,14 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Activity,
   CheckCircle2,
+  Coffee,
   Cpu,
   Flame,
   FolderSync,
   Layers,
   LayoutGrid,
   ListChecks,
-  Pause,
-  Play,
+  PictureInPicture2,
   RotateCcw,
   Rows3,
   Scissors,
@@ -25,10 +25,10 @@ import {
   BENTO_WIDGET_IDS,
   dismissPendingFocusCompletion,
   resetBentoWidgets,
-  resetPomodoro,
+  selectPomodoroPhase,
   selectPomodoroPreset,
   setWidgetStyle,
-  startPausePomodoro,
+  SHORT_BREAK_MINUTES,
   toggleBentoWidget,
   useFocusTelemetry,
   usePomodoroCountdown,
@@ -39,6 +39,8 @@ import {
 import { useErrorText } from "@/lib/errors";
 import { api, type PlanDailyTaskView } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { PomodoroControls } from "@/features/pomodoro/PomodoroMini";
+import { showPomodoroWindow } from "@/features/pomodoro/pomodoroWindow";
 
 export interface HomeBentoWidgetsProps {
   completedTodayCount: number;
@@ -59,7 +61,8 @@ export interface HomeBentoWidgetsProps {
   onOpenTaskDrawer: () => void;
 }
 
-const POMODORO_PRESETS: readonly PomodoroPresetMinutes[] = [25, 45, 15] as const;
+const POMODORO_PRESETS: readonly PomodoroPresetMinutes[] = [15, 25, 45] as const;
+const presetStyle = "inline-flex h-6 flex-1 items-center justify-center rounded-full text-muted-foreground transition-colors enabled:hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default";
 
 function formatCompactTokensLocal(tokens: number): string {
   if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
@@ -90,12 +93,14 @@ export function HomeBentoWidgets({
   const qc = useQueryClient();
   const errorText = useErrorText();
   const { widgetStyle, enabledWidgets } = useUiStyleStore();
-  const {
-    pomodoro,
-    formattedClock,
-    todayCompletedSessions,
-    todayYmd,
-  } = usePomodoroCountdown();
+  const timer = usePomodoroCountdown();
+  const { pomodoro, todayCompletedSessions, todayYmd } = timer;
+  const timerLocked = timer.isRunning || pomodoro.status === "paused";
+  const [miniUnavailable, setMiniUnavailable] = useState(false);
+  function openFloatingTimer() {
+    setMiniUnavailable(false);
+    void showPomodoroWindow().catch(() => setMiniUnavailable(true));
+  }
   const {
     todayFocusMinutes,
     focusStreakDays,
@@ -423,104 +428,83 @@ export function HomeBentoWidgets({
           {enabledWidgets.pomodoro && (
             <div
               data-testid="bento-widget-pomodoro"
-              className="ks-glass-surface flex min-w-0 flex-col justify-between gap-3 rounded-2xl border p-4"
+              className="ks-glass-surface @container/timer flex min-w-0 flex-col justify-between gap-2.5 rounded-2xl border p-4"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5">
-                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400">
-                    <Timer className="size-4" />
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                    {pomodoro.phase === "break" ? <Coffee className="size-4" /> : <Timer className="size-4" />}
                   </div>
-                  <span className="text-[13px] leading-5 font-medium text-foreground">
-                    {t("home.bento.pomodoroTitle", { defaultValue: "专注番茄钟" })}
+                  <span className="truncate text-[13px] leading-5 font-medium text-foreground">
+                    {t("home.bento.pomodoroTitle")}
                   </span>
                 </div>
-
-                <div className="inline-flex items-center gap-0.5 rounded-full border border-border/70 bg-muted/40 p-0.5 text-[11px] tabular-nums">
-                  {POMODORO_PRESETS.map((mins) => (
+                <button
+                  type="button"
+                  data-testid="pomodoro-show-mini"
+                  title={t("home.bento.pomodoroShowMini")}
+                  aria-label={t("home.bento.pomodoroShowMini")}
+                  onClick={openFloatingTimer}
+                  className="inline-flex size-8 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring"
+                >
+                  <PictureInPicture2 className="size-4" />
+                </button>
+              </div>
+              <div
+                role="group"
+                aria-label={t("home.bento.pomodoroMode")}
+                className="flex min-w-0 items-center gap-0.5 rounded-full bg-muted/60 p-0.5 text-[11px] font-medium tabular-nums"
+              >
+                {POMODORO_PRESETS.map((mins) => {
+                  const selected = pomodoro.phase === "focus" && pomodoro.presetMinutes === mins;
+                  return (
                     <button
                       key={mins}
                       type="button"
                       data-testid={`pomodoro-preset-${mins}`}
-                      aria-pressed={pomodoro.presetMinutes === mins}
+                      aria-label={t("home.bento.pomodoroPreset", { minutes: mins })}
+                      aria-pressed={selected}
+                      disabled={timerLocked}
                       onClick={() => selectPomodoroPreset(mins)}
-                      className={cn(
-                        "rounded-full px-2 py-0.5 font-medium transition-colors",
-                        pomodoro.presetMinutes === mins
-                          ? "ks-glass-pill text-foreground shadow-xs"
-                          : "text-muted-foreground hover:text-foreground",
-                      )}
+                      className={cn(presetStyle, selected && "ks-glass-pill text-primary shadow-xs")}
                     >
                       {mins}m
                     </button>
-                  ))}
-                </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  data-testid="pomodoro-preset-break"
+                  aria-label={t("home.bento.pomodoroBreakPreset", { minutes: SHORT_BREAK_MINUTES })}
+                  aria-pressed={pomodoro.phase === "break"}
+                  disabled={timerLocked}
+                  onClick={() => selectPomodoroPhase("break")}
+                  className={cn(
+                    presetStyle,
+                    "gap-1",
+                    pomodoro.phase === "break" && "ks-glass-pill text-primary shadow-xs",
+                  )}
+                >
+                  <Coffee className="size-3.5" />
+                  {SHORT_BREAK_MINUTES}m
+                </button>
               </div>
-
-              <div className="space-y-1">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div
-                    data-testid="pomodoro-countdown"
-                    className="text-2xl font-bold tracking-tight tabular-nums text-amber-600 dark:text-amber-400"
-                  >
-                    {formattedClock}
-                  </div>
-                  <div className="flex shrink-0 items-center gap-1.5">
-                    <button
-                      type="button"
-                      data-testid="pomodoro-start-pause-btn"
-                      onClick={() => startPausePomodoro()}
-                      className="ks-glass-pill inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-amber-500/45"
-                    >
-                      {pomodoro.status === "running" ? (
-                        <>
-                          <Pause className="size-3 text-amber-500" />
-                          <span>
-                            {t("home.bento.pomodoroPause", { defaultValue: "暂停" })}
-                          </span>
-                        </>
-                      ) : pomodoro.status === "paused" ? (
-                        <>
-                          <Play className="size-3 text-amber-500" />
-                          <span>
-                            {t("home.bento.pomodoroResume", { defaultValue: "继续" })}
-                          </span>
-                        </>
-                      ) : (
-                        <>
-                          <Play className="size-3 text-amber-500" />
-                          <span>
-                            {t("home.bento.pomodoroStart", {
-                              defaultValue: "开始专注",
-                            })}
-                          </span>
-                        </>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      data-testid="pomodoro-reset-btn"
-                      aria-label={t("home.bento.pomodoroReset", {
-                        defaultValue: "重置",
-                      })}
-                      onClick={resetPomodoro}
-                      className="ks-glass-pill inline-flex size-7 items-center justify-center rounded-full border text-muted-foreground transition-colors hover:text-foreground"
-                    >
-                      <RotateCcw className="size-3.5" />
-                    </button>
-                  </div>
-                </div>
+              <PomodoroControls timer={timer} onStartFocus={openFloatingTimer} />
+              {miniUnavailable && (
+                <p role="status" className="text-xs text-muted-foreground">
+                  {t("home.bento.pomodoroWindowError")}
+                </p>
+              )}
+              <div>
                 <div
                   data-testid="pomodoro-sessions-today"
                   className="text-xs leading-5 text-muted-foreground tabular-nums"
+                  aria-live="polite"
                 >
                   {pomodoro.status === "completed" && (
-                    <>{t("home.bento.pomodoroDone", { defaultValue: "专注完成！休息一下" })} · </>
+                    <>{pomodoro.phase === "focus" ? t("home.bento.pomodoroDone") : t("home.bento.pomodoroBreakDone")} · </>
                   )}
-                  {t("home.bento.pomodoroSessions", {
-                    count: todayCompletedSessions,
-                    defaultValue: "今日已完成 {{count}} 轮",
-                  })}
+                  {t("home.bento.pomodoroSessions", { count: todayCompletedSessions })}
                 </div>
                 <div
                   data-testid="pomodoro-focus-telemetry"

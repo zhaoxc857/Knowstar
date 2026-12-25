@@ -4,6 +4,7 @@ import {
   BookOpen,
   BookOpenCheck,
   CalendarCheck,
+  Coffee,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -28,7 +29,8 @@ import {
   Timer,
   X,
 } from "lucide-react";
-import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router";
+import { showPomodoroWindow } from "@/features/pomodoro/pomodoroWindow";
+import { NavLink, Outlet, useLocation, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useQuery } from "@tanstack/react-query";
 import { AppearanceProvider } from "@/app/AppearanceProvider";
@@ -136,7 +138,6 @@ const viewportWidth = () => window.innerWidth;
 export function AppShell() {
   const { t } = useTranslation();
   const location = useLocation();
-  const navigate = useNavigate();
   const { settings, update, resolvedTheme } = useSettings();
   const { appearance, updateAppearance } = useAppearance();
   const uiStyle = useUiStyleStore();
@@ -662,11 +663,15 @@ export function AppShell() {
               <button
                 type="button"
                 data-testid="topbar-pomodoro-pill"
-                title={t("home.bento.pomodoroTitle")}
-                onClick={() => navigate("/")}
+                title={t("home.bento.pomodoroShowMini")}
+                onClick={() => void showPomodoroWindow()}
                 className="ks-glass-surface inline-flex h-8 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-xs font-semibold text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
               >
-                <Timer className="size-3.5 text-amber-500" />
+                {pomodoroCountdown.pomodoro.phase === "break" ? (
+                  <Coffee className="size-3.5" />
+                ) : (
+                  <Timer className="size-3.5 text-amber-500" />
+                )}
                 <span className="font-mono tabular-nums">
                   {pomodoroCountdown.formattedClock}
                 </span>

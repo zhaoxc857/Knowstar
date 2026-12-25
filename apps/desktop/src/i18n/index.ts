@@ -34,18 +34,32 @@ export function detectLang(): Lang {
   return nav.toLowerCase().startsWith("zh") ? "zh-CN" : "en-US";
 }
 
+let langSyncAttached = false;
+
+function syncDocumentLang(code: string) {
+  if (typeof document !== "undefined") {
+    document.documentElement.lang = normalizeLang(code);
+  }
+}
+
 export async function initI18n(lang: Lang) {
+  const resolved = normalizeLang(lang);
+  if (!langSyncAttached) {
+    langSyncAttached = true;
+    i18n.on("languageChanged", syncDocumentLang);
+  }
   if (i18n.isInitialized) {
-    if (i18n.language !== lang) {
-      await i18n.changeLanguage(lang);
+    if (i18n.language !== resolved) {
+      await i18n.changeLanguage(resolved);
     }
+    syncDocumentLang(resolved);
     return i18n;
   }
   await i18n
     .use(lazyLocaleBackend)
     .use(initReactI18next)
     .init({
-      lng: lang,
+      lng: resolved,
       supportedLngs: [...SUPPORTED_LANGS],
       load: "currentOnly",
       fallbackLng: (code) =>
@@ -55,6 +69,7 @@ export async function initI18n(lang: Lang) {
       interpolation: { escapeValue: false },
       returnNull: false,
     });
+  syncDocumentLang(resolved);
   return i18n;
 }
 

@@ -160,6 +160,17 @@ pub fn run() {
             updater::register_updater_if_configured(app.handle())?;
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(timer) = window.get_webview_window("pomodoro")
+            {
+                // The clock must not keep the app alive after the workspace exits.
+                if timer.destroy().is_err() {
+                    window.app_handle().exit(0);
+                }
+            }
+        })
         .register_uri_scheme_protocol("ks-sandbox", |ctx, req| {
             let state = ctx.app_handle().state::<Arc<AppState>>();
             interactive::handle_ks_sandbox_request(state.inner(), &req.uri().to_string())
@@ -174,6 +185,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
+            commands::pomodoro_window_set_visible,
             commands::settings_get,
             commands::settings_set,
             commands::appearance_get,

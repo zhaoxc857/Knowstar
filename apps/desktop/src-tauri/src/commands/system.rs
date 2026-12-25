@@ -35,6 +35,77 @@ pub fn app_info(state: State<'_, Arc<AppState>>) -> AppInfo {
     }
 }
 
+// Keep WebView creation off the main event loop on Windows. Only this fixed
+// local page can be opened, and the mini window may only dismiss itself.
+#[tauri::command]
+pub async fn pomodoro_window_set_visible(
+    window: tauri::WebviewWindow,
+    visible: bool,
+) -> AppResult<()> {
+    use tauri::Manager;
+    static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    const LABEL: &str = "pomodoro";
+    const WIDTH: f64 = 300.0;
+    const HEIGHT: f64 = 110.0;
+    let _guard = SERIAL.lock().await;
+    if window.label() != "main" && (visible || window.label() != LABEL) {
+        return Err(AppError::invalid_input("Unexpected timer window"));
+    }
+    let app = window.app_handle();
+    let fail = |err: tauri::Error| AppError::unknown(format!("Pomodoro window: {err}"));
+    if !visible {
+        if let Some(timer) = app.get_webview_window(LABEL) {
+            timer.destroy().map_err(fail)?;
+        }
+        return Ok(());
+    }
+    let timer = match app.get_webview_window(LABEL) {
+        Some(existing) => existing,
+        None => {
+            let timer = tauri::WebviewWindowBuilder::new(
+                app,
+                LABEL,
+                tauri::WebviewUrl::App("index.html".into()),
+            )
+            .title("KnowStar · Pomodoro")
+            .inner_size(WIDTH, HEIGHT)
+            .decorations(false)
+            .resizable(false)
+            .maximizable(false)
+            .minimizable(false)
+            .skip_taskbar(true)
+            .always_on_top(true)
+            .visible(false)
+            .build()
+            .map_err(fail)?;
+            // Use the monitor containing the workspace, including its DPI and
+            // taskbar insets. Reopening an existing clock keeps its position.
+            if let Ok(Some(monitor)) = window.current_monitor() {
+                let area = monitor.work_area();
+                let scale = monitor.scale_factor();
+                let x = (area.size.width as f64 - (WIDTH + 20.0) * scale).max(0.0);
+                let y = (area.size.height as f64 - HEIGHT * scale).clamp(0.0, 72.0 * scale);
+                let _ = timer.set_position(tauri::PhysicalPosition::new(
+                    area.position.x + x.round() as i32,
+                    area.position.y + y.round() as i32,
+                ));
+            }
+            timer
+        }
+    };
+    if app.get_webview_window("main").is_none() {
+        let _ = timer.destroy();
+        return Err(AppError::cancelled("Workspace closed"));
+    }
+    let _ = timer.unminimize();
+    if let Err(err) = timer.show() {
+        let _ = timer.destroy();
+        return Err(fail(err));
+    }
+    let _ = timer.set_focus();
+    Ok(())
+}
+
 #[tauri::command]
 pub fn settings_get(state: State<'_, Arc<AppState>>) -> AppResult<AppSettings> {
     let conn = state.db_read()?;

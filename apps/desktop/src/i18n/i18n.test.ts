@@ -1,5 +1,5 @@
-import { describe, expect, it } from "vitest";
-import i18n from "@/i18n";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import i18n, { detectLang, initI18n } from "@/i18n";
 import zhCN from "@/locales/zh-CN.json";
 import enUS from "@/locales/en-US.json";
 
@@ -19,6 +19,11 @@ describe("i18n resources", () => {
   const zhKeys = flatten(zhCN).sort();
   const enKeys = flatten(enUS).sort();
 
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    await initI18n("zh-CN");
+  });
+
   it("zh-CN and en-US have identical keys", () => {
     expect(enKeys).toEqual(zhKeys);
   });
@@ -37,5 +42,26 @@ describe("i18n resources", () => {
     await i18n.changeLanguage("zh-CN");
     expect(i18n.language).toBe("zh-CN");
     expect(i18n.t("home.welcome")).toBe("欢迎使用 KnowStar");
+  });
+
+  it("syncs document.documentElement.lang from index.html zh-CN default during initI18n(detectLang()) and changeLanguage", async () => {
+    document.documentElement.lang = "zh-CN";
+    vi.spyOn(window.navigator, "language", "get").mockReturnValue("en-US");
+
+    expect(detectLang()).toBe("en-US");
+    await initI18n(detectLang());
+    expect(i18n.language).toBe("en-US");
+    expect(document.documentElement.lang).toBe("en-US");
+
+    // Re-calling initI18n when i18n.language already matches still heals stale <html lang>
+    document.documentElement.lang = "zh-CN";
+    await initI18n("en-US");
+    expect(document.documentElement.lang).toBe("en-US");
+
+    await i18n.changeLanguage("zh-CN");
+    expect(document.documentElement.lang).toBe("zh-CN");
+
+    await i18n.changeLanguage("en-US");
+    expect(document.documentElement.lang).toBe("en-US");
   });
 });
