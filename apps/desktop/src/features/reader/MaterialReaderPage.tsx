@@ -260,6 +260,7 @@ function ReaderBody({
 
   const initialParsed = parsePageParam(searchParams.get("page"));
   const chunkIdParam = searchParams.get("chunkId")?.trim() || null;
+  const projectIdParam = searchParams.get("projectId")?.trim() || null;
 
   const [currentPage, setCurrentPage] = useState(initialParsed.page);
   const [activeSectionId, setActiveSectionId] = useState<string | null>(null);
@@ -306,6 +307,10 @@ function ReaderBody({
     retry: false,
   });
   const researchPaper = researchPaperQuery.data ?? null;
+  const activePaperProjectId =
+    researchPaper && projectIdParam && researchPaper.projectIds.includes(projectIdParam)
+      ? projectIdParam
+      : undefined;
 
   const annotationsQuery = useQuery({
     queryKey: ["materialAnnotations", materialId],
@@ -418,6 +423,7 @@ function ReaderBody({
         {
           scopeType: researchPaper ? "paper" : "material",
           scopeId: researchPaper ? researchPaper.id : mat.id,
+          ...(researchPaper && activePaperProjectId ? { paperProjectId: activePaperProjectId } : {}),
           materialId: mat.id,
           page: ann.page,
           sectionTitle: deepest?.title ?? null,
@@ -427,7 +433,15 @@ function ReaderBody({
         { draftPrompt },
       );
     },
-    [detailQuery.data?.material, detailQuery.data?.sections, i18n.language, onDismissOverlay, openTutor, researchPaper],
+    [
+      activePaperProjectId,
+      detailQuery.data?.material,
+      detailQuery.data?.sections,
+      i18n.language,
+      onDismissOverlay,
+      openTutor,
+      researchPaper,
+    ],
   );
 
   const saveQuickNoteMutation = useMutation({
@@ -761,6 +775,7 @@ function ReaderBody({
         {
           scopeType: researchPaper ? "paper" : "material",
           scopeId: researchPaper ? researchPaper.id : mat.id,
+          ...(researchPaper && activePaperProjectId ? { paperProjectId: activePaperProjectId } : {}),
           materialId: mat.id,
           page: currentPage,
           sectionTitle: deepest?.title ?? null,
@@ -771,6 +786,7 @@ function ReaderBody({
       );
     },
     [
+      activePaperProjectId,
       currentPage,
       detailQuery.data?.material,
       detailQuery.data?.sections,
@@ -875,6 +891,9 @@ function ReaderBody({
               openTutor({
                 scopeType: researchPaper ? "paper" : "material",
                 scopeId: researchPaper ? researchPaper.id : material.id,
+                ...(researchPaper && activePaperProjectId
+                  ? { paperProjectId: activePaperProjectId }
+                  : {}),
                 materialId: material.id,
                 page: currentPage,
                 sectionTitle: deepest?.title ?? null,

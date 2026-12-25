@@ -11,8 +11,10 @@ import {
   type Course,
   type Material,
   type MistakeView,
+  type PaperView,
   type StudyPlan,
 } from "@/lib/ipc";
+import { materialAnnotationsApi } from "@/lib/materialAnnotationsIpc";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
 
@@ -650,5 +652,197 @@ describe("Tutor context integrations", () => {
         materialId: null,
       }),
     );
+  });
+
+  it("passes active ?projectId= to header, selection, and annotation openTutor entrypoints on MaterialReaderPage", async () => {
+    const sharedPaperMat: Material = {
+      ...SAMPLE_MATERIAL,
+      id: "m_shared_paper",
+      courseId: "__research_library__",
+      title: "SharedAttention.md",
+    };
+    const sharedPaper: PaperView = {
+      id: "paper_shared",
+      materialId: "m_shared_paper",
+      materialParseStatus: "ready",
+      title: "Shared Attention Paper",
+      authors: ["Ashish Vaswani"],
+      year: 2017,
+      venue: "NeurIPS",
+      abstractText: "Transformers across dual projects",
+      doi: null,
+      arxivId: "1706.03762",
+      s2Id: null,
+      openalexId: null,
+      url: null,
+      pdfUrl: null,
+      isOpenAccess: true,
+      citationCount: 1000,
+      referenceCount: 40,
+      bibtexRaw: null,
+      tags: [],
+      readStatus: "reading",
+      rating: 0,
+      tldrJson: null,
+      reproChecklistJson: null,
+      sourceProvider: "arxiv",
+      projectIds: ["proj_A", "proj_B"],
+      noteCount: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    vi.spyOn(api, "materialGet").mockResolvedValue({
+      material: sharedPaperMat,
+      sections: [
+        {
+          id: "sec_intro",
+          materialId: "m_shared_paper",
+          parentId: null,
+          ord: 0,
+          level: 1,
+          title: "Introduction",
+          pageStart: 1,
+          pageEnd: 2,
+        },
+      ],
+      textContent: "Scaled dot-product attention computes compatibility weights.",
+      slideImages: [],
+    });
+    vi.spyOn(api, "courseList").mockResolvedValue([]);
+    vi.spyOn(api, "skillList").mockResolvedValue([]);
+    vi.spyOn(api, "researchPaperGetByMaterial").mockResolvedValue(sharedPaper);
+    vi.spyOn(api, "researchNoteList").mockResolvedValue([]);
+    vi.spyOn(materialAnnotationsApi, "list").mockResolvedValue([
+      {
+        id: "ann_shared_1",
+        materialId: "m_shared_paper",
+        page: 1,
+        kind: "highlight",
+        color: "amber",
+        quoteText: "Scaled dot-product attention",
+        noteText: "Check project A framing",
+        rectsJson: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ]);
+
+    renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/m_shared_paper?projectId=proj_A&page=1",
+      path: "/reader/:materialId",
+    });
+
+    // Entrypoint A: header Ask Tutor button
+    await screen.findByTestId("reader-tab-notes");
+    fireEvent.click(screen.getByTestId("reader-ask-tutor-btn"));
+    expect(useTutorDrawerStore.getState().context).toMatchObject({
+      scopeType: "paper",
+      scopeId: "paper_shared",
+      paperProjectId: "proj_A",
+      materialId: "m_shared_paper",
+    });
+
+    // Entrypoint B: text selection menu -> Explain
+    useTutorDrawerStore.getState().closeTutor();
+    const textEl = await screen.findByText(/Scaled dot-product attention computes/);
+    const textNode = textEl.firstChild!;
+    const range = document.createRange();
+    range.setStart(textNode, 0);
+    range.setEnd(textNode, 18);
+    range.getBoundingClientRect = () =>
+      ({
+        top: 120,
+        left: 160,
+        bottom: 140,
+        right: 260,
+        width: 100,
+        height: 20,
+        x: 160,
+        y: 120,
+        toJSON: () => ({}),
+      }) as DOMRect;
+    const sel = window.getSelection()!;
+    sel.removeAllRanges();
+    sel.addRange(range);
+    fireEvent.mouseUp(textEl);
+    fireEvent.click(await screen.findByTestId("selection-action-explain"));
+    expect(useTutorDrawerStore.getState().context).toMatchObject({
+      scopeType: "paper",
+      scopeId: "paper_shared",
+      paperProjectId: "proj_A",
+    });
+    sel.removeAllRanges();
+
+    // Entrypoint C: annotation sidebar -> Send to Tutor
+    useTutorDrawerStore.getState().closeTutor();
+    fireEvent.click(screen.getByTestId("reader-tab-annotations"));
+    fireEvent.click(await screen.findByTestId("annotation-tutor-ann_shared_1"));
+    expect(useTutorDrawerStore.getState().context).toMatchObject({
+      scopeType: "paper",
+      scopeId: "paper_shared",
+      paperProjectId: "proj_A",
+    });
+  });
+
+  it("strips unbound ?projectId= on MaterialReaderPage when paper is no longer linked to that project", async () => {
+    const paperMat: Material = {
+      ...SAMPLE_MATERIAL,
+      id: "m_shared_unbound",
+      courseId: "__research_library__",
+      title: "SharedUnbound.md",
+    };
+    vi.spyOn(api, "materialGet").mockResolvedValue({
+      material: paperMat,
+      sections: [],
+      textContent: "Unbound project fallback test.",
+      slideImages: [],
+    });
+    vi.spyOn(api, "courseList").mockResolvedValue([]);
+    vi.spyOn(api, "researchPaperGetByMaterial").mockResolvedValue({
+      id: "paper_shared",
+      materialId: "m_shared_unbound",
+      materialParseStatus: "ready",
+      title: "Shared Paper Bound Only To B",
+      authors: ["Author"],
+      year: 2024,
+      venue: null,
+      abstractText: null,
+      doi: null,
+      arxivId: null,
+      s2Id: null,
+      openalexId: null,
+      url: null,
+      pdfUrl: null,
+      isOpenAccess: true,
+      citationCount: 0,
+      referenceCount: 0,
+      bibtexRaw: null,
+      tags: [],
+      readStatus: "reading",
+      rating: 0,
+      tldrJson: null,
+      reproChecklistJson: null,
+      sourceProvider: "manual",
+      projectIds: ["proj_B"],
+      noteCount: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    });
+    vi.spyOn(api, "researchNoteList").mockResolvedValue([]);
+
+    renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/m_shared_unbound?projectId=proj_removed&page=1",
+      path: "/reader/:materialId",
+    });
+
+    await screen.findByTestId("reader-tab-notes");
+    fireEvent.click(screen.getByTestId("reader-ask-tutor-btn"));
+
+    const state = useTutorDrawerStore.getState();
+    expect(state.isOpen).toBe(true);
+    expect(state.context.scopeType).toBe("paper");
+    expect(state.context.scopeId).toBe("paper_shared");
+    expect(state.context.paperProjectId).toBeUndefined();
   });
 });

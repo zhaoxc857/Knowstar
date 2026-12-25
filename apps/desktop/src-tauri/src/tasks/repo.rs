@@ -888,24 +888,36 @@ pub fn research_artifacts_list(
         sql.push_str(
             " AND (
                  (t.scope_kind = 'research_project' AND t.scope_id = ?)
-                 OR json_extract(a.metadata_json, '$.researchProjectId') = ?
-                 OR EXISTS (
-                     SELECT 1 FROM research_project_paper rpp
-                     WHERE rpp.project_id = ?
-                       AND (
-                           (t.scope_kind = 'paper' AND t.scope_id = rpp.paper_id)
-                           OR json_extract(a.metadata_json, '$.paperId') = rpp.paper_id
-                           OR (
-                               json_type(a.metadata_json, '$.paperIds') = 'array'
-                               AND EXISTS (
-                                   SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
-                                   WHERE je.value = rpp.paper_id
+                 OR (CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json, '$.researchProjectId') END) = ?
+                 OR (CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json, '$.projectId') END) = ?
+                 OR (
+                     (t.scope_kind IS NULL OR t.scope_kind != 'research_project')
+                     AND NULLIF(TRIM(COALESCE(
+                         CASE WHEN json_valid(a.metadata_json) THEN COALESCE(
+                             json_extract(a.metadata_json, '$.researchProjectId'),
+                             json_extract(a.metadata_json, '$.projectId')
+                         ) END,
+                         ''
+                     )), '') IS NULL
+                     AND EXISTS (
+                         SELECT 1 FROM research_project_paper rpp
+                         WHERE rpp.project_id = ?
+                           AND (
+                               (t.scope_kind = 'paper' AND t.scope_id = rpp.paper_id)
+                               OR (CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json, '$.paperId') END) = rpp.paper_id
+                               OR (
+                                   CASE WHEN json_valid(a.metadata_json) THEN json_type(a.metadata_json, '$.paperIds') END = 'array'
+                                   AND EXISTS (
+                                       SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
+                                       WHERE je.value = rpp.paper_id
+                                   )
                                )
                            )
-                       )
+                     )
                  )
              )",
         );
+        bind.push(SqlValue::Text(proj.to_string()));
         bind.push(SqlValue::Text(proj.to_string()));
         bind.push(SqlValue::Text(proj.to_string()));
         bind.push(SqlValue::Text(proj.to_string()));

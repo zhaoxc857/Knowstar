@@ -939,14 +939,26 @@ pub struct InsertAgentMessageParams<'a> {
     pub visibility: &'a str,
 }
 
+fn extract_paper_project_id_from_state(state_json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(state_json)
+        .ok()?
+        .get("paperProjectId")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn map_agent_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgentSessionRow> {
+    let state_json: String = r.get(13)?;
+    let paper_project_id = extract_paper_project_id_from_state(&state_json);
     Ok(StoredAgentSessionRow {
         session: TutorSession {
             id: r.get(0)?,
             title: r.get(1)?,
             scope_type: r.get(2)?,
             scope_id: r.get(3)?,
-            paper_project_id: None,
+            paper_project_id,
             material_id: r.get(4)?,
             kp_id: r.get(5)?,
             mistake_id: r.get(6)?,
@@ -957,7 +969,7 @@ fn map_agent_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgentS
             updated_at: r.get(11)?,
         },
         agent_id: r.get(12)?,
-        state_json: r.get(13)?,
+        state_json,
     })
 }
 

@@ -1236,3 +1236,661 @@ async fn general_tutor_rejects_specialized_agent_session_and_preserves_mid_strea
         assert_eq!(c_tok, 19);
     }
 }
+
+struct SharedPaperDualProjectFixture {
+    paper_p_id: String,
+    paper_p2_id: String,
+    proj_a_id: String,
+    proj_b_id: String,
+}
+
+fn seed_shared_paper_dual_project_fixture(conn: &Connection) -> SharedPaperDualProjectFixture {
+    let now = now_millis();
+    let lib_course = crate::db::RESEARCH_LIBRARY_COURSE_ID;
+    conn.execute(
+        "INSERT OR IGNORE INTO course (id, title, created_at, updated_at)
+         VALUES (?1, 'Research Library', ?2, ?2)",
+        params![lib_course, now],
+    )
+    .unwrap();
+
+    for (mat_id, sec_id, ck_id, title, body) in [
+        (
+            "mat_shared_p",
+            "sec_shared_p",
+            "ck_shared_p",
+            "Shared Attention Paper.pdf",
+            "Scaled dot-product attention computes softmax(QK^T / sqrt(d_k))V.",
+        ),
+        (
+            "mat_single_p2",
+            "sec_single_p2",
+            "ck_single_p2",
+            "Project B Baseline.pdf",
+            "State-space baseline scales linearly with sequence length.",
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES (?1, ?2, 'pdf', ?3, '/tmp/paper.pdf', ?1, 10, 'ready', ?4, ?4)",
+            params![mat_id, lib_course, title, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
+             VALUES (?1, ?2, NULL, 0, 1, 'Method', 1, 5)",
+            params![sec_id, mat_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
+             VALUES (?1, ?2, ?3, 0, ?4, 2, 2, NULL, 16)",
+            params![ck_id, sec_id, mat_id, body],
+        )
+        .unwrap();
+        let emb_bytes: Vec<u8> = mock_vec_for_text(body)
+            .into_iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        conn.execute(
+            "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES (?1, ?2, ?3)",
+            params![ck_id, mat_id, emb_bytes],
+        )
+        .unwrap();
+    }
+
+    let proj_a_id = "proj_shared_A".to_string();
+    let proj_b_id = "proj_shared_B".to_string();
+    let paper_p_id = "paper_shared_P".to_string();
+    let paper_p2_id = "paper_single_P2".to_string();
+
+    for (pid, title) in [(&proj_a_id, "Project Alpha"), (&proj_b_id, "Project Beta")] {
+        conn.execute(
+            "INSERT INTO research_project (id, title, tags_json, status, created_at, updated_at)
+             VALUES (?1, ?2, '[]', 'active', ?3, ?3)",
+            params![pid, title, now],
+        )
+        .unwrap();
+    }
+
+    conn.execute(
+        "INSERT INTO paper (id, title, authors_json, material_id, created_at, updated_at)
+         VALUES (?1, 'Shared Attention Paper', '[\"Vaswani\"]', 'mat_shared_p', ?2, ?2)",
+        params![&paper_p_id, now],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO paper (id, title, authors_json, material_id, created_at, updated_at)
+         VALUES (?1, 'Project B Only Paper', '[\"Gu\"]', 'mat_single_p2', ?2, ?2)",
+        params![&paper_p2_id, now],
+    )
+    .unwrap();
+
+    // Shared Paper P belongs to BOTH Project A and Project B; Paper P2 belongs ONLY to Project B.
+    conn.execute(
+        "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+         VALUES (?1, ?3, 'core', ?4),
+                (?2, ?3, 'baseline', ?4),
+                (?2, ?5, 'core', ?4)",
+        params![&proj_a_id, &proj_b_id, &paper_p_id, now, &paper_p2_id],
+    )
+    .unwrap();
+
+    use crate::tutor::memory::{AgentMemoryUpsertInput, upsert_agent_memory};
+    upsert_agent_memory(
+        conn,
+        AgentMemoryUpsertInput {
+            id: None,
+            scope_kind: "research_project".to_string(),
+            scope_id: Some(proj_a_id.clone()),
+            category: Some("hypothesis".to_string()),
+            memory_key: Some("alpha_hypothesis".to_string()),
+            content: "ONLY_A_PROJECT_MEMORY_TOKEN".to_string(),
+            source_agent_id: None,
+            confidence: Some(0.95),
+            pinned: Some(true),
+        },
+    )
+    .unwrap();
+    upsert_agent_memory(
+        conn,
+        AgentMemoryUpsertInput {
+            id: None,
+            scope_kind: "research_project".to_string(),
+            scope_id: Some(proj_b_id.clone()),
+            category: Some("hypothesis".to_string()),
+            memory_key: Some("beta_hypothesis".to_string()),
+            content: "ONLY_B_PROJECT_MEMORY_TOKEN".to_string(),
+            source_agent_id: None,
+            confidence: Some(0.95),
+            pinned: Some(true),
+        },
+    )
+    .unwrap();
+    upsert_agent_memory(
+        conn,
+        AgentMemoryUpsertInput {
+            id: None,
+            scope_kind: "global".to_string(),
+            scope_id: None,
+            category: Some("preference".to_string()),
+            memory_key: Some("global_style".to_string()),
+            content: "GLOBAL_SHARED_MEMORY_TOKEN".to_string(),
+            source_agent_id: None,
+            confidence: Some(0.95),
+            pinned: Some(true),
+        },
+    )
+    .unwrap();
+
+    SharedPaperDualProjectFixture {
+        paper_p_id,
+        paper_p2_id,
+        proj_a_id,
+        proj_b_id,
+    }
+}
+
+async fn setup_shared_paper_wiremock_env(
+    db_name: &str,
+) -> (tempfile::TempDir, Arc<AppState>, MockServer, SharedPaperDualProjectFixture) {
+    let tmp = tempdir().unwrap();
+    let conn = open_db(&tmp.path().join(db_name)).unwrap();
+    let fx = seed_shared_paper_dual_project_fixture(&conn);
+    let state = build_state(conn, tmp.path(), false);
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Grounded summary [[cite:ck_shared_p|p.2]].\"}}],\"usage\":{\"prompt_tokens\":64,\"completion_tokens\":12}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .mount(&server)
+        .await;
+    (tmp, state, server, fx)
+}
+
+async fn send_turn_and_capture_llm_prompt(
+    state: &Arc<AppState>,
+    server: &MockServer,
+    input: TutorSendInput,
+) -> String {
+    let before = server.received_requests().await.unwrap().len();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tutor_send_with_emitter(
+        Arc::clone(state),
+        input,
+        Arc::new(move |event| {
+            if matches!(event, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_)) {
+                let _ = tx.send(event);
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    let terminal = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("timed out waiting for tutor stream")
+        .unwrap();
+    assert!(
+        matches!(terminal, TutorStreamEvent::Done(ref d) if !d.cancelled),
+        "expected successful Done event, got {terminal:?}"
+    );
+    let requests = server.received_requests().await.unwrap();
+    assert!(
+        requests.len() > before,
+        "expected wiremock to capture LLM request"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&requests[before].body).unwrap();
+    body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n---\n")
+}
+
+#[tokio::test]
+async fn shared_paper_dual_project_turns_and_reopen_isolate_project_memories() {
+    let (_tmp, state, server, fx) = setup_shared_paper_wiremock_env("w01a_dual_reopen.db").await;
+
+    let (s_a, s_b) = {
+        let conn = state.db.lock().unwrap();
+        let s_a = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(fx.paper_p_id.clone()),
+                paper_project_id: Some(fx.proj_a_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let s_b = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(fx.paper_p_id.clone()),
+                paper_project_id: Some(fx.proj_b_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (s_a, s_b)
+    };
+
+    // Turn 1 in Project A: must include ONLY_A + GLOBAL, and never ONLY_B.
+    let prompt_a1 = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_a.id.clone(),
+            content: "Summarize attention mechanism for Project Alpha".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        prompt_a1.contains("ONLY_A_PROJECT_MEMORY_TOKEN"),
+        "Project A turn omitted ONLY_A memory from actual LLM prompt:\n{prompt_a1}"
+    );
+    assert!(
+        prompt_a1.contains("GLOBAL_SHARED_MEMORY_TOKEN"),
+        "Project A turn omitted GLOBAL memory:\n{prompt_a1}"
+    );
+    assert!(
+        !prompt_a1.contains("ONLY_B_PROJECT_MEMORY_TOKEN"),
+        "Project A turn leaked ONLY_B memory:\n{prompt_a1}"
+    );
+
+    // Turn 2 in Project B (A -> B): must include ONLY_B + GLOBAL, and never ONLY_A.
+    let prompt_b1 = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_b.id.clone(),
+            content: "Compare attention baseline for Project Beta".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        prompt_b1.contains("ONLY_B_PROJECT_MEMORY_TOKEN"),
+        "Project B turn omitted ONLY_B memory from actual LLM prompt:\n{prompt_b1}"
+    );
+    assert!(
+        prompt_b1.contains("GLOBAL_SHARED_MEMORY_TOKEN"),
+        "Project B turn omitted GLOBAL memory:\n{prompt_b1}"
+    );
+    assert!(
+        !prompt_b1.contains("ONLY_A_PROJECT_MEMORY_TOKEN"),
+        "Project B turn leaked ONLY_A memory:\n{prompt_b1}"
+    );
+
+    // Reopen S_A (A -> B -> A) and verify both agent_session_get_row/list_recent and second LLM turn.
+    {
+        let conn = state.db.lock().unwrap();
+        let reopened = tutor_session_get(&conn, &s_a.id).unwrap();
+        assert_eq!(
+            reopened.session.paper_project_id.as_deref(),
+            Some(fx.proj_a_id.as_str())
+        );
+        let agent_row = crate::tutor::repo::agent_session_get_row(&conn, &s_a.id).unwrap();
+        assert_eq!(
+            agent_row.session.paper_project_id.as_deref(),
+            Some(fx.proj_a_id.as_str())
+        );
+        let recent = crate::tutor::repo::agent_session_list_recent(
+            &conn,
+            "general_tutor",
+            Some("paper"),
+            Some(&fx.paper_p_id),
+            None,
+            10,
+        )
+        .unwrap();
+        let found_a = recent.iter().find(|r| r.session.id == s_a.id).unwrap();
+        assert_eq!(
+            found_a.session.paper_project_id.as_deref(),
+            Some(fx.proj_a_id.as_str())
+        );
+    }
+
+    let prompt_a2 = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_a.id.clone(),
+            content: "Follow up in reopened Project Alpha session".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(prompt_a2.contains("ONLY_A_PROJECT_MEMORY_TOKEN"));
+    assert!(prompt_a2.contains("GLOBAL_SHARED_MEMORY_TOKEN"));
+    assert!(!prompt_a2.contains("ONLY_B_PROJECT_MEMORY_TOKEN"));
+}
+
+#[tokio::test]
+async fn shared_paper_unbinding_project_a_never_falls_back_to_remaining_project_b() {
+    let (_tmp, state, server, fx) = setup_shared_paper_wiremock_env("w01a_unbind_leak.db").await;
+
+    let s_a = {
+        let conn = state.db.lock().unwrap();
+        let s_a = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(fx.paper_p_id.clone()),
+                paper_project_id: Some(fx.proj_a_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // Remove Paper P from Project A so Paper P now belongs ONLY to Project B.
+        conn.execute(
+            "DELETE FROM research_project_paper WHERE project_id = ?1 AND paper_id = ?2",
+            params![&fx.proj_a_id, &fx.paper_p_id],
+        )
+        .unwrap();
+        s_a
+    };
+
+    let prompt_after_unbind = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_a.id,
+            content: "Continue old Project Alpha chat after paper was unbound".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(
+        prompt_after_unbind.contains("GLOBAL_SHARED_MEMORY_TOKEN"),
+        "expected GLOBAL memory after unbind:\n{prompt_after_unbind}"
+    );
+    assert!(
+        !prompt_after_unbind.contains("ONLY_A_PROJECT_MEMORY_TOKEN"),
+        "unbound Project A memory must not be injected:\n{prompt_after_unbind}"
+    );
+    assert!(
+        !prompt_after_unbind.contains("ONLY_B_PROJECT_MEMORY_TOKEN"),
+        "old Project A session MUST NOT fall back to Project B memory when only Project B remains:\n{prompt_after_unbind}"
+    );
+}
+
+#[tokio::test]
+async fn shared_paper_saved_note_after_project_a_deleted_never_leaks_project_b() {
+    let (_tmp, state, server, fx) = setup_shared_paper_wiremock_env("w01a_note_deleted_proj.db").await;
+
+    let (note_id, s_art_id, s_global_id) = {
+        let conn = state.db.lock().unwrap();
+        let s_a = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(fx.paper_p_id.clone()),
+                paper_project_id: Some(fx.proj_a_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        crate::tutor::repo::insert_message(
+            &conn,
+            crate::tutor::repo::InsertTutorMessageParams {
+                id: "msg_note_a1",
+                session_id: &s_a.id,
+                role: "assistant",
+                content: "Alpha project note on attention scaling.",
+                citations_json: None,
+                context_snippet: None,
+                created_at: "2026-12-25T00:00:01.000Z",
+            },
+        )
+        .unwrap();
+        let note = crate::tutor::repo::save_tutor_to_note(
+            &conn,
+            crate::tutor::repo::TutorSaveToNoteInput {
+                session_id: s_a.id,
+                message_ids: None,
+                title: Some("Alpha Saved Note".to_string()),
+            },
+        )
+        .unwrap();
+
+        // Soft-delete Project A so Paper P's only active project is now Project B.
+        conn.execute(
+            "UPDATE research_project SET deleted_at = ?1 WHERE id = ?2",
+            params![now_millis(), &fx.proj_a_id],
+        )
+        .unwrap();
+
+        let s_art = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("artifact".to_string()),
+                scope_id: Some(note.summary.id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let s_global = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("global".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        (note.summary.id, s_art.id, s_global.id)
+    };
+
+    let prompt_art = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_art_id,
+            content: "Review saved Alpha note".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(prompt_art.contains("GLOBAL_SHARED_MEMORY_TOKEN"));
+    assert!(!prompt_art.contains("ONLY_A_PROJECT_MEMORY_TOKEN"));
+    assert!(
+        !prompt_art.contains("ONLY_B_PROJECT_MEMORY_TOKEN"),
+        "artifact session on soft-deleted Project A note leaked Project B memory:\n{prompt_art}"
+    );
+
+    let prompt_global_focus = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_global_id,
+            content: "Review focused Alpha note from global session".to_string(),
+            artifact_id: Some(note_id),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(prompt_global_focus.contains("GLOBAL_SHARED_MEMORY_TOKEN"));
+    assert!(!prompt_global_focus.contains("ONLY_A_PROJECT_MEMORY_TOKEN"));
+    assert!(
+        !prompt_global_focus.contains("ONLY_B_PROJECT_MEMORY_TOKEN"),
+        "global session focused on soft-deleted Project A note leaked Project B memory:\n{prompt_global_focus}"
+    );
+}
+
+#[tokio::test]
+async fn shared_paper_session_crud_note_metadata_ambiguous_library_and_legacy_single_project() {
+    let (_tmp, state, server, fx) = setup_shared_paper_wiremock_env("w01a_crud_lib_legacy.db").await;
+
+    let (s_a, s_b, s_lib, s_legacy) = {
+        let conn = state.db.lock().unwrap();
+        let s_a = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(fx.paper_p_id.clone()),
+                paper_project_id: Some(fx.proj_a_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let s_b = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(fx.paper_p_id.clone()),
+                paper_project_id: Some(fx.proj_b_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let s_lib = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(fx.paper_p_id.clone()),
+                paper_project_id: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let s_legacy = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("paper".to_string()),
+                scope_id: Some(fx.paper_p2_id.clone()),
+                paper_project_id: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        assert_eq!(s_a.paper_project_id.as_deref(), Some(fx.proj_a_id.as_str()));
+        assert_eq!(s_b.paper_project_id.as_deref(), Some(fx.proj_b_id.as_str()));
+        assert_eq!(s_lib.paper_project_id, None);
+        assert_eq!(
+            tutor_session_get(&conn, &s_a.id)
+                .unwrap()
+                .session
+                .paper_project_id
+                .as_deref(),
+            Some(fx.proj_a_id.as_str())
+        );
+        let listed = tutor_session_list(&conn, Some("paper"), Some(&fx.paper_p_id)).unwrap();
+        assert_eq!(listed.len(), 3);
+        assert!(
+            listed
+                .iter()
+                .any(|s| s.id == s_a.id && s.paper_project_id.as_deref() == Some(fx.proj_a_id.as_str()))
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|s| s.id == s_b.id && s.paper_project_id.as_deref() == Some(fx.proj_b_id.as_str()))
+        );
+        assert!(
+            listed
+                .iter()
+                .any(|s| s.id == s_lib.id && s.paper_project_id.is_none())
+        );
+
+        (s_a, s_b, s_lib, s_legacy)
+    };
+
+    // Ambiguous unbound library session on shared Paper P -> GLOBAL only.
+    let prompt_lib = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_lib.id.clone(),
+            content: "Library view question on shared paper".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(prompt_lib.contains("GLOBAL_SHARED_MEMORY_TOKEN"));
+    assert!(!prompt_lib.contains("ONLY_A_PROJECT_MEMORY_TOKEN"));
+    assert!(!prompt_lib.contains("ONLY_B_PROJECT_MEMORY_TOKEN"));
+
+    // Legacy single-project session without explicit paperProjectId on Paper P2 -> ONLY_B + GLOBAL.
+    let prompt_legacy = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_legacy.id,
+            content: "Legacy session question on single-project paper".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(prompt_legacy.contains("ONLY_B_PROJECT_MEMORY_TOKEN"));
+    assert!(prompt_legacy.contains("GLOBAL_SHARED_MEMORY_TOKEN"));
+    assert!(!prompt_legacy.contains("ONLY_A_PROJECT_MEMORY_TOKEN"));
+
+    // Save note on S_A after an exchange and verify project metadata + project artifact isolation.
+    let _ = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_a.id.clone(),
+            content: "Generate note content for Project Alpha".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    {
+        let conn = state.db.lock().unwrap();
+        let saved_note = crate::tutor::repo::save_tutor_to_note(
+            &conn,
+            crate::tutor::repo::TutorSaveToNoteInput {
+                session_id: s_a.id,
+                message_ids: None,
+                title: Some("Alpha Isolation Note".to_string()),
+            },
+        )
+        .unwrap();
+        let reloaded = crate::tasks::artifact_get(&conn, &saved_note.summary.id).unwrap();
+        let meta: serde_json::Value = serde_json::from_str(&reloaded.metadata_json).unwrap();
+        assert_eq!(meta["paperId"].as_str(), Some(fx.paper_p_id.as_str()));
+        assert_eq!(
+            meta["researchProjectId"].as_str(),
+            Some(fx.proj_a_id.as_str())
+        );
+
+        // Unbound library paper note (no researchProjectId) remains visible to both projects containing Paper P.
+        let unbound_lib_note = crate::tutor::repo::save_tutor_to_note(
+            &conn,
+            crate::tutor::repo::TutorSaveToNoteInput {
+                session_id: s_lib.id,
+                message_ids: None,
+                title: Some("Shared Library Paper Note".to_string()),
+            },
+        )
+        .unwrap();
+        let lib_meta: serde_json::Value =
+            serde_json::from_str(&unbound_lib_note.metadata_json).unwrap();
+        assert_eq!(lib_meta["paperId"].as_str(), Some(fx.paper_p_id.as_str()));
+        assert!(lib_meta.get("researchProjectId").is_none());
+
+        let list_a =
+            crate::tasks::research_artifacts_list(&conn, Some(&fx.proj_a_id), None).unwrap();
+        let list_b =
+            crate::tasks::research_artifacts_list(&conn, Some(&fx.proj_b_id), None).unwrap();
+        assert!(list_a.iter().any(|a| a.id == saved_note.summary.id));
+        assert!(!list_b.iter().any(|a| a.id == saved_note.summary.id));
+        assert!(list_a.iter().any(|a| a.id == unbound_lib_note.summary.id));
+        assert!(list_b.iter().any(|a| a.id == unbound_lib_note.summary.id));
+        let _ = s_b;
+    }
+}
