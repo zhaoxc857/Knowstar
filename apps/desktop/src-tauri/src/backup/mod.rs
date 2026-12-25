@@ -1674,4 +1674,207 @@ mod tests {
         };
         assert_eq!(lease_err.code, "backup_rollback_incomplete");
     }
+
+    #[test]
+    fn v16_workspace_backup_upgrades_to_v17_and_restores_pre_upgrade_v16_snapshot() {
+        use crate::db::{LATEST_SCHEMA_VERSION, open_db_at_schema_version};
+        use crate::learning::review::{
+            CreateFlashcardInput, create_flashcard, flashcards_list_scoped, review_due_cards_scoped,
+        };
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let db_path = root.join("knowstar.db");
+        let materials_dir = root.join("materials");
+        fs::create_dir_all(&materials_dir).unwrap();
+        fs::write(materials_dir.join("lec1.pdf"), b"%PDF-1.4-v16-lec1").unwrap();
+        fs::write(materials_dir.join("lec2.pdf"), b"%PDF-1.4-v16-lec2").unwrap();
+
+        let passphrase = "pre-upgrade-v16-passphrase";
+        let v16_backup_path = root.join("pre-upgrade-v0.6.0.ksbackup");
+
+        // 1. Create a genuine v16 (v0.6.0) SQLite workspace and export a pre-upgrade .ksbackup snapshot
+        {
+            let v16_conn = open_db_at_schema_version(&db_path, 16).unwrap();
+            let ver_v16: i32 = v16_conn
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver_v16, 16);
+            assert!(
+                v16_conn.prepare("SELECT material_id FROM flashcard").is_err(),
+                "v16 schema must precede migration 0017_flashcard_material.sql"
+            );
+
+            let now = 1_760_000_000_000_i64;
+            v16_conn
+                .execute_batch(&format!(
+                    "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+                     VALUES ('c_v16', 'Probability & Statistics', 0, {now}, {now});
+                     INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+                     VALUES
+                       ('m_prob_1', 'c_v16', 'pdf', 'Lecture 1.pdf', 'materials/lec1.pdf', 'sha_lec1', 12, 'ready', {now}, {now}),
+                       ('m_prob_2', 'c_v16', 'pdf', 'Lecture 2.pdf', 'materials/lec2.pdf', 'sha_lec2', 15, 'ready', {now}, {now});
+                     INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, source_task_id, created_at, updated_at)
+                     VALUES ('fc_v16_legacy', 'c_v16', NULL, 'Bayes Theorem', 'P(A|B) = P(B|A)P(A)/P(B)', '[\"legacy\"]', NULL, {now}, {now});
+                     INSERT INTO review_card (id, course_id, flashcard_id, kp_id, front, back, state, reps, lapses, stability, difficulty, due_at, created_at, updated_at)
+                     VALUES ('rc_v16_legacy', 'c_v16', 'fc_v16_legacy', NULL, 'Bayes Theorem', 'P(A|B) = P(B|A)P(A)/P(B)', 'new', 0, 0, 0.0, 0.0, {now}, {now}, {now});"
+                ))
+                .unwrap();
+
+            let (zip_bytes, v16_manifest) =
+                build_workspace_snapshot_zip(&v16_conn, root, "0.6.0", false).unwrap();
+            assert_eq!(v16_manifest.schema_version, 16);
+            assert_eq!(v16_manifest.app_version, "0.6.0");
+            let encrypted = crypto::encrypt_bytes(&zip_bytes, passphrase).unwrap();
+            write_atomic_file(&v16_backup_path, &encrypted).unwrap();
+        }
+
+        let inspected = inspect_snapshot_blocking(&v16_backup_path, passphrase).unwrap();
+        assert_eq!(inspected.schema_version, 16);
+        assert_eq!(inspected.app_version, "0.6.0");
+
+        // 2. Open the v16 workspace with v0.6.1 AppState -> auto-upgrades in place from v16 to v17
+        let state = make_file_backed_state(root);
+        {
+            let reader = state.db_read().unwrap();
+            assert!(reader.is_pooled());
+            let ver_v17: i32 = reader
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver_v17, LATEST_SCHEMA_VERSION);
+            assert_eq!(ver_v17, 17);
+
+            // Legacy flashcard must NOT be guessed to either m_prob_1 or m_prob_2
+            let legacy_mat: Option<String> = reader
+                .query_row(
+                    "SELECT material_id FROM flashcard WHERE id = 'fc_v16_legacy'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(legacy_mat, None);
+
+            let course_cards = flashcards_list_scoped(&reader, Some("c_v16"), None, None).unwrap();
+            assert_eq!(course_cards.len(), 1);
+            assert_eq!(course_cards[0].id, "fc_v16_legacy");
+
+            let file1_cards =
+                flashcards_list_scoped(&reader, Some("c_v16"), None, Some("m_prob_1")).unwrap();
+            assert!(
+                file1_cards.is_empty(),
+                "Legacy unassigned v16 flashcard must not be guessed into file-scoped m_prob_1 view"
+            );
+        }
+
+        // 3. Mutate the upgraded v17 workspace (add a v17 material-scoped flashcard + alter files)
+        let created_v17_id = {
+            let mut writer = state.db_write().unwrap();
+            let fc_new = create_flashcard(
+                &mut writer,
+                CreateFlashcardInput {
+                    course_id: Some("c_v16".to_string()),
+                    material_id: Some("m_prob_1".to_string()),
+                    plan_id: None,
+                    kp_id: None,
+                    front: "Law of Total Probability".to_string(),
+                    back: "Sum over partition B_i of P(A|B_i)P(B_i)".to_string(),
+                    tags: Some(vec!["v17-scoped".to_string()]),
+                },
+            )
+            .unwrap();
+            let stored_mat: Option<String> = writer
+                .query_row(
+                    "SELECT material_id FROM flashcard WHERE id = ?1",
+                    [&fc_new.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(stored_mat.as_deref(), Some("m_prob_1"));
+            let file1_cards =
+                flashcards_list_scoped(&writer, Some("c_v16"), None, Some("m_prob_1")).unwrap();
+            assert_eq!(file1_cards.len(), 1);
+            assert_eq!(file1_cards[0].id, fc_new.id);
+            fc_new.id
+        };
+        fs::write(materials_dir.join("lec1.pdf"), b"%PDF-1.4-v17-mutated").unwrap();
+        fs::write(materials_dir.join("v17_extra.pdf"), b"%PDF-1.4-extra").unwrap();
+
+        // 4. Restore the pre-upgrade v16 .ksbackup snapshot through the W0.2-B restore barrier
+        let restore_res = restore_snapshot_blocking(&state, &v16_backup_path, passphrase).unwrap();
+        assert_eq!(restore_res.manifest.schema_version, 16);
+        assert_eq!(restore_res.manifest.app_version, "0.6.0");
+        assert!(Path::new(&restore_res.safety_backup_path).exists());
+
+        // 5. First post-restore pooled read sees clean v16 snapshot forward-migrated to v17
+        {
+            let reader = state.db_read().unwrap();
+            assert!(reader.is_pooled());
+            let ver_after: i32 = reader
+                .query_row("PRAGMA user_version;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(ver_after, 17);
+
+            let fk_violations: i64 = reader
+                .prepare("PRAGMA foreign_key_check;")
+                .unwrap()
+                .query_map([], |_| Ok(1_i64))
+                .unwrap()
+                .count() as i64;
+            assert_eq!(fk_violations, 0);
+
+            let cards_after = flashcards_list_scoped(&reader, Some("c_v16"), None, None).unwrap();
+            assert_eq!(cards_after.len(), 1);
+            assert_eq!(cards_after[0].id, "fc_v16_legacy");
+            assert!(cards_after.iter().all(|c| c.id != created_v17_id));
+            let legacy_mat_after: Option<String> = reader
+                .query_row(
+                    "SELECT material_id FROM flashcard WHERE id = 'fc_v16_legacy'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(legacy_mat_after, None);
+
+            let due_after =
+                review_due_cards_scoped(&reader, Some("c_v16"), None, None, None, Some(true))
+                    .unwrap();
+            assert_eq!(due_after.len(), 1);
+            assert_eq!(due_after[0].id, "rc_v16_legacy");
+        }
+        assert_eq!(
+            fs::read(materials_dir.join("lec1.pdf")).unwrap(),
+            b"%PDF-1.4-v16-lec1"
+        );
+        assert_eq!(
+            fs::read(materials_dir.join("lec2.pdf")).unwrap(),
+            b"%PDF-1.4-v16-lec2"
+        );
+        assert!(!materials_dir.join("v17_extra.pdf").exists());
+
+        // Post-restore v17 writes continue to work normally
+        {
+            let mut writer = state.db_write().unwrap();
+            let post_restore_card = create_flashcard(
+                &mut writer,
+                CreateFlashcardInput {
+                    course_id: Some("c_v16".to_string()),
+                    material_id: Some("m_prob_2".to_string()),
+                    plan_id: None,
+                    kp_id: None,
+                    front: "Variance identity".to_string(),
+                    back: "Var(X) = E[X^2] - (E[X])^2".to_string(),
+                    tags: None,
+                },
+            )
+            .unwrap();
+            let post_mat: Option<String> = writer
+                .query_row(
+                    "SELECT material_id FROM flashcard WHERE id = ?1",
+                    [&post_restore_card.id],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(post_mat.as_deref(), Some("m_prob_2"));
+        }
+    }
 }

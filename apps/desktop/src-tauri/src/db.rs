@@ -214,6 +214,44 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn open_db_at_schema_version(path: &Path, max_version: i32) -> AppResult<Connection> {
+    ensure_sqlite_vec();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut conn = Connection::open(path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -32000;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+
+    let current_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    for migration in MIGRATIONS.iter().filter(|m| m.version <= max_version) {
+        if current_version < migration.version {
+            if migration.disable_foreign_keys {
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+                let tx = conn.transaction()?;
+                tx.execute_batch(migration.sql)?;
+                tx.pragma_update(None, "user_version", migration.version)?;
+                tx.commit()?;
+                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            } else {
+                let tx = conn.transaction()?;
+                tx.execute_batch(migration.sql)?;
+                tx.pragma_update(None, "user_version", migration.version)?;
+                tx.commit()?;
+            }
+        }
+    }
+    Ok(conn)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
