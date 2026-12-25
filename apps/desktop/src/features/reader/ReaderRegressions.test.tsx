@@ -1,14 +1,67 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import type { PaperNoteView, PaperView, SectionNode, SlideImage } from "@/lib/ipc";
+import type { MaterialAnnotation } from "@/lib/materialAnnotationsIpc";
 import { loadPdfDocument } from "@/lib/pdf";
 import { renderWithProviders } from "@/test/testUtils";
 import { PaperNotesPanel } from "./PaperNotesPanel";
-import { PdfViewer } from "./PdfViewer";
+import {
+  PdfViewer,
+  type PdfCitationHighlight,
+  type PdfHighlightCreatePayload,
+} from "./PdfViewer";
 import { SlideViewer } from "./SlideViewer";
 import { TextReader } from "./TextReader";
+
+const textLayerHooks = {
+  onRender: null as ((pageNumber: number, container: HTMLElement) => Promise<void> | void) | null,
+  onCancel: null as ((pageNumber: number, container: HTMLElement) => void) | null,
+};
+
+vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
+  TextLayer: class MockTextLayer {
+    private readonly container: HTMLElement;
+    private readonly pageNumber: number;
+    private readonly items: Array<{ str?: string }>;
+    private cancelled = false;
+
+    constructor({
+      textContentSource,
+      container,
+    }: {
+      textContentSource?: { items?: Array<{ str?: string }> };
+      container: HTMLElement;
+      viewport: unknown;
+    }) {
+      this.container = container;
+      this.pageNumber = Number.parseInt(
+        container.getAttribute("data-pdf-text-layer-page") ?? "0",
+        10,
+      );
+      this.items = Array.isArray(textContentSource?.items) ? textContentSource.items : [];
+    }
+
+    async render(): Promise<void> {
+      if (this.cancelled) return;
+      for (const item of this.items) {
+        if (typeof item?.str === "string" && item.str.length > 0) {
+          const span = document.createElement("span");
+          span.textContent = item.str;
+          this.container.appendChild(span);
+        }
+      }
+      await textLayerHooks.onRender?.(this.pageNumber, this.container);
+    }
+
+    cancel(): void {
+      this.cancelled = true;
+      textLayerHooks.onCancel?.(this.pageNumber, this.container);
+    }
+  },
+}));
 
 vi.mock("@/lib/pdf", () => ({
   loadPdfDocument: vi.fn(),
@@ -18,6 +71,8 @@ describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
   const originalIntersectionObserver = globalThis.IntersectionObserver;
 
   afterEach(async () => {
+    textLayerHooks.onRender = null;
+    textLayerHooks.onCancel = null;
     cleanup();
     clearMocks();
     vi.clearAllMocks();
@@ -693,5 +748,644 @@ describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
     } finally {
       Element.prototype.scrollIntoView = originalScrollIntoView;
     }
+  });
+
+  it("PdfViewer continuous scroll avoids repainting retained pages across controlled page updates (1 -> 2 -> 3 -> 4) while re-rendering on zoom/doc switch and preserving selection, annotations, citations, search, and single-page mode", async () => {
+    await i18n.changeLanguage("en-US");
+    const observedElements = new Map<Element, IntersectionObserverCallback>();
+
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root: Element | Document | null = null;
+      readonly rootMargin = "0px";
+      readonly scrollMargin = "0px";
+      readonly thresholds = [0, 0.25];
+      private readonly cb: IntersectionObserverCallback;
+
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        observedElements.set(target, this.cb);
+      }
+      unobserve(target: Element) {
+        observedElements.delete(target);
+      }
+      disconnect() {
+        for (const [el, cb] of observedElements.entries()) {
+          if (cb === this.cb) observedElements.delete(el);
+        }
+      }
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+
+    globalThis.IntersectionObserver =
+      MockIntersectionObserver as unknown as typeof IntersectionObserver;
+
+    type DocKey = "m_scroll_20" | "m_scroll_doc2";
+    interface PageDrawStats {
+      canvas: number;
+      textLayer: number;
+      canvasCancel: number;
+      textLayerCancel: number;
+    }
+
+    const statsByDoc: Record<DocKey, Map<number, PageDrawStats>> = {
+      m_scroll_20: new Map(),
+      m_scroll_doc2: new Map(),
+    };
+    let activeDocKey: DocKey = "m_scroll_20";
+
+    const getPageStats = (docKey: DocKey, pageNumber: number): PageDrawStats => {
+      const map = statsByDoc[docKey];
+      let entry = map.get(pageNumber);
+      if (!entry) {
+        entry = { canvas: 0, textLayer: 0, canvasCancel: 0, textLayerCancel: 0 };
+        map.set(pageNumber, entry);
+      }
+      return entry;
+    };
+
+    const snapshotPages = (docKey: DocKey, pages: number[]): Record<number, PageDrawStats> => {
+      const out: Record<number, PageDrawStats> = {};
+      for (const p of pages) {
+        out[p] = { ...getPageStats(docKey, p) };
+      }
+      return out;
+    };
+
+    textLayerHooks.onRender = (pageNum) => {
+      getPageStats(activeDocKey, pageNum).textLayer += 1;
+    };
+    textLayerHooks.onCancel = (pageNum) => {
+      getPageStats(activeDocKey, pageNum).textLayerCancel += 1;
+    };
+
+    const destroyDoc1 = vi.fn(async () => {});
+    const destroyDoc2 = vi.fn(async () => {});
+
+    const makeMockDoc = (docKey: DocKey, numPages: number) => ({
+      numPages,
+      getPage: vi.fn(async (num: number) => ({
+        pageNumber: num,
+        getViewport: ({ scale }: { scale: number }) => ({
+          width: 600 * scale,
+          height: 800 * scale,
+        }),
+        render: () => {
+          getPageStats(docKey, num).canvas += 1;
+          return {
+            promise: Promise.resolve(),
+            cancel: vi.fn(() => {
+              getPageStats(docKey, num).canvasCancel += 1;
+            }),
+          };
+        },
+        getTextContent: vi.fn(async () => ({
+          items: [
+            {
+              str:
+                num === 15
+                  ? "Page 15 target theorem statement"
+                  : `Doc ${docKey} page ${num} selectable line`,
+              transform: [12, 0, 0, 12, 40, 700],
+              width: 260,
+              height: 12,
+            },
+          ],
+          styles: {},
+        })),
+      })),
+      cleanup: vi.fn(async () => {}),
+    });
+
+    const doc1 = makeMockDoc("m_scroll_20", 20);
+    const doc2 = makeMockDoc("m_scroll_doc2", 6);
+
+    vi.mocked(loadPdfDocument).mockImplementation(() => {
+      const key = activeDocKey;
+      return {
+        promise: Promise.resolve(key === "m_scroll_20" ? doc1 : doc2),
+        destroy: key === "m_scroll_20" ? destroyDoc1 : destroyDoc2,
+      } as unknown as ReturnType<typeof loadPdfDocument>;
+    });
+
+    mockIPC((cmd, args) => {
+      if (cmd === "material_read_bytes") {
+        const { id } = (args as { id?: string }) ?? {};
+        if (id === "m_scroll_doc2") activeDocKey = "m_scroll_doc2";
+        else if (id === "m_scroll_20") activeDocKey = "m_scroll_20";
+        return [37, 80, 68, 70];
+      }
+      return undefined;
+    });
+
+    let fakeNow = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => fakeNow);
+
+    try {
+      const initialCitation: PdfCitationHighlight = {
+        chunkId: "ck_p3",
+        pageStart: 3,
+        pageEnd: 3,
+        bboxJson: JSON.stringify([{ page: 3, bbox: [60, 80, 300, 160] }]),
+      };
+
+      const initialAnnotations: MaterialAnnotation[] = [
+        {
+          id: "ann_p2",
+          materialId: "m_scroll_20",
+          page: 2,
+          kind: "highlight",
+          color: "amber",
+          quoteText: "Doc m_scroll_20 page 2 selectable line",
+          noteText: "Retained note",
+          rectsJson: JSON.stringify([{ x: 0.1, y: 0.2, width: 0.45, height: 0.04 }]),
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+        {
+          id: "bm_p3",
+          materialId: "m_scroll_20",
+          page: 3,
+          kind: "bookmark",
+          color: "amber",
+          quoteText: "",
+          noteText: "",
+          rectsJson: null,
+          createdAt: 1000,
+          updatedAt: 1000,
+        },
+      ];
+
+      let setHarnessMaterial!: (nextId: DocKey, nextTotal: number) => void;
+      const createdHighlights: PdfHighlightCreatePayload[] = [];
+
+      function ControlledPdfHarness() {
+        const [materialId, setMaterialId] = useState<DocKey>("m_scroll_20");
+        const [totalPages, setTotalPages] = useState(20);
+        const [controlledPage, setControlledPage] = useState(1);
+        const [annotations, setAnnotations] = useState<MaterialAnnotation[]>(initialAnnotations);
+
+        setHarnessMaterial = (nextId: DocKey, nextTotal: number) => {
+          activeDocKey = nextId;
+          setMaterialId(nextId);
+          setTotalPages(nextTotal);
+          setControlledPage(1);
+        };
+
+        return (
+          <PdfViewer
+            materialId={materialId}
+            page={controlledPage}
+            totalPages={totalPages}
+            activeCitation={materialId === "m_scroll_20" ? initialCitation : null}
+            annotations={materialId === "m_scroll_20" ? annotations : []}
+            onPageChange={setControlledPage}
+            onCreateHighlight={(payload) => {
+              createdHighlights.push(payload);
+              setAnnotations((prev) => [
+                ...prev,
+                {
+                  id: `ann_created_${prev.length + 1}`,
+                  materialId,
+                  page: payload.page,
+                  kind: "highlight",
+                  color: payload.color,
+                  quoteText: payload.quoteText,
+                  noteText: payload.noteText,
+                  rectsJson: payload.rectsJson,
+                  createdAt: 2000,
+                  updatedAt: 2000,
+                },
+              ]);
+            }}
+          />
+        );
+      }
+
+      renderWithProviders(<ControlledPdfHarness />);
+
+      await screen.findByTestId("pdf-canvas");
+      const scrollContainer = screen.getByTestId("pdf-scroll-container");
+      Object.defineProperty(scrollContainer, "clientWidth", { value: 900, configurable: true });
+      Object.defineProperty(scrollContainer, "clientHeight", { value: 900, configurable: true });
+
+      for (let p = 1; p <= 20; p++) {
+        const wrapper = screen.getByTestId(`pdf-page-${p}`);
+        Object.defineProperty(wrapper, "offsetTop", {
+          value: (p - 1) * 820,
+          configurable: true,
+        });
+        Object.defineProperty(wrapper, "offsetHeight", {
+          value: 800,
+          configurable: true,
+        });
+      }
+
+      const page1Wrapper = screen.getByTestId("pdf-page-1");
+      await waitFor(() => expect(observedElements.has(page1Wrapper)).toBe(true));
+
+      const emitVisibleRange = (entering: number[], leaving: number[]) => {
+        const cb = observedElements.get(page1Wrapper)!;
+        const entries: IntersectionObserverEntry[] = [
+          ...leaving.map(
+            (p) =>
+              ({
+                isIntersecting: false,
+                intersectionRatio: 0,
+                target: screen.getByTestId(`pdf-page-${p}`),
+              }) as unknown as IntersectionObserverEntry,
+          ),
+          ...entering.map(
+            (p) =>
+              ({
+                isIntersecting: true,
+                intersectionRatio: 1,
+                target: screen.getByTestId(`pdf-page-${p}`),
+              }) as unknown as IntersectionObserverEntry,
+          ),
+        ];
+        cb(entries, {} as IntersectionObserver);
+      };
+
+      // Phase A: Initial stabilization with pages [1, 2] visible -> mounted window 1..4
+      act(() => {
+        emitVisibleRange([1, 2], []);
+      });
+
+      await waitFor(() => {
+        for (const p of [1, 2, 3, 4]) {
+          const st = getPageStats("m_scroll_20", p);
+          expect(st.canvas).toBe(1);
+          expect(st.textLayer).toBe(1);
+        }
+      });
+
+      expect(snapshotPages("m_scroll_20", [1, 2, 3, 4, 5, 6, 7])).toEqual({
+        1: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        2: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        3: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        4: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        5: { canvas: 0, textLayer: 0, canvasCancel: 0, textLayerCancel: 0 },
+        6: { canvas: 0, textLayer: 0, canvasCancel: 0, textLayerCancel: 0 },
+        7: { canvas: 0, textLayer: 0, canvasCancel: 0, textLayerCancel: 0 },
+      });
+
+      const page3TextLayer = screen.getByTestId("pdf-text-layer-3");
+      const page3SpanBeforeScroll = page3TextLayer.querySelector("span");
+      expect(page3SpanBeforeScroll).not.toBeNull();
+
+      // Phase B1: Continuous scroll 1 -> 2 (visible [2, 3], controlled page updates to 2 -> mounted window 1..5)
+      fakeNow += 500;
+      act(() => {
+        Object.defineProperty(scrollContainer, "scrollTop", { value: 820, configurable: true });
+        fireEvent.scroll(scrollContainer);
+        emitVisibleRange([2, 3], [1]);
+      });
+
+      expect(screen.getByRole("spinbutton")).toHaveValue(2);
+      await waitFor(() => {
+        expect(getPageStats("m_scroll_20", 5).textLayer).toBeGreaterThanOrEqual(1);
+        for (const p of [1, 2, 3, 4, 5]) {
+          const st = getPageStats("m_scroll_20", p);
+          expect(st.textLayer).toBe(st.canvas);
+        }
+      });
+
+      // Phase B2: Continuous scroll 2 -> 3 (visible [3, 4], controlled page updates to 3 -> mounted window 1..6)
+      fakeNow += 500;
+      act(() => {
+        Object.defineProperty(scrollContainer, "scrollTop", { value: 1640, configurable: true });
+        fireEvent.scroll(scrollContainer);
+        emitVisibleRange([3, 4], [2]);
+      });
+
+      expect(screen.getByRole("spinbutton")).toHaveValue(3);
+      await waitFor(() => {
+        expect(getPageStats("m_scroll_20", 6).textLayer).toBeGreaterThanOrEqual(1);
+        for (const p of [1, 2, 3, 4, 5, 6]) {
+          const st = getPageStats("m_scroll_20", p);
+          expect(st.textLayer).toBe(st.canvas);
+        }
+      });
+
+      // Core assertion: retained intersection pages (1..4 across 1->2->3, and 5 across 2->3) have ZERO extra canvas/textLayer draws and ZERO cancels;
+      // newly entering pages (5, 6) drew exactly once.
+      expect(snapshotPages("m_scroll_20", [1, 2, 3, 4, 5, 6, 7])).toEqual({
+        1: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        2: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        3: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        4: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        5: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        6: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        7: { canvas: 0, textLayer: 0, canvasCancel: 0, textLayerCancel: 0 },
+      });
+      for (let p = 8; p <= 20; p++) {
+        expect(getPageStats("m_scroll_20", p)).toEqual({
+          canvas: 0,
+          textLayer: 0,
+          canvasCancel: 0,
+          textLayerCancel: 0,
+        });
+      }
+
+      // Text-layer DOM span on retained page 3 was never destroyed/recreated during scroll
+      expect(page3SpanBeforeScroll!.isConnected).toBe(true);
+
+      // Phase B3: Scroll 3 -> 4 (visible [4, 5], controlled page updates to 4 -> mounted window 2..7; page 1 evicts cleanly)
+      fakeNow += 500;
+      act(() => {
+        Object.defineProperty(scrollContainer, "scrollTop", { value: 2460, configurable: true });
+        fireEvent.scroll(scrollContainer);
+        emitVisibleRange([4, 5], [3]);
+      });
+
+      expect(screen.getByRole("spinbutton")).toHaveValue(4);
+      await waitFor(() => {
+        expect(getPageStats("m_scroll_20", 7).textLayer).toBe(1);
+      });
+      expect(screen.getByTestId("pdf-page-placeholder-1")).toBeInTheDocument();
+      expect(snapshotPages("m_scroll_20", [1, 2, 3, 4, 5, 6, 7])).toEqual({
+        1: { canvas: 1, textLayer: 1, canvasCancel: 1, textLayerCancel: 1 },
+        2: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        3: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        4: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        5: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        6: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+        7: { canvas: 1, textLayer: 1, canvasCancel: 0, textLayerCancel: 0 },
+      });
+
+      // Phase C: Persisted annotations, bookmark badge, citation positioning, text selection -> highlight, zoom re-render, Ctrl+F jump, single-page mode
+      expect(screen.getByTestId("pdf-annotation-highlight-ann_p2")).toBeInTheDocument();
+      expect(screen.getByTestId("pdf-page-bookmark-badge-3")).toBeInTheDocument();
+      expect(screen.getByTestId("pdf-bbox-highlight")).toHaveStyle({
+        left: "60px",
+        top: "80px",
+        width: "240px",
+        height: "80px",
+      });
+
+      // Select preserved span on page 3 and save an emerald highlight
+      const range = document.createRange();
+      range.setStart(page3SpanBeforeScroll!.firstChild!, 0);
+      range.setEnd(
+        page3SpanBeforeScroll!.firstChild!,
+        page3SpanBeforeScroll!.textContent!.length,
+      );
+      const rect = {
+        top: 140,
+        left: 90,
+        bottom: 158,
+        right: 290,
+        width: 200,
+        height: 18,
+        x: 90,
+        y: 140,
+        toJSON: () => ({}),
+      } as DOMRect;
+      range.getBoundingClientRect = () => rect;
+      range.getClientRects = () => [rect] as unknown as DOMRectList;
+      const sel = window.getSelection()!;
+      sel.removeAllRanges();
+      sel.addRange(range);
+      fireEvent.mouseUp(scrollContainer);
+
+      fireEvent.click(await screen.findByTestId("pdf-highlight-swatch-emerald"));
+      await waitFor(() => expect(createdHighlights).toHaveLength(1));
+      expect(createdHighlights[0]).toMatchObject({
+        page: 3,
+        color: "emerald",
+        quoteText: "Doc m_scroll_20 page 3 selectable line",
+      });
+      expect(await screen.findByTestId("pdf-annotation-highlight-ann_created_3")).toBeInTheDocument();
+
+      // Zoom in (100% -> 125%): mounted pages 2..7 cancel previous tasks and re-render at 1.25x, scaling citation bbox
+      fireEvent.click(screen.getByLabelText("Zoom in"));
+      expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("125%");
+      await waitFor(() => {
+        for (const p of [2, 3, 4, 5, 6, 7]) {
+          expect(getPageStats("m_scroll_20", p)).toEqual({
+            canvas: 2,
+            textLayer: 2,
+            canvasCancel: 1,
+            textLayerCancel: 1,
+          });
+        }
+      });
+      expect(screen.getByTestId("pdf-bbox-highlight")).toHaveStyle({
+        left: "75px",
+        top: "100px",
+        width: "300px",
+        height: "100px",
+      });
+
+      // Ctrl+F cross-page search jump to page 15
+      fireEvent.keyDown(window, { key: "f", ctrlKey: true });
+      const findInput = await screen.findByTestId("pdf-find-input");
+      fireEvent.change(findInput, { target: { value: "Page 15 target" } });
+      await waitFor(() => {
+        expect(screen.getByTestId("pdf-find-count")).toHaveTextContent("1 / 1");
+        expect(screen.getByRole("spinbutton")).toHaveValue(15);
+      });
+      fireEvent.keyDown(findInput, { key: "Escape" });
+
+      // Single-page mode toggle renders only active page 15
+      fireEvent.click(screen.getByTestId("pdf-view-mode-toggle"));
+      expect(scrollContainer).toHaveAttribute("data-view-mode", "single");
+      expect(screen.getByTestId("pdf-canvas")).toBeInTheDocument();
+      expect(screen.queryByTestId("pdf-page-placeholder-1")).not.toBeInTheDocument();
+
+      // Phase D: Switch back to continuous mode and switch document -> cleans up doc1 and renders doc2 cleanly
+      fireEvent.click(screen.getByTestId("pdf-view-mode-toggle"));
+      await waitFor(() => expect(getPageStats("m_scroll_20", 15).textLayer).toBeGreaterThanOrEqual(1));
+      const doc1Page15CancelsBeforeSwitch = getPageStats("m_scroll_20", 15).canvasCancel;
+
+      act(() => {
+        setHarnessMaterial("m_scroll_doc2", 6);
+      });
+
+      await waitFor(() => {
+        expect(destroyDoc1).toHaveBeenCalledTimes(1);
+        expect(getPageStats("m_scroll_doc2", 1)).toEqual({
+          canvas: 1,
+          textLayer: 1,
+          canvasCancel: 0,
+          textLayerCancel: 0,
+        });
+      });
+      expect(getPageStats("m_scroll_20", 15).canvasCancel).toBeGreaterThan(
+        doc1Page15CancelsBeforeSwitch,
+      );
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
+  it("PdfViewer ignores stale async render errors from non-active retained pages and previous documents without overwriting active page state", async () => {
+    await i18n.changeLanguage("en-US");
+    const observedElements = new Map<Element, IntersectionObserverCallback>();
+
+    class MockIntersectionObserver implements IntersectionObserver {
+      readonly root: Element | Document | null = null;
+      readonly rootMargin = "0px";
+      readonly scrollMargin = "0px";
+      readonly thresholds = [0, 0.25];
+      private readonly cb: IntersectionObserverCallback;
+
+      constructor(cb: IntersectionObserverCallback) {
+        this.cb = cb;
+      }
+      observe(target: Element) {
+        observedElements.set(target, this.cb);
+      }
+      unobserve(target: Element) {
+        observedElements.delete(target);
+      }
+      disconnect() {
+        for (const [el, cb] of observedElements.entries()) {
+          if (cb === this.cb) observedElements.delete(el);
+        }
+      }
+      takeRecords(): IntersectionObserverEntry[] {
+        return [];
+      }
+    }
+
+    globalThis.IntersectionObserver =
+      MockIntersectionObserver as unknown as typeof IntersectionObserver;
+
+    let rejectDoc1Page1Render!: (err: Error) => void;
+    const doc1Page1Deferred = new Promise<void>((_, reject) => {
+      rejectDoc1Page1Render = reject;
+    });
+    const doc1Page1CancelSpy = vi.fn();
+
+    let rejectDoc1Page2GetPage!: (err: Error) => void;
+    const doc1Page2LateDeferred = new Promise<never>((_, reject) => {
+      rejectDoc1Page2GetPage = reject;
+    });
+    let holdDoc1Page2 = false;
+
+    const doc1 = {
+      numPages: 6,
+      getPage: vi.fn((num: number) => {
+        if (num === 2 && holdDoc1Page2) {
+          return doc1Page2LateDeferred;
+        }
+        return Promise.resolve({
+          pageNumber: num,
+          getViewport: ({ scale }: { scale: number }) => ({
+            width: 600 * scale,
+            height: 800 * scale,
+          }),
+          render: () => ({
+            promise: num === 1 ? doc1Page1Deferred : Promise.resolve(),
+            cancel: num === 1 ? doc1Page1CancelSpy : vi.fn(),
+          }),
+        });
+      }),
+      cleanup: vi.fn(async () => {}),
+    };
+
+    const doc2 = {
+      numPages: 6,
+      getPage: vi.fn(async (num: number) => {
+        if (num === 3) {
+          throw new Error("Active doc2 page 3 stream error");
+        }
+        return {
+          pageNumber: num,
+          getViewport: ({ scale }: { scale: number }) => ({
+            width: 600 * scale,
+            height: 800 * scale,
+          }),
+          render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
+        };
+      }),
+      cleanup: vi.fn(async () => {}),
+    };
+
+    let currentDoc = doc1;
+    vi.mocked(loadPdfDocument).mockImplementation(
+      () =>
+        ({
+          promise: Promise.resolve(currentDoc),
+          destroy: vi.fn(async () => {}),
+        }) as unknown as ReturnType<typeof loadPdfDocument>,
+    );
+
+    mockIPC((cmd) => {
+      if (cmd === "material_read_bytes") return [37, 80, 68, 70];
+      return undefined;
+    });
+
+    const { rerender } = renderWithProviders(
+      <PdfViewer materialId="m_stale_doc1" page={1} totalPages={6} onPageChange={vi.fn()} />,
+    );
+
+    await screen.findByTestId("pdf-canvas");
+    const page1El = screen.getByTestId("pdf-page-1");
+    await waitFor(() => expect(observedElements.has(page1El)).toBe(true));
+
+    // Mount virtual buffer 1..4 while active page is 1 (page 1 render promise is still pending)
+    act(() => {
+      observedElements.get(page1El)!(
+        [
+          {
+            isIntersecting: true,
+            intersectionRatio: 1,
+            target: page1El,
+          } as unknown as IntersectionObserverEntry,
+          {
+            isIntersecting: true,
+            intersectionRatio: 1,
+            target: screen.getByTestId("pdf-page-2"),
+          } as unknown as IntersectionObserverEntry,
+        ],
+        {} as IntersectionObserver,
+      );
+    });
+    await screen.findByTestId("pdf-canvas-2");
+
+    // User scrolls to page 2 (page 1 stays retained in buffer 1..4 without cancelling its in-flight render), then page 1's pending render rejects late
+    rerender(
+      <PdfViewer materialId="m_stale_doc1" page={2} totalPages={6} onPageChange={vi.fn()} />,
+    );
+    expect(screen.getByTestId("pdf-canvas")).toBeInTheDocument();
+    expect(doc1Page1CancelSpy).not.toHaveBeenCalled();
+
+    await act(async () => {
+      rejectDoc1Page1Render(new Error("Stale page 1 render failure"));
+      await Promise.resolve();
+    });
+    expect(screen.queryByText(/Stale page 1 render failure/)).not.toBeInTheDocument();
+    expect(screen.getByTestId("pdf-canvas")).toBeInTheDocument();
+
+    // Zoom triggers a fresh getPage(2) on doc1 that hangs, then user switches to doc2 page 2 before doc1 rejects
+    holdDoc1Page2 = true;
+    fireEvent.click(screen.getByLabelText("Zoom in"));
+    await waitFor(() => expect(doc1.getPage).toHaveBeenCalledWith(2));
+
+    currentDoc = doc2;
+    rerender(
+      <PdfViewer materialId="m_stale_doc2" page={2} totalPages={6} onPageChange={vi.fn()} />,
+    );
+    await waitFor(() => expect(doc2.getPage).toHaveBeenCalledWith(2));
+    await screen.findByTestId("pdf-canvas");
+
+    // Navigate doc2 to corrupted page 3 so doc2 displays its genuine active-page error, then reject doc1's hung page 2
+    rerender(
+      <PdfViewer materialId="m_stale_doc2" page={3} totalPages={6} onPageChange={vi.fn()} />,
+    );
+    expect(await screen.findByText(/Active doc2 page 3 stream error/)).toBeInTheDocument();
+
+    await act(async () => {
+      rejectDoc1Page2GetPage(new Error("Stale doc1 page 2 late failure"));
+      await Promise.resolve();
+    });
+    expect(screen.getByText(/Active doc2 page 3 stream error/)).toBeInTheDocument();
+    expect(screen.queryByText(/Stale doc1 page 2 late failure/)).not.toBeInTheDocument();
   });
 });
