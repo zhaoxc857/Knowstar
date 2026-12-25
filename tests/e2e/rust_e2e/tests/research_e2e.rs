@@ -309,10 +309,21 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         8
     );
 
-    // Upgrade v8 -> HEAD (LATEST_SCHEMA_VERSION = 14: includes 0009..0014) via canonical run_migrations
+    // Preserve cost attribution for existing local model usage across upgrades.
+    v8_conn.execute_batch(
+        "INSERT INTO provider (id, name, kind, base_url, created_at, updated_at)
+         VALUES ('local-model', 'Local', 'local', 'http://localhost', 1, 1);
+         INSERT INTO llm_usage (id, provider_id, model, prompt_tokens, created_at)
+         VALUES ('sample', 'local-model', 'deepseek-r1:8b', 1000000, 1);"
+    ).unwrap();
+    // Upgrade v8 -> HEAD via canonical run_migrations
     run_migrations(&mut v8_conn).unwrap();
     run_migrations(&mut v8_conn).unwrap(); // idempotent
-    assert_eq!(LATEST_SCHEMA_VERSION, 14);
+    v8_conn.execute("DELETE FROM provider WHERE id='local-model'", []).unwrap();
+    let kind: String = v8_conn.query_row(
+        "SELECT provider_kind FROM llm_usage WHERE id='sample'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(kind, "local");
     assert_eq!(
         v8_conn.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)).unwrap(),
         LATEST_SCHEMA_VERSION
@@ -327,6 +338,7 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         "agent_memories",
         "research_dataset_spec",
         "research_experiment_plan",
+        "tutor_write_receipt",
     ] {
         let exists: bool = v8_conn
             .query_row(
@@ -338,7 +350,7 @@ fn t1_rh_01_1_migration_0009_v8_to_v9_and_library_project_crud() {
         assert!(exists, "Expected migrated table {tbl}");
     }
 
-    // Fresh open_memory also starts at HEAD (LATEST_SCHEMA_VERSION = 14)
+    // Fresh open_memory also starts at HEAD
     let mut mem = open_memory().unwrap();
     assert_eq!(
         mem.query_row("PRAGMA user_version;", [], |r| r.get::<_, i32>(0)).unwrap(),

@@ -47,6 +47,8 @@ DESKTOP_DIR = REPO_ROOT / "apps" / "desktop"
 SRC_TAURI_DIR = DESKTOP_DIR / "src-tauri"
 SIDECAR_DIR = REPO_ROOT / "sidecar"
 MODELS_DIR = SIDECAR_DIR / "models"
+# Allow smoke runs against a fresh, isolated Vite output without touching the user's dist.
+DIST_DIR = Path(os.environ.get("KNOWSTAR_SMOKE_DIST") or DESKTOP_DIR / "dist")
 
 if str(E2E_ROOT) not in sys.path:
     sys.path.insert(0, str(E2E_ROOT))
@@ -545,8 +547,8 @@ def _make_smoke_tmp_dir() -> Path:
     if override:
         base = Path(override)
         base.mkdir(parents=True, exist_ok=True)
-        return base
-    return Path(tempfile.mkdtemp(prefix="knowstar_smoke_"))
+    # Never clean up the directory supplied by the caller, only our unique child.
+    return Path(tempfile.mkdtemp(prefix="knowstar_smoke_", dir=override or None))
 
 
 def _cleanup_tmp_dir(tmp_dir: Path) -> None:
@@ -605,9 +607,7 @@ def run_sidecar_smoke(
     client: Optional[_StdioJsonRpcClient] = None
     try:
         if release:
-            exe = SRC_TAURI_DIR / "sidecar" / "ks-sidecar" / "ks-sidecar.exe"
-            if not exe.is_file():
-                raise SmokeError(f"Release sidecar executable not found: {exe}")
+            exe = _release_sidecar_path()
             cmd = [str(exe)]
             cwd = exe.parent
         else:
@@ -732,7 +732,25 @@ def run_sidecar_smoke(
 
 def _desktop_exe_path(release: bool) -> Path:
     profile = "release" if release else "debug"
-    return SRC_TAURI_DIR / "target" / profile / "knowstar.exe"
+    cargo = shutil.which("cargo") or "cargo"
+    metadata = subprocess.run(
+        [cargo, "metadata", "--no-deps", "--format-version", "1",
+         "--manifest-path", str(SRC_TAURI_DIR / "Cargo.toml")],
+        cwd=REPO_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace",
+    )
+    if metadata.returncode:
+        raise SmokeError(f"Cannot resolve the Cargo target directory: {metadata.stderr[-1500:]}")
+    target = Path(json.loads(metadata.stdout)["target_directory"])
+    return target / profile / "knowstar.exe"
+
+
+def _release_sidecar_path() -> Path:
+    # Match SidecarManager's two resource layouts next to the release executable.
+    bundle = _desktop_exe_path(release=True).parent / "sidecar"
+    for exe in (bundle / "ks-sidecar.exe", bundle / "ks-sidecar" / "ks-sidecar.exe"):
+        if exe.is_file():
+            return exe
+    raise SmokeError(f"Release sidecar executable not found under {bundle}")
 
 
 def _build_desktop_artifacts(release: bool) -> None:
@@ -1159,7 +1177,7 @@ def run_desktop_smoke(
             if _port_open("127.0.0.1", 1420):
                 _verify_knowstar_frontend_http(1420)
             else:
-                dist_dir = DESKTOP_DIR / "dist"
+                dist_dir = DIST_DIR
                 if not (dist_dir / "index.html").is_file():
                     raise SmokeError(
                         f"Debug binary loads http://localhost:1420 and {dist_dir / 'index.html'} is missing. "
@@ -1396,6 +1414,9 @@ def run_full_smoke(
 
     try:
         preflight = run_preflight()
+        if release and not skip_build:
+            _build_desktop_artifacts(release=True)
+            skip_build = True
         stage1 = run_sidecar_smoke(
             release=release,
             check_r2_concurrency=check_r2_concurrency,

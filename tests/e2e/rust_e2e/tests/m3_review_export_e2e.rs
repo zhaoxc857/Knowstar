@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 
 use knowstar_lib::db::open_db;
 use knowstar_lib::export::ExportFormat;
-use knowstar_lib::export::anki::{AnkiExportFormat, ExportAnkiRequest, export_anki};
+use knowstar_lib::export::anki::{AnkiApkgCard, AnkiExportFormat, ExportAnkiRequest, export_anki, write_apkg_file};
 use knowstar_lib::export::mindmap::{ExportMindmapRequest, MindmapFormat, export_mindmap};
 use knowstar_lib::learning::mastery::{build_mastery_summary_sorted, compute_kp_mastery_for_ids};
 use knowstar_lib::learning::{
@@ -952,8 +952,102 @@ fn t2_m3_06_3_schedule_empty_plan_materials() {
 }
 
 // ---------------------------------------------------------------------------
-// M3-07: Anki & Mindmap Export — Tier 1 (2 Rust) & Tier 2 (2 Rust)
+// M3-07: Anki & Mindmap Export — Tier 1 & Tier 2
 // ---------------------------------------------------------------------------
+
+fn native_card(front: &str, back: &str) -> AnkiApkgCard {
+    AnkiApkgCard {
+        id: None,
+        front: front.to_string(),
+        back: back.to_string(),
+        tags: vec!["math".to_string()],
+        deck: None,
+    }
+}
+
+fn read_apkg_notes(path: &Path) -> Vec<(String, String)> {
+    let mut archive = ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
+    let media: serde_json::Value = serde_json::from_reader(archive.by_name("media").unwrap()).unwrap();
+    assert_eq!(media, serde_json::json!({}));
+    let mut db = Vec::new();
+    archive.by_name("collection.anki2").unwrap().read_to_end(&mut db).unwrap();
+    let database = path.with_extension("anki2");
+    std::fs::write(&database, db).unwrap();
+    let conn = Connection::open(database).unwrap();
+    let mut stmt = conn.prepare("SELECT flds, tags FROM notes JOIN cards ON cards.nid = notes.id").unwrap();
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?))).unwrap()
+        .collect::<Result<_, _>>().unwrap()
+}
+
+#[test]
+fn t1_m3_07_1_native_package_structure() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("deck.apkg");
+    let cards = [native_card("A", "B"), native_card("C", "D")];
+    let (count, bytes) = write_apkg_file("Deck", &cards, &path).unwrap();
+    assert_eq!(count, 2);
+    assert_eq!(bytes, path.metadata().unwrap().len());
+    let notes = read_apkg_notes(&path);
+    assert_eq!(notes.len(), 2);
+    assert!(notes.iter().all(|(_, tags)| tags.trim() == "math"));
+}
+
+#[test]
+fn t1_m3_07_2_native_package_bilingual_math() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("deck.apkg");
+    let question = "Eigenvalue \u{7279}\u{5f81}\u{503c}";
+    let card = native_card(question, r"$A v = \lambda v$");
+    write_apkg_file("Deck", &[card], &path).unwrap();
+    let notes = read_apkg_notes(&path);
+    let (front, back) = notes[0].0.split_once('\x1f').unwrap();
+    assert!(front.contains(question), "{front}");
+    assert!(back.contains(r"A v = \lambda v"), "{back}");
+}
+
+#[test]
+fn t1_m3_07_3_native_package_stateless_calls() {
+    let dir = tempdir().unwrap();
+    let first = dir.path().join("nested/decks/first.apkg");
+    let second = first.with_file_name("second.apkg");
+    write_apkg_file("Deck", &[native_card("Alpha", "A")], &first).unwrap();
+    write_apkg_file("Deck", &[native_card("Beta", "B")], &second).unwrap();
+    let a = read_apkg_notes(&first);
+    let b = read_apkg_notes(&second);
+    assert_eq!((a.len(), b.len()), (1, 1));
+    assert!(a[0].0.contains("Alpha") && !a[0].0.contains("Beta"));
+    assert!(b[0].0.contains("Beta") && !b[0].0.contains("Alpha"));
+}
+
+#[test]
+fn t2_m3_07_1_native_package_empty_cards() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("empty.apkg");
+    assert_eq!(write_apkg_file("Deck", &[], &path).unwrap_err().code, "invalid_input");
+    assert!(!path.exists());
+}
+
+#[test]
+fn t2_m3_07_2_native_package_invalid_path_recovery() {
+    let dir = tempdir().unwrap();
+    let bad = dir.path().join("bad.csv");
+    let cards = [native_card("Alpha", "A")];
+    assert_eq!(write_apkg_file("Deck", &cards, &bad).unwrap_err().code, "invalid_input");
+    assert!(!bad.exists());
+    let good = dir.path().join("good.apkg");
+    write_apkg_file("Deck", &cards, &good).unwrap();
+    assert_eq!(read_apkg_notes(&good).len(), 1);
+}
+
+#[test]
+fn t2_m3_07_3_native_package_directory_output() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("directory.apkg");
+    std::fs::create_dir(&path).unwrap();
+    let err = write_apkg_file("Deck", &[native_card("Alpha", "A")], &path).unwrap_err();
+    assert_eq!(err.code, "invalid_input");
+    assert!(path.is_dir() && path.read_dir().unwrap().next().is_none());
+}
 
 #[tokio::test]
 async fn t1_m3_07_4_rust_export_anki_csv_and_apkg() {

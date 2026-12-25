@@ -350,7 +350,8 @@ fn collect_emitter() -> (
         let is_terminal = matches!(ev, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_));
         ev_clone.lock().unwrap().push(ev);
         if is_terminal {
-            dn_clone.notify_waiters();
+            // One observer per stream. Retain the permit if cancellation finishes before the wait.
+            dn_clone.notify_one();
         }
     });
     (emitter, events, done_notify)
@@ -1003,6 +1004,13 @@ async fn t2_m4_02_2_stream_cancel_and_http_error_cleanup() {
         })
         .expect("Expected Done event on cancel");
     assert!(done_c.cancelled);
+    // Reproduce a fast cancel deterministically: completion happens before
+    // the observer even creates its future. notify_waiters() loses this event.
+    let (replay, _, replay_done) = collect_emitter();
+    replay(TutorStreamEvent::Done(done_c));
+    tokio::time::timeout(Duration::from_millis(100), replay_done.notified())
+        .await
+        .expect("completion before subscription must keep its permit");
     assert!(state.streams.lock().unwrap().is_empty());
     {
         let conn = state.db.lock().unwrap();

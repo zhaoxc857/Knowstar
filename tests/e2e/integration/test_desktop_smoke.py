@@ -31,9 +31,11 @@ def live_desktop_smoke_result(request: pytest.FixtureRequest) -> desktop_smoke.D
         or os.environ.get("KS_E2E_FORCE_BUILD") == "1"
         or os.environ.get("KS_E2E_INCLUDE_BUILD") == "1"
     )
+    dist_exists = (desktop_smoke.DIST_DIR / "index.html").is_file()
+    frontend_ready = dist_exists or desktop_smoke._port_open("127.0.0.1", 1420)
     return desktop_smoke.run_desktop_smoke(
         release=False,
-        skip_build=exe.is_file() and not force_build,
+        skip_build=exe.is_file() and frontend_ready and not force_build,
         timeout=90.0,
     )
 
@@ -460,3 +462,47 @@ def test_desktop_smoke_process_tracking_handles_recycled_child_pid_and_missing_c
     assert tracked_no_ts == {(10, None), (20, None)}
     orphans_no_ts = desktop_smoke._find_orphan_processes(tracked_no_ts, include_knowstar=True)
     assert [int(p["ProcessId"]) for p in orphans_no_ts] == [10, 20]
+
+
+@pytest.mark.m6
+@pytest.mark.desktop_smoke
+@pytest.mark.tier2
+def test_smoke_paths_follow_custom_cargo_target_and_packaged_resources(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    import json
+    import subprocess
+
+    target = tmp_path / "custom target"
+
+    def metadata(command, **kwargs):
+        assert command[1] == "metadata"
+        return subprocess.CompletedProcess(
+            command, 0, stdout=json.dumps({"target_directory": str(target)})
+        )
+
+    monkeypatch.setattr(desktop_smoke.subprocess, "run", metadata)
+    assert desktop_smoke._desktop_exe_path(False) == target / "debug" / "knowstar.exe"
+    bundle = target / "release" / "sidecar"
+    nested = bundle / "ks-sidecar" / "ks-sidecar.exe"
+    nested.parent.mkdir(parents=True)
+    nested.touch()
+    assert desktop_smoke._release_sidecar_path() == nested
+    direct = bundle / "ks-sidecar.exe"
+    direct.touch()
+    assert desktop_smoke._release_sidecar_path() == direct
+
+
+@pytest.mark.m6
+@pytest.mark.desktop_smoke
+@pytest.mark.tier2
+def test_smoke_temp_override_only_cleans_owned_subdirectory(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setenv("KNOWSTAR_SMOKE_TMP", str(tmp_path))
+    original = tmp_path / "keep.txt"
+    original.write_text("keep", encoding="utf8")
+    created = desktop_smoke._make_smoke_tmp_dir()
+    assert created.parent == tmp_path
+    desktop_smoke._cleanup_tmp_dir(created)
+    assert not created.exists() and original.read_text(encoding="utf8") == "keep"

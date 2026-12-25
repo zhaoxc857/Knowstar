@@ -470,6 +470,12 @@ def main() -> int:
                     )
                 )
             if eff_mode in ("m1_rust", "full"):
+                results.append(
+                    _run_step(
+                        "native_e2e_m1",
+                        _pytest_cmd([str(E2E_ROOT / "native_e2e")], f"m1_rust and {t12_expr}"),
+                    )
+                )
                 m1_filter = "m1_e2e::t1_m1_" if args.tier == "1" else ("m1_e2e::t2_m1_" if args.tier == "2" else "m1_e2e::")
                 rust_m1_cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", m1_filter]
                 results.append(_run_step("rust_e2e_m1", rust_m1_cmd, extra_env={"RUST_TEST_THREADS": "2"}))

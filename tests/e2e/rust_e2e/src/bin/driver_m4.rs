@@ -107,7 +107,8 @@ fn collect_emitter() -> (
         let is_terminal = matches!(ev, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_));
         ev_clone.lock().unwrap().push(ev);
         if is_terminal {
-            dn_clone.notify_waiters();
+            // One observer per stream. Retain the permit if cancellation finishes before the wait.
+            dn_clone.notify_one();
         }
     });
     (emitter, events, done_notify)

@@ -18,84 +18,10 @@ from typing import Any, Dict, Optional
 
 import pytest
 
+from integration.rust_runner import run_driver, run_rust_test
 from sidecar_e2e.rpc_client import REPO_ROOT
 
-E2E_ROOT = Path(__file__).resolve().parents[1]
-RUST_MANIFEST = E2E_ROOT / "rust_e2e" / "Cargo.toml"
 DESKTOP_DIR = REPO_ROOT / "apps" / "desktop"
-
-
-def _run_rust_m3_cross_layer(test_name: str) -> None:
-    env = os.environ.copy()
-    env.setdefault("RUST_TEST_THREADS", "2")
-    proc = subprocess.run(
-        [
-            "cargo",
-            "test",
-            "--manifest-path",
-            str(RUST_MANIFEST),
-            "--test",
-            "e2e",
-            f"cross_layer_m2_m3_e2e::{test_name}",
-        ],
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    assert proc.returncode == 0, (
-        f"Rust cross_layer_m2_m3_e2e `{test_name}` failed:\n{proc.stdout}\n{proc.stderr}"
-    )
-
-
-def _run_m3_driver(
-    scenario: str,
-    fixtures: Dict[str, str | Path],
-    tmp_path: Path,
-    extra_env: Optional[Dict[str, str]] = None,
-    bridge_name: Optional[str] = None,
-) -> Path:
-    safe_tag = scenario.replace("-", "_").lower()
-    data_dir = tmp_path / f"{safe_tag}_data"
-    bridge_path = tmp_path / (bridge_name or f"{safe_tag}_bridge.json")
-    cmd = [
-        "cargo",
-        "run",
-        "--manifest-path",
-        str(RUST_MANIFEST),
-        "--bin",
-        "ks_e2e_driver",
-        "--",
-        "--scenario",
-        scenario,
-        "--data-dir",
-        str(data_dir),
-        "--out",
-        str(bridge_path),
-    ]
-    for k, v in fixtures.items():
-        cmd.extend(["--fixture", f"{k}={v}"])
-
-    env = os.environ.copy()
-    if extra_env:
-        env.update(extra_env)
-
-    proc = subprocess.run(
-        cmd,
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    assert proc.returncode == 0, f"ks_e2e_driver `{scenario}` failed:\n{proc.stdout}\n{proc.stderr}"
-    assert bridge_path.is_file(), f"Expected M3 bridge JSON at {bridge_path}"
-    return bridge_path
 
 
 def _run_vitest_m3(
@@ -143,7 +69,7 @@ def _run_m3_driver_and_vitest(
     tmp_path: Path,
     extra_env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    bridge_path = _run_m3_driver(scenario, fixtures, tmp_path, extra_env=extra_env)
+    bridge_path = run_driver(scenario, fixtures, tmp_path, extra_env=extra_env)
     _run_vitest_m3(scenario, bridge_path=bridge_path)
     return json.loads(bridge_path.read_text(encoding="utf-8"))
 
@@ -235,7 +161,7 @@ def test_t3_m3_01_kp_extraction_to_preview_guide_and_quiz(
 @pytest.mark.rust
 def test_t3_m3_02_diagnostic_quiz_weak_kp_to_tiered_practice() -> None:
     """T3-M3-02: Diagnostic quiz wrong answers identify weak KP -> tiered practice generation."""
-    _run_rust_m3_cross_layer("t3_m3_02_diagnostic_quiz_weak_kp_to_tiered_practice")
+    run_rust_test("cross_layer_m2_m3_e2e::t3_m3_02_diagnostic_quiz_weak_kp_to_tiered_practice")
 
 
 @pytest.mark.m3
@@ -259,7 +185,7 @@ def test_t3_m3_03_wrong_practice_to_auto_mistake_and_classify(
 @pytest.mark.rust
 def test_t3_m3_04_rubric_appeal_regrade_updates_mistake_and_mastery() -> None:
     """T3-M3-04: Subjective rubric grading -> attempt_appeal re-grade -> mistake & KP mastery update."""
-    _run_rust_m3_cross_layer("t3_m3_04_rubric_appeal_regrade_updates_mistake_and_mastery")
+    run_rust_test("cross_layer_m2_m3_e2e::t3_m3_04_rubric_appeal_regrade_updates_mistake_and_mastery")
 
 
 @pytest.mark.m3b
@@ -286,7 +212,7 @@ def test_t3_m3_05_photo_ocr_mistake_variant_and_graph_mastery(
 @pytest.mark.rust
 def test_t3_m3_06_mistake_notebook_export_md_and_docx() -> None:
     """T3-M3-06: Mistake notebook KnowStar Doc -> Markdown and DOCX (<m:oMath>) export."""
-    _run_rust_m3_cross_layer("t3_m3_06_mistake_notebook_export_md_and_docx")
+    run_rust_test("cross_layer_m2_m3_e2e::t3_m3_06_mistake_notebook_export_md_and_docx")
 
 
 @pytest.mark.m3b
@@ -294,8 +220,8 @@ def test_t3_m3_06_mistake_notebook_export_md_and_docx() -> None:
 @pytest.mark.tier3
 @pytest.mark.rust
 def test_t3_m3_07_flashcards_fsrs_to_sidecar_anki_apkg_and_csv() -> None:
-    """T3-M3-07: Flashcards + FSRS rating -> Rust/Sidecar export_anki (.apkg + .csv)."""
-    _run_rust_m3_cross_layer("t3_m3_07_flashcards_fsrs_to_sidecar_anki_apkg_and_csv")
+    """T3-M3-07: Flashcards + FSRS rating -> Rust export_anki (.apkg + .csv)."""
+    run_rust_test("cross_layer_m2_m3_e2e::t3_m3_07_flashcards_fsrs_to_sidecar_anki_apkg_and_csv")
 
 
 @pytest.mark.m3b
@@ -321,7 +247,7 @@ def test_t3_m3_08_daily_schedule_to_home_today_tasks_and_due_review(
 @pytest.mark.rust
 def test_t3_m3_09_knowledge_graph_to_mindmap_exports() -> None:
     """T3-M3-09: Knowledge Graph mastery nodes/edges -> Markmap HTML, .xmind ZIP, OPML 2.0 XML."""
-    _run_rust_m3_cross_layer("t3_m3_09_knowledge_graph_to_mindmap_exports")
+    run_rust_test("cross_layer_m2_m3_e2e::t3_m3_09_knowledge_graph_to_mindmap_exports")
 
 
 @pytest.mark.m3

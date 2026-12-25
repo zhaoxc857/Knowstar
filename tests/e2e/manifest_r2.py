@@ -30,8 +30,8 @@ R2_TESTS: List[TestEntry] = [
         1,
         "sidecar",
         "sidecar_e2e/test_sidecar_r2.py",
-        "test_t1_r2_02_2_concurrent_ping_during_ocr",
-        "Sidecar ping responds <1s while OCR batch is actively running",
+        "test_t1_r2_02_2_concurrent_ping_during_embed_batch",
+        "Sidecar ping responds <1s while an embedding batch is actively running",
         milestone="r2",
     ),
     TestEntry(

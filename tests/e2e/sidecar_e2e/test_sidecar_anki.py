@@ -28,3 +28,14 @@ def test_t1_m3b_sidecar_export_anki_rpc_pruned_cleanly(sidecar: SidecarClient, t
     ping = sidecar.call("ping")
     assert "result" in ping
     assert sidecar.shutdown() == 0
+
+
+@pytest.mark.m3b
+@pytest.mark.m3
+@pytest.mark.sidecar
+@pytest.mark.tier2
+def test_t2_m3b_sidecar_export_anki_invalid_params_still_pruned(sidecar: SidecarClient) -> None:
+    response = sidecar.call("export_anki", {"cards": "malformed", "output_path": None})
+    assert response["error"]["code"] == -32601
+    assert "result" in sidecar.call("ping")
+    assert sidecar.shutdown() == 0

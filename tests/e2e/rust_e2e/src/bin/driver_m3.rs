@@ -25,7 +25,7 @@ use knowstar_lib::tasks::{
 };
 use rusqlite::params;
 use uuid::Uuid;
-use wiremock::matchers::{body_string_contains, method, path};
+use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{BridgePatch, fixture_str};
@@ -41,6 +41,20 @@ fn openai_chat_json(content: &str) -> serde_json::Value {
         }],
         "usage": { "prompt_tokens": 120, "completion_tokens": 60, "total_tokens": 180 }
     })
+}
+
+// Keep responses scoped to the active skill, independent of wording and parallel chapter count.
+// A missing request fails the named step; late calls can't consume the next step's fixture.
+async fn mock_skill(server: &MockServer, skill_id: &str, body: &str) -> wiremock::MockGuard {
+    let mock = Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(body)))
+        .named(skill_id);
+    let mock = match skill_id {
+        "ks.learn.extract-kp" | "ks.learn.lecture-notes" => mock.expect(1..),
+        _ => mock.expect(1),
+    };
+    mock.mount_as_scoped(server).await
 }
 
 async fn setup_mock_llm_for_driver(state: &Arc<AppState>) -> MockServer {
@@ -211,29 +225,12 @@ pub(crate) async fn run_scenario(
             })
             .to_string();
 
-            Mock::given(method("POST"))
-                .and(path("/chat/completions"))
-                .and(body_string_contains("You are KnowStar's knowledge-graph"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(&kp_payload)))
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(path("/chat/completions"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(guide_md)))
-                .up_to_n_times(1)
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(path("/chat/completions"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(&quiz_payload)))
-                .mount(&server)
-                .await;
-
-            for skill_id in [
-                "ks.learn.extract-kp",
-                "ks.preview.guide",
-                "ks.preview.diagnostic-quiz",
+            for (skill_id, body) in [
+                ("ks.learn.extract-kp", kp_payload.as_str()),
+                ("ks.preview.guide", guide_md),
+                ("ks.preview.diagnostic-quiz", quiz_payload.as_str()),
             ] {
+                let _response = mock_skill(&server, skill_id, body).await;
                 run_skill_task_to_completion(
                     Arc::clone(state),
                     RunSkillRequest {
@@ -249,7 +246,7 @@ pub(crate) async fn run_scenario(
                     noop_emitter(),
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{skill_id}: {e}"))?;
             }
             populate_m3_patch(state, &course.id, vec![], patch)?;
             Ok(true)
@@ -466,44 +463,14 @@ pub(crate) async fn run_scenario(
             })
             .to_string();
 
-            // Match multi-batch extract-kp and 10-chapter parallel lecture-notes by system prompt header
-            // so concurrent map steps never exhaust or misroute sequential M3 mocks.
-            Mock::given(method("POST"))
-                .and(path("/chat/completions"))
-                .and(body_string_contains("You are KnowStar's knowledge-graph"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(&kp_payload)))
-                .mount(&server)
-                .await;
-            Mock::given(method("POST"))
-                .and(path("/chat/completions"))
-                .and(body_string_contains("You are KnowStar's expert lecture-notes author"))
-                .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(lecture_md)))
-                .mount(&server)
-                .await;
-
-            for body in [
-                preview_md.to_string(),
-                quiz_json,
-                prac_json,
-                initial_grade,
-                appeal_grade,
-                cards_json,
+            for (skill_id, body) in [
+                ("ks.learn.extract-kp", kp_payload.as_str()),
+                ("ks.preview.guide", preview_md),
+                ("ks.preview.diagnostic-quiz", quiz_json.as_str()),
+                ("ks.learn.lecture-notes", lecture_md),
+                ("ks.practice.generate", prac_json.as_str()),
             ] {
-                Mock::given(method("POST"))
-                    .and(path("/chat/completions"))
-                    .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(&body)))
-                    .up_to_n_times(1)
-                    .mount(&server)
-                    .await;
-            }
-
-            for skill_id in [
-                "ks.learn.extract-kp",
-                "ks.preview.guide",
-                "ks.preview.diagnostic-quiz",
-                "ks.learn.lecture-notes",
-                "ks.practice.generate",
-            ] {
+                let _response = mock_skill(&server, skill_id, body).await;
                 run_skill_task_to_completion(
                     Arc::clone(state),
                     RunSkillRequest {
@@ -519,7 +486,7 @@ pub(crate) async fn run_scenario(
                     noop_emitter(),
                 )
                 .await
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| format!("{skill_id}: {e}"))?;
             }
 
             let qs = questions_list(&state.db.lock().unwrap(), Some(&course.id), None, None)
@@ -536,6 +503,15 @@ pub(crate) async fn run_scenario(
             )
             .await
             .map_err(|e| e.to_string())?;
+            for body in [initial_grade, appeal_grade, cards_json] {
+                Mock::given(method("POST"))
+                    .and(path("/chat/completions"))
+                    .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(&body)))
+                    .up_to_n_times(1)
+                    .expect(1)
+                    .mount(&server)
+                    .await;
+            }
             let att2 = question_submit_attempt(
                 state,
                 QuestionSubmitRequest {

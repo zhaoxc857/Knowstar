@@ -11,6 +11,7 @@ import json
 import math
 import os
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional
@@ -18,11 +19,10 @@ from typing import Dict, List, Optional
 import pytest
 
 from fixtures.generate_fixtures import create_fake_soffice_shim
+from integration.rust_runner import env_without_soffice, run_driver, run_rust_test
 from sidecar_e2e.rpc_client import REPO_ROOT, SidecarClient
-from sidecar_e2e.test_sidecar_parse import _collect_text, _iter_blocks
+from sidecar_e2e.test_sidecar_parse import _collect_text
 
-E2E_ROOT = Path(__file__).resolve().parents[1]
-RUST_MANIFEST = E2E_ROOT / "rust_e2e" / "Cargo.toml"
 DESKTOP_DIR = REPO_ROOT / "apps" / "desktop"
 
 
@@ -33,83 +33,34 @@ def _cosine(a: List[float], b: List[float]) -> float:
     return 0.0 if (na == 0.0 or nb == 0.0) else dot / (na * nb)
 
 
-def _env_without_soffice() -> Dict[str, str]:
-    parts = [
-        p
-        for p in os.environ.get("PATH", "").split(os.pathsep)
-        if not (Path(p) / "soffice").exists()
-        and not (Path(p) / "soffice.exe").exists()
-        and not (Path(p) / "soffice.cmd").exists()
-    ]
-    return {"PATH": os.pathsep.join(parts), "KS_DISABLE_SOFFICE": "1"}
+def _import_fixtures(
+    scenario: str, tmp_path: Path, fixtures: Dict[str, Path], *keys: str
+) -> Dict[str, dict]:
+    bridge_path = run_driver(scenario, {key: fixtures[key] for key in keys}, tmp_path)
+    bridge = json.loads(bridge_path.read_text(encoding="utf-8"))
+    assert bridge["scenario"] == scenario and len(bridge["materials"]) == len(keys)
+    return {d["material"]["kind"]: d for d in bridge["details"].values()}
 
 
-def _run_rust_cross_layer(test_name: str) -> None:
-    proc = subprocess.run(
-        [
-            "cargo",
-            "test",
-            "--manifest-path",
-            str(RUST_MANIFEST),
-            "--test",
-            "e2e",
-            f"cross_layer_e2e::{test_name}",
-        ],
-        cwd=str(REPO_ROOT),
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    assert proc.returncode == 0, f"Rust cross_layer_e2e `{test_name}` failed:\n{proc.stdout}\n{proc.stderr}"
-
-
-def _run_driver(
-    scenario: str,
-    fixtures: Dict[str, str | Path],
-    tmp_path: Path,
-    extra_env: Optional[Dict[str, str]] = None,
-    bridge_name: Optional[str] = None,
-) -> Path:
-    safe_tag = scenario.replace("-", "_").lower()
-    data_dir = tmp_path / f"{safe_tag}_data"
-    bridge_path = tmp_path / (bridge_name or f"{safe_tag}_bridge.json")
-    cmd = [
-        "cargo",
-        "run",
-        "--manifest-path",
-        str(RUST_MANIFEST),
-        "--bin",
-        "ks_e2e_driver",
-        "--",
-        "--scenario",
-        scenario,
-        "--data-dir",
-        str(data_dir),
-        "--out",
-        str(bridge_path),
-    ]
-    for k, v in fixtures.items():
-        cmd.extend(["--fixture", f"{k}={v}"])
-
-    env = os.environ.copy()
-    if extra_env:
-        env.update(extra_env)
-
-    proc = subprocess.run(
-        cmd,
-        cwd=str(REPO_ROOT),
-        env=env,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    assert proc.returncode == 0, f"ks_e2e_driver `{scenario}` failed:\n{proc.stdout}\n{proc.stderr}"
-    assert bridge_path.is_file(), f"Expected bridge JSON at {bridge_path}"
-    return bridge_path
+def _scanned_text(tmp_path: Path, scenario: str, detail: dict) -> str:
+    # Image-only pages have no native text. Check persisted OCR chunks and
+    # page coordinates, not just generated section titles or RAG hits.
+    db_path = tmp_path / (scenario.lower().replace("-", "_") + "_data") / "knowstar.db"
+    conn = sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)
+    try:
+        chunks = conn.execute(
+            "SELECT text, bbox_json FROM chunk WHERE material_id = ? ORDER BY ord",
+            (detail["material"]["id"],),
+        ).fetchall()
+    finally:
+        conn.close()
+    assert chunks
+    for _, boxes in chunks:
+        entries = json.loads(boxes)
+        assert entries and all(entry["page"] == 1 and len(entry["bbox"]) == 4 for entry in entries)
+    text = " ".join(chunk[0] for chunk in chunks)
+    assert "EIGENVALUE" in text.upper(), text
+    return text
 
 
 def _run_vitest_cross(scenario_filter: str, bridge_path: Path) -> None:
@@ -148,7 +99,7 @@ def _run_driver_and_vitest(
     tmp_path: Path,
     extra_env: Optional[Dict[str, str]] = None,
 ) -> Dict[str, object]:
-    bridge_path = _run_driver(scenario, fixtures, tmp_path, extra_env=extra_env)
+    bridge_path = run_driver(scenario, fixtures, tmp_path, extra_env=extra_env)
     _run_vitest_cross(scenario, bridge_path)
     return json.loads(bridge_path.read_text(encoding="utf-8"))
 
@@ -171,17 +122,14 @@ def test_t3_01_full_import_to_search_and_citation_page(
     )
 
 
-@pytest.mark.m1_sidecar
+@pytest.mark.m1_rust
 @pytest.mark.tier3
 def test_t3_02_scanned_pdf_ocr_to_embed_retrieval(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
+    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T3-02: Scanned PDF -> RapidOCR text+bbox -> bge-m3 embedding aligns with scanned query."""
-    parsed = sidecar.call("parse", {"path": str(e2e_fixtures["scanned_pdf"]), "kind": "pdf", "ocr": "auto"}, timeout=90.0)
-    ocr_blocks = [b for b in _iter_blocks(parsed["result"]["doctree"]) if b.get("source") == "ocr"]
-    assert ocr_blocks
-    assert all(b.get("bbox") and len(b["bbox"]) == 4 for b in ocr_blocks)
-    ocr_text = " ".join(b.get("text") or "" for b in ocr_blocks)
+    """T3-02: Scanned PDF -> native OCR text+bbox -> bge-m3 alignment."""
+    details = _import_fixtures("T3-02", tmp_path, e2e_fixtures, "scanned_pdf")
+    ocr_text = _scanned_text(tmp_path, "T3-02", details["pdf"])
     embs = sidecar.call(
         "embed",
         {"texts": ["eigenvalue formula scanned handout", ocr_text, "classical music opera"]},
@@ -194,21 +142,21 @@ def test_t3_02_scanned_pdf_ocr_to_embed_retrieval(
 @pytest.mark.tier3
 def test_t3_03_single_file_promote_and_scoped_search() -> None:
     """T3-03: Implicit single-file course promoted to explicit course retains searchable chunks."""
-    _run_rust_cross_layer("t3_03_single_file_promote_and_scoped_search")
+    run_rust_test("cross_layer_e2e::t3_03_single_file_promote_and_scoped_search")
 
 
 @pytest.mark.m1_rust
 @pytest.mark.tier3
 def test_t3_04_single_file_move_to_explicit_course() -> None:
     """T3-04: Move single-file material into existing explicit course and verify course-scoped search."""
-    _run_rust_cross_layer("t3_04_single_file_move_to_explicit_course")
+    run_rust_test("cross_layer_e2e::t3_04_single_file_move_to_explicit_course")
 
 
 @pytest.mark.m1_rust
 @pytest.mark.tier3
 def test_t3_05_sha256_dedup_prevents_duplicate_vision_calls() -> None:
     """T3-05: SHA-256 dedup + cross-course cache reuse prevents duplicate Vision Bridge HTTP calls."""
-    _run_rust_cross_layer("t3_05_sha256_dedup_prevents_duplicate_vision_calls")
+    run_rust_test("cross_layer_e2e::t3_05_sha256_dedup_prevents_duplicate_vision_calls")
 
 
 @pytest.mark.full
@@ -216,7 +164,7 @@ def test_t3_05_sha256_dedup_prevents_duplicate_vision_calls() -> None:
 def test_t3_06_no_vision_model_ocr_fallback_and_warning(
     e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T3-06: Missing vision capability -> RapidOCR fallback + localized Frontend warning banner."""
+    """T3-06: Missing vision capability -> native OCR fallback + localized Frontend warning banner."""
     _run_driver_and_vitest(
         "T3-06",
         {"scanned_pdf": e2e_fixtures["scanned_pdf"]},
@@ -224,29 +172,17 @@ def test_t3_06_no_vision_model_ocr_fallback_and_warning(
     )
 
 
-@pytest.mark.m1_sidecar
+@pytest.mark.m1_rust
 @pytest.mark.tier3
 def test_t3_07_pptx_speaker_notes_search_and_slide_image(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path], tmp_path: Path
+    e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T3-07: PPTX speaker note term on slide 3 is extracted with page=3 and 3 slide PNGs on disk."""
-    slides_dir = tmp_path / "t3_07_slides"
-    resp = sidecar.call(
-        "parse",
-        {
-            "path": str(e2e_fixtures["pptx_with_notes"]),
-            "kind": "pptx",
-            "render_slides": True,
-            "slides_out_dir": str(slides_dir),
-        },
-        timeout=90.0,
-    )
-    assert "result" in resp, resp
-    blocks = list(_iter_blocks(resp["result"]["doctree"]))
-    notes_p3 = [b for b in blocks if b["type"] == "notes" and b["page"] == 3]
-    assert notes_p3 and "KS_PPTX_NOTE_SLIDE3" in (notes_p3[0].get("text") or "")
-
-    slide_imgs = [b.get("slide_image_path") for b in blocks if b.get("slide_image_path")]
+    """T3-07: Rust PPTX import preserves page-specific speaker notes and slide PNGs."""
+    details = _import_fixtures("T3-07", tmp_path, e2e_fixtures, "pptx_with_notes")
+    slides = details["pptx"]["slideImages"]
+    assert [s["page"] for s in slides] == [1, 2, 3]
+    assert "KS_PPTX_NOTE_SLIDE3" in slides[2]["notes"]
+    slide_imgs = [s["imagePath"] for s in slides]
     assert len(slide_imgs) == 3, f"Expected 3 slide PNGs, got {len(slide_imgs)}"
     for p in slide_imgs:
         fp = Path(p)
@@ -257,7 +193,7 @@ def test_t3_07_pptx_speaker_notes_search_and_slide_image(
 @pytest.mark.tier3
 def test_t3_08_cross_course_study_plan_scoped_search() -> None:
     """T3-08: Study plan linking courses A and B scopes rag_search exclusively to plan materials."""
-    _run_rust_cross_layer("t3_08_cross_course_study_plan_scoped_search")
+    run_rust_test("cross_layer_e2e::t3_08_cross_course_study_plan_scoped_search")
 
 
 @pytest.mark.full
@@ -270,7 +206,7 @@ def test_t3_09_legacy_doc_error_propagation_end_to_end(
         "T3-09",
         {"legacy_doc": e2e_fixtures["legacy_doc"]},
         tmp_path,
-        extra_env=_env_without_soffice(),
+        extra_env=env_without_soffice(),
     )
 
 
@@ -278,7 +214,7 @@ def test_t3_09_legacy_doc_error_propagation_end_to_end(
 @pytest.mark.tier3
 def test_t3_10_delete_material_cascades_plan_and_search() -> None:
     """T3-10: material_delete removes chunks from search and cleans plan_material links."""
-    _run_rust_cross_layer("t3_10_delete_material_cascades_plan_and_search")
+    run_rust_test("cross_layer_e2e::t3_10_delete_material_cascades_plan_and_search")
 
 
 @pytest.mark.m1_frontend
@@ -317,18 +253,19 @@ def test_t3_11_bilingual_and_dark_theme_persistence_across_m1_views() -> None:
 @pytest.mark.tier3
 def test_t3_12_model_caps_override_enables_direct_vision() -> None:
     """T3-12: Manual set_model_caps(vision=true) survives refetch and enables direct vision routing."""
-    _run_rust_cross_layer("t3_12_model_caps_override_enables_direct_vision")
+    run_rust_test("cross_layer_e2e::t3_12_model_caps_override_enables_direct_vision")
 
 
-@pytest.mark.m1_sidecar
+@pytest.mark.m1_rust
 @pytest.mark.tier3
 def test_t3_13_cross_format_bilingual_retrieval_en_zh(
-    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path]
+    sidecar: SidecarClient, e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T3-13: Parse EN PDF + bilingual DOCX + MD and verify cross-lingual bge-m3 alignment."""
-    p_pdf = _collect_text(sidecar.call("parse", {"path": str(e2e_fixtures["digital_pdf"]), "kind": "pdf"})["result"]["doctree"])
-    p_docx = _collect_text(sidecar.call("parse", {"path": str(e2e_fixtures["docx_syllabus"]), "kind": "docx"})["result"]["doctree"])
-    p_md = _collect_text(sidecar.call("parse", {"path": str(e2e_fixtures["md_cheatsheet"]), "kind": "md"})["result"]["doctree"])
+    """T3-13: Import EN PDF + bilingual DOCX + MD and verify cross-lingual bge-m3 alignment."""
+    details = _import_fixtures(
+        "T3-13", tmp_path, e2e_fixtures, "digital_pdf", "docx_syllabus", "md_cheatsheet"
+    )
+    p_pdf, p_docx, p_md = (details[kind]["textContent"] for kind in ("pdf", "docx", "md"))
     assert "Eigenvalues" in p_pdf and "教学大纲" in p_docx and "KS_MD_OMEGA" in p_md
 
     embs = sidecar.call(
@@ -339,33 +276,41 @@ def test_t3_13_cross_format_bilingual_retrieval_en_zh(
     assert _cosine(embs[0], embs[1]) > _cosine(embs[0], embs[2])
 
 
-@pytest.mark.m1_sidecar
+@pytest.mark.m1_rust
 @pytest.mark.tier3
-def test_t3_14_sidecar_restart_recovery_between_parses(e2e_fixtures: Dict[str, Path]) -> None:
-    """T3-14: Killing sidecar process between parses recovers cleanly on respawn including RapidOCR."""
+def test_t3_14_sidecar_restart_recovery_between_parses(
+    e2e_fixtures: Dict[str, Path], tmp_path: Path
+) -> None:
+    """T3-14: Crash during the PDF workflow; restart, stage a scan and finish Rust OCR."""
     with SidecarClient() as c1:
-        r1 = c1.call("parse", {"path": str(e2e_fixtures["md_cheatsheet"]), "kind": "md"})
-        assert "result" in r1
+        r1 = c1.call("parse", {"path": str(e2e_fixtures["digital_pdf"]), "kind": "pdf"})
+        assert "Eigenvalues" in _collect_text(r1["result"]["doctree"])
         c1.proc.kill()
         c1.proc.wait(timeout=5)
 
     with SidecarClient() as c2:
-        r2 = c2.call("parse", {"path": str(e2e_fixtures["txt_bilingual"]), "kind": "txt"})
-        assert "result" in r2
-        r_ocr = c2.call(
+        r2 = c2.call(
             "parse",
-            {"path": str(e2e_fixtures["scanned_pdf"]), "kind": "pdf", "ocr": "auto"},
+            {"path": str(e2e_fixtures["scanned_pdf"]), "kind": "pdf", "ocr": "auto",
+             "ocr_staging_dir": str(tmp_path / "recovered")},
             timeout=90.0,
         )
-        assert "result" in r_ocr
-        assert any(b.get("source") == "ocr" for b in _iter_blocks(r_ocr["result"]["doctree"]))
+        pending = r2["result"]["pending_ocr_pages"]
+        assert pending and Path(pending[0]["image_path"]).is_file()
+
+    details = _import_fixtures(
+        "T3-14", tmp_path, e2e_fixtures, "md_cheatsheet", "txt_bilingual", "scanned_pdf"
+    )
+    assert "KS_MD_OMEGA" in details["md"]["textContent"]
+    assert "KS_TXT_NOTE" in details["txt"]["textContent"]
+    _scanned_text(tmp_path, "T3-14", details["pdf"])
 
 
 @pytest.mark.m1_rust
 @pytest.mark.tier3
 def test_t3_15_m0_playground_and_m1_import_db_coexistence() -> None:
     """T3-15: M0 provider/settings tables and M1 material/chunk tables coexist in one DB."""
-    _run_rust_cross_layer("t3_15_m0_playground_and_m1_import_db_coexistence")
+    run_rust_test("cross_layer_e2e::t3_15_m0_playground_and_m1_import_db_coexistence")
 
 
 # ---------------------------------------------------------------------------
@@ -444,7 +389,7 @@ def test_t4_04_final_exam_cross_course_study_plan_workflow(
 def test_t4_05_offline_zero_key_single_file_local_ocr_and_embed(
     e2e_fixtures: Dict[str, Path], tmp_path: Path
 ) -> None:
-    """T4-05: Zero-API-key offline workflow: single-file hybrid PDF -> RapidOCR -> promote -> Frontend."""
+    """T4-05: Zero-API-key offline workflow: single-file hybrid PDF -> native OCR -> promote -> Frontend."""
     _run_driver_and_vitest(
         "T4-05",
         {"hybrid_pdf": e2e_fixtures["hybrid_pdf"]},
@@ -459,11 +404,11 @@ def test_t4_06_bilingual_switch_legacy_doc_guidance_and_shim_conversion(
 ) -> None:
     """T4-06: Legacy .doc error -> shimmed soffice cross-course dedup -> Frontend bilingual guidance & reader."""
     # Step 1: Verify real Rust import without soffice returns legacy_format_needs_libreoffice
-    err_bridge = _run_driver(
+    err_bridge = run_driver(
         "T3-09",
         {"legacy_doc": e2e_fixtures["legacy_doc"]},
         tmp_path,
-        extra_env=_env_without_soffice(),
+        extra_env=env_without_soffice(),
         bridge_name="t4_06_err_bridge.json",
     )
     err_payload = json.loads(err_bridge.read_text(encoding="utf-8"))

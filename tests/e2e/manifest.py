@@ -146,25 +146,25 @@ M0_M1_TESTS: List[TestEntry] = [
 
     # M1-02 (6)
     TestEntry("T1-M1-02-1", "M1-02", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t1_m1_02_1_parse_digital_pdf_doctree_and_progress", "Parse digital PDF into DocTree + progress notifications"),
-    TestEntry("T1-M1-02-2", "M1-02", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t1_m1_02_2_parse_pptx_speaker_notes_and_slide_render", "Parse PPTX with speaker notes and render_slides"),
-    TestEntry("T1-M1-02-3", "M1-02", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t1_m1_02_3_parse_docx_headings_bilingual_and_table", "Parse DOCX headings, bilingual paragraphs, and tables"),
-    TestEntry("T1-M1-02-4", "M1-02", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t1_m1_02_4_parse_epub_toc_and_chapters", "Parse EPUB TOC and XHTML chapters"),
-    TestEntry("T1-M1-02-5", "M1-02", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t1_m1_02_5_parse_markdown_headings_code_table_math", "Parse Markdown headings, tables, code, and LaTeX"),
-    TestEntry("T1-M1-02-6", "M1-02", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t1_m1_02_6_parse_txt_and_overall_fixture_pass_rate", "Parse TXT and >=95% overall fixture pass rate"),
+    TestEntry("T1-M1-02-2", "M1-02", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_pptx_notes_and_slide_rendering", "Parse PPTX with speaker notes and render_slides"),
+    TestEntry("T1-M1-02-3", "M1-02", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_docx_headings_bilingual_and_table", "Parse DOCX headings, bilingual paragraphs, and tables"),
+    TestEntry("T1-M1-02-4", "M1-02", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_epub_chapters", "Parse EPUB TOC and XHTML chapters"),
+    TestEntry("T1-M1-02-5", "M1-02", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_markdown_headings_code_table_math", "Parse Markdown headings, tables, code, and LaTeX"),
+    TestEntry("T1-M1-02-6", "M1-02", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_txt_and_fixture_pass_rate", "Parse TXT and >=95% overall fixture pass rate"),
 
     # M1-03 (5)
-    TestEntry("T1-M1-03-1", "M1-03", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t1_m1_03_1_legacy_ppt_without_soffice_returns_32010", "Absent soffice on .ppt -> -32010 legacy_format_needs_libreoffice"),
-    TestEntry("T1-M1-03-2", "M1-03", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t1_m1_03_2_legacy_doc_without_soffice_returns_32010", "Absent soffice on .doc -> -32010 legacy_format_needs_libreoffice"),
-    TestEntry("T1-M1-03-3", "M1-03", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t1_m1_03_3_legacy_conversion_with_path_shimmed_soffice", "PATH-shimmed soffice converts .doc/.ppt into valid DocTree"),
-    TestEntry("T1-M1-03-4", "M1-03", 1, "m1_rust", "rust_e2e/tests/m1_e2e.rs", "t1_m1_03_4_rust_import_maps_legacy_doc_without_soffice", "Rust material_import maps -32010 to AppError legacy_format_needs_libreoffice"),
+    TestEntry("T1-M1-03-1", "M1-03", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_legacy_ppt_without_soffice", "Absent soffice on .ppt -> legacy_format_needs_libreoffice"),
+    TestEntry("T1-M1-03-2", "M1-03", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_legacy_doc_without_soffice", "Absent soffice on .doc -> legacy_format_needs_libreoffice"),
+    TestEntry("T1-M1-03-3", "M1-03", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_legacy_conversion", "PATH-shimmed soffice converts .doc/.ppt into valid DocTree"),
+    TestEntry("T1-M1-03-4", "M1-03", 1, "m1_rust", "rust_e2e/tests/m1_e2e.rs", "t1_m1_03_4_rust_import_maps_legacy_doc_without_soffice", "Rust material_import maps missing soffice to AppError legacy_format_needs_libreoffice"),
     TestEntry("T1-M1-03-5", "M1-03", 1, "m1_frontend", "frontend/m1_views.test.tsx", "T1-M1-03-5:", "Frontend useErrorText renders localized LibreOffice guidance"),
 
     # M1-04 (5)
-    TestEntry("T1-M1-04-1", "M1-04", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t1_m1_04_1_ocr_english_image", "RapidOCR recognizes English PNG with bbox & confidence"),
-    TestEntry("T1-M1-04-2", "M1-04", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t1_m1_04_2_ocr_chinese_image", "RapidOCR recognizes Chinese PNG"),
-    TestEntry("T1-M1-04-3", "M1-04", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t1_m1_04_3_ocr_batch_preserves_page_indices", "RapidOCR batch preserves page numbers"),
-    TestEntry("T1-M1-04-4", "M1-04", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t1_m1_04_4_parse_scanned_pdf_triggers_ocr_auto", "Scanned PDF ocr=auto triggers RapidOCR"),
-    TestEntry("T1-M1-04-5", "M1-04", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t1_m1_04_5_parse_hybrid_pdf_preserves_native_and_ocrs_scan", "Hybrid PDF keeps page 1 native and OCRs page 2"),
+    TestEntry("T1-M1-04-1", "M1-04", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_ocr_english_image", "Native OCR recognizes English PNG with bbox & confidence"),
+    TestEntry("T1-M1-04-2", "M1-04", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_ocr_chinese_image", "Native OCR recognizes Chinese PNG"),
+    TestEntry("T1-M1-04-3", "M1-04", 1, "m1_rust", "native_e2e/test_m1_native.py", "test_ocr_batch_indices", "Native OCR batch preserves page numbers"),
+    TestEntry("T1-M1-04-4", "M1-04", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t1_m1_04_4_parse_scanned_pdf_stages_150dpi_pending_ocr_pages", "Scanned PDF stages pending 150dpi pages for native OCR"),
+    TestEntry("T1-M1-04-5", "M1-04", 1, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t1_m1_04_5_parse_hybrid_pdf_preserves_native_and_stages_scan", "Hybrid PDF keeps page 1 native and stages page 2 for OCR"),
 
     # M1-05 (5)
     TestEntry("T1-M1-05-1", "M1-05", 1, "m1_rust", "rust_e2e/tests/m1_e2e.rs", "t1_m1_05_1_direct_vision_when_main_has_vision_cap", "Direct vision routing when main has vision capability"),
@@ -236,24 +236,24 @@ M0_M1_TESTS: List[TestEntry] = [
     # M1-02 (6)
     TestEntry("T2-M1-02-1", "M1-02", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_02_1_corrupt_truncated_pdf_resilience", "Corrupt truncated PDF error resilience"),
     TestEntry("T2-M1-02-2", "M1-02", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_02_2_zero_byte_pdf_and_missing_file", "Zero-byte PDF and missing file"),
-    TestEntry("T2-M1-02-3", "M1-02", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_02_3_corrupt_zip_office_and_epub", "Corrupt ZIP disguised as docx/pptx/epub"),
-    TestEntry("T2-M1-02-4", "M1-02", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_02_4_pptx_blank_and_no_notes_slides", "PPTX with 0 notes and blank/shape-only slides"),
-    TestEntry("T2-M1-02-5", "M1-02", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_02_5_txt_bom_crlf_and_latin1_fallback", "TXT UTF-8 BOM, CRLF, and Latin-1 fallback"),
-    TestEntry("T2-M1-02-6", "M1-02", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_02_6_epub_without_toc_falls_back_to_spine", "EPUB missing TOC falls back to spine"),
+    TestEntry("T2-M1-02-3", "M1-02", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_corrupt_archives", "Corrupt ZIP disguised as docx/pptx/epub"),
+    TestEntry("T2-M1-02-4", "M1-02", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_blank_pptx_without_notes", "PPTX with 0 notes and blank/shape-only slides"),
+    TestEntry("T2-M1-02-5", "M1-02", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_txt_bom_crlf_latin1", "TXT UTF-8 BOM, CRLF, and Latin-1 fallback"),
+    TestEntry("T2-M1-02-6", "M1-02", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_epub_spine_without_toc", "EPUB missing TOC falls back to spine"),
 
     # M1-03 (5)
-    TestEntry("T2-M1-03-1", "M1-03", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_03_1_uppercase_ppt_and_doc_trigger_legacy_handling", "Uppercase .PPT/.DOC trigger -32010 legacy handling"),
-    TestEntry("T2-M1-03-2", "M1-03", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_03_2_rtf_disguised_as_doc_without_soffice", "RTF disguised as .doc triggers -32010 cleanly"),
-    TestEntry("T2-M1-03-3", "M1-03", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_03_3_soffice_nonzero_exit_returns_structured_error", "Failing soffice exits cleanly with structured error"),
-    TestEntry("T2-M1-03-4", "M1-03", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_parse.py", "test_t2_m1_03_4_soffice_timeout_returns_structured_error", "Hung soffice bounded by timeout"),
+    TestEntry("T2-M1-03-1", "M1-03", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_uppercase_legacy_extensions", "Uppercase .PPT/.DOC trigger legacy handling"),
+    TestEntry("T2-M1-03-2", "M1-03", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_rtf_disguised_as_doc", "RTF disguised as .doc triggers the structured legacy error"),
+    TestEntry("T2-M1-03-3", "M1-03", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_failed_soffice", "Failing soffice exits cleanly with structured error"),
+    TestEntry("T2-M1-03-4", "M1-03", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_soffice_timeout", "Hung soffice bounded by timeout"),
     TestEntry("T2-M1-03-5", "M1-03", 2, "m1_frontend", "frontend/m1_views.test.tsx", "T2-M1-03-5:", "Distinct UI error message vs parse_failed"),
 
     # M1-04 (5)
-    TestEntry("T2-M1-04-1", "M1-04", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t2_m1_04_1_ocr_blank_image_returns_empty", "Blank white PNG returns empty OCR text"),
-    TestEntry("T2-M1-04-2", "M1-04", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t2_m1_04_2_ocr_missing_image_path_returns_error", "Missing image path returns structured error"),
-    TestEntry("T2-M1-04-3", "M1-04", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t2_m1_04_3_ocr_corrupt_png_returns_error", "Corrupt PNG returns structured error"),
-    TestEntry("T2-M1-04-4", "M1-04", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t2_m1_04_4_parse_ocr_off_skips_ocr_on_scanned_pdf", "ocr=off skips RapidOCR on scanned PDF"),
-    TestEntry("T2-M1-04-5", "M1-04", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t2_m1_04_5_parse_ocr_force_runs_ocr_on_digital_pdf", "ocr=force runs OCR on digital PDF"),
+    TestEntry("T2-M1-04-1", "M1-04", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_ocr_blank_image", "Blank white PNG returns empty OCR text"),
+    TestEntry("T2-M1-04-2", "M1-04", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_ocr_missing_file", "Missing image path returns structured error"),
+    TestEntry("T2-M1-04-3", "M1-04", 2, "m1_rust", "native_e2e/test_m1_native.py", "test_ocr_corrupt_file", "Corrupt PNG returns structured error"),
+    TestEntry("T2-M1-04-4", "M1-04", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t2_m1_04_4_parse_ocr_off_skips_staging_on_scanned_pdf", "ocr=off skips staging on scanned PDF"),
+    TestEntry("T2-M1-04-5", "M1-04", 2, "m1_sidecar", "sidecar_e2e/test_sidecar_ocr_embed.py", "test_t2_m1_04_5_parse_ocr_force_stages_all_digital_pdf_pages", "ocr=force stages all digital PDF pages"),
 
     # M1-05 (5)
     TestEntry("T2-M1-05-1", "M1-05", 2, "m1_rust", "rust_e2e/tests/m1_e2e.rs", "t2_m1_05_1_missing_api_key_falls_back_gracefully", "Missing vision API key falls back to OCR-only"),
@@ -315,19 +315,19 @@ M0_M1_TESTS: List[TestEntry] = [
     # Tier 3: Pairwise Cross-Feature Scenarios (15)
     # -----------------------------------------------------------------------
     TestEntry("T3-01", "M1-02,M1-06,M1-07,M1-08,M1-09,M1-11", 3, "full", "integration/test_cross_layer_workflows.py", "test_t3_01_full_import_to_search_and_citation_page", "Full import -> parse -> embed -> search -> citation page"),
-    TestEntry("T3-02", "M1-02,M1-04,M1-07", 3, "m1_sidecar", "integration/test_cross_layer_workflows.py", "test_t3_02_scanned_pdf_ocr_to_embed_retrieval", "Scanned PDF -> RapidOCR -> bge-m3 alignment"),
+    TestEntry("T3-02", "M1-02,M1-04,M1-07", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_02_scanned_pdf_ocr_to_embed_retrieval", "Scanned PDF -> Native OCR -> bge-m3 alignment"),
     TestEntry("T3-03", "M1-01,M1-10,M1-12,M1-09", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_03_single_file_promote_and_scoped_search", "Single-file -> promote -> course-scoped search"),
     TestEntry("T3-04", "M1-01,M1-12,M1-08,M1-09", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_04_single_file_move_to_explicit_course", "Single-file -> move to course -> scope shift"),
     TestEntry("T3-05", "M1-01,M1-05,M0-08", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_05_sha256_dedup_prevents_duplicate_vision_calls", "SHA-256 dedup + Vision Bridge cost control"),
     TestEntry("T3-06", "M0-09,M1-05,M1-11,M0-03", 3, "full", "integration/test_cross_layer_workflows.py", "test_t3_06_no_vision_model_ocr_fallback_and_warning", "No vision model -> OCR fallback + localized warning"),
-    TestEntry("T3-07", "M1-02", 3, "m1_sidecar", "integration/test_cross_layer_workflows.py", "test_t3_07_pptx_speaker_notes_search_and_slide_image", "PPTX speaker notes -> slide image extraction"),
+    TestEntry("T3-07", "M1-02", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_07_pptx_speaker_notes_search_and_slide_image", "PPTX speaker notes -> slide image extraction"),
     TestEntry("T3-08", "M1-01,M1-12,M1-09", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_08_cross_course_study_plan_scoped_search", "Cross-course Study Plan scoped search"),
     TestEntry("T3-09", "M1-03,M0-10,M0-03,M1-12", 3, "full", "integration/test_cross_layer_workflows.py", "test_t3_09_legacy_doc_error_propagation_end_to_end", "Legacy .doc error propagation across layers"),
     TestEntry("T3-10", "M0-06,M1-08,M1-01,M1-09", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_10_delete_material_cascades_plan_and_search", "material_delete cascades search & plan links"),
     TestEntry("T3-11", "M0-02,M0-03,M1-12,M1-11", 3, "m1_frontend", "integration/test_cross_layer_workflows.py", "test_t3_11_bilingual_and_dark_theme_persistence_across_m1_views", "Bilingual & theme persistence across M1 routes"),
     TestEntry("T3-12", "M0-08,M0-09,M1-05", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_12_model_caps_override_enables_direct_vision", "Model caps override enables direct vision"),
-    TestEntry("T3-13", "M1-02,M1-07", 3, "m1_sidecar", "integration/test_cross_layer_workflows.py", "test_t3_13_cross_format_bilingual_retrieval_en_zh", "Cross-format bilingual EN-ZH retrieval"),
-    TestEntry("T3-14", "M0-10,M1-02,M1-04", 3, "m1_sidecar", "integration/test_cross_layer_workflows.py", "test_t3_14_sidecar_restart_recovery_between_parses", "Sidecar crash recovery between parses"),
+    TestEntry("T3-13", "M1-02,M1-07", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_13_cross_format_bilingual_retrieval_en_zh", "Cross-format bilingual EN-ZH retrieval"),
+    TestEntry("T3-14", "M0-10,M1-02,M1-04", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_14_sidecar_restart_recovery_between_parses", "Sidecar crash recovery between parses"),
     TestEntry("T3-15", "M0-04,M1-10,M0-05", 3, "m1_rust", "integration/test_cross_layer_workflows.py", "test_t3_15_m0_playground_and_m1_import_db_coexistence", "M0 Playground + M1 DB schema coexistence"),
 
     # -----------------------------------------------------------------------

@@ -52,12 +52,28 @@ pub(crate) fn fixture_str(
         .ok_or_else(|| format!("Missing required --fixture {key}=..."))
 }
 
-#[tokio::main]
-async fn main() {
-    if let Err(err) = driver_impl::run().await {
+fn main() {
+    // The combined debug scenario future can exceed Windows' 1 MiB main stack
+    // before Tokio gets to poll it. Keep this override local to the test driver.
+    #[cfg(all(windows, debug_assertions))]
+    let result = std::thread::Builder::new()
+        .name("ks-e2e-driver".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(run_driver)
+        .expect("spawn E2E driver")
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+    #[cfg(not(all(windows, debug_assertions)))]
+    let result = run_driver();
+    if let Err(err) = result {
         eprintln!("ks_e2e_driver error: {err}");
         std::process::exit(1);
     }
+}
+
+#[tokio::main]
+async fn run_driver() -> Result<(), String> {
+    driver_impl::run().await
 }
 
 mod driver_impl {
@@ -278,6 +294,35 @@ mod driver_impl {
         let mut patch = BridgePatch::default();
 
         match cli.scenario.as_str() {
+            "M1-parse" | "M1-ocr" => {
+                // Exercise the Rust replacements of the retired sidecar RPCs on the
+                // same generated fixtures as the PDF and full import workflows.
+                use knowstar_lib::ocr::recognize_image_native;
+                use knowstar_lib::parsers::parse_non_pdf_document;
+                use knowstar_lib::sidecar::ParseParams;
+                let mut fixtures: Vec<_> = cli.fixtures.iter().collect();
+                fixtures.sort_by_key(|(key, _)| *key);
+                for (index, (key, path)) in fixtures.into_iter().enumerate() {
+                    let output = if cli.scenario == "M1-ocr" {
+                        recognize_image_native(path, index as u32 + 1)
+                            .map(|page| serde_json::json!(page))
+                            .map_err(|err| err.into_app_error())
+                    } else {
+                        let slides = cli.data_dir.join(format!("slides-{index}"));
+                        let params = ParseParams {
+                            path: path.to_string_lossy().into_owned(),
+                            render_slides: Some(true),
+                            slides_out_dir: Some(slides.to_string_lossy().into_owned()),
+                            ..Default::default()
+                        };
+                        parse_non_pdf_document(&params, |_, _, _| {})
+                            .map(|tree| serde_json::json!(tree))
+                    };
+                    extra.insert(key.clone(), output.unwrap_or_else(|err| {
+                        serde_json::json!({"error": err.code, "message": err.message})
+                    }));
+                }
+            }
             "T3-01" => {
                 let course = course_create(&state.db.lock().unwrap(), "Algorithms", None)
                     .map_err(|e| e.to_string())?;
@@ -315,6 +360,51 @@ mod driver_impl {
                 assert_eq!(hits[0].material_id, mat.id);
                 assert_eq!(hits[0].page_start, 3, "T3-01 expected page 3 citation");
                 search_hits = hits;
+            }
+            scenario @ ("T3-02" | "T3-07" | "T3-13" | "T3-14") => {
+                // Use the application's actual import pipeline: Rust handles Office/MD/TXT
+                // and injects native OCR for the pages staged by the PDF sidecar.
+                let keys: &[&str] = match scenario {
+                    "T3-02" => &["scanned_pdf"],
+                    "T3-07" => &["pptx_with_notes"],
+                    "T3-13" => &["digital_pdf", "docx_syllabus", "md_cheatsheet"],
+                    "T3-14" => &["md_cheatsheet", "txt_bilingual", "scanned_pdf"],
+                    _ => unreachable!(),
+                };
+                let course = course_create(&state.db.lock().unwrap(), scenario, None)
+                    .map_err(|e| e.to_string())?;
+                for &key in keys {
+                    let mat = import_material(
+                        &state,
+                        fixture_str(&cli.fixtures, key)?,
+                        Some(course.id.clone()),
+                        Some(false),
+                        |_| {},
+                    )
+                    .await
+                    .map_err(|e| format!("{scenario} {key}: {e}"))?;
+                    assert_eq!(mat.parse_status, ParseStatus::Ready);
+                    if scenario == "T3-14" && key == "md_cheatsheet" {
+                        state.sidecar.shutdown().await.map_err(|e| e.to_string())?;
+                    }
+                    if let Some(query) = match key {
+                        "scanned_pdf" => Some("EIGENVALUE"),
+                        "pptx_with_notes" => Some("KS_PPTX_NOTE_SLIDE3"),
+                        _ => None,
+                    } {
+                        search_hits = rag_search(
+                            &state,
+                            query.into(),
+                            Some(course.id.clone()),
+                            Some(mat.id.clone()),
+                            None,
+                            Some(5),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?;
+                        assert!(search_hits.iter().any(|hit| hit.material_id == mat.id));
+                    }
+                }
             }
             "T3-06" => {
                 let pdf = fixture_str(&cli.fixtures, "scanned_pdf")?;
