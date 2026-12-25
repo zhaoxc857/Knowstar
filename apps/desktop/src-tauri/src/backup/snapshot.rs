@@ -1,5 +1,5 @@
 //! Safe live SQLite Online Backup, deterministic workspace ZIP archiving,
-//! manifest checksum validation, zip-slip/symlink defense, and atomic restore
+//! manifest checksum validation, zip-slip/symlink defense, and staged restore
 //! with pre-restore safety snapshots and automatic rollback.
 
 use std::collections::{HashMap, HashSet};
@@ -27,6 +27,7 @@ pub const MAX_ARCHIVE_FILES: usize = 50_000;
 pub const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 const MAX_SAFETY_BACKUPS_KEPT: usize = 5;
+const INCOMPLETE_ROLLBACK_MARKER: &str = ".rollback-incomplete";
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -807,12 +808,12 @@ impl Drop for DirCleanupGuard {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
-    if !src.exists() {
-        return Ok(());
-    }
     let src_meta = fs::symlink_metadata(src)?;
     if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
-        return Ok(());
+        return Err(backup_corrupt(format!(
+            "Expected directory {}",
+            src.display()
+        )));
     }
 
     fs::create_dir_all(dst)?;
@@ -820,35 +821,56 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
-        if meta.file_type().is_symlink() {
-            continue;
-        }
         let target = dst.join(entry.file_name());
         if meta.is_dir() {
             copy_dir_recursive(&path, &target)?;
         } else if meta.is_file() {
             fs::copy(&path, &target)?;
+        } else {
+            return Err(backup_corrupt(format!(
+                "Cannot safely copy this workspace entry: {}",
+                path.display()
+            )));
         }
     }
     Ok(())
 }
 
 fn replace_dir_from(target: &Path, staged_source: &Path) -> AppResult<()> {
-    if target.exists() {
+    let has_source = staged_source.try_exists()?;
+    if target.try_exists()? {
+        if !fs::symlink_metadata(target)?.is_dir() {
+            return Err(backup_corrupt(format!(
+                "Expected directory {}",
+                target.display()
+            )));
+        }
         fs::remove_dir_all(target)?;
     }
-    if staged_source.exists() && fs::rename(staged_source, target).is_err() {
+    if has_source && fs::rename(staged_source, target).is_err() {
         copy_dir_recursive(staged_source, target)?;
     }
     Ok(())
 }
 
-fn restore_dir_from_safety(target: &Path, safety_source: &Path, existed_before: bool) -> AppResult<()> {
-    if target.exists() {
-        fs::remove_dir_all(target)?;
+fn restore_dir_from_safety(
+    target: &Path,
+    safety_source: &Path,
+    existed_before: bool,
+) -> AppResult<()> {
+    if existed_before {
+        // Finish reading the safety copy before removing any live files. A
+        // missing or unreadable copy must leave the current directory intact.
+        let parent = target
+            .parent()
+            .ok_or_else(|| AppError::invalid_input("Missing workspace"))?;
+        let pending = tempfile::tempdir_in(parent)?;
+        let staged = pending.path().join("restored");
+        copy_dir_recursive(safety_source, &staged)?;
+        return replace_dir_from(target, &staged);
     }
-    if existed_before && safety_source.exists() {
-        copy_dir_recursive(safety_source, target)?;
+    if target.try_exists()? {
+        fs::remove_dir_all(target)?;
     }
     Ok(())
 }
@@ -861,7 +883,7 @@ fn prune_old_safety_backups(safety_root: &Path, keep_name: &str) {
         .flatten()
         .filter_map(|e| {
             let p = e.path();
-            if p.is_dir() {
+            if p.is_dir() && matches!(p.join(INCOMPLETE_ROLLBACK_MARKER).try_exists(), Ok(false)) {
                 Some((e.file_name().to_string_lossy().into_owned(), p))
             } else {
                 None
@@ -925,7 +947,7 @@ fn verify_staged_sqlite_db(staged_db: &Path, expected_schema_version: i32) -> Ap
 /// Guarantees:
 /// 1. Full archive checksum, path confinement, symlink, and SQLite integrity verification BEFORE any mutation.
 /// 2. Pre-restore local safety copy created under `data_dir/.restore-safety/`.
-/// 3. Automatic rollback of BOTH SQLite and filesystem directories on any apply error.
+/// 3. On apply errors, attempt every rollback and report any incomplete recovery.
 pub fn restore_workspace_from_zip_bytes(
     writer_conn: &mut Connection,
     data_dir: &Path,
@@ -980,10 +1002,11 @@ fn restore_workspace_from_zip_bytes_with_hook(
     let safety_root = data_dir.join(".restore-safety");
     fs::create_dir_all(&safety_root)?;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
-    let short_id = Uuid::now_v7().simple().to_string();
-    let safety_name = format!("pre-restore-{stamp}-{}", &short_id[..8]);
+    // UUIDv7's first bytes contain time. Keep the random suffix so rapid
+    // retries can never merge into an earlier workspace's recovery directory.
+    let safety_name = format!("pre-restore-{stamp}-{}", Uuid::now_v7().simple());
     let safety_dir = safety_root.join(&safety_name);
-    fs::create_dir_all(&safety_dir)?;
+    fs::create_dir(&safety_dir)?;
 
     let safety_db = safety_dir.join("knowstar.db");
     backup_sqlite_to_file(writer_conn, &safety_db)?;
@@ -991,9 +1014,9 @@ fn restore_workspace_from_zip_bytes_with_hook(
     let live_materials = data_dir.join("materials");
     let live_mistakes = data_dir.join("mistakes");
     let live_wallpapers = data_dir.join("wallpapers");
-    let had_materials = live_materials.exists();
-    let had_mistakes = live_mistakes.exists();
-    let had_wallpapers = live_wallpapers.exists();
+    let had_materials = live_materials.try_exists()?;
+    let had_mistakes = live_mistakes.try_exists()?;
+    let had_wallpapers = live_wallpapers.try_exists()?;
 
     let safety_materials = safety_dir.join("materials");
     let safety_mistakes = safety_dir.join("mistakes");
@@ -1006,12 +1029,15 @@ fn restore_workspace_from_zip_bytes_with_hook(
         copy_dir_recursive(&live_mistakes, &safety_mistakes)?;
     }
     let staged_wallpapers = staging_dir.join("wallpapers");
-    let restore_wallpapers = manifest.include_wallpapers || staged_wallpapers.exists();
+    let restore_wallpapers = manifest.include_wallpapers || staged_wallpapers.try_exists()?;
     if restore_wallpapers && had_wallpapers {
         copy_dir_recursive(&live_wallpapers, &safety_wallpapers)?;
     }
 
-    // 5. Apply filesystem + SQLite restore atomically with automatic rollback on any error.
+    // Use the original workspace language even if the database is replaced.
+    let english = crate::settings::get_settings(writer_conn).is_ok_and(|s| s.ui_lang == "en-US");
+
+    // 5. Apply the filesystem and SQLite restore, keeping the safety copy intact.
     let apply_result: AppResult<()> = (|| {
         replace_dir_from(&live_materials, &staging_dir.join("materials"))?;
         replace_dir_from(&live_mistakes, &staging_dir.join("mistakes"))?;
@@ -1046,15 +1072,55 @@ fn restore_workspace_from_zip_bytes_with_hook(
             "Workspace restore failed ({apply_err}); rolling back from safety copy {}",
             safety_dir.display()
         );
-        let _ = restore_dir_from_safety(&live_materials, &safety_materials, had_materials);
-        let _ = restore_dir_from_safety(&live_mistakes, &safety_mistakes, had_mistakes);
+        let mut failures = Vec::new();
+        let mut rollback = |name: &str, result: AppResult<()>| {
+            if let Err(err) = result {
+                failures.push(format!("{name} ({err})"));
+            }
+        };
+        rollback(
+            "materials",
+            restore_dir_from_safety(&live_materials, &safety_materials, had_materials),
+        );
+        rollback(
+            "mistakes",
+            restore_dir_from_safety(&live_mistakes, &safety_mistakes, had_mistakes),
+        );
         if restore_wallpapers {
-            let _ = restore_dir_from_safety(&live_wallpapers, &safety_wallpapers, had_wallpapers);
+            rollback(
+                "wallpapers",
+                restore_dir_from_safety(&live_wallpapers, &safety_wallpapers, had_wallpapers),
+            );
         }
-        if let Err(rb_err) = restore_sqlite_from_file(&safety_db, writer_conn) {
-            log::error!("SQLite rollback from safety copy failed: {rb_err}");
+        rollback(
+            "SQLite (knowstar.db)",
+            verify_staged_sqlite_db(&safety_db, LATEST_SCHEMA_VERSION)
+                .and_then(|()| restore_sqlite_from_file(&safety_db, writer_conn)),
+        );
+        if failures.is_empty() {
+            return Err(apply_err);
         }
-        return Err(apply_err);
+
+        // Do not age out a copy still required for manual recovery.
+        if let Err(err) = File::create_new(safety_dir.join(INCOMPLETE_ROLLBACK_MARKER)) {
+            failures.push(format!("Marking the safety copy for retention ({err})"));
+        }
+        let path = safety_dir.display();
+        let details = failures.join(" / ");
+        log::error!("Incomplete rollback at {path}: {details}");
+        let message = if english {
+            format!(
+                "Restore failed and rollback is incomplete. Stop editing and syncing. \
+                 Close KnowStar and copy the safety folder at “{path}” before manual recovery. \
+                 Rollback failed for {details}. The original error was {apply_err}"
+            )
+        } else {
+            format!(
+                "恢复失败，回滚未完成。请停止编辑和同步，关闭 KnowStar，将安全副本目录“{path}”\
+                 复制到其他位置后再手动恢复。回滚失败的环节为 {details}。原始错误为 {apply_err}"
+            )
+        };
+        return Err(AppError::new("backup_rollback_incomplete", message));
     }
 
     prune_old_safety_backups(&safety_root, &safety_name);
@@ -1483,6 +1549,7 @@ mod tests {
             Some(&fail_hook),
         )
         .unwrap_err();
+        assert_eq!(err.code, "unknown");
         assert!(err.message.contains("simulated mid-restore disk failure"));
 
         // Verify BOTH live DB and materials directory rolled back cleanly to State B!
@@ -1492,5 +1559,93 @@ mod tests {
         assert_eq!(title, "Live State B");
         assert_eq!(fs::read(data_dir.join("materials").join("doc.txt")).unwrap(), b"state-B");
         assert_eq!(fs::read(data_dir.join("materials").join("new_b.txt")).unwrap(), b"only-in-B");
+    }
+
+    fn safety_copy(root: &Path) -> PathBuf {
+        fs::read_dir(root.join(".restore-safety"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path()
+    }
+
+    #[test]
+    fn rollback_reports_all_blocked_paths_restores_other_parts_and_keeps_safety_copy() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let db = root.join("knowstar.db");
+        let mut conn = open_db(&db).unwrap();
+        let (zip, manifest) = build_workspace_snapshot_zip(&conn, root, "test", true).unwrap();
+        for name in ["materials", "mistakes", "wallpapers"] {
+            fs::create_dir_all(root.join(name)).unwrap();
+            fs::write(root.join(name).join("keep"), b"original").unwrap();
+        }
+
+        let fail = || {
+            // Obstacles at the first and last directory should not prevent
+            // either the middle one or SQLite from being restored.
+            fs::write(root.join("materials"), b"occupied")?;
+            fs::write(root.join("wallpapers"), b"occupied")?;
+            Connection::open(&db)?.execute(
+                "UPDATE kv SET value = 'interrupted' WHERE key = ?1",
+                [KV_DEVICE_ID_KEY],
+            )?;
+            Err(AppError::unknown("injected apply failure"))
+        };
+        let err =
+            restore_workspace_from_zip_bytes_with_hook(&mut conn, root, &zip, &[], Some(&fail))
+                .unwrap_err();
+        assert_eq!(err.code, "backup_rollback_incomplete");
+        for detail in ["materials", "wallpapers", "injected apply failure"] {
+            assert!(err.message.contains(detail), "{err}");
+        }
+        assert_eq!(fs::read(root.join("mistakes/keep")).unwrap(), b"original");
+        assert_eq!(get_or_create_device_id(&conn).unwrap(), manifest.device_id);
+
+        let safety = safety_copy(root);
+        assert!(err.message.contains(safety.to_string_lossy().as_ref()));
+        let copies = root.join(".restore-safety");
+        for i in 0..=MAX_SAFETY_BACKUPS_KEPT {
+            fs::create_dir(copies.join(format!("pre-restore-z{i}"))).unwrap();
+        }
+        prune_old_safety_backups(&copies, "pre-restore-z1");
+        assert_eq!(
+            fs::read(safety.join("materials/keep")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            fs::read(safety.join("wallpapers/keep")).unwrap(),
+            b"original"
+        );
+        assert!(safety.join("knowstar.db").is_file());
+    }
+
+    #[test]
+    fn rollback_preserves_live_files_and_db_if_safety_sources_become_unavailable() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut conn = open_db(&root.join("knowstar.db")).unwrap();
+        fs::create_dir_all(root.join("materials")).unwrap();
+        fs::write(root.join("materials/doc"), b"staged").unwrap();
+        let (zip, manifest) = build_workspace_snapshot_zip(&conn, root, "test", false).unwrap();
+        fs::write(root.join("materials/doc"), b"original").unwrap();
+
+        let fail = || {
+            let safety = safety_copy(root);
+            fs::rename(safety.join("materials"), safety.join("saved-materials"))?;
+            fs::rename(safety.join("knowstar.db"), safety.join("saved.db"))?;
+            // SQLite can open an empty file. Reject it before changing the live DB.
+            fs::write(safety.join("knowstar.db"), b"")?;
+            Err(AppError::unknown("injected apply failure"))
+        };
+        let err =
+            restore_workspace_from_zip_bytes_with_hook(&mut conn, root, &zip, &[], Some(&fail))
+                .unwrap_err();
+        assert_eq!(err.code, "backup_rollback_incomplete");
+        assert!(err.message.contains("materials"));
+        assert!(err.message.contains("SQLite (knowstar.db)"));
+        assert_eq!(fs::read(root.join("materials/doc")).unwrap(), b"staged");
+        assert_eq!(get_or_create_device_id(&conn).unwrap(), manifest.device_id);
     }
 }
