@@ -14,6 +14,7 @@ use crate::settings::{ModelRole, clear_provider_roles};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProviderKind {
+    Chatgpt,
     Deepseek,
     OpenaiCompatible,
     Anthropic,
@@ -24,6 +25,7 @@ pub enum ProviderKind {
 impl ProviderKind {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::Chatgpt => "chatgpt",
             Self::Deepseek => "deepseek",
             Self::OpenaiCompatible => "openai_compatible",
             Self::Anthropic => "anthropic",
@@ -34,6 +36,7 @@ impl ProviderKind {
 
     pub fn from_db(raw: &str) -> AppResult<Self> {
         match raw {
+            "chatgpt" => Ok(Self::Chatgpt),
             "deepseek" => Ok(Self::Deepseek),
             "openai_compatible" => Ok(Self::OpenaiCompatible),
             "anthropic" => Ok(Self::Anthropic),
@@ -70,6 +73,8 @@ pub struct ProviderView {
     pub kind: ProviderKind,
     pub base_url: String,
     pub has_key: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chatgpt: Option<crate::chatgpt::AccountView>,
     pub models: Vec<ModelInfo>,
 }
 
@@ -296,6 +301,57 @@ pub fn load_model_caps_map(
     Ok(models.into_iter().map(|m| (m.id, m.caps)).collect())
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct StoredModel {
+    #[serde(flatten)]
+    caps: ModelCaps,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    display_name: Option<String>,
+}
+
+fn decode_model(id: String, json: &str) -> ModelInfo {
+    let StoredModel { caps, display_name } = serde_json::from_str(json).unwrap_or_else(|_| StoredModel {
+        caps: guess_model_caps(&id),
+        display_name: None,
+    });
+    ModelInfo { id, display_name, caps }
+}
+
+// ChatGPT catalogs are authoritative per registration. Keep their order and
+// localized labels, and discard withdrawn models instead of pinning stale IDs.
+pub(crate) fn save_chatgpt_catalog(
+    conn: &mut Connection,
+    id: &str,
+    models: &[ModelInfo],
+) -> AppResult<()> {
+    let tx = conn.transaction()?;
+    require_chatgpt(&tx, id)?;
+    tx.execute("DELETE FROM provider_model WHERE provider_id = ?1", [id])?;
+    for model in models {
+        let stored = StoredModel { caps: model.caps.clone(), display_name: model.display_name.clone() };
+        tx.execute(
+            "INSERT INTO provider_model (provider_id, model_id, caps_json, user_edited) VALUES (?1, ?2, ?3, 0)",
+            params![id, model.id, serde_json::to_string(&stored)?],
+        )?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+pub(crate) fn is_chatgpt(conn: &Connection, id: &str) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM provider WHERE id = ?1 AND kind = 'chatgpt')", [id], |row| row.get(0)
+    )?)
+}
+
+pub(crate) fn require_chatgpt(conn: &Connection, id: &str) -> AppResult<()> {
+    if !is_chatgpt(conn, id)? {
+        return Err(AppError::provider_not_found(id));
+    }
+    Ok(())
+}
+
 fn load_models_for_provider(conn: &Connection, provider_id: &str) -> AppResult<Vec<ModelInfo>> {
     let mut stmt = conn.prepare(
         "SELECT model_id, caps_json FROM provider_model WHERE provider_id = ?1 ORDER BY rowid ASC",
@@ -309,8 +365,7 @@ fn load_models_for_provider(conn: &Connection, provider_id: &str) -> AppResult<V
     let mut models = Vec::new();
     for row in rows {
         let (id, caps_json) = row?;
-        let caps: ModelCaps = serde_json::from_str(&caps_json)?;
-        models.push(ModelInfo { id, caps });
+        models.push(decode_model(id, &caps_json));
     }
     Ok(models)
 }
@@ -344,7 +399,17 @@ fn read_has_key_graceful(secrets: &dyn SecretStore, id: &str) -> bool {
     }
 }
 
-fn get_provider_view(
+fn connection_state(secrets: &dyn SecretStore, id: &str, kind: ProviderKind)
+    -> (bool, Option<crate::chatgpt::AccountView>)
+{
+    if kind == ProviderKind::Chatgpt {
+        let view = crate::chatgpt::account_view(secrets, id);
+        return (view.connected && view.plan_enabled, Some(view));
+    }
+    (!crate::chatgpt::reserved(id) && read_has_key_graceful(secrets, id), None)
+}
+
+pub(crate) fn get_provider_view(
     conn: &Connection,
     secrets: &dyn SecretStore,
     id: &str,
@@ -359,7 +424,7 @@ fn get_provider_view(
 
     let (name, kind_raw, base_url) = row.ok_or_else(|| AppError::provider_not_found(id))?;
     let kind = ProviderKind::from_db(&kind_raw)?;
-    let has_key = read_has_key_graceful(secrets, id);
+    let (has_key, chatgpt) = connection_state(secrets, id, kind);
     let models = load_models_for_provider(conn, id)?;
 
     Ok(ProviderView {
@@ -368,6 +433,7 @@ fn get_provider_view(
         kind,
         base_url,
         has_key,
+        chatgpt,
         models,
     })
 }
@@ -401,19 +467,14 @@ pub fn list_providers(conn: &Connection, secrets: &dyn SecretStore) -> AppResult
         })?;
         for m_row in model_rows {
             let (pid, mid, caps_json) = m_row?;
-            let caps = serde_json::from_str::<ModelCaps>(&caps_json)
-                .unwrap_or_else(|_| guess_model_caps(&mid));
-            models_by_provider
-                .entry(pid)
-                .or_default()
-                .push(ModelInfo { id: mid, caps });
+            models_by_provider.entry(pid).or_default().push(decode_model(mid, &caps_json));
         }
     }
 
     let mut out = Vec::with_capacity(provider_rows.len());
     for (id, name, kind_raw, base_url) in provider_rows {
         let kind = ProviderKind::from_db(&kind_raw)?;
-        let has_key = read_has_key_graceful(secrets, &id);
+        let (has_key, chatgpt) = connection_state(secrets, &id, kind);
         let models = models_by_provider.remove(&id).unwrap_or_default();
         out.push(ProviderView {
             id,
@@ -421,6 +482,7 @@ pub fn list_providers(conn: &Connection, secrets: &dyn SecretStore) -> AppResult
             kind,
             base_url,
             has_key,
+            chatgpt,
             models,
         });
     }
@@ -432,6 +494,9 @@ pub fn upsert_provider(
     secrets: &dyn SecretStore,
     input: ProviderInput,
 ) -> AppResult<ProviderView> {
+    if input.kind == ProviderKind::Chatgpt {
+        return Err(AppError::invalid_input("Connect ChatGPT using browser sign-in"));
+    }
     let name = input.name.trim().to_string();
     if name.is_empty() {
         return Err(AppError::invalid_input("Provider name cannot be empty"));
@@ -451,6 +516,9 @@ pub fn upsert_provider(
     let updating = existing_id.is_some();
     let id = match existing_id {
         Some(id) => {
+            if crate::chatgpt::reserved(&id) || is_chatgpt(&tx, &id)? {
+                return Err(AppError::invalid_input("Cannot edit an OAuth registration as an API provider"));
+            }
             let changed = tx.execute(
                 "UPDATE provider SET name = ?1, kind = ?2, base_url = ?3, updated_at = ?4 WHERE id = ?5",
                 params![name, input.kind.as_str(), base_url, now, id],
@@ -529,7 +597,7 @@ pub fn delete_provider(conn: &Connection, secrets: &dyn SecretStore, id: &str) -
         }
     }
 
-    if let Err(err) = secrets.delete(id) {
+    if !crate::chatgpt::reserved(id) && let Err(err) = secrets.delete(id) {
         log::warn!("Failed to delete keyring secret for deleted provider '{id}': {err}");
     }
     Ok(())
@@ -549,6 +617,19 @@ pub fn get_provider_config(
         .optional()?;
     let (kind_raw, base_url) = row.ok_or_else(|| AppError::provider_not_found(id))?;
     let kind = ProviderKind::from_db(&kind_raw)?;
+    if kind == ProviderKind::Chatgpt {
+        crate::chatgpt::require_authorization(secrets, id)?;
+        return Ok(ProviderConfig {
+            id: id.to_string(),
+            kind,
+            base_url: crate::chatgpt::BASE_URL.to_string(),
+            // The adapter loads and renews credentials just in time, never from config.
+            api_key: String::new(),
+        });
+    }
+    if crate::chatgpt::reserved(id) {
+        return Err(AppError::invalid_input("Reserved credential identifier"));
+    }
     let allows_keyless_local = provider_allows_keyless(kind, &base_url);
     let stored_key = match secrets.get(id) {
         Ok(opt) => opt.map(|k| k.trim().to_string()).filter(|k| !k.is_empty()),
@@ -647,6 +728,9 @@ pub fn set_model_caps(
     model_id: &str,
     caps: &ModelCaps,
 ) -> AppResult<()> {
+    if is_chatgpt(conn, provider_id)? {
+        return Err(AppError::invalid_input("ChatGPT model capabilities are managed by the catalog"));
+    }
     let exists: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM provider WHERE id = ?1)",
         [provider_id],
@@ -846,7 +930,8 @@ pub(crate) fn estimate_usage_cost_cny(
     completion_tokens: u64,
     created_at_ms: i64,
 ) -> f64 {
-    if provider_kind == Some("local") {
+    // Plan usage is reported by ChatGPT, not charged at per-token API prices here.
+    if matches!(provider_kind, Some("local" | "chatgpt")) {
         return 0.0;
     }
     let model_lower = model.to_ascii_lowercase();
@@ -1090,6 +1175,10 @@ pub fn resolve_role_fallback_target(
     let Some(model_ref) = settings.role_fallbacks.get(role.as_str()) else {
         return Ok(None);
     };
+    if is_chatgpt(conn, primary_provider_id)? || is_chatgpt(conn, &model_ref.provider_id)? {
+        // Never switch billing paths implicitly when a subscription hits a limit.
+        return Ok(None);
+    }
     if model_ref.provider_id == primary_provider_id && model_ref.model == primary_model {
         return Ok(None);
     }

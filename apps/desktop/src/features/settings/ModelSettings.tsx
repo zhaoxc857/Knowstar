@@ -19,20 +19,25 @@ import {
   OLLAMA_BASE_URL,
   VLLM_BASE_URL,
   type ModelCaps,
+  type ModelRef,
   type ModelRole,
   type ProviderInput,
   type ProviderKind,
   type ProviderView,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { canUseChatGptPlan, chatGptLabel } from "@/lib/chatGpt";
+import { ChatGptSettings } from "./ChatGptSettings";
 
 const PROVIDERS_KEY = ["providers"] as const;
 const SETTINGS_KEY = ["settings"] as const;
 const ROLES: ModelRole[] = ["main", "reasoner", "vision", "fast"];
 const CAP_KEYS = ["vision", "json", "tools", "reasoning"] as const;
 
+type ManualProviderKind = Exclude<ProviderKind, "chatgpt">;
+
 const PROVIDER_PRESETS: Record<
-  ProviderKind,
+  ManualProviderKind,
   { name: string; baseUrl: string; urlPlaceholder: string; keyPlaceholder: string }
 > = {
   deepseek: {
@@ -122,7 +127,7 @@ export function ModelSettings() {
         </div>
       )}
       <section>
-        <div className="mb-3 flex items-center justify-between">
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-semibold">{t("settings.models.providers")}</h2>
           {editing === null && (
             <Button size="sm" onClick={() => setEditing("new")}>
@@ -131,13 +136,14 @@ export function ModelSettings() {
           )}
         </div>
         <div className="flex flex-col gap-3">
+          <ChatGptSettings accounts={providers.data?.filter((p) => p.kind === "chatgpt") ?? []} />
           {editing === "new" && <ProviderForm onDone={() => setEditing(null)} />}
           {providers.data?.length === 0 && editing === null && (
-            <p className="rounded-lg border border-dashed border-border p-6 text-center text-sm text-muted-foreground">
+            <p className="ks-hint px-1">
               {t("settings.models.noProviders")}
             </p>
           )}
-          {providers.data?.map((p) =>
+          {providers.data?.filter((p) => p.kind !== "chatgpt").map((p) =>
             editing !== "new" && editing?.id === p.id ? (
               <ProviderForm key={p.id} initial={p} onDone={() => setEditing(null)} />
             ) : (
@@ -158,8 +164,8 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
   const { t } = useTranslation();
   const qc = useQueryClient();
   const errorText = useErrorText();
-  const [form, setForm] = useState<ProviderInput>(
-    initial
+  const [form, setForm] = useState<ProviderInput & { kind: ManualProviderKind }>(
+    initial && initial.kind !== "chatgpt"
       ? { id: initial.id, name: initial.name, kind: initial.kind, baseUrl: initial.baseUrl, apiKey: "" }
       : { name: "DeepSeek", kind: "deepseek", baseUrl: DEEPSEEK_BASE_URL, apiKey: "" },
   );
@@ -178,7 +184,7 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
     },
   });
 
-  const setKind = (kind: ProviderKind) =>
+  const setKind = (kind: ManualProviderKind) =>
     setForm((f) => {
       if (kind === "openai_compatible") {
         return f.kind === "openai_compatible"
@@ -203,7 +209,7 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
           }}
         >
           <Label htmlFor="p-kind">{t("settings.models.kind")}</Label>
-          <Select id="p-kind" value={form.kind} onChange={(e) => setKind(e.target.value as ProviderKind)} disabled={!!initial}>
+          <Select id="p-kind" value={form.kind} onChange={(e) => setKind(e.target.value as ManualProviderKind)} disabled={!!initial}>
             <option value="deepseek">{t("settings.models.kinds.deepseek")}</option>
             <option value="anthropic">{t("settings.models.kinds.anthropic")}</option>
             <option value="gemini">{t("settings.models.kinds.gemini")}</option>
@@ -529,6 +535,40 @@ function ProviderCard({ provider, onEdit }: { provider: ProviderView; onEdit: ()
   );
 }
 
+function RoleModelOptions({ providers, current }: { providers: ProviderView[]; current?: ModelRef }) {
+  const { t } = useTranslation();
+
+  return providers.map((provider) => {
+    const { id, kind, models } = provider;
+    const chatGpt = kind === "chatgpt";
+    const active = current?.providerId === id ? current.model : undefined;
+    const label = chatGpt ? chatGptLabel(provider) : provider.name;
+    if (chatGpt && !canUseChatGptPlan(provider)) {
+      // Retain the existing binding for a signed-out account, but never offer
+      // stale cached models as new role or fallback choices.
+      return active ? (
+        <option key={id} value={id + "::" + active} disabled>
+          {label} · {models.find((model) => model.id === active)?.displayName || active} · {t("settings.models.chatgpt.unavailable")}
+        </option>
+      ) : null;
+    }
+    return (
+      <optgroup key={id} label={label}>
+        {active && !models.some((model) => model.id === active) && (
+          <option value={id + "::" + active} disabled={chatGpt}>
+            {active}{chatGpt ? " · " + t("settings.models.chatgpt.unavailable") : ""}
+          </option>
+        )}
+        {models.map((model) => (
+          <option key={model.id} value={id + "::" + model.id}>
+            {model.displayName || model.id}
+          </option>
+        ))}
+      </optgroup>
+    );
+  });
+}
+
 function RolesSection({ providers }: { providers: ProviderView[] }) {
   const { t } = useTranslation();
   const { settings, update } = useSettings();
@@ -540,8 +580,8 @@ function RolesSection({ providers }: { providers: ProviderView[] }) {
     <section>
       <h2 className="text-lg font-semibold">{t("settings.models.roles")}</h2>
       <p className="mb-3 mt-1 text-sm text-muted-foreground">{t("settings.models.rolesDesc")}</p>
-      <Card>
-        <CardContent className="grid gap-4 pt-5 sm:grid-cols-[200px_1fr] sm:items-center">
+      <Card className="@container">
+        <CardContent className="grid gap-x-4 gap-y-2 pt-5 @lg:grid-cols-[180px_minmax(0,1fr)] @lg:items-center @lg:gap-y-4">
           {ROLES.map((role) => {
             const current = settings.roles[role];
             const value = current ? encode(current.providerId, current.model) : "";
@@ -557,8 +597,9 @@ function RolesSection({ providers }: { providers: ProviderView[] }) {
                   <Label htmlFor={`role-${role}`}>{t(`settings.models.role.${role}`)}</Label>
                   <p className="mt-1 text-xs text-muted-foreground">{t(`settings.models.roleDesc.${role}`)}</p>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="mb-2 flex min-w-0 flex-wrap items-center gap-2 @lg:mb-0">
                   <Select
+                    className="min-w-0 flex-[1_1_13rem] truncate"
                     id={`role-${role}`}
                     value={value}
                     onChange={(e) => {
@@ -578,28 +619,9 @@ function RolesSection({ providers }: { providers: ProviderView[] }) {
                     {current && !boundProvider && (
                       <option value={value}>{current.model}</option>
                     )}
-                    {providers.map((p) => {
-                      const missingBoundInProvider =
-                        current &&
-                        current.providerId === p.id &&
-                        !p.models.some((m) => m.id === current.model);
-                      return (
-                        <optgroup key={p.id} label={p.name}>
-                          {missingBoundInProvider && (
-                            <option key={current.model} value={encode(p.id, current.model)}>
-                              {current.model}
-                            </option>
-                          )}
-                          {p.models.map((m) => (
-                            <option key={m.id} value={encode(p.id, m.id)}>
-                              {m.id}
-                            </option>
-                          ))}
-                        </optgroup>
-                      );
-                    })}
+                    <RoleModelOptions providers={providers} current={current} />
                   </Select>
-                  <div className="flex shrink-0 gap-1">
+                  <div className="flex flex-wrap gap-1">
                     {caps &&
                       CAP_KEYS.filter((k) => caps[k]).map((k) => <Badge key={k}>{t(`settings.models.caps.${k}`)}</Badge>)}
                     {(() => {
@@ -624,15 +646,23 @@ function FailoverSection({ providers }: { providers: ProviderView[] }) {
 
   const encode = (providerId: string, model: string) => `${providerId}::${model}`;
   const fallbacks = settings.roleFallbacks ?? {};
+  const backupProviders = providers.filter((p) => p.kind !== "chatgpt");
+  const planAccounts = new Set(providers.filter((p) => p.kind === "chatgpt").map((p) => p.id));
 
   return (
     <section data-testid="model-failover-section">
       <h2 className="text-lg font-semibold">{t("settings.models.failover.title")}</h2>
       <p className="mb-3 mt-1 text-sm text-muted-foreground">{t("settings.models.failover.desc")}</p>
-      <Card>
-        <CardContent className="grid gap-4 pt-5 sm:grid-cols-[200px_1fr] sm:items-center">
+      {planAccounts.size > 0 && (
+        <p id="chatgpt-failover-note" className="ks-hint mb-3">{t("settings.models.chatgpt.noFailover")}</p>
+      )}
+      <Card className="@container">
+        <CardContent className="grid gap-x-4 gap-y-2 pt-5 @lg:grid-cols-[180px_minmax(0,1fr)] @lg:items-center @lg:gap-y-4">
           {ROLES.map((role) => {
-            const current = fallbacks[role];
+            const primary = settings.roles[role] ?? settings.roles.main;
+            const usesPlan = !!primary && planAccounts.has(primary.providerId);
+            const backup = fallbacks[role];
+            const current = usesPlan || (backup && planAccounts.has(backup.providerId)) ? undefined : backup;
             const value = current ? encode(current.providerId, current.model) : "";
             const boundProvider = current
               ? providers.find((p) => p.id === current.providerId)
@@ -645,10 +675,13 @@ function FailoverSection({ providers }: { providers: ProviderView[] }) {
                     {t("settings.models.failover.label", { role: roleLabel })}
                   </Label>
                 </div>
-                <div className="flex items-center gap-2">
+                <div className="mb-2 flex min-w-0 flex-wrap items-center gap-2 @lg:mb-0">
                   <Select
+                    className="min-w-0 flex-[1_1_13rem] truncate"
                     id={`fallback-${role}`}
                     value={value}
+                    disabled={usesPlan}
+                    aria-describedby={usesPlan ? "chatgpt-failover-note" : undefined}
                     onChange={(e) => {
                       const nextVal = e.target.value;
                       update((prev) => {
@@ -663,30 +696,11 @@ function FailoverSection({ providers }: { providers: ProviderView[] }) {
                       });
                     }}
                   >
-                    <option value="">{t("settings.models.failover.none")}</option>
+                    <option value="">{t(usesPlan ? "settings.models.chatgpt.noBackup" : "settings.models.failover.none")}</option>
                     {current && !boundProvider && (
                       <option value={value}>{current.model}</option>
                     )}
-                    {providers.map((p) => {
-                      const missingBoundInProvider =
-                        current &&
-                        current.providerId === p.id &&
-                        !p.models.some((m) => m.id === current.model);
-                      return (
-                        <optgroup key={p.id} label={p.name}>
-                          {missingBoundInProvider && (
-                            <option key={current.model} value={encode(p.id, current.model)}>
-                              {current.model}
-                            </option>
-                          )}
-                          {p.models.map((m) => (
-                            <option key={m.id} value={encode(p.id, m.id)}>
-                              {m.id}
-                            </option>
-                          ))}
-                        </optgroup>
-                      );
-                    })}
+                    <RoleModelOptions providers={backupProviders} current={current} />
                   </Select>
                 </div>
               </div>

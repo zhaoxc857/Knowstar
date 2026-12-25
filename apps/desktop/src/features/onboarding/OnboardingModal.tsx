@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChatGptSettings } from "@/features/settings/ChatGptSettings";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   CheckCircle2,
@@ -106,7 +107,9 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
   const [step, setStep] = useState<1 | 2 | 3>(1);
   const [finishing, setFinishing] = useState(false);
 
-  // Step 2: Model API setup
+  // Step 2: Choose a plan connection or API credentials.
+  const [showPlan, setShowPlan] = useState(false);
+  const connecting = useIsMutating({ mutationKey: ["chatgpt", "account"] }) > 0;
   const [preset, setPreset] = useState<OnboardingPreset>("deepseek");
   const [providerName, setProviderName] = useState("DeepSeek");
   const [baseUrl, setBaseUrl] = useState(DEEPSEEK_BASE_URL);
@@ -328,7 +331,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
     );
   };
 
-  const isBusy = finishing || testingModel || importingMaterial;
+  const isBusy = finishing || testingModel || importingMaterial || (showPlan && connecting);
 
   const completeAndClose = async () => {
     if (finishing) return;
@@ -351,7 +354,10 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !isBusy) {
+      if (
+        e.key === "Escape" && !isBusy && !e.defaultPrevented &&
+        !document.querySelector('dialog[open], [data-testid="confirm-modal"]')
+      ) {
         void completeAndClose();
       }
     };
@@ -361,6 +367,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
   }, [isBusy]);
 
   const selectPreset = (nextPreset: OnboardingPreset) => {
+    setShowPlan(false);
     setPreset(nextPreset);
     setModelConfigDirty(true);
     setModelError(null);
@@ -484,7 +491,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
 
   const handleStep2Next = async () => {
     if (isBusy) return;
-    if (apiKey.trim().length > 0 || modelConfigDirty) {
+    if (!showPlan && (apiKey.trim().length > 0 || modelConfigDirty)) {
       const ok = await handleSaveAndTestModel();
       if (!ok) return;
     }
@@ -669,7 +676,18 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 <Button
                   type="button"
                   size="sm"
-                  variant={preset === "deepseek" ? "default" : "outline"}
+                  variant={showPlan ? "default" : "outline"}
+                  data-testid="onboarding-preset-chatgpt"
+                  aria-pressed={showPlan}
+                  onClick={() => setShowPlan(true)}
+                >
+                  ChatGPT
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={showPlan && connecting}
+                  variant={!showPlan && preset === "deepseek" ? "default" : "outline"}
                   data-testid="onboarding-preset-deepseek"
                   onClick={() => selectPreset("deepseek")}
                 >
@@ -678,7 +696,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 <Button
                   type="button"
                   size="sm"
-                  variant={preset === "anthropic" ? "default" : "outline"}
+                  disabled={showPlan && connecting}
+                  variant={!showPlan && preset === "anthropic" ? "default" : "outline"}
                   data-testid="onboarding-preset-anthropic"
                   onClick={() => selectPreset("anthropic")}
                 >
@@ -687,7 +706,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 <Button
                   type="button"
                   size="sm"
-                  variant={preset === "gemini" ? "default" : "outline"}
+                  disabled={showPlan && connecting}
+                  variant={!showPlan && preset === "gemini" ? "default" : "outline"}
                   data-testid="onboarding-preset-gemini"
                   onClick={() => selectPreset("gemini")}
                 >
@@ -696,7 +716,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 <Button
                   type="button"
                   size="sm"
-                  variant={preset === "local" ? "default" : "outline"}
+                  disabled={showPlan && connecting}
+                  variant={!showPlan && preset === "local" ? "default" : "outline"}
                   data-testid="onboarding-preset-local"
                   onClick={() => selectPreset("local")}
                 >
@@ -705,7 +726,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 <Button
                   type="button"
                   size="sm"
-                  variant={preset === "custom" ? "default" : "outline"}
+                  disabled={showPlan && connecting}
+                  variant={!showPlan && preset === "custom" ? "default" : "outline"}
                   data-testid="onboarding-preset-custom"
                   onClick={() => selectPreset("custom")}
                 >
@@ -713,105 +735,111 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 </Button>
               </div>
 
-              <div className="grid gap-3 sm:grid-cols-2">
-                <div className="space-y-1">
-                  <Label htmlFor="onboarding-provider-name">{t("onboarding.providerName")}</Label>
-                  <Input
-                    id="onboarding-provider-name"
-                    data-testid="onboarding-provider-name"
-                    value={providerName}
-                    onChange={(e) => {
-                      setModelConfigDirty(true);
-                      setProviderName(e.target.value);
-                    }}
-                  />
-                </div>
-                <div className="space-y-1">
-                  <Label htmlFor="onboarding-model-id">{t("onboarding.modelId")}</Label>
-                  <Input
-                    id="onboarding-model-id"
-                    data-testid="onboarding-model-id"
-                    value={modelId}
-                    onChange={(e) => {
-                      setModelConfigDirty(true);
-                      setModelId(e.target.value);
-                    }}
-                    placeholder={
-                      preset === "custom" ? "gpt-4o" : ONBOARDING_PRESETS[preset].modelId
-                    }
-                  />
-                </div>
-              </div>
+              {showPlan ? (
+                <ChatGptSettings accounts={(providersQuery.data ?? []).filter((p) => p.kind === "chatgpt")} />
+              ) : (
+                <>
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <div className="space-y-1">
+                      <Label htmlFor="onboarding-provider-name">{t("onboarding.providerName")}</Label>
+                      <Input
+                        id="onboarding-provider-name"
+                        data-testid="onboarding-provider-name"
+                        value={providerName}
+                        onChange={(e) => {
+                          setModelConfigDirty(true);
+                          setProviderName(e.target.value);
+                        }}
+                      />
+                    </div>
+                    <div className="space-y-1">
+                      <Label htmlFor="onboarding-model-id">{t("onboarding.modelId")}</Label>
+                      <Input
+                        id="onboarding-model-id"
+                        data-testid="onboarding-model-id"
+                        value={modelId}
+                        onChange={(e) => {
+                          setModelConfigDirty(true);
+                          setModelId(e.target.value);
+                        }}
+                        placeholder={
+                          preset === "custom" ? "gpt-4o" : ONBOARDING_PRESETS[preset].modelId
+                        }
+                      />
+                    </div>
+                  </div>
 
-              <div className="space-y-1">
-                <Label htmlFor="onboarding-base-url">{t("onboarding.baseUrl")}</Label>
-                <Input
-                  id="onboarding-base-url"
-                  data-testid="onboarding-base-url"
-                  value={baseUrl}
-                  onChange={(e) => {
-                    setModelConfigDirty(true);
-                    setBaseUrl(e.target.value);
-                  }}
-                  placeholder={
-                    preset === "custom"
-                      ? "https://api.example.com/v1"
-                      : ONBOARDING_PRESETS[preset].baseUrl
-                  }
-                />
-              </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="onboarding-base-url">{t("onboarding.baseUrl")}</Label>
+                    <Input
+                      id="onboarding-base-url"
+                      data-testid="onboarding-base-url"
+                      value={baseUrl}
+                      onChange={(e) => {
+                        setModelConfigDirty(true);
+                        setBaseUrl(e.target.value);
+                      }}
+                      placeholder={
+                        preset === "custom"
+                          ? "https://api.example.com/v1"
+                          : ONBOARDING_PRESETS[preset].baseUrl
+                      }
+                    />
+                  </div>
 
-              <div className="space-y-1">
-                <Label htmlFor="onboarding-api-key">{t("onboarding.apiKey")}</Label>
-                <Input
-                  id="onboarding-api-key"
-                  type="password"
-                  data-testid="onboarding-api-key"
-                  value={apiKey}
-                  onChange={(e) => {
-                    setModelConfigDirty(true);
-                    setApiKey(e.target.value);
-                  }}
-                  placeholder={
-                    preset === "local"
-                      ? t("onboarding.apiKeyLocalPlaceholder")
-                      : t("onboarding.apiKeyPlaceholder")
-                  }
-                />
-              </div>
+                  <div className="space-y-1">
+                    <Label htmlFor="onboarding-api-key">{t("onboarding.apiKey")}</Label>
+                    <Input
+                      id="onboarding-api-key"
+                      type="password"
+                      data-testid="onboarding-api-key"
+                      value={apiKey}
+                      onChange={(e) => {
+                        setModelConfigDirty(true);
+                        setApiKey(e.target.value);
+                      }}
+                      placeholder={
+                        preset === "local"
+                          ? t("onboarding.apiKeyLocalPlaceholder")
+                          : t("onboarding.apiKeyPlaceholder")
+                      }
+                    />
+                  </div>
 
-              <div className="flex items-center gap-2">
-                <Button
-                  type="button"
-                  size="sm"
-                  data-testid="onboarding-test-save-btn"
-                  disabled={testingModel}
-                  onClick={() => void handleSaveAndTestModel()}
-                >
-                  {testingModel && <Loader2 className="size-3.5 animate-spin" />}
-                  {testingModel ? t("onboarding.testing") : t("onboarding.testAndSave")}
-                </Button>
-              </div>
+                  <div className="flex items-center gap-2">
+                    <Button
+                      type="button"
+                      size="sm"
+                      data-testid="onboarding-test-save-btn"
+                      disabled={testingModel}
+                      onClick={() => void handleSaveAndTestModel()}
+                    >
+                      {testingModel && <Loader2 className="size-3.5 animate-spin" />}
+                      {testingModel ? t("onboarding.testing") : t("onboarding.testAndSave")}
+                    </Button>
+                  </div>
 
-              {modelSuccess && (
-                <div
-                  role="status"
-                  data-testid="onboarding-test-success"
-                  className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
-                >
-                  <CheckCircle2 className="size-4 shrink-0" />
-                  <span>{modelSuccess}</span>
-                </div>
-              )}
+                  {modelSuccess && (
+                    <div
+                      role="status"
+                      data-testid="onboarding-test-success"
+                      className="flex items-center gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 text-xs text-emerald-700 dark:text-emerald-300"
+                    >
+                      <CheckCircle2 className="size-4 shrink-0" />
+                      <span>{modelSuccess}</span>
+                    </div>
+                  )}
 
-              {modelError && (
-                <div
-                  role="alert"
-                  data-testid="onboarding-error"
-                  className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
-                >
-                  {modelError}
-                </div>
+                  {modelError && (
+                    <div
+                      role="alert"
+                      data-testid="onboarding-error"
+                      className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
+                    >
+                      {modelError}
+                    </div>
+                  )}
+                </>
               )}
             </div>
           )}

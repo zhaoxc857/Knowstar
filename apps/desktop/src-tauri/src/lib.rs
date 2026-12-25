@@ -3,6 +3,7 @@ pub mod appearance;
 pub mod backup;
 pub mod binaries;
 pub mod commands;
+mod chatgpt;
 pub mod db;
 pub mod db_pool;
 pub mod diagnostics;
@@ -118,16 +119,19 @@ pub fn run() {
                 .build()?;
             let state = Arc::new_cyclic(|weak: &std::sync::Weak<AppState>| {
                 let workspace = weak.clone();
-                let llm = LlmGateway::new(http.clone()).with_budget_check(move || {
-                    let workspace = workspace
-                        .upgrade()
-                        .ok_or_else(|| crate::error::AppError::cancelled("Workspace closed"))?;
-                    let conn = workspace.db_read()?;
-                    providers::enforce_request_budget(&conn)
-                });
+                let secrets: Arc<dyn secrets::SecretStore> = Arc::new(KeyringStore);
+                let llm = LlmGateway::new(http.clone())
+                    .with_chatgpt_store(Arc::clone(&secrets))
+                    .with_budget_check(move || {
+                        let workspace = workspace
+                            .upgrade()
+                            .ok_or_else(|| crate::error::AppError::cancelled("Workspace closed"))?;
+                        let conn = workspace.db_read()?;
+                        providers::enforce_request_budget(&conn)
+                    });
                 AppState {
                     db: Mutex::new(conn),
-                    secrets: Arc::new(KeyringStore),
+                    secrets,
                     http,
                     llm: Arc::new(llm),
                     streams: Arc::new(Mutex::new(HashMap::new())),
@@ -180,6 +184,10 @@ pub fn run() {
             commands::wallpaper_read_bytes,
             commands::wallpaper_engine_scan,
             commands::providers_list,
+            commands::chatgpt_sign_in,
+            commands::chatgpt_cancel_login,
+            commands::chatgpt_sign_out,
+            commands::chatgpt_manage_usage,
             commands::provider_upsert,
             commands::provider_delete,
             commands::provider_test,

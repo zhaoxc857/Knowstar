@@ -23,6 +23,48 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
     });
   });
 
+  it("handles a plan connection without submitting a hidden API key or replacing an existing role", async () => {
+    const upsert = vi.fn();
+    const login = vi.fn();
+    const plan: ProviderView = {
+      id: "plan", name: "ChatGPT", kind: "chatgpt", baseUrl: "https://api.openai.com/v1",
+      hasKey: true, chatgpt: { connected: true, planEnabled: true, email: "demo@example.invalid" },
+      models: [{ id: "model-a", displayName: "Model A", caps: { vision: false, json: true, tools: true, reasoning: false } }],
+    };
+    const settings: AppSettings = {
+      uiLang: "zh-CN", outputLang: null, theme: "light",
+      roles: { main: { providerId: "existing", model: "original" } },
+    };
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "providers_list") return [];
+      if (cmd === "provider_upsert") return upsert(args);
+      if (cmd === "chatgpt_sign_in") {
+        login(args);
+        return plan;
+      }
+      return undefined;
+    });
+    const key = "knowstar.chatgpt.planWelcomeSeen";
+    window.localStorage.setItem(key, "1");
+    try {
+      renderWithProviders(<OnboardingModal isOpen onClose={vi.fn()} />);
+      fireEvent.click(await screen.findByTestId("onboarding-next-btn"));
+      fireEvent.change(await screen.findByTestId("onboarding-api-key"), { target: { value: "demo" } });
+      fireEvent.click(screen.getByTestId("onboarding-preset-chatgpt"));
+      expect(screen.queryByTestId("onboarding-api-key")).not.toBeInTheDocument();
+      fireEvent.click(await screen.findByRole("button", { name: /使用 ChatGPT 继续|Continue with ChatGPT/ }));
+      expect(await screen.findByText("Model A")).toBeInTheDocument();
+      expect(login).toHaveBeenCalledWith({ id: null });
+      fireEvent.click(screen.getByTestId("onboarding-next-btn"));
+      expect(await screen.findByTestId("onboarding-step-3")).toBeInTheDocument();
+      expect(upsert).not.toHaveBeenCalled();
+      expect(settings.roles.main?.providerId).toBe("existing");
+    } finally {
+      window.localStorage.removeItem(key);
+    }
+  });
+
   it("walks all 3 onboarding steps and persists onboardingCompleted: true on finish", async () => {
     let settings: AppSettings = {
       uiLang: "zh-CN",

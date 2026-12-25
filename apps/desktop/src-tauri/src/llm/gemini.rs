@@ -856,7 +856,7 @@ impl ChatProvider for GeminiProvider {
                     .to_string();
                 if !id.is_empty() && seen.insert(id.clone()) {
                     let caps = self.capabilities(&id);
-                    models.push(ModelInfo { id, caps });
+                    models.push(ModelInfo { id, display_name: None, caps });
                 }
             }
 

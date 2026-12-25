@@ -4,6 +4,7 @@ use std::time::Instant;
 use serde::Serialize;
 use tauri::State;
 use tauri::ipc::Channel;
+use tauri_plugin_opener::OpenerExt;
 
 use crate::appearance::{
     self, AppearanceSettings, WallpaperEngineScanResult, WallpaperRecord,
@@ -129,7 +130,39 @@ pub fn provider_upsert(
 }
 
 #[tauri::command]
-pub fn provider_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+pub async fn chatgpt_sign_in(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    id: Option<String>,
+) -> AppResult<ProviderView> {
+    crate::chatgpt::sign_in(&app, state.inner(), id).await
+}
+
+#[tauri::command]
+pub fn chatgpt_cancel_login() -> AppResult<()> {
+    crate::chatgpt::cancel()
+}
+
+#[tauri::command]
+pub async fn chatgpt_sign_out(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    crate::chatgpt::disconnect(state.inner(), &id, false).await
+}
+
+#[tauri::command]
+pub fn chatgpt_manage_usage(app: tauri::AppHandle) -> AppResult<()> {
+    app.opener().open_url("https://chatgpt.com/settings/usage", None::<String>)
+        .map_err(|_| AppError::new("chatgpt_browser", "Unable to open ChatGPT usage settings"))
+}
+
+#[tauri::command]
+pub async fn provider_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let subscription = {
+        let conn = state.db_read()?;
+        providers::is_chatgpt(&conn, &id)?
+    };
+    if subscription {
+        return crate::chatgpt::disconnect(state.inner(), &id, true).await;
+    }
     let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     providers::delete_provider(&conn, state.secrets.as_ref(), &id)
 }
@@ -156,6 +189,13 @@ pub async fn provider_fetch_models(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<Vec<ModelInfo>> {
+    let subscription = {
+        let conn = state.db_read()?;
+        providers::is_chatgpt(&conn, &id)?
+    };
+    if subscription {
+        return crate::chatgpt::fetch_catalog(state.inner(), &id).await;
+    }
     let (cfg, caps) = {
         let conn = state.db_read()?;
         let cfg = providers::get_provider_config(&conn, state.secrets.as_ref(), &id)?;
@@ -230,7 +270,7 @@ pub async fn provider_balance(
     };
     if matches!(
         cfg.kind,
-        ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::Local
+        ProviderKind::Anthropic | ProviderKind::Gemini | ProviderKind::Local | ProviderKind::Chatgpt
     ) {
         return Err(AppError::invalid_input(
             "Balance check is only supported for DeepSeek providers",

@@ -225,6 +225,14 @@ Defaults to **DeepSeek** and supports **Anthropic Claude**, **Google Gemini**, *
   <img src="https://img.shields.io/badge/LM_Studio-10A37F?style=flat-square" alt="LM Studio">
 </p>
 
+### Connect a ChatGPT plan
+
+Choose **ChatGPT** during setup or open the ChatGPT plan card in model settings. Select **Continue with ChatGPT**, choose an account and workspace in your browser, and separately allow plan usage. In KnowStar, choose a model for one tutor conversation or set it as the main model for the app. Signing in leaves your existing model choices intact.
+
+Eligible requests use your plan allowance or credits. Check [ChatGPT usage](https://chatgpt.com/settings/usage) for usage and limits. KnowStar excludes these requests from API price estimates and disables automatic provider failover for plan connections. Prompts, selections and relevant material included in a request are sent to OpenAI. The OS credential store keeps credentials outside workspace backups. Reconnect after signing out or add a connection on a new device.
+
+See the [OpenAI open-source integration guide](https://developers.openai.com/siwc/token-sharing-open-source) and [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) for availability and supported capabilities.
+
 Defense-in-depth boundaries include **OS Keychain API secret storage**, **hard RBAC per-agent tool allowlists**, **frozen dataset write locks**, **zero-IPC `ks-sandbox://` widget isolation**, **TOCTOU-safe `ks-media://` canonical path containment**, and **per-hop DNS-pinned SSRF protection** for OA PDF downloads.
 
 <a id="repository-layout--development"></a>

@@ -4,6 +4,7 @@ import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { api, isProviderReady, type DeepSeekBalanceInfo } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { ChatGptUsage } from "./ChatGptUsage";
 
 function startOfTodayMs(): number {
   const now = new Date();
@@ -32,7 +33,7 @@ function pickPrimaryBalance(infos: DeepSeekBalanceInfo[]): DeepSeekBalanceInfo |
   return infos.find((b) => b.currency === "CNY") ?? infos[0];
 }
 
-export function ModelQuotaCard({ compact = false }: { compact?: boolean }) {
+export function ModelQuotaCard({ compact = false, mainProviderId }: { compact?: boolean; mainProviderId?: string }) {
   const { t } = useTranslation();
 
   const providersQuery = useQuery({
@@ -42,9 +43,10 @@ export function ModelQuotaCard({ compact = false }: { compact?: boolean }) {
     retry: false,
   });
 
-  const deepseekProvider = (providersQuery.data ?? []).find(
-    (p) => p.kind === "deepseek" && p.hasKey,
-  );
+  const plan = providersQuery.data?.find((p) => p.kind === "chatgpt" && p.id === mainProviderId);
+  const deepseekProvider = plan
+    ? undefined
+    : providersQuery.data?.find((p) => p.kind === "deepseek" && p.hasKey);
   const hasAnyReadyProvider = (providersQuery.data ?? []).some((p) => isProviderReady(p));
   const nonDeepseekOnly = !deepseekProvider && hasAnyReadyProvider;
 
@@ -133,7 +135,9 @@ export function ModelQuotaCard({ compact = false }: { compact?: boolean }) {
       </div>
 
       <div className="mt-2">
-        {deepseekProvider ? (
+        {plan ? (
+          <ChatGptUsage provider={plan} />
+        ) : deepseekProvider ? (
           balanceQuery.isLoading ? (
             <div className="text-[11px] text-muted-foreground">{t("common.loading")}</div>
           ) : balanceQuery.isError ? (
@@ -190,13 +194,13 @@ export function ModelQuotaCard({ compact = false }: { compact?: boolean }) {
         </div>
         <div
           className="flex items-center justify-between gap-1 text-[11px]"
-          title={
+          title={plan ? t("settings.models.chatgpt.description") : (
             nonDeepseekOnly && todayCostCny === 0 && totalCostCny === 0
               ? t("quota.costDeepseekOnlyTooltip")
               : t("quota.costTooltip", {
                   total: totalCostCny < 0.01 && totalCostCny > 0 ? totalCostCny.toFixed(4) : totalCostCny.toFixed(2),
                 })
-          }
+          )}
         >
           <span className="text-muted-foreground">{t("quota.todayCost")}</span>
           <span

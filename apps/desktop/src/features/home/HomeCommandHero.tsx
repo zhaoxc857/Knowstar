@@ -1,4 +1,6 @@
 import { useMemo, useState } from "react";
+import { ChatGptUsage } from "@/components/ChatGptUsage";
+import type { ProviderView } from "@/lib/ipc";
 import {
   ArrowUp,
   BookOpen,
@@ -42,6 +44,7 @@ export interface HomeCommandHeroProps {
   completedTodayCount: number;
   totalTodayCount: number;
   activeMainModel: string | null;
+  plan?: ProviderView;
   onOpenQuickClip: (options?: OpenQuickClipOptions) => void;
 }
 
@@ -65,6 +68,7 @@ export function HomeCommandHero({
   completedTodayCount,
   totalTodayCount,
   activeMainModel,
+  plan,
   onOpenQuickClip,
 }: HomeCommandHeroProps) {
   const { t } = useTranslation();
@@ -296,17 +300,17 @@ export function HomeCommandHero({
 
           <div className="min-w-0">
             {activeMainModel ? (
-              <span
-                data-testid="home-context-model-ready"
-                className="inline-flex max-w-full items-center gap-1 truncate font-medium text-foreground/85"
-              >
-                <Cpu className="size-3 shrink-0 text-purple-500" />
-                <span className="truncate">
-                  {t("home.hero.contextModelReady", {
-                    model: activeMainModel,
-                    defaultValue: "主模型：{{model}}",
-                  })}
+              <span data-testid="home-context-model-ready" className="flex max-w-full flex-col items-end gap-1">
+                <span className="inline-flex max-w-full items-center gap-1 truncate font-medium text-foreground/85">
+                  <Cpu className="size-3 shrink-0 text-purple-500" />
+                  <span className="truncate">
+                    {t("home.hero.contextModelReady", {
+                      model: activeMainModel,
+                      defaultValue: "主模型：{{model}}",
+                    })}
+                  </span>
                 </span>
+                {plan && <ChatGptUsage provider={plan} />}
               </span>
             ) : (
               <button

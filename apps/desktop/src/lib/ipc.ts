@@ -127,7 +127,7 @@ export function getKsMediaUrl(
 }
 
 export type ModelRole = "main" | "reasoner" | "vision" | "fast";
-export type ProviderKind = "deepseek" | "openai_compatible" | "anthropic" | "gemini" | "local";
+export type ProviderKind = "deepseek" | "openai_compatible" | "anthropic" | "gemini" | "local" | "chatgpt";
 
 export interface ModelRef {
   providerId: string;
@@ -162,6 +162,7 @@ export interface ModelCaps {
 
 export interface ModelInfo {
   id: string;
+  displayName?: string;
   caps: ModelCaps;
 }
 
@@ -172,6 +173,7 @@ export interface ProviderView {
   baseUrl: string;
   hasKey: boolean;
   models: ModelInfo[];
+  chatgpt?: { email: string | null; connected: boolean; planEnabled: boolean } | null;
 }
 
 export interface ProviderInput {
@@ -272,6 +274,10 @@ export const api = {
       customDir: customDir ?? null,
     }),
   providersList: () => invoke<ProviderView[]>("providers_list"),
+  chatgptSignIn: (id?: string) => invoke<ProviderView>("chatgpt_sign_in", { id: id ?? null }),
+  chatgptCancelLogin: () => invoke<void>("chatgpt_cancel_login"),
+  chatgptSignOut: (id: string) => invoke<void>("chatgpt_sign_out", { id }),
+  chatgptManageUsage: () => invoke<void>("chatgpt_manage_usage"),
   providerUpsert: (input: ProviderInput) => invoke<ProviderView>("provider_upsert", { input }),
   providerDelete: (id: string) => invoke<void>("provider_delete", { id }),
   providerTest: (id: string) => invoke<TestResult>("provider_test", { id }),

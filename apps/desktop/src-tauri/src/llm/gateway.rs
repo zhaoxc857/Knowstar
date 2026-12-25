@@ -407,6 +407,7 @@ impl Transport for MeteredTransport {
 pub struct LlmGateway {
     transport: Arc<dyn Transport>,
     budget_check: Option<BudgetCheck>,
+    chatgpt_store: Arc<dyn crate::secrets::SecretStore>,
     retry: RetryConfig,
     default_concurrency: usize,
     limiters: Mutex<HashMap<String, Arc<Semaphore>>>,
@@ -419,6 +420,7 @@ impl LlmGateway {
         Self {
             transport: Arc::new(DirectHttpTransport::new(http)),
             budget_check: None,
+            chatgpt_store: Arc::new(crate::secrets::MemoryStore::new()),
             retry: RetryConfig::default(),
             default_concurrency: 5,
             limiters: Mutex::new(HashMap::new()),
@@ -435,12 +437,18 @@ impl LlmGateway {
         Self {
             transport,
             budget_check: None,
+            chatgpt_store: Arc::new(crate::secrets::MemoryStore::new()),
             retry,
             default_concurrency: default_concurrency.max(1),
             limiters: Mutex::new(HashMap::new()),
             circuit_breaker: CircuitBreakerConfig::default(),
             circuits: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub(crate) fn with_chatgpt_store(mut self, store: Arc<dyn crate::secrets::SecretStore>) -> Self {
+        self.chatgpt_store = store;
+        self
     }
 
     pub fn with_budget_check(
@@ -542,6 +550,13 @@ impl LlmGateway {
         };
         let retry = self.retry.clone();
         match cfg.kind {
+            ProviderKind::Chatgpt => Arc::new(crate::llm::chatgpt::ChatGptProvider::new(
+                cfg.id.clone(),
+                Arc::clone(&self.chatgpt_store),
+                model_caps,
+                limiter,
+                self.budget_check.clone(),
+            )),
             ProviderKind::Deepseek | ProviderKind::OpenaiCompatible | ProviderKind::Local => {
                 Arc::new(OpenAICompatibleProvider::new(
                     cfg.id.clone(),

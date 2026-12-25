@@ -568,7 +568,7 @@ export function AppShell() {
             </div>
           )}
 
-        <ModelQuotaCard compact={collapsed} />
+        <ModelQuotaCard compact={collapsed} mainProviderId={settings?.roles?.main?.providerId} />
 
         <div
           data-testid="sidebar-footer"

@@ -1,6 +1,7 @@
 pub mod anthropic;
 mod budget;
 pub(crate) use budget::{estimate_tool_response_usage, fit_tool_request};
+pub(crate) mod chatgpt;
 pub mod gateway;
 pub mod gemini;
 pub mod openai_compat;
@@ -72,6 +73,8 @@ pub struct ModelCaps {
 #[serde(rename_all = "camelCase")]
 pub struct ModelInfo {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_name: Option<String>,
     pub caps: ModelCaps,
 }
 
@@ -387,6 +390,15 @@ pub trait ChatProvider: Send + Sync {
         req: TextCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse>;
+    /// Short, structured verification. Providers may turn off optional
+    /// reasoning for this call without changing normal answer generation.
+    async fn complete_verification(
+        &self,
+        req: TextCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<CompletionResponse> {
+        self.complete_text(req, cancel).await
+    }
     async fn complete_multimodal(
         &self,
         req: MultimodalCompletionRequest,
