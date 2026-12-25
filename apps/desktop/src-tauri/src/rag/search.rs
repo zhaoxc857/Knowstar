@@ -16,6 +16,7 @@ use crate::state::AppState;
 const RRF_K: f64 = 60.0;
 const MATERIAL_BATCH_SIZE: usize = 200;
 const MAX_LEXICAL_TERMS: usize = 40;
+const MAX_CJK_TRIGRAMS: usize = 10;
 const MAX_EXACT_PHRASE_LIKE_BYTES: usize = 1024;
 const MAX_SANITIZED_QUERY_BYTES: usize = 16 * 1024;
 const QUERY_EMBED_CACHE_CAP: usize = 512;
@@ -1059,6 +1060,26 @@ fn clean_snippet_text(raw: &str) -> String {
     cleaned.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The stride-2 scan usually spends all ten probes on the first 21 characters.
+/// For longer questions keep two probes at either end (often a technical term)
+/// and space the interior probes across the question. Repeated trigrams can leave
+/// slots free, so keep the original scan as a fallback for distinct terms.
+fn cjk_trigram_offsets(len: usize) -> impl Iterator<Item = usize> {
+    let step = if len > 10 { 2 } else { 1 };
+    let last = len - 3;
+    let mut offsets = Vec::new();
+    if last > step * (MAX_CJK_TRIGRAMS - 1) {
+        offsets.reserve_exact(MAX_CJK_TRIGRAMS);
+        offsets.push(0);
+        let intervals = MAX_CJK_TRIGRAMS - 3;
+        for i in 0..=intervals {
+            offsets.push(step + i * (last - 2 * step) / intervals);
+        }
+        offsets.push(last);
+    }
+    offsets.into_iter().chain((0..=last).step_by(step))
+}
+
 /// Splits a raw whitespace token along punctuation and CJK <-> ASCII-alphanumeric script boundaries,
 /// and decomposes long continuous CJK phrases (>= 4 chars) into overlapping 2–3 char sub-terms
 /// so FTS5 trigram and lexical coverage work accurately for unspaced Chinese queries.
@@ -1105,16 +1126,16 @@ fn expand_query_tokens(raw_token: &str) -> Vec<String> {
     for seg in base_snapshot {
         let chars: Vec<char> = seg.chars().collect();
         if chars.len() >= 4 && chars.iter().all(|c| is_cjk_char(*c)) {
-            let step = if chars.len() > 10 { 2 } else { 1 };
-            let mut i = 0usize;
             let mut added = 0usize;
-            while i + 3 <= chars.len() && added < 10 {
+            for i in cjk_trigram_offsets(chars.len()) {
                 let tri: String = chars[i..i + 3].iter().collect();
                 if !tokens.iter().any(|e| e == &tri) {
                     tokens.push(tri);
                     added += 1;
+                    if added == MAX_CJK_TRIGRAMS {
+                        break;
+                    }
                 }
-                i += step;
             }
             if chars.len() <= 12 {
                 // Also include non-overlapping 2-char chunks + tail bigram (e.g. "蝶形", "运算", "乘法").
@@ -1319,6 +1340,17 @@ fn stage_lexical_search_db(
     }
 
     let terms = partition_query_terms(&sanitized);
+    stage_partitioned_lexical_query(conn, sanitized, terms, eligible_ids, metas, candidate_k)
+}
+
+fn stage_partitioned_lexical_query(
+    conn: &Connection,
+    sanitized: String,
+    terms: PartitionedQuery,
+    eligible_ids: &[String],
+    metas: &[MaterialScopeMeta],
+    candidate_k: usize,
+) -> AppResult<Option<StagedLexicalQuery>> {
     if terms.long_fts_terms.is_empty() && terms.short_terms.is_empty() {
         return Ok(None);
     }
@@ -2306,6 +2338,9 @@ pub async fn rag_search_materials(
 
     Ok(hits)
 }
+
+#[cfg(test)]
+mod evaluation;
 
 #[cfg(test)]
 mod tests {

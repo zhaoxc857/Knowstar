@@ -6,12 +6,13 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
+use crate::export::preprocess::normalize_knowstar_markdown;
 use crate::llm::{ChatEvent, ChatStreamRequest, Usage};
 use crate::providers;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
 use crate::state::AppState;
-use crate::tutor::citations::{normalize_tutor_citations, resolve_turn_citations};
+use crate::tutor::citations::{align_citation_pages, finalize_citations, semantic};
 use crate::tutor::context::{
     BuildTutorContextParams, build_tutor_context_for_turn, load_page_summary,
 };
@@ -22,7 +23,7 @@ use crate::tutor::repo::{
 };
 use crate::tutor::smart_skill::{
     SmartSkillSelectRequest, persist_auto_selected_skills, resolve_merged_addon_guidance,
-    resolve_smart_skill_router_target, select_smart_skills,
+    router_for_chat, select_smart_skills,
 };
 use crate::tutor::types::{
     LlmDeltaPayload, LlmDonePayload, LlmErrorPayload, TutorEmitter, TutorSendAck, TutorSendInput,
@@ -40,6 +41,13 @@ impl Drop for StreamCleanupGuard {
             guard.remove(&self.stream_id);
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct TurnSources<'a> {
+    ids: &'a [String],
+    target_page: Option<i32>,
+    out_lang: &'a str,
 }
 
 enum TutorTurnOutcome {
@@ -60,18 +68,14 @@ fn finalize_tutor_stream_turn(
     model: &str,
     actual_role: ModelRole,
     auto_selected_skill_ids: Vec<String>,
-    page_sources: Option<(i32, &[String])>,
+    sources: TurnSources<'_>,
     outcome: TutorTurnOutcome,
 ) {
     let delete_if_empty = match outcome {
         TutorTurnOutcome::Done { cancelled } => cancelled,
         TutorTurnOutcome::Error { .. } => true,
     };
-    let normalized = if raw_content.is_empty() {
-        String::new()
-    } else {
-        normalize_tutor_citations(raw_content)
-    };
+    let mut normalized = normalize_knowstar_markdown(raw_content);
     let token_in = usage.as_ref().map(|u| u.prompt_tokens).unwrap_or(0);
     let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
     let mut resolved_citations = Vec::new();
@@ -80,8 +84,14 @@ fn finalize_tutor_stream_turn(
         if delete_if_empty && normalized.trim().is_empty() {
             let _ = delete_message(&conn, &assistant_msg_id);
         } else {
-            let (resolved, cjson) = resolve_turn_citations(&conn, &normalized, page_sources)
-                .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
+            let (body, resolved, cjson) = finalize_citations(
+                &conn,
+                &normalized,
+                sources.ids,
+                sources.target_page,
+                sources.out_lang,
+            );
+            normalized = body;
             resolved_citations = resolved;
             let _ = update_assistant_message(
                 &conn,
@@ -104,6 +114,8 @@ fn finalize_tutor_stream_turn(
             log::warn!("Failed to record tutor LLM usage: {err}");
         }
         let _ = touch_session_updated(&conn, &session_id, &now_iso());
+    } else {
+        normalized = align_citation_pages(&normalized, &HashMap::new(), sources.out_lang);
     }
 
     if let Ok(mut guard) = state.streams.lock() {
@@ -200,6 +212,7 @@ pub async fn tutor_send_with_emitter(
         context_window,
         manual_addon_guidance,
         page_summary,
+        verify_sources,
     ) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let row = agent_session_get_row(&conn, &input.session_id)?;
@@ -240,6 +253,7 @@ pub async fn tutor_send_with_emitter(
             _ => return Err(AppError::invalid_input("Specify both provider and model")),
         };
 
+        let pinned = explicit_provider.is_some() && explicit_model.is_some();
         let (provider_id, model, actual_role, cfg, caps) =
             match (explicit_provider, explicit_model) {
                 (Some(pid), Some(mid)) => {
@@ -288,10 +302,12 @@ pub async fn tutor_send_with_emitter(
 
         let (router_provider_id, router_model, router_role, router_provider) =
             if smart_skill_enabled
-                && let Some(rt) = resolve_smart_skill_router_target(
+                && !pinned
+                && let Some(rt) = router_for_chat(
                     &conn,
                     state.secrets.as_ref(),
                     &state.llm,
+                    Some(cfg.kind),
                 )
             {
                 rt
@@ -346,6 +362,7 @@ pub async fn tutor_send_with_emitter(
             context_window,
             manual_addon_guidance,
             page_summary,
+            semantic::enabled(&cfg),
         )
     };
 
@@ -505,7 +522,11 @@ pub async fn tutor_send_with_emitter(
             }
         };
 
-        let page_sources = target_page.map(|page| (page, prompt.retrieved_chunk_ids.as_slice()));
+        let sources = TurnSources {
+            ids: &prompt.retrieved_chunk_ids,
+            target_page,
+            out_lang: &out_lang,
+        };
         let (tx, mut rx) = mpsc::unbounded_channel();
         let emitter_fwd = Arc::clone(&emitter);
         let sid_fwd = stream_id.clone();
@@ -705,7 +726,7 @@ pub async fn tutor_send_with_emitter(
                 &model,
                 actual_role,
                 auto_selected_skill_ids,
-                page_sources,
+                sources,
                 TutorTurnOutcome::Done { cancelled: true },
             );
             return;
@@ -713,7 +734,7 @@ pub async fn tutor_send_with_emitter(
 
         match stream_res {
             Ok(ret_usage) => {
-                let usage = ret_usage.or(forward_usage);
+                let mut usage = ret_usage.or(forward_usage);
                 if let Some((code, msg)) = forward_err {
                     finalize_tutor_stream_turn(
                         &state,
@@ -727,26 +748,48 @@ pub async fn tutor_send_with_emitter(
                         &model,
                         actual_role,
                         auto_selected_skill_ids,
-                        page_sources,
+                        sources,
                         TutorTurnOutcome::Error { code, message: msg },
                     );
                     return;
                 }
 
+                let mut content = acc_content;
+                if verify_sources && content.contains("[cite:") && !sources.ids.is_empty() {
+                    let text = normalize_knowstar_markdown(&content);
+                    let batch = state.db_read().and_then(|conn| {
+                        semantic::prepare(&conn, &text, sources.ids, sources.target_page)
+                    }).ok();
+                    let (checked, extra) = semantic::verify(
+                        semantic::Verifier {
+                            gateway: &state.llm,
+                            provider: provider.as_ref(),
+                            model: &model,
+                            window: context_window.unwrap_or_default(),
+                        },
+                        &cancel, text, batch, &out_lang,
+                    ).await;
+                    content = checked;
+                    if let Some(extra) = extra {
+                        let total = usage.get_or_insert_with(Usage::default);
+                        total.prompt_tokens = total.prompt_tokens.saturating_add(extra.prompt_tokens);
+                        total.completion_tokens = total.completion_tokens.saturating_add(extra.completion_tokens);
+                    }
+                }
                 finalize_tutor_stream_turn(
                     &state,
                     &emitter,
                     stream_id,
                     session.id,
                     assistant_msg_id,
-                    &acc_content,
+                    &content,
                     usage,
                     &provider_id,
                     &model,
                     actual_role,
                     auto_selected_skill_ids,
-                    page_sources,
-                    TutorTurnOutcome::Done { cancelled: false },
+                    sources,
+                    TutorTurnOutcome::Done { cancelled: cancel.is_cancelled() },
                 );
             }
             Err(err) => {
@@ -762,7 +805,7 @@ pub async fn tutor_send_with_emitter(
                     &model,
                     actual_role,
                     auto_selected_skill_ids,
-                    page_sources,
+                    sources,
                     TutorTurnOutcome::Error {
                         code: err.code.to_string(),
                         message: err.message,

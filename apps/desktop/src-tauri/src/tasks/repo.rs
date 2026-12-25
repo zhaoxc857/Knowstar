@@ -1016,8 +1016,11 @@ pub fn artifact_get(conn: &Connection, artifact_id: &str) -> AppResult<ArtifactD
         .query_map([artifact_id], |r| r.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let cited_ids = extract_citation_chunk_ids(&content_md);
-    let resolved = chunks_resolve(conn, &cited_ids)?;
+    let resolved = if summary.skill_id == "tutor.note" {
+        crate::tutor::citations::resolve_note_citations(conn, &content_md)?
+    } else {
+        chunks_resolve(conn, &extract_citation_chunk_ids(&content_md))?
+    };
     let citations: HashMap<String, ResolvedChunk> = resolved
         .into_iter()
         .map(|c| (c.chunk_id.clone(), c))

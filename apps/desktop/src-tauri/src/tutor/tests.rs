@@ -24,7 +24,7 @@ use crate::sidecar::{
 };
 use crate::state::AppState;
 use crate::tutor::citations::{
-    extract_citation_ids, normalize_tutor_citations, resolve_and_serialize_citations,
+    extract_citation_ids, finalize_citations, normalize_tutor_citations, resolve_and_serialize_citations,
 };
 use crate::tutor::context::{BuildTutorContextParams, build_tutor_context};
 use crate::tutor::repo::{
@@ -484,6 +484,14 @@ async fn context_assembly_scoping_enrichment_and_sidecar_offline_fallback() {
     )
     .unwrap();
 
+    // A bad historical association must not promote another course's chunk
+    // ahead of the scoped search hits or make it a valid citation.
+    conn.execute(
+        "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance) VALUES (?1, 'ck_prob_1', 1)",
+        [&fx.kp1_id],
+    )
+    .unwrap();
+
     // 1. Online sidecar: strictly scoped to course1 (no ck_prob_1)
     let state_online = build_state(conn, tmp.path(), false);
     let assembled = build_tutor_context(
@@ -676,6 +684,318 @@ fn citation_normalization_extraction_and_soft_delete_filtering() {
     assert!(resolved_deleted.is_empty());
 }
 
+#[test]
+fn citations_are_bound_to_the_sources_of_this_turn_and_live_materials() {
+    let mut conn = crate::db::open_memory().unwrap();
+    let fx = seed_fixtures(&mut conn);
+    let supplied = ["ck_la_1".to_string(), "ck_la_2".to_string()];
+    let raw = "实际页 [cite:ck_la_2|p.100]。补页 [[cite:ck_la_1]]。重复 [[cite:ck_la_2|wrong]]。其他课 [[cite:ck_prob_1|p.3]]。";
+    let (body, refs, json) = finalize_citations(&conn, raw, &supplied, None, "zh-CN");
+    assert_eq!(body, "实际页 [[cite:ck_la_2|p.13]]。补页 [[cite:ck_la_1|p.12]]。重复 [[cite:ck_la_2|p.13]]。其他课 〔出处未核实〕。");
+    assert_eq!(extract_citation_ids(&body), ["ck_la_2", "ck_la_1"]);
+    assert_eq!(refs.len(), 2);
+    assert_eq!((refs[0].page_start, refs[1].page_start), (13, 12));
+    assert_eq!(json, serde_json::to_string(&refs).unwrap());
+    assert_eq!(finalize_citations(&conn, &body, &supplied, None, "zh-CN").0, body);
+    for (ids, page) in [(&[][..], None), (&supplied[..], Some(99))] {
+        let (body, refs, json) = finalize_citations(&conn, raw, ids, page, "en-US");
+        assert!(!body.contains("cite:"));
+        assert!(refs.is_empty());
+        assert_eq!(json, "[]");
+    }
+    material_delete(&mut conn, &fx.mat1_id).unwrap();
+    let (body, refs, json) = finalize_citations(&conn, raw, &supplied, None, "zh-CN");
+    assert!(!body.contains("cite:"));
+    assert!(refs.is_empty());
+    assert_eq!(json, "[]");
+}
+
+#[tokio::test]
+async fn local_tutor_verifies_before_persistence_and_accounts_for_both_requests() {
+    use wiremock::matchers::body_partial_json;
+    let tmp = tempdir().unwrap();
+    let mut conn = open_db(&tmp.path().join("verify.db")).unwrap();
+    let fx = seed_fixtures(&mut conn);
+    let session = tutor_session_create(&conn, CreateTutorSessionInput {
+        scope_type: Some("material".to_owned()),
+        scope_id: Some(fx.mat1_id.clone()),
+        ..Default::default()
+    }).unwrap();
+    let state = build_state(conn, tmp.path(), false);
+    let server = MockServer::start().await;
+    configure_mock_main(&state,&server.uri());
+    state.db.lock().unwrap().execute("UPDATE provider SET kind='local' WHERE name='MockMain'",[]).unwrap();
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Eigenvalues have no relation to matrices [cite:ck_la_1|p.8]. Unrelated claim [cite:ck_la_1]. [cite:ck_prob_1]\"}}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":9}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST")).and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream":true})))
+        .respond_with(ResponseTemplate::new(200).insert_header("content-type","text/event-stream").set_body_string(sse))
+        .expect(1).mount(&server).await;
+    let result = r#"{"checks":[{"id":1,"verdict":"contradicted","used":[1]},{"id":2,"verdict":"insufficient","used":[]}]}"#;
+    Mock::given(method("POST")).and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream":false,"model":"mock-main"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices":[{"message":{"role":"assistant","content":result},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":100,"completion_tokens":11}
+        }))).expect(1).mount(&server).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tutor_send_with_emitter(Arc::clone(&state),TutorSendInput{
+        session_id:session.id.clone(),
+        content:"Explain eigenvalues with a matrix".into(),
+        context_snippet:Some("PRIVATE_LEARNER_NOTE".into()),
+        material_id:Some(fx.mat1_id),
+        ..Default::default()
+    }, Arc::new(move |event| {
+        if let TutorStreamEvent::Done(done)=event { let _=tx.send(done); }
+    })).await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5),rx.recv()).await.unwrap().unwrap();
+    assert!(done.content.contains("possible conflict"),"{}",done.content);
+    assert!(done.content.contains("insufficient source evidence"));
+    assert!(done.content.contains("[[cite:ck_la_1|p.12]]"));
+    assert!(!done.content.contains("ck_prob_1"));
+    assert_eq!(done.citations.len(),1);
+    let requests = server.received_requests().await.unwrap();
+    let review: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
+    let content = review["messages"][1]["content"].as_str().unwrap();
+    assert!(content.contains("An eigenvector"));
+    assert!(!content.contains("PRIVATE_LEARNER_NOTE"));
+    assert!(!content.contains("Bayes"));
+    let conn = state.db.lock().unwrap();
+    let detail = tutor_session_get(&conn,&session.id).unwrap();
+    let saved = detail.messages.last().unwrap();
+    assert_eq!(saved.content,done.content);
+    assert_eq!((saved.token_in,saved.token_out),(110,20));
+}
+
+#[tokio::test]
+async fn cloud_turn_and_session_keep_skill_selection_off_local_fast() {
+    use wiremock::matchers::body_partial_json;
+    let tmp = tempdir().unwrap();
+    let conn = open_db(&tmp.path().join("route.db")).unwrap();
+    crate::skills::seed_builtin_skills(&conn).unwrap();
+    crate::skills::seed_community_skills(&conn).unwrap();
+    crate::skills::skill_toggle(&conn, "community.brainstorming", true).unwrap();
+    let state = build_state(conn, tmp.path(), false);
+    let cloud = MockServer::start().await;
+    let local = MockServer::start().await;
+    configure_mock_main(&state, &cloud.uri());
+    let pid: String = {
+        let db = state.db.lock().unwrap();
+        let main = db
+            .query_row(
+                "UPDATE provider SET kind='deepseek' WHERE name='MockMain' RETURNING id",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fast = upsert_provider(
+            &db,
+            state.secrets.as_ref(),
+            ProviderInput {
+                id: None,
+                name: "LocalFast".into(),
+                kind: ProviderKind::Local,
+                base_url: local.uri(),
+                api_key: None,
+            },
+        )
+        .unwrap();
+        let mut settings = crate::settings::get_settings(&db).unwrap();
+        settings.roles.insert(
+            ModelRole::Fast,
+            ModelRef {
+                provider_id: fast.id,
+                model: "old-local".into(),
+            },
+        );
+        set_settings(&db, &settings).unwrap();
+        main
+    };
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream":false})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices":[{"message":{"content":"{\"selectedSlugs\":[\"community.brainstorming\"]}"}}]
+        })))
+        .mount(&cloud)
+        .await;
+    Mock::given(method("POST")).and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream":true})))
+        .respond_with(ResponseTemplate::new(200)
+            .insert_header("content-type","text/event-stream")
+            .set_body_string("data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n"))
+        .mount(&cloud).await;
+    for binding in ["turn", "session", "default"] {
+        let session = tutor_session_create(
+            &state.db.lock().unwrap(),
+            CreateTutorSessionInput {
+                scope_type: Some("global".into()),
+                provider_id: (binding == "session").then(|| pid.clone()),
+                model_id: (binding == "session").then(|| "session-model".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tutor_send_with_emitter(
+            Arc::clone(&state),
+            TutorSendInput {
+                session_id: session.id,
+                content: "Suggest three approaches for my project".into(),
+                smart_skill_mode: Some(true),
+                provider_id: (binding == "turn").then(|| pid.clone()),
+                model_id: (binding == "turn").then(|| "turn-model".into()),
+                ..Default::default()
+            },
+            Arc::new(move |event| {
+                if let TutorStreamEvent::Done(done) = event {
+                    let _ = tx.send(done);
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(done.content, "OK");
+        assert!(
+            local.received_requests().await.unwrap().is_empty(),
+            "{binding} leaked to Fast"
+        );
+        assert_eq!(done.auto_selected_skill_ids, ["community.brainstorming"]);
+    }
+    let models: Vec<_> = cloud
+        .received_requests()
+        .await
+        .unwrap()
+        .iter()
+        .map(|req| {
+            let body: serde_json::Value = serde_json::from_slice(&req.body).unwrap();
+            body["model"].as_str().unwrap().to_owned()
+        })
+        .collect();
+    assert_eq!(
+        models,
+        [
+            "turn-model",
+            "turn-model",
+            "session-model",
+            "session-model",
+            "mock-main",
+            "mock-main"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failing_semantic_checks_back_off_without_interrupting_chat_or_other_models() {
+    use wiremock::matchers::body_partial_json;
+    let tmp = tempdir().unwrap();
+    let mut conn = open_db(&tmp.path().join("verify-backoff.db")).unwrap();
+    let fx = seed_fixtures(&mut conn);
+    let state = build_state(conn, tmp.path(), false);
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+    let provider_id: String = state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "UPDATE provider SET kind='local' WHERE name='MockMain' RETURNING id",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Eigenvector [cite:ck_la_1]\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream":true})))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse),
+        )
+        .expect(5)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream":false})))
+        .respond_with(ResponseTemplate::new(503))
+        .mount(&server)
+        .await;
+    for model in [
+        "mock-main",
+        "mock-main",
+        "mock-main",
+        "mock-main",
+        "other-local",
+    ] {
+        let session = tutor_session_create(
+            &state.db.lock().unwrap(),
+            CreateTutorSessionInput {
+                scope_type: Some("material".to_owned()),
+                scope_id: Some(fx.mat1_id.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tutor_send_with_emitter(
+            Arc::clone(&state),
+            TutorSendInput {
+                session_id: session.id,
+                content: "Explain eigenvectors with a matrix".into(),
+                provider_id: Some(provider_id.clone()),
+                model_id: Some(model.into()),
+                material_id: Some(fx.mat1_id.clone()),
+                ..Default::default()
+            },
+            Arc::new(move |event| {
+                if let TutorStreamEvent::Done(done) = event {
+                    let _ = tx.send(done);
+                }
+            }),
+        )
+        .await
+        .unwrap();
+        let done = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            done.content.contains("[[cite:ck_la_1|p.12]]"),
+            "{}",
+            done.content
+        );
+        assert!(
+            done.content.contains("could not be checked"),
+            "{}",
+            done.content
+        );
+        assert!(!state.llm.is_provider_circuit_open(&provider_id));
+    }
+    let requests = server.received_requests().await.unwrap();
+    let verified: Vec<_> = requests
+        .iter()
+        .filter_map(|r| {
+            let body: serde_json::Value = serde_json::from_slice(&r.body).unwrap();
+            (body["stream"] == false).then(|| body["model"].as_str().unwrap().to_owned())
+        })
+        .collect();
+    assert_eq!(
+        verified,
+        ["mock-main", "mock-main", "mock-main", "other-local"]
+    );
+}
+
 #[tokio::test]
 async fn streaming_persistence_cancellation_and_errors() {
     let tmp = tempdir().unwrap();
@@ -750,7 +1070,7 @@ async fn streaming_persistence_cancellation_and_errors() {
     // 3. Successful SSE streaming with citation normalization & usage recording
     let sse_body = concat!(
         "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Eigenvalue means \"}}]}\n\n",
-        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$Av = \\\\lambda v$ [cite:ck_la_1|p.12].\"}}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45,\"total_tokens\":165}}\n\n",
+        "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"$Av = \\\\lambda v$ [cite:ck_la_1|p.99]. [[cite:ck_prob_1|p.3]] [cite:invented]\"}}],\"usage\":{\"prompt_tokens\":120,\"completion_tokens\":45,\"total_tokens\":165}}\n\n",
         "data: [DONE]\n\n"
     );
     Mock::given(method("POST"))
@@ -805,6 +1125,9 @@ async fn streaming_persistence_cancellation_and_errors() {
         .expect("done event expected");
     assert!(!done_payload.cancelled);
     assert!(done_payload.content.contains("[[cite:ck_la_1|p.12]]"));
+    assert!(!done_payload.content.contains("ck_prob_1"));
+    assert!(!done_payload.content.contains("invented"));
+    assert!(!done_payload.content.contains("p.99"));
     assert_eq!(done_payload.citations.len(), 1);
     assert_eq!(done_payload.citations[0].chunk_id, "ck_la_1");
 
@@ -817,6 +1140,8 @@ async fn streaming_persistence_cancellation_and_errors() {
         assert_eq!(detail.messages[0].context_snippet.as_deref(), Some("Av = lambda v"));
         assert_eq!(detail.messages[1].id, ack.assistant_message_id);
         assert!(detail.messages[1].content.contains("[[cite:ck_la_1|p.12]]"));
+        assert_eq!(detail.messages[1].content, done_payload.content);
+        assert_eq!(detail.messages[1].citations, done_payload.citations);
         assert_eq!(detail.messages[1].citations.len(), 1);
         assert_eq!(detail.messages[1].token_in, 120);
         assert_eq!(detail.messages[1].token_out, 45);
