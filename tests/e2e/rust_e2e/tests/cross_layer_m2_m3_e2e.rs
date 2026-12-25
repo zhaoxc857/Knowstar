@@ -617,6 +617,7 @@ async fn t3_m3_07_flashcards_fsrs_to_sidecar_anki_apkg_and_csv() {
         &state,
         ExportAnkiRequest {
             course_id: Some(course_id.clone()),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: None,
@@ -636,6 +637,7 @@ async fn t3_m3_07_flashcards_fsrs_to_sidecar_anki_apkg_and_csv() {
         &state,
         ExportAnkiRequest {
             course_id: Some(course_id),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: None,

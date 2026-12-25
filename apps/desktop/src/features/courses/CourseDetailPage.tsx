@@ -13,14 +13,16 @@ import {
   SHARED_LEARNING_WORKSPACE_TABS,
   type OpenPracticeOptions,
 } from "@/components/learning/LearningWorkspaceTabs";
+import { MaterialTitle } from "@/components/learning/MaterialTitle";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
 import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { SearchPanel } from "@/components/SearchPanel";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Select } from "@/components/ui/form";
+import { Badge, Card, CardContent, CardHeader } from "@/components/ui/card";
+import { Label, Select } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type Material } from "@/lib/ipc";
+import { duplicateMaterialNumbers, materialLabel } from "@/lib/materialLabels";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 const COURSE_TABS = ["materials", ...SHARED_LEARNING_WORKSPACE_TABS] as const;
@@ -92,6 +94,15 @@ export function CourseDetailPage() {
   const otherCourses = (coursesQuery.data ?? []).filter((c) => c.id !== courseId);
   const materials = materialsQuery.data ?? [];
   const readyMaterials = materials.filter((m) => m.parseStatus === "ready");
+  const numbers = duplicateMaterialNumbers(materials);
+  const selectedId = searchParams.get("materialId") ?? "";
+  const selected = readyMaterials.find((m) => m.id === selectedId);
+  const unavailable = Boolean(selectedId && !selected);
+  const scopeKind = selected ? "material" : "course";
+  const scopedMaterials = selected ? [selected] : materials;
+  const selectScope = (tab: CourseTab, materialId: string) => {
+    setSearchParams(materialId ? { tab, materialId } : { tab }, { replace: true });
+  };
 
   if (coursesQuery.isLoading || materialsQuery.isLoading) {
     return <div className="py-12 text-center text-sm text-muted-foreground">{t("common.loading")}</div>;
@@ -148,7 +159,7 @@ export function CourseDetailPage() {
             data-testid="course-generate-review-doc-btn"
             title={t("review.studyGuide.ctaButton")}
             aria-label={t("review.studyGuide.ctaButton")}
-            disabled={readyMaterials.length === 0}
+            disabled={unavailable || readyMaterials.length === 0}
             onClick={() => setReviewModalOpen(true)}
           >
             <BookOpenCheck className="text-primary" />
@@ -161,7 +172,10 @@ export function CourseDetailPage() {
             data-testid="course-ask-tutor-btn"
             title={t("tutor.askAction")}
             aria-label={t("tutor.askAction")}
-            onClick={() => openTutor({ scopeType: "course", scopeId: course.id, label: course.title })}
+            disabled={unavailable}
+            onClick={() => openTutor(selected
+              ? { scopeType: "material", scopeId: selected.id, materialId: selected.id, label: selected.title }
+              : { scopeType: "course", scopeId: course.id, label: course.title })}
           >
             <Sparkles className="text-primary" />
             <span className="hidden @min-[720px]/course:inline">{t("tutor.askAction")}</span>
@@ -172,14 +186,40 @@ export function CourseDetailPage() {
       <LearningWorkspaceTabs
         tabs={COURSE_TABS}
         activeTab={activeTab}
-        onSelectTab={(key) => setSearchParams({ tab: key }, { replace: true })}
+        onSelectTab={(key) => selectScope(key, selectedId)}
         containerTestId="course-detail-tabs"
         tabTestIdPrefix="course-tab"
       />
 
+      {(activeTab !== "materials" || selectedId) && (
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Label htmlFor="course-material-select" className="shrink-0 text-muted-foreground">
+            {t("courses.studyScope")}
+          </Label>
+          <Select
+            id="course-material-select"
+            className="min-w-0 max-w-lg flex-[1_1_13rem] truncate"
+            value={selectedId}
+            onChange={(e) => selectScope(activeTab, e.target.value)}
+          >
+            <option value="">{t("courses.wholeCourse")}</option>
+            {unavailable && !materials.some((m) => m.id === selectedId) && (
+              <option value={selectedId} disabled>{t("courses.chooseAnotherFile")}</option>
+            )}
+            {materials.map((m) => (
+              <option key={m.id} value={m.id} disabled={m.parseStatus !== "ready"}>
+                {materialLabel(m, numbers, t("common.pages", { count: m.pageCount }))}
+                {m.parseStatus !== "ready" && " · " + t("import.status." + m.parseStatus)}
+              </option>
+            ))}
+          </Select>
+          {unavailable && <span role="alert" className="text-sm text-destructive">{t("courses.unavailableMaterial")}</span>}
+        </div>
+      )}
+
       {activeTab === "materials" && (
         <>
-          <MaterialImportPanel courseId={course.id} compact prominentActions />
+          <MaterialImportPanel key={course.id} courseId={course.id} compact prominentActions />
 
           {actionError && (
             <div
@@ -228,7 +268,7 @@ export function CourseDetailPage() {
                         <CardHeader className="p-4">
                           <div className="flex flex-wrap items-center justify-between gap-3">
                             <div className="min-w-0 flex-[1_1_13rem] space-y-1.5">
-                              <CardTitle title={m.title} className="line-clamp-2 text-base [overflow-wrap:anywhere]">{m.title}</CardTitle>
+                              <MaterialTitle material={m} number={numbers.get(m.id)} />
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <Badge className="uppercase">{m.kind}</Badge>
                                 <Badge className="bg-muted">
@@ -246,7 +286,17 @@ export function CourseDetailPage() {
                               </div>
                             </div>
 
-                            <div className="flex items-center gap-1.5">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="secondary"
+                                disabled={m.parseStatus !== "ready"}
+                                onClick={() => selectScope("preview", m.id)}
+                              >
+                                <BookOpen />
+                                {t("courses.studyFile")}
+                              </Button>
                               <Link
                                 to={`/reader/${m.id}`}
                                 aria-label={t("courses.openReader")}
@@ -342,26 +392,32 @@ export function CourseDetailPage() {
         </>
       )}
 
-      <LearningWorkspacePanels
-        activeTab={activeTab}
-        scopeKind="course"
-        scopeId={course.id}
-        courseId={course.id}
-        materials={materials}
-        searchParams={searchParams}
-        onOpenPractice={(opts?: OpenPracticeOptions) => {
-          setSearchParams(buildPracticeTabSearchParams(opts), { replace: true });
-        }}
-      />
+      {!unavailable && (
+        <>
+          <LearningWorkspacePanels
+            activeTab={activeTab}
+            panelKey={scopeKind + ":" + (selected?.id ?? course.id)}
+            scopeKind={scopeKind}
+            scopeId={selected?.id ?? course.id}
+            courseId={course.id}
+            materialId={selected?.id}
+            materials={scopedMaterials}
+            searchParams={searchParams}
+            onOpenPractice={(opts?: OpenPracticeOptions) => {
+              setSearchParams(buildPracticeTabSearchParams(opts, { materialId: selected?.id }), { replace: true });
+            }}
+          />
 
-      <ReviewDocGeneratorModal
-        isOpen={reviewModalOpen}
-        onClose={() => setReviewModalOpen(false)}
-        scopeKind="course"
-        scopeId={course.id}
-        scopeLabel={course.title}
-        materials={materials}
-      />
+          <ReviewDocGeneratorModal
+            isOpen={reviewModalOpen}
+            onClose={() => setReviewModalOpen(false)}
+            scopeKind={scopeKind}
+            scopeId={selected?.id ?? course.id}
+            scopeLabel={selected?.title ?? course.title}
+            materials={scopedMaterials}
+          />
+        </>
+      )}
 
       <ConfirmModal
         isOpen={Boolean(confirmDeleteMaterial)}

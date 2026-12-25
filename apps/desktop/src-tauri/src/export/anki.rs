@@ -33,6 +33,8 @@ pub struct ExportAnkiRequest {
     #[serde(default)]
     pub course_id: Option<String>,
     #[serde(default)]
+    pub material_id: Option<String>,
+    #[serde(default)]
     pub plan_id: Option<String>,
     #[serde(default)]
     pub kp_id: Option<String>,
@@ -1511,7 +1513,12 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
             "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
         ];
         let mut bind: Vec<SqlValue> = Vec::new();
-        let mut idx = 1usize;
+        crate::learning::review::apply_card_material_scope(
+            req.material_id.as_deref(),
+            &mut clauses,
+            &mut bind,
+        );
+        let mut idx = bind.len() + 1;
 
         if let Some(cid) = req
             .course_id
@@ -1745,6 +1752,7 @@ mod tests {
         let empty_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -1762,6 +1770,7 @@ mod tests {
         let blank_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -1779,6 +1788,7 @@ mod tests {
         let missing_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -1797,6 +1807,7 @@ mod tests {
         let one_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -1817,6 +1828,7 @@ mod tests {
         let all_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,
@@ -1900,6 +1912,7 @@ mod tests {
         let course_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,
@@ -1922,6 +1935,7 @@ mod tests {
         let plan_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: None,
                 plan_id: Some(plan.id),
                 kp_id: None,
@@ -2005,6 +2019,7 @@ mod tests {
         let res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: None,
                 plan_id: Some(plan.id),
                 kp_id: None,
@@ -2085,6 +2100,7 @@ mod tests {
         let plan_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: None,
                 plan_id: Some(plan.id),
                 kp_id: None,
@@ -2102,6 +2118,7 @@ mod tests {
         let kp_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: None,
                 plan_id: None,
                 kp_id: Some("kp_soft".to_string()),
@@ -2290,6 +2307,7 @@ mod tests {
         export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -2323,6 +2341,7 @@ mod tests {
         let apkg_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,
@@ -2478,6 +2497,7 @@ mod tests {
         let csv_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -2501,6 +2521,7 @@ mod tests {
         let apkg_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -2524,6 +2545,7 @@ mod tests {
         let only_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,
@@ -2575,6 +2597,7 @@ mod tests {
         let csv_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -2599,6 +2622,7 @@ mod tests {
         export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,

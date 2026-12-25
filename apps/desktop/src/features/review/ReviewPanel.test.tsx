@@ -94,6 +94,49 @@ describe("ReviewPanel & KnowledgeGraphView", () => {
     });
   });
 
+  it("keeps due cards, counts and Anki export on the selected material when same-title files share a course", async () => {
+    const requests: Record<string, unknown[]> = { review_due_cards: [], flashcards_list: [], export_anki: [] };
+    vi.mocked(save).mockResolvedValue("C:\\tmp\\material.apkg");
+    mockIPC((cmd, args) => {
+      const payload = args as { materialId?: string; req?: unknown };
+      if (cmd === "review_due_cards" || cmd === "flashcards_list") {
+        requests[cmd].push(payload);
+        if (cmd === "review_due_cards") {
+          return [{ ...CARD_1, id: payload.materialId === "m2" ? "rc2" : "rc1" }];
+        }
+        return [{ id: "fc1", courseId: "c1", front: CARD_1.front, back: CARD_1.back, tags: [], createdAt: 1, updatedAt: 1 }];
+      }
+      if (cmd === "export_anki") {
+        requests[cmd].push(payload.req);
+        return { outputPath: "C:\\tmp\\material.apkg", format: "apkg", cardCount: 1, bytesWritten: 1024 };
+      }
+      if (cmd === "artifacts_list") return [];
+      return undefined;
+    });
+    const panel = (id: string) => (
+      <ReviewPanel
+        scopeKind="material"
+        scopeId={id}
+        courseId="c1"
+        materialId={id}
+        materials={[{ ...MATERIALS[0], id }]}
+      />
+    );
+    const view = renderWithProviders(panel("m1"));
+    await screen.findByTestId("review-card-rc1");
+    for (const cmd of ["review_due_cards", "flashcards_list"]) {
+      expect(requests[cmd][0]).toMatchObject({ courseId: "c1", materialId: "m1" });
+    }
+    view.rerender(panel("m2"));
+    await screen.findByTestId("review-card-rc2");
+    expect(screen.queryByTestId("review-card-rc1")).not.toBeInTheDocument();
+    expect(requests.flashcards_list.at(-1)).toMatchObject({ courseId: "c1", materialId: "m2" });
+    fireEvent.click(screen.getByTestId("review-card-tools-toggle"));
+    fireEvent.click(screen.getByTestId("review-export-anki-btn"));
+    await screen.findByTestId("review-anki-export-success");
+    expect(requests.export_anki[0]).toMatchObject({ courseId: "c1", materialId: "m2" });
+  });
+
   it("reviews FSRS flashcards, exports Anki, renders mastery knowledge graph, exports mindmap, and views cram sheet", async () => {
     let dueCards: ReviewCardView[] = [CARD_1];
     const cmds: string[] = [];

@@ -175,11 +175,9 @@ export function PracticePanel({
     () => activeQuizIds.filter((id) => liveIdSet.has(id)),
     [activeQuizIds, liveIdSet],
   );
-  const quizQuestionIds = useMemo(() => {
-    if (validActiveQuizIds.length > 0) return validActiveQuizIds;
-    if (initialQuestionId && mode === "quiz") return [initialQuestionId];
-    return liveQuestionIds;
-  }, [validActiveQuizIds, initialQuestionId, mode, liveQuestionIds]);
+  // A deep link can outlive the material it refers to. Resolve it against this
+  // scope's question bank before mounting QuizRunner, which loads by ID alone.
+  const quizQuestionIds = activeQuizIds.length > 0 ? validActiveQuizIds : liveQuestionIds;
   const validInitialQuestionId = useMemo(
     () =>
       initialQuestionId && quizQuestionIds.includes(initialQuestionId)
@@ -204,7 +202,7 @@ export function PracticePanel({
 
   return (
     <div className="@container/practice min-w-0 space-y-4" data-testid="practice-panel">
-      {mode === "bank" ? (
+      {mode === "bank" || quizQuestionIds.length === 0 ? (
         <>
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h2 className="text-lg font-semibold">{t("practice.tools.bank")}</h2>

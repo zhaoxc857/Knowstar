@@ -3,6 +3,7 @@ use std::collections::{HashMap, HashSet};
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 
 use crate::error::{AppError, AppResult};
+use crate::learning::mistakes::MISTAKE_MATERIAL_SQL;
 use crate::llm::{ChatMessage, ChatRole};
 use crate::providers;
 use crate::rag::chunker::estimate_tokens;
@@ -176,9 +177,9 @@ pub fn resolve_scope_context_with_options_and_papers(
             }
         }
         "mistake" => {
-            let row: Option<(String, String)> = conn
+            let row: Option<(String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT m.course_id, m.stem
+                    &format!("SELECT m.course_id, m.stem, {MISTAKE_MATERIAL_SQL}
                      FROM mistake m
                      JOIN course c ON c.id = m.course_id
                      LEFT JOIN knowledge_point kp ON kp.id = m.kp_id AND kp.deleted_at IS NULL
@@ -191,13 +192,15 @@ pub fn resolve_scope_context_with_options_and_papers(
                        AND c.deleted_at IS NULL
                        AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
                        AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
-                       AND (kp.id IS NOT NULL OR q_raw.material_id IS NOT NULL OR m.question_id IS NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = m.question_id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = m.question_id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))",
+                       AND (kp.id IS NOT NULL OR q_raw.material_id IS NOT NULL OR m.question_id IS NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = m.question_id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = m.question_id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))"),
                     [scope_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let (cid, stem) = row.ok_or_else(|| AppError::mistake_not_found(scope_id))?;
+            let (cid, stem, source_file) =
+                row.ok_or_else(|| AppError::mistake_not_found(scope_id))?;
             course_id = Some(cid.clone());
+            material_id = source_file;
             let truncated: String = stem.chars().take(40).collect();
             default_title = if truncated.trim().is_empty() {
                 "Mistake Analysis".to_string()
@@ -208,9 +211,10 @@ pub fn resolve_scope_context_with_options_and_papers(
                 "SELECT id, course_id, title, page_count
                  FROM material
                  WHERE course_id = ?1 AND deleted_at IS NULL AND parse_status = 'ready'
+                   AND (?2 IS NULL OR id = ?2)
                  ORDER BY created_at ASC, id ASC",
             )?;
-            let rows = stmt.query_map([&cid], |r| {
+            let rows = stmt.query_map(params![&cid, &material_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,

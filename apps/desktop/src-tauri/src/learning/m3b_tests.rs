@@ -208,12 +208,73 @@ fn seed_course_with_kps_and_chunks(conn: &Connection) -> (String, String, String
 }
 
 #[tokio::test]
+async fn review_material_anki_exports_only_cards_from_the_selected_file() {
+    use crate::learning::{CreateFlashcardInput, create_flashcard};
+
+    let dir = tempdir().unwrap();
+    let mut conn = open_db(&dir.path().join("cards.db")).unwrap();
+    let (course, material, _, _, _) = seed_course_with_kps_and_chunks(&conn);
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+         VALUES ('other', ?1, 'pdf', 'CalcNotes.pdf', 'other.pdf', 'other_sha', 'ready', 1, 1)",
+        [&course],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO task (id, kind, scope_kind, scope_id, status, created_at, updated_at)
+         VALUES ('gen', 'skill', 'material', ?1, 'completed', 1, 1),
+                ('foreign', 'skill', 'material', 'other', 'completed', 1, 1)",
+        [&material],
+    ).unwrap();
+    conn.execute(
+        "INSERT INTO flashcard (id, course_id, kp_id, source_task_id, front, back, created_at, updated_at)
+         VALUES ('kp', ?1, 'kp_limits', NULL, 'Linked', 'a', 1, 1),
+                ('generated', ?1, NULL, 'gen', 'Generated', 'a', 1, 1),
+                ('sibling', ?1, 'kp_limits', 'foreign', 'Sibling', 'a', 1, 1),
+                ('orphan', ?1, NULL, NULL, 'Unassigned', 'a', 1, 1)",
+        [&course],
+    ).unwrap();
+    for (id, front) in [(material.as_str(), "Manual"), ("other", "Unrelated")] {
+        create_flashcard(&mut conn, CreateFlashcardInput {
+            course_id: Some(course.clone()),
+            material_id: Some(id.into()),
+            plan_id: None,
+            kp_id: None,
+            front: front.into(),
+            back: "Answer".into(),
+            tags: None,
+        }).unwrap();
+    }
+    let state = build_state_with_sidecar(conn, dir.path(), Arc::new(M3bMockSidecar));
+    let csv = dir.path().join("scoped.csv");
+    let req: ExportAnkiRequest = serde_json::from_value(serde_json::json!({
+        "courseId": course, "materialId": material, "format": "csv", "outputPath": csv
+    })).unwrap();
+    let exported = export_anki(&state, req).await.unwrap();
+    assert_eq!(exported.card_count, 3);
+    let text = std::fs::read_to_string(csv).unwrap();
+    for front in ["Linked", "Generated", "Manual"] {
+        assert!(text.contains(front));
+    }
+    for front in ["Sibling", "Unassigned", "Unrelated"] {
+        assert!(!text.contains(front));
+    }
+}
+
+#[tokio::test]
 async fn photo_ocr_vision_bridge_and_ocr_only_fallback_work_safely() {
+    use crate::learning::mistakes::mistake_create_from_image_scoped;
+
     let dir = tempdir().unwrap();
     let db_path = dir.path().join("ks.db");
     let conn = open_db(&db_path).unwrap();
     seed_builtin_skills(&conn).unwrap();
-    let (course_id, _, _, _, kp2_id) = seed_course_with_kps_and_chunks(&conn);
+    let (course_id, mat_id, _, _, kp2_id) = seed_course_with_kps_and_chunks(&conn);
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+         VALUES ('other', ?1, 'pdf', 'CalcNotes.pdf', 'other.pdf', 'other_sha', 'ready', 1, 1)",
+        [&course_id],
+    )
+    .unwrap();
 
     let ocr_fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../../sidecar/tests/fixtures/ocr_sample.png");
@@ -296,6 +357,41 @@ async fn photo_ocr_vision_bridge_and_ocr_only_fallback_work_safely() {
     assert_eq!(res_vision.mistake.error_type, "calculation_error");
     assert_eq!(res_vision.mistake.kp_id.as_deref(), Some(kp2_id.as_str()));
     assert_eq!(res_vision.mistake.answer_key.as_deref(), Some("$3x^2 + 2$"));
+
+    // No KP on this file. Do not infer a same-course KP from another file.
+    let scoped_photo = |kp_id| MistakeCreateFromImageRequest {
+        course_id: course_id.clone(),
+        image_path: img_path.to_string_lossy().into_owned(),
+        kp_id,
+        notes: None,
+    };
+    let wrong_kp = mistake_create_from_image_scoped(
+        &state_ocr_only,
+        scoped_photo(Some(kp2_id)),
+        Some("other"),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(wrong_kp.code, "invalid_input");
+    let scoped = mistake_create_from_image_scoped(&state_ocr_only, scoped_photo(None), Some("other"))
+        .await
+        .unwrap();
+    assert!(scoped.mistake.kp_id.is_none());
+    {
+        let conn = state_ocr_only.db.lock().unwrap();
+        let list = |id: &str| {
+            mistakes_list(
+                &conn,
+                &MistakeListFilter {
+                    material_id: Some(id.to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(list("other")[0].id, scoped.mistake.id);
+        assert!(list(&mat_id).iter().all(|m| m.id != scoped.mistake.id));
+    }
 
     // 3. Invalid inputs: missing file & unsupported extension
     let err_missing = mistake_create_from_image(
@@ -769,6 +865,7 @@ async fn scheduler_anki_and_mindmap_exports_work_end_to_end() {
     let csv_res = export_anki(
         &state,
         ExportAnkiRequest {
+            material_id: None,
             course_id: Some(course_id.clone()),
             plan_id: None,
             kp_id: None,
@@ -790,6 +887,7 @@ async fn scheduler_anki_and_mindmap_exports_work_end_to_end() {
     let apkg_res = export_anki(
         &state,
         ExportAnkiRequest {
+            material_id: None,
             course_id: Some(course_id.clone()),
             plan_id: None,
             kp_id: None,

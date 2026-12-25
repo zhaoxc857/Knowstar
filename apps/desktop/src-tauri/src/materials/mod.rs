@@ -1113,13 +1113,13 @@ pub fn material_move_to_course(
         }
     }
 
-    // 6. Flashcards tied to moved KPs, material-scoped tasks (when kp_id IS NULL), or sole implicit course.
+    // 6. Flashcards tied directly to the file, moved KPs, their source task, or a sole implicit course.
     let mut moved_flashcard_ids: Vec<String> = Vec::new();
     let mut moved_flashcard_set: HashSet<String> = HashSet::new();
     {
         let mut task_scope_cache: HashMap<String, bool> = HashMap::new();
         let mut fc_stmt = tx.prepare(
-            "SELECT id, kp_id, source_task_id
+            "SELECT id, kp_id, source_task_id, material_id
              FROM flashcard
              WHERE deleted_at IS NULL AND course_id = ?1",
         )?;
@@ -1133,11 +1133,13 @@ pub fn material_move_to_course(
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?;
         for row in rows {
-            let (fc_id, kp_opt, task_opt) = row?;
+            let (fc_id, kp_opt, task_opt, direct_material) = row?;
             let should_move = if is_sole_implicit
+                || direct_material.as_deref() == Some(material_id)
                 || kp_opt.as_ref().is_some_and(|kid| moved_kp_set.contains(kid))
             {
                 true

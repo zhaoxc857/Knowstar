@@ -13,6 +13,52 @@ use super::types::{
     normalize_question_kind,
 };
 
+struct KnowledgePointRef {
+    id: String,
+    title: String,
+    material_id: Option<String>,
+    course_id: String,
+}
+
+/// Validate both model-supplied IDs and title matches against the same set of
+/// knowledge points as the graph. A title alone is not unique within a course.
+fn scoped_knowledge_points(
+    conn: &Connection,
+    scope: &ScopeContext,
+    courses: &[String],
+) -> AppResult<Vec<KnowledgePointRef>> {
+    let allowed = if let Some(mid) = scope.material_id.as_deref() {
+        let ids = crate::learning::mastery::collect_scoped_kp_ids(conn, None, Some(mid), None)?;
+        Some(ids.into_iter().collect::<HashSet<_>>())
+    } else {
+        None
+    };
+    let mut stmt = conn.prepare(
+        "SELECT kp.id, kp.title, kp.material_id, kp.course_id
+         FROM knowledge_point kp
+         LEFT JOIN material km ON km.id = kp.material_id
+         WHERE kp.course_id = ?1 AND kp.deleted_at IS NULL
+           AND (kp.material_id IS NULL OR km.deleted_at IS NULL)",
+    )?;
+    let mut points = Vec::new();
+    for cid in courses {
+        let mut rows = stmt.query([cid])?;
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if allowed.as_ref().is_some_and(|ids| !ids.contains(&id)) {
+                continue;
+            }
+            points.push(KnowledgePointRef {
+                id,
+                title: row.get::<_, String>(1)?.trim().to_lowercase(),
+                material_id: row.get(2)?,
+                course_id: row.get(3)?,
+            });
+        }
+    }
+    Ok(points)
+}
+
 pub fn persist_knowledge_points(
     conn: &mut Connection,
     task_id: &str,
@@ -24,20 +70,8 @@ pub fn persist_knowledge_points(
 
     let mut title_to_id: HashMap<String, String> = HashMap::new();
     if let Some(ref cid) = scope.course_id {
-        let mut existing_stmt = tx.prepare(
-            "SELECT kp.id, kp.title
-             FROM knowledge_point kp
-             LEFT JOIN material km ON km.id = kp.material_id
-             WHERE kp.course_id = ?1
-               AND kp.deleted_at IS NULL
-               AND (kp.material_id IS NULL OR km.deleted_at IS NULL)",
-        )?;
-        let rows = existing_stmt.query_map([cid], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for r in rows {
-            let (id, title) = r?;
-            title_to_id.insert(title.trim().to_lowercase(), id);
+        for kp in scoped_knowledge_points(&tx, scope, std::slice::from_ref(cid))? {
+            title_to_id.insert(kp.title, kp.id);
         }
     }
 
@@ -470,34 +504,11 @@ pub fn persist_questions_from_skill_returning_ids(
     let mut valid_kp_ids: HashSet<String> = HashSet::new();
     let mut kp_to_material: HashMap<String, Option<String>> = HashMap::new();
     let mut kp_to_course: HashMap<String, String> = HashMap::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT kp.id, kp.title, kp.material_id, kp.course_id
-             FROM knowledge_point kp
-             LEFT JOIN material km ON km.id = kp.material_id
-             WHERE kp.course_id = ?1
-               AND kp.deleted_at IS NULL
-               AND (kp.material_id IS NULL OR km.deleted_at IS NULL)",
-        )?;
-        for cid in &scope_course_ids {
-            let rows = stmt.query_map([cid], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, String>(3)?,
-                ))
-            })?;
-            for r in rows {
-                let (id, title, mat_id, kp_course_id) = r?;
-                valid_kp_ids.insert(id.clone());
-                title_to_kp
-                    .entry(title.trim().to_lowercase())
-                    .or_insert_with(|| id.clone());
-                kp_to_material.insert(id.clone(), mat_id);
-                kp_to_course.insert(id, kp_course_id);
-            }
-        }
+    for kp in scoped_knowledge_points(&tx, scope, &scope_course_ids)? {
+        valid_kp_ids.insert(kp.id.clone());
+        title_to_kp.entry(kp.title).or_insert_with(|| kp.id.clone());
+        kp_to_material.insert(kp.id.clone(), kp.material_id);
+        kp_to_course.insert(kp.id, kp.course_id);
     }
 
     let mut inserted_ids = Vec::new();
@@ -540,7 +551,9 @@ pub fn persist_questions_from_skill_returning_ids(
                             |r| r.get(0),
                         )
                         .optional()?;
-                    if let Some(mid) = mat_id {
+                    if let Some(mid) = mat_id
+                        && scope.material_id.as_ref().is_none_or(|active| active == &mid)
+                    {
                         (Some(sid.to_string()), Some(mid))
                     } else {
                         (default_section_id.clone(), None)
@@ -702,26 +715,9 @@ pub fn persist_mistake_classification(
     {
         scope_courses.push(mcid);
     }
-    if !scope_courses.is_empty() {
-        let mut stmt = tx.prepare(
-            "SELECT kp.id, kp.title
-             FROM knowledge_point kp
-             LEFT JOIN material km ON km.id = kp.material_id
-             WHERE kp.course_id = ?1
-               AND kp.deleted_at IS NULL
-               AND (kp.material_id IS NULL OR km.deleted_at IS NULL)",
-        )?;
-        for cid in &scope_courses {
-            for row in
-                stmt.query_map([cid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
-            {
-                let (id, title) = row?;
-                valid_kp_ids.insert(id.clone());
-                title_to_kp
-                    .entry(title.trim().to_lowercase())
-                    .or_insert(id);
-            }
-        }
+    for kp in scoped_knowledge_points(&tx, scope, &scope_courses)? {
+        valid_kp_ids.insert(kp.id.clone());
+        title_to_kp.entry(kp.title).or_insert(kp.id);
     }
 
     let mut updated = 0usize;
@@ -743,8 +739,14 @@ pub fn persist_mistake_classification(
         }
         let mistake_course_id: Option<String> = tx
             .query_row(
-                "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
-                [mid],
+                &format!(
+                    "SELECT m.course_id FROM mistake m
+                     LEFT JOIN question q_raw ON q_raw.id = m.question_id
+                     LEFT JOIN knowledge_point kp ON kp.id = m.kp_id AND kp.deleted_at IS NULL
+                     WHERE m.id = ?1 AND m.deleted_at IS NULL AND (?2 IS NULL OR {} = ?2)",
+                    crate::learning::mistakes::MISTAKE_MATERIAL_SQL
+                ),
+                params![mid, scope.material_id],
                 |r| r.get(0),
             )
             .optional()?;
@@ -838,31 +840,10 @@ pub fn persist_flashcards_from_skill(
         scope_courses.push(default_course_id.clone());
     }
 
-    {
-        let mut stmt = tx.prepare(
-            "SELECT kp.id, kp.title, kp.course_id
-             FROM knowledge_point kp
-             LEFT JOIN material km ON km.id = kp.material_id
-             WHERE kp.course_id = ?1
-               AND kp.deleted_at IS NULL
-               AND (kp.material_id IS NULL OR km.deleted_at IS NULL)",
-        )?;
-        for cid in &scope_courses {
-            for row in stmt.query_map([cid], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                ))
-            })? {
-                let (id, title, kcid) = row?;
-                valid_kp_ids.insert(id.clone());
-                title_to_kp
-                    .entry(title.trim().to_lowercase())
-                    .or_insert_with(|| id.clone());
-                kp_to_course.insert(id, kcid);
-            }
-        }
+    for kp in scoped_knowledge_points(&tx, scope, &scope_courses)? {
+        valid_kp_ids.insert(kp.id.clone());
+        title_to_kp.entry(kp.title).or_insert_with(|| kp.id.clone());
+        kp_to_course.insert(kp.id, kp.course_id);
     }
 
     let mut inserted = 0usize;
@@ -955,8 +936,8 @@ pub fn persist_flashcards_from_skill(
 
         tx.execute(
             "INSERT INTO flashcard (
-                id, course_id, kp_id, front, back, tags_json, source_task_id, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8)",
+                id, course_id, kp_id, front, back, tags_json, source_task_id, created_at, updated_at, material_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?9)",
             params![
                 &fc_id,
                 &resolved_course_id,
@@ -966,6 +947,7 @@ pub fn persist_flashcards_from_skill(
                 &tags_json,
                 task_id,
                 now,
+                &scope.material_id,
             ],
         )?;
 

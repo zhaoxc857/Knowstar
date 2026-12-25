@@ -100,6 +100,7 @@ async fn r2_pure_rust_anki_apkg_exporter_writes_valid_collection_anki2_with_cjk_
         &state,
         ExportAnkiRequest {
             course_id: Some(course.id),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: None,

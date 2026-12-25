@@ -530,6 +530,7 @@ export const api = {
   // M3-B: Mistakes Notebook, Review/FSRS, Knowledge Graph, Daily Scheduler & Anki/Mindmap Export
   mistakesList: (params?: {
     courseId?: string | null;
+    materialId?: string | null;
     planId?: string | null;
     kpId?: string | null;
     status?: MistakeStatus | null;
@@ -537,13 +538,14 @@ export const api = {
   }) =>
     invoke<MistakeView[]>("mistakes_list", {
       courseId: params?.courseId ?? null,
+      materialId: params?.materialId ?? null,
       planId: params?.planId ?? null,
       kpId: params?.kpId ?? null,
       status: params?.status ?? null,
       errorType: params?.errorType ?? null,
     }),
-  mistakeCreateFromImage: (req: MistakeCreateFromImageRequest) =>
-    invoke<MistakeCreateFromImageResult>("mistake_create_from_image", { req }),
+  mistakeCreateFromImage: ({ materialId = null, ...req }: MistakeCreateFromImageRequest) =>
+    invoke<MistakeCreateFromImageResult>("mistake_create_from_image", { req, materialId }),
   mistakeUpdateStatus: (req: MistakeUpdateStatusRequest) =>
     invoke<MistakeView>("mistake_update_status", { req }),
   mistakeReadImage: (mistakeId: string) =>
@@ -594,25 +596,32 @@ export const api = {
     }
     return invoke<TaskView>("mistake_generate_variants", payload);
   },
-  mistakeExport: (req: MistakeExportRequest) =>
-    invoke<ExportResult>("mistake_export", { req }),
+  mistakeExport: ({ materialId = null, ...req }: MistakeExportRequest) =>
+    invoke<ExportResult>("mistake_export", { req, materialId }),
   reviewDueCards: (params?: {
     courseId?: string | null;
+    materialId?: string | null;
     planId?: string | null;
     limit?: number | null;
     includeUpcoming?: boolean | null;
   }) =>
     invoke<ReviewCardView[]>("review_due_cards", {
       courseId: params?.courseId ?? null,
+      materialId: params?.materialId ?? null,
       planId: params?.planId ?? null,
       limit: params?.limit ?? null,
       includeUpcoming: params?.includeUpcoming ?? null,
     }),
   reviewSubmitRating: (cardId: string, rating: FsrsRating) =>
     invoke<ReviewSubmitResult>("review_submit_rating", { cardId, rating }),
-  flashcardsList: (params?: { courseId?: string | null; planId?: string | null }) =>
+  flashcardsList: (params?: {
+    courseId?: string | null;
+    materialId?: string | null;
+    planId?: string | null;
+  }) =>
     invoke<FlashcardView[]>("flashcards_list", {
       courseId: params?.courseId ?? null,
+      materialId: params?.materialId ?? null,
       planId: params?.planId ?? null,
     }),
   knowledgeGraphGet: (
@@ -1599,6 +1608,7 @@ export interface MistakeView {
 
 export interface MistakeCreateFromImageRequest {
   courseId: string;
+  materialId?: string | null;
   imagePath: string;
   kpId?: string | null;
   notes?: string | null;
@@ -1623,6 +1633,7 @@ export interface MistakeUpdateStatusRequest {
 
 export interface MistakeExportRequest {
   courseId?: string | null;
+  materialId?: string | null;
   planId?: string | null;
   status?: MistakeStatus | null;
   errorType?: MistakeErrorType | null;
@@ -1756,6 +1767,7 @@ export type AnkiExportFormat = "apkg" | "csv";
 
 export interface ExportAnkiRequest {
   courseId?: string | null;
+  materialId?: string | null;
   planId?: string | null;
   kpId?: string | null;
   cardIds?: string[] | null;

@@ -22,6 +22,7 @@ import {
   invalidateHomeDashboard,
 } from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
+import { duplicateMaterialNumbers, materialLabel } from "@/lib/materialLabels";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
 const DIFFICULTIES: QuestionDifficulty[] = ["basic", "intermediate", "challenge"];
@@ -185,6 +186,7 @@ export function QuestionGeneratorCard({
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
 
   const readyMaterials = materials.filter((m) => m.parseStatus === "ready");
+  const numbers = duplicateMaterialNumbers(materials);
 
   const [difficulty, setDifficulty] = useState<QuestionDifficulty>("basic");
   const [count, setCount] = useState<number>(5);
@@ -208,7 +210,7 @@ export function QuestionGeneratorCard({
   const [generating, setGenerating] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
 
-  const [importMode, setImportMode] = useState<"file" | "material">("file");
+  const [importMode, setImportMode] = useState<"file" | "material">(scopeKind === "material" ? "material" : "file");
   const [filePath, setFilePath] = useState("");
   const [selectedMaterialId, setSelectedMaterialId] = useState<string>(readyMaterials[0]?.id ?? "");
   const [importing, setImporting] = useState(false);
@@ -617,10 +619,12 @@ export function QuestionGeneratorCard({
             <FileUp className="size-4 text-primary" />
             {t("practice.examImport.title")}
           </CardTitle>
-          <CardDescription>{t("practice.examImport.desc")}</CardDescription>
+          <CardDescription>
+            {scopeKind === "material" ? t("courses.examScopeHint") : t("practice.examImport.desc")}
+          </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="flex flex-wrap gap-2">
+          <div className="flex flex-wrap gap-2" hidden={scopeKind === "material"}>
             <Button
               type="button"
               size="sm"
@@ -661,11 +665,12 @@ export function QuestionGeneratorCard({
               <Select
                 id="exam-import-material-select"
                 value={selectedMaterialId}
+                disabled={scopeKind === "material"}
                 onChange={(e) => setSelectedMaterialId(e.target.value)}
               >
                 {readyMaterials.map((m) => (
                   <option key={m.id} value={m.id}>
-                    {m.title}
+                    {materialLabel(m, numbers, t("common.pages", { count: m.pageCount }))}
                   </option>
                 ))}
               </Select>

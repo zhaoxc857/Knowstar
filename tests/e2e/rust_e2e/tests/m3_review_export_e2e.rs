@@ -1078,6 +1078,7 @@ async fn t1_m3_07_4_rust_export_anki_csv_and_apkg() {
         &state,
         ExportAnkiRequest {
             course_id: Some(course_id.clone()),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: None,
@@ -1098,6 +1099,7 @@ async fn t1_m3_07_4_rust_export_anki_csv_and_apkg() {
         &state,
         ExportAnkiRequest {
             course_id: Some(course_id),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: None,
@@ -1236,6 +1238,7 @@ async fn t2_m3_07_5_export_anki_empty_deck_or_unwritable_path() {
         &state,
         ExportAnkiRequest {
             course_id: Some(empty_course_id.clone()),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: None,
@@ -1266,6 +1269,7 @@ async fn t2_m3_07_5_export_anki_empty_deck_or_unwritable_path() {
         &state,
         ExportAnkiRequest {
             course_id: Some(empty_course_id.clone()),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: Some(vec![]),
@@ -1283,6 +1287,7 @@ async fn t2_m3_07_5_export_anki_empty_deck_or_unwritable_path() {
         &state,
         ExportAnkiRequest {
             course_id: Some(empty_course_id.clone()),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: Some(vec!["  ".to_string()]),
@@ -1300,6 +1305,7 @@ async fn t2_m3_07_5_export_anki_empty_deck_or_unwritable_path() {
         &state,
         ExportAnkiRequest {
             course_id: Some(empty_course_id),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: None,
@@ -1381,6 +1387,7 @@ async fn t2_m3_07_6_export_anki_csv_normalizes_whitespace_and_dedups_tags() {
         &state,
         ExportAnkiRequest {
             course_id: Some(course_id),
+            material_id: None,
             plan_id: None,
             kp_id: None,
             card_ids: None,

@@ -898,6 +898,60 @@ fn enforce_prompt_token_budget_trims_oversized_user_context_and_preserves_system
 }
 
 #[test]
+fn single_material_outputs_never_bind_to_a_sibling_with_the_same_title() {
+    let mut conn = open_memory().unwrap();
+    let course = course_create(&conn, "Physics", None).unwrap();
+    for file in ["a", "b"] {
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES (?1, ?2, 'pdf', 'Notes', ?1, ?1, 1, 'ready', 1, 1)",
+            params![file, course.id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, ord, level, title, page_start, page_end)
+             VALUES ('sec_' || ?1, ?1, 0, 1, 'Intro', 1, 1)",
+            [file],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
+             VALUES ('kp_' || ?1, ?2, ?1, 'Force', 'F', 1, 1)",
+            params![file, course.id],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, kp_id, stem, error_type, status, created_at, updated_at)
+             VALUES ('mis_' || ?1, ?2, 'kp_' || ?1, 'F?', 'knowledge_gap', 'open', 1, 1)",
+            params![file, course.id],
+        ).unwrap();
+    }
+    let scope = resolve_scope_context(&conn, "material", "b", None).unwrap();
+    let questions = serde_json::from_value(serde_json::json!({"questions": [{
+        "stem": "F?", "kind": "fill_blank", "answerKey": "ma",
+        "kpId": "kp_a", "kpTitle": "Force", "sectionId": "sec_a"
+    }]})).unwrap();
+    persist_questions_from_skill(&mut conn, "task", "ks.practice.generate", &scope, &questions).unwrap();
+    let (file, section, kp): (String, String, String) = conn.query_row(
+        "SELECT q.material_id, q.section_id, qk.kp_id FROM question q JOIN question_kp qk ON q.id = qk.question_id",
+        [], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ).unwrap();
+    assert_eq!((file.as_str(), section.as_str(), kp.as_str()), ("b", "sec_b", "kp_b"));
+    let cards = serde_json::from_value(serde_json::json!({"flashcards": [{
+        "front": "F?", "back": "ma", "kpId": "kp_a", "kpTitle": "Force"
+    }]})).unwrap();
+    persist_flashcards_from_skill(&mut conn, "task", &scope, "en", &cards).unwrap();
+    let kp: String = conn.query_row("SELECT kp_id FROM flashcard", [], |r| r.get(0)).unwrap();
+    assert_eq!(kp, "kp_b");
+    let classification = serde_json::json!({"classifications": [
+        {"mistakeId": "mis_a", "errorType": "method_unknown"},
+        {"mistakeId": "mis_b", "errorType": "method_unknown", "kpId": "kp_a", "kpTitle": "Force"}
+    ]});
+    assert_eq!(persist_mistake_classification(&mut conn, &scope, None, &classification).unwrap(), 1);
+    let fixed: String = conn.query_row(
+        "SELECT kp_id FROM mistake WHERE error_type = 'method_unknown'", [], |r| r.get(0),
+    ).unwrap();
+    assert_eq!(fixed, "kp_b");
+}
+
+#[test]
 fn persist_mistake_classification_preserves_open_status_without_premature_closure() {
     let mut conn = open_memory().unwrap();
     let now = now_millis();

@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
+use crate::learning::mastery::MATERIAL_KP_IDS_SQL;
 use crate::tasks::types::{
     ArtifactDetail, ArtifactSummary, KnowledgePointView, ResolvedChunk, TaskDetailView, TaskStatus,
     TaskStepStatus, TaskStepView, TaskView,
@@ -723,8 +724,9 @@ pub fn knowledge_points_list(
         sql.push_str(" AND kp.course_id = ?");
         bind.push(SqlValue::Text(cid.to_string()));
     }
-    if let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) {
-        sql.push_str(" AND kp.material_id = ?");
+    let file = material_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(mid) = file {
+        sql.push_str(&format!(" AND kp.id IN ({MATERIAL_KP_IDS_SQL})"));
         bind.push(SqlValue::Text(mid.to_string()));
     }
     sql.push_str(" ORDER BY kp.created_at ASC, kp.id ASC");
@@ -754,6 +756,7 @@ pub fn knowledge_points_list(
          JOIN material chm ON chm.id = ch.material_id
          WHERE kpc.kp_id = ?1
            AND chm.deleted_at IS NULL
+           AND (?2 IS NULL OR ch.material_id = ?2)
          ORDER BY kpc.relevance DESC, kpc.chunk_id ASC",
     )?;
     let mut prereq_stmt = conn.prepare(
@@ -774,7 +777,7 @@ pub fn knowledge_points_list(
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
 
         let chunk_ids: Vec<String> = chunk_stmt
-            .query_map([&id], |r| r.get(0))?
+            .query_map(params![&id, file], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         let prereq_ids: Vec<String> = prereq_stmt
             .query_map([&id], |r| r.get(0))?
@@ -797,6 +800,12 @@ pub fn knowledge_points_list(
         });
     }
 
+    if file.is_some() {
+        let visible: HashSet<_> = kps.iter().map(|kp| kp.id.clone()).collect();
+        for kp in &mut kps {
+            kp.prereq_ids.retain(|id| visible.contains(id));
+        }
+    }
     Ok(kps)
 }
 

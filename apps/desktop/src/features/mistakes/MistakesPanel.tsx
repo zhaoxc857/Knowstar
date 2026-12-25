@@ -164,23 +164,16 @@ export function MistakesPanel({
     }
   };
 
+  const mistakeFilter = {
+    courseId: planId ? null : effectiveCourseId,
+    materialId: materialId ?? null,
+    planId: planId ?? null,
+    status: statusFilter || null,
+    errorType: errorTypeFilter || null,
+  };
   const mistakesQuery = useQuery({
-    queryKey: [
-      "mistakes",
-      {
-        courseId: planId ? null : effectiveCourseId,
-        planId: planId ?? null,
-        status: statusFilter || null,
-        errorType: errorTypeFilter || null,
-      },
-    ],
-    queryFn: async () =>
-      (await api.mistakesList({
-        courseId: planId ? null : effectiveCourseId,
-        planId: planId ?? null,
-        status: statusFilter || null,
-        errorType: errorTypeFilter || null,
-      })) ?? [],
+    queryKey: ["mistakes", mistakeFilter],
+    queryFn: async () => (await api.mistakesList(mistakeFilter)) ?? [],
     enabled: Boolean(effectiveCourseId || planId),
   });
 
@@ -201,6 +194,7 @@ export function MistakesPanel({
       }
       return api.mistakeCreateFromImage({
         courseId: effectiveCourseId,
+        materialId: materialId ?? null,
         imagePath: imagePath.trim(),
         kpId: photoKpId || null,
         notes: photoNotes.trim() || null,
@@ -699,13 +693,12 @@ export function MistakesPanel({
                           openTutor({
                             scopeType: planId
                               ? "plan"
-                              : effectiveCourseId
-                                ? "course"
-                                : materialId
-                                  ? "material"
+                              : materialId
+                                ? "material"
+                                : effectiveCourseId
+                                  ? "course"
                                   : "global",
-                            scopeId:
-                              planId ?? effectiveCourseId ?? materialId ?? null,
+                            scopeId: planId ?? materialId ?? effectiveCourseId ?? null,
                             materialId: materialId ?? null,
                             kpId: m.kpId,
                             mistakeId: m.id,
@@ -961,10 +954,7 @@ export function MistakesPanel({
         }}
         onExport={({ format, outputPath, includeCitations }) =>
           api.mistakeExport({
-            courseId: planId ? null : effectiveCourseId,
-            planId: planId ?? null,
-            status: statusFilter || null,
-            errorType: errorTypeFilter || null,
+            ...mistakeFilter,
             format,
             outputPath,
             includeCitations,

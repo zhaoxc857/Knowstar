@@ -143,6 +143,7 @@ pub async fn practice_generate(
 pub fn mistakes_list(
     state: State<'_, Arc<AppState>>,
     course_id: Option<String>,
+    material_id: Option<String>,
     plan_id: Option<String>,
     kp_id: Option<String>,
     status: Option<String>,
@@ -153,7 +154,7 @@ pub fn mistakes_list(
         &conn,
         &MistakeListFilter {
             course_id,
-            material_id: None,
+            material_id,
             plan_id,
             kp_id,
             status,
@@ -166,8 +167,10 @@ pub fn mistakes_list(
 pub async fn mistake_create_from_image(
     state: State<'_, Arc<AppState>>,
     req: MistakeCreateFromImageRequest,
+    material_id: Option<String>,
 ) -> AppResult<MistakeCreateFromImageResult> {
-    learning::mistake_create_from_image(state.inner(), req).await
+    learning::mistakes::mistake_create_from_image_scoped(state.inner(), req, material_id.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -233,8 +236,9 @@ pub async fn mistake_generate_variants(
 pub async fn mistake_export(
     state: State<'_, Arc<AppState>>,
     req: MistakeExportRequest,
+    material_id: Option<String>,
 ) -> AppResult<crate::export::ExportResult> {
-    learning::mistake_export(state.inner(), req).await
+    learning::mistakes::mistake_export_scoped(state.inner(), req, material_id).await
 }
 
 #[tauri::command]
@@ -242,14 +246,16 @@ pub fn review_due_cards(
     state: State<'_, Arc<AppState>>,
     course_id: Option<String>,
     plan_id: Option<String>,
+    material_id: Option<String>,
     limit: Option<u32>,
     include_upcoming: Option<bool>,
 ) -> AppResult<Vec<ReviewCardView>> {
     let conn = state.db_read()?;
-    learning::review_due_cards(
+    learning::review::review_due_cards_scoped(
         &conn,
         course_id.as_deref(),
         plan_id.as_deref(),
+        material_id.as_deref(),
         limit,
         include_upcoming,
     )
@@ -270,9 +276,15 @@ pub fn flashcards_list(
     state: State<'_, Arc<AppState>>,
     course_id: Option<String>,
     plan_id: Option<String>,
+    material_id: Option<String>,
 ) -> AppResult<Vec<FlashcardView>> {
     let conn = state.db_read()?;
-    learning::flashcards_list(&conn, course_id.as_deref(), plan_id.as_deref())
+    learning::review::flashcards_list_scoped(
+        &conn,
+        course_id.as_deref(),
+        plan_id.as_deref(),
+        material_id.as_deref(),
+    )
 }
 
 #[tauri::command]

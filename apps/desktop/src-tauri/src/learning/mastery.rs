@@ -130,6 +130,7 @@ fn compute_raw_kp_mastery_for_ids(
     conn: &Connection,
     kp_ids: &[String],
     now_ms: i64,
+    material_id: Option<&str>,
 ) -> AppResult<HashMap<String, KpMasteryMetric>> {
     let mut unique_ids = Vec::with_capacity(kp_ids.len());
     let mut seen_ids = HashSet::with_capacity(kp_ids.len());
@@ -391,7 +392,13 @@ fn compute_raw_kp_mastery_for_ids(
     let mut chunk_map: HashMap<String, Vec<String>> = HashMap::new();
     for batch in active_kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
         let placeholders = vec!["?"; batch.len()].join(", ");
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let mut bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let file_filter = if let Some(mid) = material_id {
+            bind.push(SqlValue::Text(mid.to_string()));
+            "AND c.material_id = ?"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT kpc.kp_id, kpc.chunk_id
              FROM knowledge_point_chunk kpc
@@ -399,6 +406,7 @@ fn compute_raw_kp_mastery_for_ids(
              JOIN material cm ON cm.id = c.material_id
              WHERE kpc.kp_id IN ({placeholders})
                AND cm.deleted_at IS NULL
+               {file_filter}
              ORDER BY c.ord ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -535,7 +543,16 @@ pub fn compute_kp_mastery_for_ids(
     kp_ids: &[String],
     now_ms: i64,
 ) -> AppResult<HashMap<String, KpMasteryMetric>> {
-    let mut out = compute_raw_kp_mastery_for_ids(conn, kp_ids, now_ms)?;
+    compute_scoped_mastery(conn, kp_ids, now_ms, None)
+}
+
+fn compute_scoped_mastery(
+    conn: &Connection,
+    kp_ids: &[String],
+    now_ms: i64,
+    material_id: Option<&str>,
+) -> AppResult<HashMap<String, KpMasteryMetric>> {
+    let mut out = compute_raw_kp_mastery_for_ids(conn, kp_ids, now_ms, material_id)?;
     if out.is_empty() {
         return Ok(out);
     }
@@ -574,11 +591,21 @@ pub fn compute_kp_mastery_for_ids(
         }
     }
 
+    // For a document snapshot, the input already contains every local topic.
+    // Do not let a prerequisite in a different file affect mastery or diagnosis.
+    if material_id.is_some() {
+        prereq_map.retain(|_, ids| {
+            ids.retain(|id| out.contains_key(id));
+            !ids.is_empty()
+        });
+        missing_prereq_ids.clear();
+    }
+
     if !prereq_map.is_empty() {
         let external_prereq_metrics = if missing_prereq_ids.is_empty() {
             HashMap::new()
         } else {
-            compute_raw_kp_mastery_for_ids(conn, &missing_prereq_ids, now_ms)?
+            compute_raw_kp_mastery_for_ids(conn, &missing_prereq_ids, now_ms, material_id)?
         };
 
         // Snapshot weak status before applying any caps (capping never creates a weak KP,
@@ -676,7 +703,7 @@ pub fn knowledge_graph_get_scoped(
     }
 
     let now = now_millis();
-    let metrics = compute_kp_mastery_for_ids(conn, &kp_ids, now)?;
+    let metrics = compute_scoped_mastery(conn, &kp_ids, now, m_opt)?;
     let kp_set: HashSet<String> = kp_ids.iter().cloned().collect();
 
     let mut nodes = Vec::with_capacity(kp_ids.len());
@@ -753,6 +780,20 @@ pub fn knowledge_graph_get(conn: &Connection, course_id: &str) -> AppResult<Know
     knowledge_graph_get_scoped(conn, Some(trimmed), None, None)
 }
 
+/// One file ID parameter. Older, unassigned topics need a source chunk from
+/// this file. A direct assignment to a different file always takes priority.
+pub(crate) const MATERIAL_KP_IDS_SQL: &str = "
+    SELECT kp.id
+    FROM knowledge_point kp
+    JOIN course c ON c.id = kp.course_id
+    JOIN material km ON km.id = ? AND km.course_id = kp.course_id
+    WHERE (kp.material_id = km.id OR (kp.material_id IS NULL AND EXISTS (
+        SELECT 1 FROM knowledge_point_chunk kpc
+        JOIN chunk ch ON ch.id = kpc.chunk_id
+        WHERE kpc.kp_id = kp.id AND ch.material_id = km.id
+    )))
+      AND kp.deleted_at IS NULL AND c.deleted_at IS NULL AND km.deleted_at IS NULL";
+
 pub fn collect_scoped_kp_ids(
     conn: &Connection,
     course_id: Option<&str>,
@@ -763,17 +804,9 @@ pub fn collect_scoped_kp_ids(
     let mut seen = HashSet::new();
 
     if let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut stmt = conn.prepare(
-            "SELECT kp.id
-             FROM knowledge_point kp
-             JOIN course c ON c.id = kp.course_id
-             JOIN material km ON km.id = kp.material_id
-             WHERE kp.material_id = ?1
-               AND kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
-               AND km.deleted_at IS NULL
-             ORDER BY kp.created_at ASC, kp.id ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{MATERIAL_KP_IDS_SQL} ORDER BY kp.created_at ASC, kp.id ASC"
+        ))?;
         for row in stmt.query_map([mid], |r| r.get::<_, String>(0))? {
             let id = row?;
             if seen.insert(id.clone()) {
@@ -851,7 +884,7 @@ pub fn build_mastery_summary_sorted(
     plan_id: Option<&str>,
 ) -> AppResult<Vec<KpMasteryMetric>> {
     let kp_ids = collect_scoped_kp_ids(conn, course_id, material_id, plan_id)?;
-    let metrics = compute_kp_mastery_for_ids(conn, &kp_ids, now_millis())?;
+    let metrics = compute_scoped_mastery(conn, &kp_ids, now_millis(), material_id)?;
     let mut list: Vec<KpMasteryMetric> = metrics.into_values().collect();
     list.sort_by(|a, b| {
         a.mastery_score
@@ -1283,6 +1316,11 @@ mod tests {
         assert!(!metrics.contains_key("kp_c1_null"));
         let c2_metric = metrics.get("kp_c2_null").unwrap();
         assert_eq!(c2_metric.chunk_ids, vec!["ch_act".to_string()]);
+        assert_eq!(
+            collect_scoped_kp_ids(&conn, None, Some("m_c2_act"), None).unwrap(),
+            vec!["kp_c2_null"]
+        );
+        assert!(collect_scoped_kp_ids(&conn, None, Some("m_c2_del"), None).unwrap().is_empty());
     }
 
     #[test]
