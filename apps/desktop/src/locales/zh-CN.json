@@ -1294,6 +1294,8 @@
     "review_card_not_found": "找不到该复习卡片",
     "plan_task_not_found": "找不到该每日计划任务",
     "tutor_session_not_found": "找不到该助教会话",
+    "backup_busy": "当前已有备份或恢复操作正在进行，或后台活动任务尚未排空完成，请稍后重试",
+    "backup_rollback_incomplete": "工作区恢复失败且自动回滚未能完整完成。为保护现有数据，后续写入已被阻止；请关闭 KnowStar 并先备份保存 .restore-safety 目录后再手动恢复",
     "chatgpt_reconnect": "ChatGPT 登录已失效，请在模型设置中重新连接。",
     "chatgpt_permission": "未获得套餐授权。请重新连接，并在 ChatGPT 中允许使用套餐。",
     "chatgpt_limit": "已达到 ChatGPT 的用量限制。请打开「管理用量」查看额度。",

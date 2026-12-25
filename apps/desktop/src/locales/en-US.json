@@ -1294,6 +1294,8 @@
     "review_card_not_found": "Review card not found",
     "plan_task_not_found": "Daily plan task not found",
     "tutor_session_not_found": "Tutor session not found",
+    "backup_busy": "A workspace backup or restore operation is already in progress, or active tasks have not finished draining yet. Please wait and try again",
+    "backup_rollback_incomplete": "Workspace restore failed and automatic rollback could not complete cleanly. Further writes are blocked—close KnowStar and preserve the .restore-safety folder before manual recovery",
     "chatgpt_reconnect": "Reconnect ChatGPT in model settings to continue.",
     "chatgpt_permission": "Plan access was not granted. Reconnect and allow plan usage in ChatGPT.",
     "chatgpt_limit": "A ChatGPT usage limit was reached. Open Manage usage to review your allowance.",

@@ -334,11 +334,13 @@ export function BackupSyncSettings() {
     }
 
     try {
+      let didApply = false;
       if (restoreModalMode === "local") {
         const res = await backupSyncApi.restoreSnapshot(
           inspectPath.trim(),
           inspectPassphrase,
         );
+        didApply = true;
         setRestoreSuccess(
           t("settings.backupSync.restoreSuccess", {
             files: res.restoredFiles,
@@ -347,18 +349,23 @@ export function BackupSyncSettings() {
         );
       } else {
         const res = await backupSyncApi.syncPullSnapshot(syncPassphrase, false);
+        didApply = res.applied;
         setRemotePreview(res);
-        setTransferSuccess(
-          t("settings.backupSync.pullRestoreSuccess", {
-            files: res.manifest.files.length,
-            safetyPath: res.safetyBackupPath ?? ".restore-safety",
-          }),
-        );
+        if (res.applied) {
+          setTransferSuccess(
+            t("settings.backupSync.pullRestoreSuccess", {
+              files: res.manifest.files.length,
+              safetyPath: res.safetyBackupPath ?? ".restore-safety",
+            }),
+          );
+        }
       }
       setRestoreModalMode(null);
       setRestoreAckChecked(false);
       setRestoreKeyword("");
-      await qc.invalidateQueries();
+      if (didApply) {
+        await qc.invalidateQueries();
+      }
     } catch (err) {
       if (restoreModalMode === "local") {
         setRestoreError(formatBackupError(err));

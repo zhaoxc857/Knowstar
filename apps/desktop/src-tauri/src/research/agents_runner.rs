@@ -341,12 +341,10 @@ struct AgentTaskStartSpec<'a> {
 
 fn create_and_start_agent_task(
     state: &AppState,
+    generation: u64,
     spec: AgentTaskStartSpec<'_>,
 ) -> AppResult<TaskView> {
-    let mut conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write_in_generation(generation)?;
     let task_view = create_task_with_steps(
         &mut conn,
         spec.task_id,
@@ -367,6 +365,7 @@ fn create_and_start_agent_task(
 
 fn fail_or_cancel_agent_step(
     state: &Arc<AppState>,
+    generation: u64,
     task_id: &str,
     step_id: &str,
     cancel: &CancellationToken,
@@ -376,34 +375,38 @@ fn fail_or_cancel_agent_step(
     unregister_task_token(state, task_id);
     let db_res: AppResult<()> = (|| {
         if err.code == "cancelled" || cancel.is_cancelled() {
-            let view = {
-                let mut conn = state
-                    .db
-                    .lock()
-                    .map_err(|_| AppError::db("DB lock poisoned"))?;
-                mark_task_cancelled(&mut conn, task_id)?
+            let view_opt = {
+                match state.db_write_in_generation(generation) {
+                    Ok(mut conn) => Some(mark_task_cancelled(&mut conn, task_id)?),
+                    Err(_) => None,
+                }
             };
-            emit(TaskEvent::Cancelled { task: view });
+            if let Some(view) = view_opt {
+                emit(TaskEvent::Cancelled { task: view });
+            }
         } else {
-            let view = {
-                let mut conn = state
-                    .db
-                    .lock()
-                    .map_err(|_| AppError::db("DB lock poisoned"))?;
-                let _ = checkpoint_step_failed(
-                    &mut conn,
-                    task_id,
-                    step_id,
-                    err.code,
-                    &err.message,
-                );
-                finalize_task_failed(&conn, task_id, err.code, &err.message)?
+            let view_opt = {
+                match state.db_write_in_generation(generation) {
+                    Ok(mut conn) => {
+                        let _ = checkpoint_step_failed(
+                            &mut conn,
+                            task_id,
+                            step_id,
+                            err.code,
+                            &err.message,
+                        );
+                        Some(finalize_task_failed(&conn, task_id, err.code, &err.message)?)
+                    }
+                    Err(_) => None,
+                }
             };
-            emit(TaskEvent::Failed {
-                task: view,
-                code: err.code.to_string(),
-                message: err.message.clone(),
-            });
+            if let Some(view) = view_opt {
+                emit(TaskEvent::Failed {
+                    task: view,
+                    code: err.code.to_string(),
+                    message: err.message.clone(),
+                });
+            }
         }
         Ok(())
     })();
@@ -451,6 +454,9 @@ pub async fn run_literature_scout_with_tools_and_stream(
     if project_id.is_empty() {
         return Err(AppError::invalid_input("projectId cannot be empty"));
     }
+
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
 
     // Phase 1a: Pre-hydrate charter, existing papers, and screening pool on concurrent read pool
     let (project_title, out_lang, charter_ctx, existing_papers_ctx) = {
@@ -509,6 +515,7 @@ pub async fn run_literature_scout_with_tools_and_stream(
     let title = format!("Literature Scout · {project_title}");
     let task_view = create_and_start_agent_task(
         state,
+        generation,
         AgentTaskStartSpec {
             task_id: &raw_task_id,
             agent_id: "literature-scout",
@@ -550,44 +557,43 @@ pub async fn run_literature_scout_with_tools_and_stream(
         &agent_step_id,
         "literature-scout",
     );
-    let loop_res = run_agent_loop_with_events(
-        state,
-        AgentLoopRequest {
-            agent_id: "literature-scout".to_string(),
-            scope_kind: "research_project".to_string(),
-            scope_id: project_id.clone(),
-            task_id: Some(task_id.clone()),
-            step_id: Some(agent_step_id.clone()),
-            session_id: None,
-            role_override: None,
-            out_lang,
-            prompt_context: json!({
-                "charterContext": charter_ctx,
-                "existingPapersContext": existing_papers_ctx,
-                "taskGoal": task_goal,
-                "customPrompt": req.custom_prompt,
-            }),
-            budgets_override,
-            temperature: Some(0.2),
-            max_tokens_per_turn: None,
-            epistemic_mode: req.epistemic_mode,
-        },
-        tool_registry,
-        &cancel,
-        live_cb,
-    )
-    .await;
+    let loop_res = lease
+        .scope(run_agent_loop_with_events(
+            state,
+            AgentLoopRequest {
+                agent_id: "literature-scout".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id.clone(),
+                task_id: Some(task_id.clone()),
+                step_id: Some(agent_step_id.clone()),
+                session_id: None,
+                role_override: None,
+                out_lang,
+                prompt_context: json!({
+                    "charterContext": charter_ctx,
+                    "existingPapersContext": existing_papers_ctx,
+                    "taskGoal": task_goal,
+                    "customPrompt": req.custom_prompt,
+                }),
+                budgets_override,
+                temperature: Some(0.2),
+                max_tokens_per_turn: None,
+                epistemic_mode: req.epistemic_mode,
+            },
+            tool_registry,
+            &cancel,
+            live_cb,
+        ))
+        .await;
 
-    let outcome = loop_res
-        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &agent_step_id, &cancel, &emit, err))?;
+    let outcome = loop_res.map_err(|err| {
+        fail_or_cancel_agent_step(state, generation, &task_id, &agent_step_id, &cancel, &emit, err)
+    })?;
 
     // 3. Persist agent_loop step completion & pause at HITL Checkpoint (`awaiting_approval`)
     let outcome_json = serde_json::to_string(&outcome)?;
     let (done_cnt, total_cnt, candidates, awaiting_view) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let (done_cnt, total_cnt) = checkpoint_step_completed(
             &mut conn,
             &task_id,
@@ -821,10 +827,7 @@ pub async fn approve_literature_scout_checkpoint(
     }
 
     let (updated_screenings, seeded_evidence, decision_json) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write()?;
         let task = get_task_view(&conn, &task_id)?;
         if task.status != TaskStatus::AwaitingApproval {
             return Err(AppError::task_invalid_state(format!(
@@ -1085,6 +1088,9 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
         ));
     }
 
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
     // Phase 1a: Pure-SELECT deterministic linters + delta-only claim extraction on read pool
     let (
         project_title,
@@ -1217,10 +1223,7 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
     let lint_json = serde_json::to_string(&lint_report)?;
 
     let (task_view, short_circuit_completed_view) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let task_view = create_task_with_steps(
             &mut conn,
             &raw_task_id,
@@ -1335,46 +1338,45 @@ pub async fn run_claim_citation_auditor_with_tools_and_stream(
         &audit_step_id,
         "claim-citation-auditor",
     );
-    let loop_res = run_agent_loop_with_events(
-        state,
-        AgentLoopRequest {
-            agent_id: "claim-citation-auditor".to_string(),
-            scope_kind: "research_project".to_string(),
-            scope_id: project_id.clone(),
-            task_id: Some(task_id.clone()),
-            step_id: Some(audit_step_id.clone()),
-            session_id: None,
-            role_override: Some(ModelRole::Reasoner),
-            out_lang,
-            prompt_context: json!({
-                "charterContext": charter_ctx,
-                "manuscriptContext": sections_snapshot,
-                "resultFactsSummary": result_facts_summary,
-                "auditScope": audit_scope,
-                "customPrompt": req.custom_prompt,
-            }),
-            budgets_override,
-            temperature: Some(0.0),
-            max_tokens_per_turn: None,
-            epistemic_mode: req.epistemic_mode.or(Some(EpistemicMode::Grounded)),
-        },
-        tool_registry,
-        &cancel,
-        live_cb,
-    )
-    .await;
+    let loop_res = lease
+        .scope(run_agent_loop_with_events(
+            state,
+            AgentLoopRequest {
+                agent_id: "claim-citation-auditor".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id.clone(),
+                task_id: Some(task_id.clone()),
+                step_id: Some(audit_step_id.clone()),
+                session_id: None,
+                role_override: Some(ModelRole::Reasoner),
+                out_lang,
+                prompt_context: json!({
+                    "charterContext": charter_ctx,
+                    "manuscriptContext": sections_snapshot,
+                    "resultFactsSummary": result_facts_summary,
+                    "auditScope": audit_scope,
+                    "customPrompt": req.custom_prompt,
+                }),
+                budgets_override,
+                temperature: Some(0.0),
+                max_tokens_per_turn: None,
+                epistemic_mode: req.epistemic_mode.or(Some(EpistemicMode::Grounded)),
+            },
+            tool_registry,
+            &cancel,
+            live_cb,
+        ))
+        .await;
 
-    let outcome = loop_res
-        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &audit_step_id, &cancel, &emit, err))?;
+    let outcome = loop_res.map_err(|err| {
+        fail_or_cancel_agent_step(state, generation, &task_id, &audit_step_id, &cancel, &emit, err)
+    })?;
 
     unregister_task_token(state, &task_id);
 
     let outcome_json = serde_json::to_string(&outcome)?;
     let (done_cnt, total_cnt, completed_view, audits) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let (done_cnt, total_cnt) = checkpoint_step_completed(
             &mut conn,
             &task_id,
@@ -1933,6 +1935,9 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
         ));
     }
 
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
     // Phase 1a: Deterministically pre-hydrate ALL mandatory context on concurrent read pool
     let (
         target_section_title,
@@ -2040,6 +2045,7 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
     ];
     let task_view = create_and_start_agent_task(
         state,
+        generation,
         AgentTaskStartSpec {
             task_id: &raw_task_id,
             agent_id: "manuscript-drafter",
@@ -2075,51 +2081,50 @@ pub async fn run_manuscript_drafter_with_tools_and_stream(
         &draft_step_id,
         "manuscript-drafter",
     );
-    let loop_res = run_agent_loop_with_events(
-        state,
-        AgentLoopRequest {
-            agent_id: "manuscript-drafter".to_string(),
-            scope_kind: "research_project".to_string(),
-            scope_id: project_id.clone(),
-            task_id: Some(task_id.clone()),
-            step_id: Some(draft_step_id.clone()),
-            session_id: None,
-            role_override: Some(ModelRole::Main),
-            out_lang,
-            prompt_context: json!({
-                "charterContext": charter_ctx,
-                "glossaryContext": glossary_ctx,
-                "targetSectionContext": target_section_ctx,
-                "neighborSectionsContext": neighbor_sections_ctx,
-                "bibliographyContext": bibliography_ctx,
-                "paperEvidenceContext": paper_evidence_ctx,
-                "resultFactsSummary": result_facts_summary,
-                "userFocus": req.user_focus,
-                "customPrompt": req.custom_prompt,
-            }),
-            budgets_override,
-            temperature: Some(0.25),
-            max_tokens_per_turn: None,
-            epistemic_mode: req.epistemic_mode.or(Some(EpistemicMode::Grounded)),
-        },
-        tool_registry,
-        &cancel,
-        live_cb,
-    )
-    .await;
+    let loop_res = lease
+        .scope(run_agent_loop_with_events(
+            state,
+            AgentLoopRequest {
+                agent_id: "manuscript-drafter".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id.clone(),
+                task_id: Some(task_id.clone()),
+                step_id: Some(draft_step_id.clone()),
+                session_id: None,
+                role_override: Some(ModelRole::Main),
+                out_lang,
+                prompt_context: json!({
+                    "charterContext": charter_ctx,
+                    "glossaryContext": glossary_ctx,
+                    "targetSectionContext": target_section_ctx,
+                    "neighborSectionsContext": neighbor_sections_ctx,
+                    "bibliographyContext": bibliography_ctx,
+                    "paperEvidenceContext": paper_evidence_ctx,
+                    "resultFactsSummary": result_facts_summary,
+                    "userFocus": req.user_focus,
+                    "customPrompt": req.custom_prompt,
+                }),
+                budgets_override,
+                temperature: Some(0.25),
+                max_tokens_per_turn: None,
+                epistemic_mode: req.epistemic_mode.or(Some(EpistemicMode::Grounded)),
+            },
+            tool_registry,
+            &cancel,
+            live_cb,
+        ))
+        .await;
 
-    let outcome = loop_res
-        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &draft_step_id, &cancel, &emit, err))?;
+    let outcome = loop_res.map_err(|err| {
+        fail_or_cancel_agent_step(state, generation, &task_id, &draft_step_id, &cancel, &emit, err)
+    })?;
 
     unregister_task_token(state, &task_id);
 
     // 2. Finalize draft step, run automatic zero-token Rust linter, and reload updated section + unverified claims
     let outcome_json = serde_json::to_string(&outcome)?;
     let (draft_done, total_steps, lint_report, updated_section, unverified_claims, completed_view) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let (draft_done, total_steps) = checkpoint_step_completed(
             &mut conn,
             &task_id,
@@ -2864,6 +2869,9 @@ pub async fn polish_manuscript_section_guarded(
         ));
     }
 
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
     // 1. Load target section, venue, locale, and ModelRole::Main target (concurrent read pool)
     let (section, target_venue, out_lang, target) = {
         let conn = state.db_read()?;
@@ -2947,7 +2955,7 @@ pub async fn polish_manuscript_section_guarded(
     let provider = state
         .llm
         .provider_for(&target.config, target.model_caps.clone());
-    let cancel = CancellationToken::new();
+    let cancel = lease.cancel_token();
 
     let mut messages = vec![
         ChatMessage::system(sys_prompt),
@@ -2970,7 +2978,7 @@ pub async fn polish_manuscript_section_guarded(
                 now_millis(),
             );
             if (u.prompt_tokens > 0 || u.completion_tokens > 0)
-                && let Ok(conn) = state.db.lock()
+                && let Ok(conn) = state.db_write_in_generation(generation)
             {
                 let _ = providers::record_usage_for_task(
                     &conn,
@@ -3046,10 +3054,7 @@ pub async fn polish_manuscript_section_guarded(
     // and guard writeback against TOCTOU version/lock changes while invalidating stale audits!
     if report.passed && !candidate_text.trim().is_empty() {
         let updated_section = {
-            let mut conn = state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let mut conn = state.db_write_in_generation(generation)?;
             ensure_project_exists(&conn, &project_id)?;
             let expected_version = section.version;
             let new_version = expected_version + 1;
@@ -3207,6 +3212,9 @@ pub async fn run_design_advisor_with_tools_and_stream(
         DesignAdvisorMode::RedTeam => Some(0.15),
     };
 
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
     // Phase 1a: Pre-hydrate current research_charter, paper_evidence, and paper_notes on read pool
     let (
         project_title,
@@ -3279,6 +3287,7 @@ pub async fn run_design_advisor_with_tools_and_stream(
     }];
     let task_view = create_and_start_agent_task(
         state,
+        generation,
         AgentTaskStartSpec {
             task_id: &raw_task_id,
             agent_id: "research-design-advisor",
@@ -3332,39 +3341,48 @@ pub async fn run_design_advisor_with_tools_and_stream(
         &advisor_step_id,
         "research-design-advisor",
     );
-    let loop_res = run_agent_loop_with_events(
-        state,
-        AgentLoopRequest {
-            agent_id: "research-design-advisor".to_string(),
-            scope_kind: "research_project".to_string(),
-            scope_id: project_id.clone(),
-            task_id: Some(task_id.clone()),
-            step_id: Some(advisor_step_id.clone()),
-            session_id: None,
-            role_override: Some(role_used),
-            out_lang,
-            prompt_context: json!({
-                "advisorMode": req.mode.as_str(),
-                "charterContext": charter_ctx,
-                "paperEvidenceContext": paper_evidence_ctx,
-                "paperNotesContext": paper_notes_ctx,
-                "userQuestion": user_question,
-                "customPrompt": req.custom_prompt,
-            }),
-            budgets_override,
-            temperature,
-            max_tokens_per_turn: None,
-            epistemic_mode: req.epistemic_mode,
-        },
-        tool_registry,
-        &cancel,
-        live_cb,
-    )
-    .await;
+    let loop_res = lease
+        .scope(run_agent_loop_with_events(
+            state,
+            AgentLoopRequest {
+                agent_id: "research-design-advisor".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id.clone(),
+                task_id: Some(task_id.clone()),
+                step_id: Some(advisor_step_id.clone()),
+                session_id: None,
+                role_override: Some(role_used),
+                out_lang,
+                prompt_context: json!({
+                    "advisorMode": req.mode.as_str(),
+                    "charterContext": charter_ctx,
+                    "paperEvidenceContext": paper_evidence_ctx,
+                    "paperNotesContext": paper_notes_ctx,
+                    "userQuestion": user_question,
+                    "customPrompt": req.custom_prompt,
+                }),
+                budgets_override,
+                temperature,
+                max_tokens_per_turn: None,
+                epistemic_mode: req.epistemic_mode,
+            },
+            tool_registry,
+            &cancel,
+            live_cb,
+        ))
+        .await;
 
     let outcome = loop_res.map_err(|err| {
         let _ = take_proposed_charter_patch(&task_id);
-        fail_or_cancel_agent_step(state, &task_id, &advisor_step_id, &cancel, &emit, err)
+        fail_or_cancel_agent_step(
+            state,
+            generation,
+            &task_id,
+            &advisor_step_id,
+            &cancel,
+            &emit,
+            err,
+        )
     })?;
 
     unregister_task_token(state, &task_id);
@@ -3372,10 +3390,7 @@ pub async fn run_design_advisor_with_tools_and_stream(
 
     let outcome_json = serde_json::to_string(&outcome)?;
     let (done_cnt, total_cnt, completed_view, charter_after) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let (done_cnt, total_cnt) = checkpoint_step_completed(
             &mut conn,
             &task_id,
@@ -3589,6 +3604,8 @@ pub async fn run_dataset_architect_with_tools_and_stream(
     }
 
     let role_used = ModelRole::Main;
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
 
     // Phase 1a: Pre-hydrate charter, paper_evidence, and dataset_specs on concurrent read pool
     let (
@@ -3656,6 +3673,7 @@ pub async fn run_dataset_architect_with_tools_and_stream(
     }];
     let task_view = create_and_start_agent_task(
         state,
+        generation,
         AgentTaskStartSpec {
             task_id: &raw_task_id,
             agent_id: "dataset-architect",
@@ -3711,46 +3729,45 @@ pub async fn run_dataset_architect_with_tools_and_stream(
         &step_id,
         "dataset-architect",
     );
-    let loop_res = run_agent_loop_with_events(
-        state,
-        AgentLoopRequest {
-            agent_id: "dataset-architect".to_string(),
-            scope_kind: "research_project".to_string(),
-            scope_id: project_id.clone(),
-            task_id: Some(task_id.clone()),
-            step_id: Some(step_id.clone()),
-            session_id: None,
-            role_override: Some(role_used),
-            out_lang,
-            prompt_context: json!({
-                "charterContext": charter_ctx,
-                "paperEvidenceContext": paper_evidence_ctx,
-                "datasetSpecsContext": dataset_specs_ctx,
-                "taskGoal": goal,
-                "customPrompt": req.custom_prompt,
-            }),
-            budgets_override,
-            temperature: Some(0.25),
-            max_tokens_per_turn: None,
-            epistemic_mode: Some(effective_epistemic),
-        },
-        tool_registry,
-        &cancel,
-        live_cb,
-    )
-    .await;
+    let loop_res = lease
+        .scope(run_agent_loop_with_events(
+            state,
+            AgentLoopRequest {
+                agent_id: "dataset-architect".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id.clone(),
+                task_id: Some(task_id.clone()),
+                step_id: Some(step_id.clone()),
+                session_id: None,
+                role_override: Some(role_used),
+                out_lang,
+                prompt_context: json!({
+                    "charterContext": charter_ctx,
+                    "paperEvidenceContext": paper_evidence_ctx,
+                    "datasetSpecsContext": dataset_specs_ctx,
+                    "taskGoal": goal,
+                    "customPrompt": req.custom_prompt,
+                }),
+                budgets_override,
+                temperature: Some(0.25),
+                max_tokens_per_turn: None,
+                epistemic_mode: Some(effective_epistemic),
+            },
+            tool_registry,
+            &cancel,
+            live_cb,
+        ))
+        .await;
 
-    let outcome = loop_res
-        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &step_id, &cancel, &emit, err))?;
+    let outcome = loop_res.map_err(|err| {
+        fail_or_cancel_agent_step(state, generation, &task_id, &step_id, &cancel, &emit, err)
+    })?;
 
     unregister_task_token(state, &task_id);
 
     let outcome_json = serde_json::to_string(&outcome)?;
     let (done_cnt, total_cnt, completed_view, specs_after) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let (done_cnt, total_cnt) = checkpoint_step_completed(
             &mut conn,
             &task_id,
@@ -3826,6 +3843,9 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
         return Err(AppError::invalid_input("projectId cannot be empty"));
     }
 
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
     // Phase 1a: Pre-hydrate charter, dataset_specs, result_facts, and experiment_plans on read pool
     let (
         project_title,
@@ -3897,6 +3917,7 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
     }];
     let task_view = create_and_start_agent_task(
         state,
+        generation,
         AgentTaskStartSpec {
             task_id: &raw_task_id,
             agent_id: "experiment-analyst",
@@ -3952,47 +3973,46 @@ pub async fn run_experiment_analyst_with_tools_and_stream(
         &step_id,
         "experiment-analyst",
     );
-    let loop_res = run_agent_loop_with_events(
-        state,
-        AgentLoopRequest {
-            agent_id: "experiment-analyst".to_string(),
-            scope_kind: "research_project".to_string(),
-            scope_id: project_id.clone(),
-            task_id: Some(task_id.clone()),
-            step_id: Some(step_id.clone()),
-            session_id: None,
-            role_override: Some(role_used),
-            out_lang,
-            prompt_context: json!({
-                "charterContext": charter_ctx,
-                "datasetSpecsContext": dataset_specs_ctx,
-                "resultFactsSummary": result_facts_summary,
-                "experimentPlansContext": experiment_plans_ctx,
-                "taskGoal": goal,
-                "customPrompt": req.custom_prompt,
-            }),
-            budgets_override,
-            temperature: Some(0.15),
-            max_tokens_per_turn: None,
-            epistemic_mode: Some(effective_epistemic),
-        },
-        tool_registry,
-        &cancel,
-        live_cb,
-    )
-    .await;
+    let loop_res = lease
+        .scope(run_agent_loop_with_events(
+            state,
+            AgentLoopRequest {
+                agent_id: "experiment-analyst".to_string(),
+                scope_kind: "research_project".to_string(),
+                scope_id: project_id.clone(),
+                task_id: Some(task_id.clone()),
+                step_id: Some(step_id.clone()),
+                session_id: None,
+                role_override: Some(role_used),
+                out_lang,
+                prompt_context: json!({
+                    "charterContext": charter_ctx,
+                    "datasetSpecsContext": dataset_specs_ctx,
+                    "resultFactsSummary": result_facts_summary,
+                    "experimentPlansContext": experiment_plans_ctx,
+                    "taskGoal": goal,
+                    "customPrompt": req.custom_prompt,
+                }),
+                budgets_override,
+                temperature: Some(0.15),
+                max_tokens_per_turn: None,
+                epistemic_mode: Some(effective_epistemic),
+            },
+            tool_registry,
+            &cancel,
+            live_cb,
+        ))
+        .await;
 
-    let outcome = loop_res
-        .map_err(|err| fail_or_cancel_agent_step(state, &task_id, &step_id, &cancel, &emit, err))?;
+    let outcome = loop_res.map_err(|err| {
+        fail_or_cancel_agent_step(state, generation, &task_id, &step_id, &cancel, &emit, err)
+    })?;
 
     unregister_task_token(state, &task_id);
 
     let outcome_json = serde_json::to_string(&outcome)?;
     let (done_cnt, total_cnt, completed_view, plans_after) = {
-        let mut conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let (done_cnt, total_cnt) = checkpoint_step_completed(
             &mut conn,
             &task_id,

@@ -5,7 +5,6 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::agents::{AgentManifest, AgentRegistry};
@@ -2251,7 +2250,7 @@ impl TurnWrites {
         let index = self.counts.entry(scope.clone()).or_default();
         *index += 1;
         let key = format!("{}:{scope}:{index}", self.turn);
-        let saved: Option<String> = ctx.state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?
+        let saved: Option<String> = ctx.state.db_write()?
             .query_row(
                 "SELECT result_json FROM tutor_write_receipt WHERE session_id = ?1 AND action_key = ?2",
                 (session, &key),
@@ -2262,7 +2261,7 @@ impl TurnWrites {
         }
         let output = registry.dispatch_allowed(allowed, call, ctx).await?;
         if !output.is_error {
-            ctx.state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?.execute(
+            ctx.state.db_write()?.execute(
                 "INSERT INTO tutor_write_receipt(session_id, action_key, result_json) VALUES (?1, ?2, ?3)",
                 (session, &key, serde_json::to_string(&output)?),
             )?;
@@ -2346,8 +2345,10 @@ fn allowed_agent_chunks(
     Ok(ids.collect::<rusqlite::Result<_>>()?)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn execute_agent_llm_turn(
     state: &Arc<AppState>,
+    lease: &crate::state::WorkspaceLease,
     row: &StoredAgentSessionRow,
     manifest: &AgentManifest,
     session_state: &mut AgentSessionState,
@@ -2484,7 +2485,8 @@ async fn execute_agent_llm_turn(
         agent_id: manifest.id.clone(),
     };
 
-    let cancel = CancellationToken::new();
+    let cancel = lease.cancel_token();
+    let generation = lease.generation();
     let mut total_usage = Usage::default();
     let mut final_text = String::new();
     let mut last_non_empty_assistant_text = String::new();
@@ -2561,7 +2563,7 @@ async fn execute_agent_llm_turn(
             Ok(r) => r,
             Err(err) => {
                 if !inserted_internal_msg_ids.is_empty()
-                    && let Ok(conn) = state.db.lock()
+                    && let Ok(conn) = state.db_write_in_generation(generation)
                 {
                     for mid in &inserted_internal_msg_ids {
                         let _ = conn.execute("DELETE FROM tutor_message WHERE id = ?1", [mid]);
@@ -2582,7 +2584,7 @@ async fn execute_agent_llm_turn(
             .saturating_add(resp.usage.completion_tokens);
 
         if (resp.usage.prompt_tokens > 0 || resp.usage.completion_tokens > 0)
-            && let Ok(conn) = state.db.lock()
+            && let Ok(conn) = state.db_write_in_generation(generation)
         {
             let _ = providers::record_usage(&conn, &provider_id, &model, actual_role, &resp.usage);
         }
@@ -2603,10 +2605,7 @@ async fn execute_agent_llm_turn(
         let internal_ast_id = Uuid::now_v7().to_string();
         let internal_ast_ts = now_iso();
         {
-            let conn = state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_write_in_generation(generation)?;
             agent_message_insert(
                 &conn,
                 InsertAgentMessageParams {
@@ -2775,7 +2774,7 @@ async fn execute_agent_llm_turn(
                                     // Automatic cross-session memory distillation for misconception-diagnostician
                                     if (session_state.flawed_rule.is_some()
                                         || session_state.invariant_rule.is_some())
-                                        && let Ok(conn) = state.db.lock()
+                                        && let Ok(conn) = state.db_write_in_generation(generation)
                                     {
                                         let (m_scope, m_scope_id) =
                                             crate::tutor::memory::resolve_memory_scope_for_context(
@@ -2900,10 +2899,7 @@ async fn execute_agent_llm_turn(
                 let tool_msg_id = Uuid::now_v7().to_string();
                 let tool_msg_ts = now_iso();
                 {
-                    let conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let conn = state.db_write_in_generation(generation)?;
                     agent_message_insert(
                         &conn,
                         InsertAgentMessageParams {
@@ -2980,7 +2976,7 @@ async fn execute_agent_llm_turn(
     let final_ts = now_iso();
 
     let mut final_content = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_write_in_generation(generation)?;
         apply_epistemic_guard_to_output(
             &conn,
             row,
@@ -3007,14 +3003,14 @@ async fn execute_agent_llm_turn(
         if let Some(extra) = extra {
             total_usage.prompt_tokens = total_usage.prompt_tokens.saturating_add(extra.prompt_tokens);
             total_usage.completion_tokens = total_usage.completion_tokens.saturating_add(extra.completion_tokens);
-            if let Ok(conn) = state.db.lock() {
+            if let Ok(conn) = state.db_write_in_generation(generation) {
                 let _ = providers::record_usage(&conn, &provider_id, &model, actual_role, &extra);
             }
         }
     }
 
     let snapshot = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_write_in_generation(generation)?;
         // A source can be withdrawn while the verifier is running.
         let allowed_ids = if final_content.contains("[cite:") {
             allowed_agent_chunks(&conn, row, session_state, &tool_chunk_ids).unwrap_or_else(|err| {
@@ -3122,120 +3118,126 @@ pub async fn agent_session_start_with_events(
                 && session.model_id.as_deref().map(str::trim) == model.as_deref())
     };
 
-    let (mut row, mut session_state, has_visible_messages) = {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
 
-        if let Some(sid) = normalize_opt(input.session_id.as_deref()) {
-            let existing = agent_session_get_row(&conn, &sid)?;
-            if existing.agent_id != manifest.id {
-                return Err(AppError::invalid_input(format!(
-                    "Session '{}' belongs to agent '{}', not '{}'",
-                    sid, existing.agent_id, manifest.id
-                )));
-            }
-            if !matches_target(&existing.session) {
-                return Err(AppError::invalid_input(
-                    "The selected provider and model do not match this session",
-                ));
-            }
-            let mut parsed = parse_session_state(&existing.state_json, &manifest)?;
-            if let Some(ep_mode) = input.epistemic_mode {
-                parsed.epistemic_mode = Some(ep_mode);
-            }
-            let vis = agent_messages_list_visible(&conn, &existing.session.id)?;
-            (existing, parsed, !vis.is_empty())
-        } else {
-            let mut resumed: Option<(StoredAgentSessionRow, AgentSessionState, bool)> = None;
-            if input.resume_existing.unwrap_or(false) {
-                let target_qid = normalize_opt(input.question_id.as_deref());
-                let target_kp = normalize_opt(input.kp_id.as_deref());
-                let target_mistake = normalize_opt(input.mistake_id.as_deref());
-                let target_selection = normalize_opt(input.selected_text.as_deref());
-                let recent = agent_session_list_recent(
-                    &conn,
-                    &manifest.id,
-                    input.scope_kind.as_deref(),
-                    input.scope_id.as_deref(),
-                    target_kp.as_deref(),
-                    10,
-                )?;
-                for candidate in recent {
-                    if matches_target(&candidate.session)
-                        && let Ok(mut parsed) =
-                            parse_session_state(&candidate.state_json, &manifest)
-                        && !parsed.completed
-                        && parsed.question_id == target_qid
-                        && parsed.mistake_id == target_mistake
-                        && parsed.selected_text == target_selection
-                        && parsed.defense_mode == input.defense_mode.unwrap_or(false)
-                        && (target_kp.is_none() || parsed.kp_id == target_kp)
-                    {
-                        if let Some(ep_mode) = input.epistemic_mode {
-                            parsed.epistemic_mode = Some(ep_mode);
+    lease
+        .scope(async {
+            let (mut row, mut session_state, has_visible_messages) = {
+                let conn = state.db_write_in_generation(generation)?;
+
+                if let Some(sid) = normalize_opt(input.session_id.as_deref()) {
+                    let existing = agent_session_get_row(&conn, &sid)?;
+                    if existing.agent_id != manifest.id {
+                        return Err(AppError::invalid_input(format!(
+                            "Session '{}' belongs to agent '{}', not '{}'",
+                            sid, existing.agent_id, manifest.id
+                        )));
+                    }
+                    if !matches_target(&existing.session) {
+                        return Err(AppError::invalid_input(
+                            "The selected provider and model do not match this session",
+                        ));
+                    }
+                    let mut parsed = parse_session_state(&existing.state_json, &manifest)?;
+                    if let Some(ep_mode) = input.epistemic_mode {
+                        parsed.epistemic_mode = Some(ep_mode);
+                    }
+                    let vis = agent_messages_list_visible(&conn, &existing.session.id)?;
+                    (existing, parsed, !vis.is_empty())
+                } else {
+                    let mut resumed: Option<(StoredAgentSessionRow, AgentSessionState, bool)> = None;
+                    if input.resume_existing.unwrap_or(false) {
+                        let target_qid = normalize_opt(input.question_id.as_deref());
+                        let target_kp = normalize_opt(input.kp_id.as_deref());
+                        let target_mistake = normalize_opt(input.mistake_id.as_deref());
+                        let target_selection = normalize_opt(input.selected_text.as_deref());
+                        let recent = agent_session_list_recent(
+                            &conn,
+                            &manifest.id,
+                            input.scope_kind.as_deref(),
+                            input.scope_id.as_deref(),
+                            target_kp.as_deref(),
+                            10,
+                        )?;
+                        for candidate in recent {
+                            if matches_target(&candidate.session)
+                                && let Ok(mut parsed) =
+                                    parse_session_state(&candidate.state_json, &manifest)
+                                && !parsed.completed
+                                && parsed.question_id == target_qid
+                                && parsed.mistake_id == target_mistake
+                                && parsed.selected_text == target_selection
+                                && parsed.defense_mode == input.defense_mode.unwrap_or(false)
+                                && (target_kp.is_none() || parsed.kp_id == target_kp)
+                            {
+                                if let Some(ep_mode) = input.epistemic_mode {
+                                    parsed.epistemic_mode = Some(ep_mode);
+                                }
+                                let vis = agent_messages_list_visible(&conn, &candidate.session.id)?;
+                                resumed = Some((candidate, parsed, !vis.is_empty()));
+                                break;
+                            }
                         }
-                        let vis = agent_messages_list_visible(&conn, &candidate.session.id)?;
-                        resumed = Some((candidate, parsed, !vis.is_empty()));
-                        break;
+                    }
+
+                    if let Some(found) = resumed {
+                        found
+                    } else {
+                        let init = pre_hydrate_session_init(&conn, &manifest, &input)?;
+                        let state_json = serde_json::to_string(&init.state)?;
+                        let created = agent_session_create(
+                            &conn,
+                            init.create_input,
+                            &manifest.id,
+                            &state_json,
+                        )?;
+                        (created, init.state, false)
                     }
                 }
-            }
+            };
 
-            if let Some(found) = resumed {
-                found
+            if generate_opening && !has_visible_messages {
+                let session_lock = acquire_session_turn_mutex(&row.session.id);
+                let _turn_guard = session_lock.lock().await;
+                let already_opened = {
+                    let conn = state.db_read()?;
+                    row = agent_session_get_row(&conn, &row.session.id)?;
+                    let mut refreshed_state = parse_session_state(&row.state_json, &manifest)?;
+                    if let Some(ep_mode) = input.epistemic_mode {
+                        refreshed_state.epistemic_mode = Some(ep_mode);
+                    }
+                    session_state = refreshed_state;
+                    !agent_messages_list_visible(&conn, &row.session.id)?.is_empty()
+                };
+                if already_opened {
+                    let conn = state.db_read()?;
+                    build_snapshot(&conn, &row, &manifest, &session_state)
+                } else {
+                    execute_agent_llm_turn(
+                        &state,
+                        &lease,
+                        &row,
+                        &manifest,
+                        &mut session_state,
+                        None,
+                        true,
+                        on_stream,
+                    )
+                    .await
+                }
+            } else if input.epistemic_mode.is_some() {
+                let conn = state.db_write_in_generation(generation)?;
+                let updated_json = serde_json::to_string(&session_state)?;
+                agent_session_update_state(&conn, &row.session.id, &updated_json, &now_iso())?;
+                row = agent_session_get_row(&conn, &row.session.id)?;
+                build_snapshot(&conn, &row, &manifest, &session_state)
             } else {
-                let init = pre_hydrate_session_init(&conn, &manifest, &input)?;
-                let state_json = serde_json::to_string(&init.state)?;
-                let created =
-                    agent_session_create(&conn, init.create_input, &manifest.id, &state_json)?;
-                (created, init.state, false)
+                let conn = state.db_read()?;
+                build_snapshot(&conn, &row, &manifest, &session_state)
             }
-        }
-    };
-
-    if generate_opening && !has_visible_messages {
-        let session_lock = acquire_session_turn_mutex(&row.session.id);
-        let _turn_guard = session_lock.lock().await;
-        let already_opened = {
-            let conn = state.db_read()?;
-            row = agent_session_get_row(&conn, &row.session.id)?;
-            let mut refreshed_state = parse_session_state(&row.state_json, &manifest)?;
-            if let Some(ep_mode) = input.epistemic_mode {
-                refreshed_state.epistemic_mode = Some(ep_mode);
-            }
-            session_state = refreshed_state;
-            !agent_messages_list_visible(&conn, &row.session.id)?.is_empty()
-        };
-        if already_opened {
-            let conn = state.db_read()?;
-            build_snapshot(&conn, &row, &manifest, &session_state)
-        } else {
-            execute_agent_llm_turn(
-                &state,
-                &row,
-                &manifest,
-                &mut session_state,
-                None,
-                true,
-                on_stream,
-            )
-            .await
-        }
-    } else if input.epistemic_mode.is_some() {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-        let updated_json = serde_json::to_string(&session_state)?;
-        agent_session_update_state(&conn, &row.session.id, &updated_json, &now_iso())?;
-        row = agent_session_get_row(&conn, &row.session.id)?;
-        build_snapshot(&conn, &row, &manifest, &session_state)
-    } else {
-        let conn = state.db_read()?;
-        build_snapshot(&conn, &row, &manifest, &session_state)
-    }
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -3264,56 +3266,68 @@ pub async fn agent_session_send_turn_with_events(
         return Err(AppError::invalid_input("Message content cannot be empty"));
     }
 
-    let session_lock = acquire_session_turn_mutex(&input.session_id);
-    let _turn_guard = session_lock.lock().await;
+    let lease = state.begin_workspace_lease()?;
 
-    let request_reveal = input.request_reveal.unwrap_or(false);
-    let finish_audit = input.finish_audit.unwrap_or(false);
+    lease
+        .scope(async {
+            let session_lock = acquire_session_turn_mutex(&input.session_id);
+            let _turn_guard = session_lock.lock().await;
 
-    let (row, manifest, mut session_state) = {
-        let conn = state.db_read()?;
-        let row = agent_session_get_row(&conn, &input.session_id)?;
-        let manifest = resolve_learning_manifest(&row.agent_id)?;
-        let mut session_state = parse_session_state(&row.state_json, &manifest)?;
+            let request_reveal = input.request_reveal.unwrap_or(false);
+            let finish_audit = input.finish_audit.unwrap_or(false);
 
-        if let Some(lang) = normalize_opt(input.out_lang.as_deref()) {
-            session_state.out_lang = if lang.to_ascii_lowercase().starts_with("zh") {
-                "zh-CN".to_string()
-            } else {
-                "en-US".to_string()
+            let (row, manifest, mut session_state) = {
+                let conn = state.db_read()?;
+                let row = agent_session_get_row(&conn, &input.session_id)?;
+                let manifest = resolve_learning_manifest(&row.agent_id)?;
+                let mut session_state = parse_session_state(&row.state_json, &manifest)?;
+
+                if let Some(lang) = normalize_opt(input.out_lang.as_deref()) {
+                    session_state.out_lang = if lang.to_ascii_lowercase().starts_with("zh") {
+                        "zh-CN".to_string()
+                    } else {
+                        "en-US".to_string()
+                    };
+                }
+
+                if let Some(ep_mode) = input.epistemic_mode {
+                    session_state.epistemic_mode = Some(ep_mode);
+                }
+
+                if session_state.turn_count >= manifest.budgets.max_turns {
+                    return Err(AppError::new(
+                        "agent_turn_budget_exceeded",
+                        format!(
+                            "Agent '{}' reached max turns ({})",
+                            manifest.id, manifest.budgets.max_turns
+                        ),
+                    ));
+                }
+
+                // Advance phase/turn_count strictly in memory; atomic persistence happens only
+                // after the LLM turn (and any tool rounds) completes successfully.
+                advance_state_before_turn(
+                    &manifest,
+                    &mut session_state,
+                    request_reveal,
+                    finish_audit,
+                );
+                (row, manifest, session_state)
             };
-        }
 
-        if let Some(ep_mode) = input.epistemic_mode {
-            session_state.epistemic_mode = Some(ep_mode);
-        }
-
-        if session_state.turn_count >= manifest.budgets.max_turns {
-            return Err(AppError::new(
-                "agent_turn_budget_exceeded",
-                format!(
-                    "Agent '{}' reached max turns ({})",
-                    manifest.id, manifest.budgets.max_turns
-                ),
-            ));
-        }
-
-        // Advance phase/turn_count strictly in memory; atomic persistence happens only
-        // after the LLM turn (and any tool rounds) completes successfully.
-        advance_state_before_turn(&manifest, &mut session_state, request_reveal, finish_audit);
-        (row, manifest, session_state)
-    };
-
-    execute_agent_llm_turn(
-        &state,
-        &row,
-        &manifest,
-        &mut session_state,
-        Some(&trimmed_content),
-        false,
-        on_stream,
-    )
-    .await
+            execute_agent_llm_turn(
+                &state,
+                &lease,
+                &row,
+                &manifest,
+                &mut session_state,
+                Some(&trimmed_content),
+                false,
+                on_stream,
+            )
+            .await
+        })
+        .await
 }
 
 #[cfg(test)]

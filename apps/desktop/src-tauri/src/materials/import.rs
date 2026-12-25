@@ -1729,7 +1729,7 @@ where
 {
     let emit = Arc::new(on_event);
     let (existing, path) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, &material_id)?;
         let path = super::resolve_material_file_path(&conn, &state.data_dir, &material_id)?;
         (mat, path.to_string_lossy().into_owned())
@@ -1768,7 +1768,7 @@ where
 {
     let emit = Arc::new(on_event);
     let existing = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, &material_id)?;
         mat
     };
@@ -1826,6 +1826,44 @@ async fn import_material_inner<F>(
 where
     F: Fn(ImportEvent) + Send + Sync + 'static,
 {
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
+    lease
+        .scope(async {
+            import_material_leased(
+                state,
+                &lease,
+                generation,
+                path,
+                course_id,
+                enable_vision,
+                force_existing_id,
+                external_source_override,
+                bypass_cache,
+                emit,
+            )
+            .await
+        })
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_material_leased<F>(
+    state: &Arc<AppState>,
+    lease: &crate::state::WorkspaceLease,
+    generation: u64,
+    path: String,
+    course_id: Option<String>,
+    enable_vision: Option<bool>,
+    force_existing_id: Option<String>,
+    external_source_override: Option<(String, Option<String>)>,
+    bypass_cache: bool,
+    emit: Arc<F>,
+) -> AppResult<Material>
+where
+    F: Fn(ImportEvent) + Send + Sync + 'static,
+{
     let requested_course_id = course_id
         .as_deref()
         .map(str::trim)
@@ -1833,7 +1871,7 @@ where
         .map(ToOwned::to_owned);
 
     let lock_key = if let Some(ref existing_id) = force_existing_id {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, existing_id)?;
         let scope_key = import_scope_lock_prefix(&conn, &mat.course_id)?;
         format!("{scope_key}:existing:{}", mat.id)
@@ -1850,7 +1888,7 @@ where
         let _ = MaterialKind::from_extension(&ext_pre)?;
 
         let scope_key = if let Some(ref cid) = requested_course_id {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             import_scope_lock_prefix(&conn, cid)?
         } else {
             "implicit".to_string()
@@ -1864,9 +1902,12 @@ where
     };
 
     let _import_guard = acquire_import_lock(state, &lock_key).await?;
+    if lease.is_cancelled() {
+        return Err(AppError::cancelled("Workspace restore in progress"));
+    }
 
     let force_existing = if let Some(ref existing_id) = force_existing_id {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, existing_id)?;
         Some(mat)
     } else {
@@ -1916,7 +1957,7 @@ where
         });
 
     if let Some(ref cid) = requested_course_id {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let _ = get_course(&conn, cid)?;
     }
 
@@ -1932,14 +1973,14 @@ where
     // 1. Check active duplicate in target scope (skip when explicitly re-indexing an existing material)
     if upgrading_existing.is_none() {
         let existing_opt = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             find_active_duplicate(&conn, requested_course_id.as_deref(), &sha256)?
         };
         if let Some(mut existing) = existing_opt {
             // Re-selecting an older import supplies the original filename again.
             // The duplicate lookup already verified both the course and content hash.
             if is_slide_counter(&existing.title) && !is_slide_counter(&file_stem) {
-                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                let conn = state.db_write_in_generation(generation)?;
                 conn.execute(
                     "UPDATE material SET title = ?1, updated_at = ?2
                      WHERE id = ?3 AND title = ?4 AND deleted_at IS NULL
@@ -1963,7 +2004,7 @@ where
             }
 
             let cached_opt = {
-                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                let conn = state.db_read()?;
                 load_material_cache(&conn, &sha256)?
             };
             if let Some(cached) = cached_opt
@@ -1980,7 +2021,7 @@ where
         } else {
             // Repair an incomplete/failed duplicate in-place instead of leaving a broken row behind.
             let stale_opt = {
-                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                let conn = state.db_read()?;
                 find_incomplete_duplicate(&conn, requested_course_id.as_deref(), &sha256)?
             };
             if let Some(stale) = stale_opt {
@@ -1992,7 +2033,7 @@ where
     // 2. Check material_cache by sha256
     if !bypass_cache && cache_hit_for_hydration.is_none() && upgrading_existing.is_none() {
         let cached_opt = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             load_material_cache(&conn, &sha256)?
         };
 
@@ -2015,9 +2056,9 @@ where
         let slides_dir = asset_dir.join("slides");
 
         let hydrate_res: AppResult<Material> = (|| {
+            let mut conn = state.db_write_in_generation(generation)?;
             std::fs::create_dir_all(&materials_dir)?;
             std::fs::copy(&src_path, &dest_file)?;
-            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
             hydrate_from_cache(
                 &mut conn,
                 CacheHydrationParams {
@@ -2077,7 +2118,7 @@ where
             return Ok((existing.course_id.clone(), None));
         }
 
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let now = now_millis();
         let tx = conn.transaction()?;
         let (cid, implicit_cid) = match requested_course_id {
@@ -2145,7 +2186,7 @@ where
             if prog.stage == "ocr" && !switched_to_ocr {
                 switched_to_ocr = true;
                 if let Some(ref mid) = mat_id_prog
-                    && let Ok(conn) = state_prog.db.lock()
+                    && let Ok(conn) = state_prog.db_write_in_generation(generation)
                 {
                     let _ = conn.execute(
                         "UPDATE material SET parse_status = 'ocr', updated_at = ?2 WHERE id = ?1",
@@ -2221,7 +2262,7 @@ where
             (parsed.doctree, parsed.pending_ocr_pages)
         }
         Err(err) => {
-            if let Ok(mut conn) = state.db.lock() {
+            if let Ok(mut conn) = state.db_write_in_generation(generation) {
                 cleanup_failed_import(
                     &mut conn,
                     db_mat_id_for_cleanup,
@@ -2236,9 +2277,24 @@ where
         }
     };
 
+    if lease.is_cancelled() {
+        if let Ok(mut conn) = state.db_write_in_generation(generation) {
+            cleanup_failed_import(
+                &mut conn,
+                db_mat_id_for_cleanup,
+                created_implicit_course_id.as_deref(),
+                Some(&dest_file),
+                Some(&asset_dir),
+            );
+        } else {
+            remove_import_files(Some(&dest_file), Some(&asset_dir));
+        }
+        return Err(AppError::cancelled("Workspace restore in progress"));
+    }
+
     if !pending_ocr_pages.is_empty() {
         if upgrading_existing.is_none()
-            && let Ok(conn) = state.db.lock()
+            && let Ok(conn) = state.db_write_in_generation(generation)
         {
             let _ = conn.execute(
                 "UPDATE material SET parse_status = 'ocr', updated_at = ?2 WHERE id = ?1",
@@ -2360,7 +2416,7 @@ where
 
     // Embedding
     if upgrading_existing.is_none()
-        && let Ok(conn) = state.db.lock()
+        && let Ok(conn) = state.db_write_in_generation(generation)
     {
         let _ = conn.execute(
             "UPDATE material SET parse_status = 'embedding', updated_at = ?2 WHERE id = ?1",
@@ -2377,6 +2433,20 @@ where
 
     let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(chunks.len());
     for batch in chunks.chunks(EMBED_BATCH_SIZE) {
+        if lease.is_cancelled() {
+            if let Ok(mut conn) = state.db_write_in_generation(generation) {
+                cleanup_failed_import(
+                    &mut conn,
+                    db_mat_id_for_cleanup,
+                    created_implicit_course_id.as_deref(),
+                    Some(&dest_file),
+                    Some(&asset_dir),
+                );
+            } else {
+                remove_import_files(Some(&dest_file), Some(&asset_dir));
+            }
+            return Err(AppError::cancelled("Workspace restore in progress"));
+        }
         let texts: Vec<String> = batch.iter().map(|c| c.text.clone()).collect();
         let embed_res = state
             .sidecar
@@ -2389,7 +2459,7 @@ where
         let resp = match embed_res {
             Ok(r) => r,
             Err(err) => {
-                if let Ok(mut conn) = state.db.lock() {
+                if let Ok(mut conn) = state.db_write_in_generation(generation) {
                     cleanup_failed_import(
                         &mut conn,
                         db_mat_id_for_cleanup,
@@ -2413,7 +2483,7 @@ where
                 resp.dim,
                 batch.len()
             ));
-            if let Ok(mut conn) = state.db.lock() {
+            if let Ok(mut conn) = state.db_write_in_generation(generation) {
                 cleanup_failed_import(
                     &mut conn,
                     db_mat_id_for_cleanup,
@@ -2461,7 +2531,7 @@ where
     // Precompute old -> new section/chunk similarity mappings OUTSIDE state.db.lock() and BEFORE opening the SQLite write transaction.
     let precomputed_remap = if upgrading_existing.is_some() {
         let (old_sections, old_chunks) = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             snapshot_old_material_rows(&conn, &target_material_id)?
         };
         let plan = compute_material_remap_plan(&old_sections, &old_chunks, &sections, &chunks);
@@ -2476,7 +2546,7 @@ where
         let chunks_json = serde_json::to_string(&chunks)?;
         let slides_json = serde_json::to_string(&cached_slides)?;
 
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let now = now_millis();
         let tx = conn.transaction()?;
 
@@ -2654,7 +2724,7 @@ where
     let (material, old_files_opt) = match persist_res {
         Ok(res) => res,
         Err(err) => {
-            if let Ok(mut conn) = state.db.lock() {
+            if let Ok(mut conn) = state.db_write_in_generation(generation) {
                 cleanup_failed_import(
                     &mut conn,
                     db_mat_id_for_cleanup,

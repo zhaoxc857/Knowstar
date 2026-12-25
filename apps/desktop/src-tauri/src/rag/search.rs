@@ -427,6 +427,18 @@ fn lexical_index_cache() -> &'static Mutex<LexicalIndexCache> {
     LEXICAL_INDEX_CACHE.get_or_init(|| Mutex::new(LexicalIndexCache::default()))
 }
 
+pub(crate) fn clear_rag_caches() {
+    if let Ok(mut cache) = query_embed_cache().lock() {
+        *cache = QueryEmbedCache::default();
+    }
+    if let Ok(mut cache) = hybrid_search_cache().lock() {
+        *cache = HybridSearchCache::default();
+    }
+    if let Ok(mut cache) = lexical_index_cache().lock() {
+        *cache = LexicalIndexCache::default();
+    }
+}
+
 fn db_main_file_path(conn: &Connection) -> String {
     let mut stmt = match conn.prepare("PRAGMA database_list") {
         Ok(s) => s,

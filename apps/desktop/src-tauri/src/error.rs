@@ -250,6 +250,14 @@ impl AppError {
             format!("Zotero import failed: {reason}"),
         )
     }
+
+    pub fn backup_busy(message: impl Into<String>) -> Self {
+        Self::new("backup_busy", message)
+    }
+
+    pub fn backup_rollback_incomplete(message: impl Into<String>) -> Self {
+        Self::new("backup_rollback_incomplete", message)
+    }
 }
 
 impl fmt::Display for AppError {

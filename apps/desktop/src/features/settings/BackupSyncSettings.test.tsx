@@ -1,5 +1,6 @@
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { open, save } from "@tauri-apps/plugin-dialog";
+import { QueryClient } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
@@ -346,5 +347,131 @@ describe("BackupSyncSettings", () => {
     expect(await screen.findByTestId("sync-transfer-success")).toHaveTextContent(
       "pre-restore-remote",
     );
+  });
+
+  it("invalidates query cache only on applied restores and localizes backup_busy and backup_rollback_incomplete errors", async () => {
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+
+    vi.mocked(open).mockResolvedValue("C:\\Backups\\snap.ksbackup");
+    let restoreAttempt = 0;
+
+    mockIPC((cmd, args) => {
+      if (cmd === "sync_config_get") {
+        return makeInitialSyncConfig({
+          provider: "s3",
+          endpointUrl: "https://r2.example.com",
+          bucket: "my-bucket",
+          accessKeyId: "AKIA_TEST",
+          hasSecret: true,
+        });
+      }
+      if (cmd === "backup_inspect_snapshot") return SAMPLE_MANIFEST;
+      if (cmd === "backup_restore_snapshot") {
+        restoreAttempt += 1;
+        if (restoreAttempt === 1) {
+          throw {
+            code: "backup_busy",
+            message: "Timed out waiting for active workspace operations to finish",
+          };
+        }
+        if (restoreAttempt === 2) {
+          throw {
+            code: "backup_rollback_incomplete",
+            message: "Preserve C:\\knowstar\\.restore-safety\\pre-restore-9 before manual recovery",
+          };
+        }
+        const res: BackupRestoreResult = {
+          restoredFiles: 2,
+          safetyBackupPath: "C:\\knowstar\\.restore-safety\\pre-restore-ok",
+          restoredAt: "2026-12-25T10:00:00Z",
+          manifest: SAMPLE_MANIFEST,
+        };
+        return res;
+      }
+      if (cmd === "sync_pull_snapshot") {
+        const { dryRun } = args as { passphrase: string; dryRun: boolean };
+        const res: RemoteSyncTransferResult = {
+          direction: "pull",
+          dryRun,
+          applied: !dryRun,
+          bytesTransferred: 1024,
+          remoteLocation: "https://r2.example.com/my-bucket/knowstar-workspace.ksbackup",
+          localDeviceId: "ks-local-device-01",
+          remoteDeviceId: "ks-remote-device-99",
+          conflictDetected: false,
+          conflictReason: null,
+          safetyBackupPath: dryRun ? null : "C:\\knowstar\\.restore-safety\\pre-restore-pull",
+          manifest: SAMPLE_MANIFEST,
+        };
+        return res;
+      }
+      return undefined;
+    });
+
+    const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    renderWithProviders(<BackupSyncSettings />);
+
+    // Inspect local snapshot
+    fireEvent.click(screen.getByTestId("backup-inspect-browse"));
+    await waitFor(() =>
+      expect(screen.getByTestId("backup-inspect-path")).toHaveValue("C:\\Backups\\snap.ksbackup"),
+    );
+    fireEvent.change(screen.getByTestId("backup-inspect-passphrase"), {
+      target: { value: "good-pass" },
+    });
+    fireEvent.click(screen.getByTestId("backup-inspect-btn"));
+    await screen.findByTestId("backup-manifest-preview");
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    const submitLocalRestore = () => {
+      fireEvent.click(screen.getByTestId("backup-open-restore-modal"));
+      fireEvent.click(screen.getByTestId("backup-restore-ack-checkbox"));
+      fireEvent.change(screen.getByTestId("backup-restore-keyword-input"), {
+        target: { value: "RESTORE" },
+      });
+      fireEvent.click(screen.getByTestId("backup-restore-confirm-btn"));
+    };
+
+    // 1. backup_busy error is localized (never generic "Unknown error") and does NOT invalidate cache
+    submitLocalRestore();
+    const busyAlert = await screen.findByTestId("backup-restore-error");
+    expect(busyAlert.textContent).not.toContain("Unknown error");
+    expect(busyAlert).toHaveTextContent(/backup or restore operation is already in progress/i);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // 2. backup_rollback_incomplete error is localized with .restore-safety guidance and does NOT invalidate cache
+    submitLocalRestore();
+    await waitFor(() => expect(restoreAttempt).toBe(2));
+    const rollbackAlert = await screen.findByTestId("backup-restore-error");
+    expect(rollbackAlert.textContent).not.toContain("Unknown error");
+    expect(rollbackAlert).toHaveTextContent(/rollback could not complete/i);
+    expect(rollbackAlert).toHaveTextContent(".restore-safety");
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // 3. Successful local restore invalidates all React Query caches
+    submitLocalRestore();
+    await screen.findByTestId("backup-restore-success");
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
+
+    // 4. Remote dry-run preview does NOT invalidate caches, while applied pull DOES invalidate caches
+    invalidateSpy.mockClear();
+    await screen.findByTestId("sync-passphrase-input");
+    fireEvent.change(screen.getByTestId("sync-passphrase-input"), {
+      target: { value: "sync-pass" },
+    });
+    fireEvent.click(screen.getByTestId("sync-pull-inspect-btn"));
+    await screen.findByTestId("sync-remote-preview");
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByTestId("sync-pull-restore-btn"));
+    fireEvent.click(screen.getByTestId("backup-restore-ack-checkbox"));
+    fireEvent.change(screen.getByTestId("backup-restore-keyword-input"), {
+      target: { value: "RESTORE" },
+    });
+    fireEvent.click(screen.getByTestId("backup-restore-confirm-btn"));
+    await screen.findByTestId("sync-transfer-success");
+    expect(invalidateSpy).toHaveBeenCalledTimes(1);
   });
 });

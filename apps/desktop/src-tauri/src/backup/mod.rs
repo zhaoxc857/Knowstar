@@ -8,6 +8,7 @@ pub mod snapshot;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use chrono::Utc;
 use tauri::State;
@@ -21,12 +22,13 @@ use crate::backup::remote::{
 };
 use crate::backup::snapshot::{
     BackupExportResult, BackupManifest, BackupRestoreResult, KV_DEVICE_ID_KEY,
-    MAX_TOTAL_UNCOMPRESSED_BYTES, build_workspace_snapshot_zip, get_or_create_device_id,
-    inspect_snapshot_zip_bytes, restore_workspace_from_zip_bytes, write_atomic_file,
+    MAX_TOTAL_UNCOMPRESSED_BYTES, PostDirSwapHook, build_workspace_snapshot_zip,
+    get_or_create_device_id, inspect_snapshot_zip_bytes,
+    restore_workspace_from_zip_bytes_with_hook, write_atomic_file,
 };
 use crate::error::{AppError, AppResult};
 use crate::research::download::DownloadPolicy;
-use crate::state::AppState;
+use crate::state::{AppState, DEFAULT_MAINTENANCE_DRAIN_TIMEOUT};
 
 fn validate_local_file_path(raw: &str, field_name: &str) -> AppResult<PathBuf> {
     let trimmed = raw.trim();
@@ -61,9 +63,10 @@ pub fn export_snapshot_blocking(
     include_wallpapers: bool,
 ) -> AppResult<BackupExportResult> {
     crypto::validate_passphrase(password)?;
+    let lease = state.begin_workspace_lease()?;
 
     let (zip_bytes, manifest) = {
-        let conn = state.db_write()?;
+        let conn = state.db_write_in_generation(lease.generation())?;
         build_workspace_snapshot_zip(&conn, &state.data_dir, &state.app_version, include_wallpapers)?
     };
 
@@ -86,20 +89,74 @@ pub fn inspect_snapshot_blocking(input_path: &Path, password: &str) -> AppResult
     inspect_snapshot_zip_bytes(&zip_bytes)
 }
 
+type PostRestoreDbHook<'a> =
+    Option<&'a dyn Fn(&rusqlite::Connection, &BackupRestoreResult) -> AppResult<()>>;
+
+/// Unified workspace restore barrier shared by local `restore_snapshot_blocking` and remote
+/// `pull_snapshot_with_policy(..., dry_run = false)`.
+///
+/// Caller must have already decrypted `zip_bytes` and passed `inspect_snapshot_zip_bytes(&zip_bytes)?`
+/// BEFORE invoking this barrier so corrupt archives or wrong passphrases never interrupt active tasks.
+fn apply_verified_snapshot_with_barrier(
+    state: &AppState,
+    zip_bytes: &[u8],
+    preserve_kv_keys: &[&str],
+    drain_timeout: Duration,
+    post_dir_swap_hook: PostDirSwapHook<'_>,
+    post_restore_db_hook: PostRestoreDbHook<'_>,
+) -> AppResult<BackupRestoreResult> {
+    state.run_workspace_restore_maintenance(drain_timeout, |writer| {
+        let restore_res = restore_workspace_from_zip_bytes_with_hook(
+            writer,
+            &state.data_dir,
+            zip_bytes,
+            preserve_kv_keys,
+            post_dir_swap_hook,
+        )?;
+        if let Some(after_db_hook) = post_restore_db_hook {
+            after_db_hook(writer, &restore_res)?;
+        }
+        Ok(restore_res)
+    })
+}
+
 pub fn restore_snapshot_blocking(
     state: &AppState,
     input_path: &Path,
     password: &str,
 ) -> AppResult<BackupRestoreResult> {
+    restore_snapshot_blocking_with_options(
+        state,
+        input_path,
+        password,
+        DEFAULT_MAINTENANCE_DRAIN_TIMEOUT,
+        None,
+    )
+}
+
+pub(crate) fn restore_snapshot_blocking_with_options(
+    state: &AppState,
+    input_path: &Path,
+    password: &str,
+    drain_timeout: Duration,
+    post_dir_swap_hook: PostDirSwapHook<'_>,
+) -> AppResult<BackupRestoreResult> {
     crypto::validate_passphrase(password)?;
+    state.ensure_restore_not_active()?;
     let encrypted = read_encrypted_backup_file(input_path)?;
     let (_, zip_bytes) = crypto::decrypt_bytes(&encrypted, password)?;
 
-    // Fail fast on corrupt or incompatible snapshot before locking the live DB writer.
+    // Step 1: Preflight archive integrity & schema compatibility outside the barrier.
     inspect_snapshot_zip_bytes(&zip_bytes)?;
 
-    let mut writer = state.db_write()?;
-    restore_workspace_from_zip_bytes(&mut writer, &state.data_dir, &zip_bytes, &[])
+    apply_verified_snapshot_with_barrier(
+        state,
+        &zip_bytes,
+        &[],
+        drain_timeout,
+        post_dir_swap_hook,
+        None,
+    )
 }
 
 pub async fn push_snapshot_with_policy(
@@ -109,9 +166,11 @@ pub async fn push_snapshot_with_policy(
     policy: DownloadPolicy,
 ) -> AppResult<RemoteSyncTransferResult> {
     crypto::validate_passphrase(passphrase)?;
+    let lease = state.begin_workspace_lease()?;
+    let lease_gen = lease.generation();
 
     let (cfg, local_device_id) = {
-        let conn = state.db_write()?;
+        let conn = state.db_write_in_generation(lease_gen)?;
         let cfg = load_stored_sync_config(&conn)?;
         if cfg.provider == RemoteSyncProvider::Disabled {
             return Err(sync_not_configured(
@@ -138,7 +197,7 @@ pub async fn push_snapshot_with_policy(
     let pw = passphrase.to_string();
     let (encrypted_bytes, manifest) = tokio::task::spawn_blocking(move || {
         let (zip_bytes, manifest) = {
-            let conn = state_clone.db_write()?;
+            let conn = state_clone.db_write_in_generation(lease_gen)?;
             build_workspace_snapshot_zip(
                 &conn,
                 &state_clone.data_dir,
@@ -152,6 +211,10 @@ pub async fn push_snapshot_with_policy(
     .await
     .map_err(|e| AppError::unknown(format!("Backup snapshot task failed: {e}")))??;
 
+    if lease.is_cancelled() {
+        return Err(AppError::cancelled("Workspace restore in progress"));
+    }
+
     let bytes_transferred = encrypted_bytes.len() as u64;
     let remote_location = push_remote_snapshot_bytes(
         &cfg,
@@ -162,13 +225,14 @@ pub async fn push_snapshot_with_policy(
     .await?;
 
     {
-        let conn = state.db_write()?;
+        let conn = state.db_write_in_generation(lease_gen)?;
         let mut updated_cfg = load_stored_sync_config(&conn)?;
         updated_cfg.last_pushed_at = Some(Utc::now().to_rfc3339());
         updated_cfg.last_remote_device_id = Some(manifest.device_id.clone());
         updated_cfg.last_remote_created_at = Some(manifest.created_at.clone());
         save_stored_sync_config(&conn, &updated_cfg)?;
     }
+    drop(lease);
 
     Ok(RemoteSyncTransferResult {
         direction: "push".to_string(),
@@ -191,9 +255,50 @@ pub async fn pull_snapshot_with_policy(
     dry_run: bool,
     policy: DownloadPolicy,
 ) -> AppResult<RemoteSyncTransferResult> {
+    pull_snapshot_with_policy_and_timeout(
+        state,
+        passphrase,
+        dry_run,
+        policy,
+        DEFAULT_MAINTENANCE_DRAIN_TIMEOUT,
+    )
+    .await
+}
+
+pub(crate) async fn pull_snapshot_with_policy_and_timeout(
+    state: &Arc<AppState>,
+    passphrase: &str,
+    dry_run: bool,
+    policy: DownloadPolicy,
+    drain_timeout: Duration,
+) -> AppResult<RemoteSyncTransferResult> {
+    use rusqlite::OptionalExtension;
+
     crypto::validate_passphrase(passphrase)?;
 
-    let (cfg, local_device_id) = {
+    let (cfg, local_device_id) = if dry_run {
+        // Pure read-only lookup for dry-run preview: zero DB mutation, zero barrier entry.
+        let conn = state.db_read()?;
+        let cfg = load_stored_sync_config(&conn)?;
+        if cfg.provider == RemoteSyncProvider::Disabled {
+            return Err(sync_not_configured(
+                "Remote sync is disabled; configure WebDAV or S3 before pulling",
+            ));
+        }
+        let existing_dev: Option<String> = conn
+            .query_row(
+                "SELECT value FROM kv WHERE key = ?1",
+                [KV_DEVICE_ID_KEY],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let dev = existing_dev
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "ks-preview-device".to_string());
+        (cfg, dev)
+    } else {
+        state.ensure_restore_not_active()?;
         let conn = state.db_write()?;
         let cfg = load_stored_sync_config(&conn)?;
         if cfg.provider == RemoteSyncProvider::Disabled {
@@ -216,6 +321,7 @@ pub async fn pull_snapshot_with_policy(
 
     let (manifest, conflict_detected, conflict_reason, safety_backup_path, applied) =
         tokio::task::spawn_blocking(move || {
+            // Step 1: Decrypt & preflight outside the workspace restore barrier.
             let (_, zip_bytes) = crypto::decrypt_bytes(&encrypted_bytes, &pw)?;
             let manifest = inspect_snapshot_zip_bytes(&zip_bytes)?;
             let (conflict_detected, conflict_reason) = evaluate_remote_conflict(
@@ -234,19 +340,25 @@ pub async fn pull_snapshot_with_policy(
                 ));
             }
 
-            let mut writer = state_clone.db_write()?;
-            let restore_res = restore_workspace_from_zip_bytes(
-                &mut writer,
-                &state_clone.data_dir,
+            let update_sync_meta =
+                |writer: &rusqlite::Connection, restore_res: &BackupRestoreResult| -> AppResult<()> {
+                    let mut updated_cfg = load_stored_sync_config(writer)?;
+                    updated_cfg.last_pulled_at = Some(Utc::now().to_rfc3339());
+                    updated_cfg.last_remote_device_id = Some(restore_res.manifest.device_id.clone());
+                    updated_cfg.last_remote_created_at =
+                        Some(restore_res.manifest.created_at.clone());
+                    save_stored_sync_config(writer, &updated_cfg)?;
+                    Ok(())
+                };
+
+            let restore_res = apply_verified_snapshot_with_barrier(
+                &state_clone,
                 &zip_bytes,
                 &[KV_DEVICE_ID_KEY, KV_REMOTE_SYNC_CONFIG_KEY],
+                drain_timeout,
+                None,
+                Some(&update_sync_meta),
             )?;
-
-            let mut updated_cfg = load_stored_sync_config(&writer)?;
-            updated_cfg.last_pulled_at = Some(Utc::now().to_rfc3339());
-            updated_cfg.last_remote_device_id = Some(restore_res.manifest.device_id.clone());
-            updated_cfg.last_remote_created_at = Some(restore_res.manifest.created_at.clone());
-            save_stored_sync_config(&writer, &updated_cfg)?;
 
             Ok((
                 restore_res.manifest,
@@ -677,5 +789,889 @@ mod tests {
             fs::read(dir_b.path().join("materials").join("raft.pdf")).unwrap(),
             b"%PDF-raft"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tdd_1_restore_cancels_active_stream_and_blocks_late_generation_writeback() {
+        use crate::llm::ModelCaps;
+        use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
+        use crate::settings::{AppSettings, ModelRef, ModelRole, Theme, set_settings};
+        use crate::tutor::repo::tutor_session_create;
+        use crate::tutor::stream::tutor_send_with_emitter;
+        use crate::tutor::types::{CreateTutorSessionInput, TutorSendInput};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let llm_server = MockServer::start().await;
+        let llm_entered = Arc::new(tokio::sync::Notify::new());
+        let llm_entered_responder = Arc::clone(&llm_entered);
+        let llm_release = Arc::new(tokio::sync::Notify::new());
+        let llm_release_responder = Arc::clone(&llm_release);
+
+        struct GatedSseResponder {
+            entered: Arc<tokio::sync::Notify>,
+            release: Arc<tokio::sync::Notify>,
+        }
+        impl Respond for GatedSseResponder {
+            fn respond(&self, _req: &Request) -> ResponseTemplate {
+                self.entered.notify_waiters();
+                let rel = Arc::clone(&self.release);
+                let _ = std::thread::spawn(move || {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_time()
+                        .build()
+                        .unwrap();
+                    rt.block_on(async {
+                        let _ = tokio::time::timeout(Duration::from_millis(250), rel.notified()).await;
+                    });
+                })
+                .join();
+                let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"STALE_PRE_RESTORE_REPLY\"}}]}\n\ndata: [DONE]\n\n";
+                ResponseTemplate::new(200)
+                    .insert_header("content-type", "text/event-stream")
+                    .set_body_string(sse)
+            }
+        }
+
+        Mock::given(method("POST"))
+            .and(path("/v1/chat/completions"))
+            .respond_with(GatedSseResponder {
+                entered: llm_entered_responder,
+                release: llm_release_responder,
+            })
+            .mount(&llm_server)
+            .await;
+
+        let dir = tempdir().unwrap();
+        let state = make_file_backed_state(dir.path());
+        let now = now_millis();
+
+        // 1. Seed clean baseline workspace and export Snapshot A
+        {
+            let conn = state.db_write().unwrap();
+            conn.execute(
+                "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+                 VALUES ('c_clean', 'Clean Snapshot Course', 0, ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.path().join("materials")).unwrap();
+        fs::write(dir.path().join("materials").join("clean.txt"), b"CLEAN_V1").unwrap();
+
+        let backup_path = dir.path().join("clean.ksbackup");
+        export_snapshot_blocking(&state, &backup_path, "barrier-pass-123", false).unwrap();
+
+        // 2. Configure mock provider & start an in-flight tutor stream + an in-flight leased worker
+        let session_id = {
+            let conn = state.db_write().unwrap();
+            let prov = upsert_provider(
+                &conn,
+                state.secrets.as_ref(),
+                ProviderInput {
+                    id: None,
+                    name: "MockLLM".to_string(),
+                    kind: ProviderKind::OpenaiCompatible,
+                    base_url: format!("{}/v1", llm_server.uri()),
+                    api_key: Some("sk-mock".to_string()),
+                },
+            )
+            .unwrap();
+            set_model_caps(
+                &conn,
+                &prov.id,
+                "gpt-test",
+                &ModelCaps {
+                    vision: false,
+                    json: true,
+                    tools: true,
+                    reasoning: false,
+                    context_window: Some(16_000),
+                },
+            )
+            .unwrap();
+            let mut roles = HashMap::new();
+            roles.insert(
+                ModelRole::Main,
+                ModelRef {
+                    provider_id: prov.id,
+                    model: "gpt-test".to_string(),
+                },
+            );
+            set_settings(
+                &conn,
+                &AppSettings {
+                    ui_lang: "en-US".to_string(),
+                    output_lang: Some("en-US".to_string()),
+                    theme: Theme::Light,
+                    roles,
+                    onboarding_completed: true,
+                    ..AppSettings::default()
+                },
+            )
+            .unwrap();
+            tutor_session_create(
+                &conn,
+                CreateTutorSessionInput {
+                    scope_type: Some("course".to_string()),
+                    scope_id: Some("c_clean".to_string()),
+                    title: Some("Pre-restore chat".to_string()),
+                    ..CreateTutorSessionInput::default()
+                },
+            )
+            .unwrap()
+            .id
+        };
+
+        let _ack = tutor_send_with_emitter(
+            Arc::clone(&state),
+            TutorSendInput {
+                session_id: session_id.clone(),
+                content: "Explain quantum tunneling".to_string(),
+                role: None,
+                provider_id: None,
+                model_id: None,
+                material_id: None,
+                target_page: None,
+                kp_id: None,
+                mistake_id: None,
+                artifact_id: None,
+                context_snippet: None,
+                top_k: None,
+                out_lang: Some("en-US".to_string()),
+                addon_skill_ids: None,
+                smart_skill_mode: Some(false),
+            },
+            Arc::new(|_| {}),
+        )
+        .await
+        .unwrap();
+
+        // Wait until the stream is genuinely mid-flight awaiting LLM I/O (not holding state.db)
+        llm_entered.notified().await;
+        assert!(
+            !state.streams.lock().unwrap().is_empty(),
+            "tutor stream must be active before restore"
+        );
+
+        // Also capture a pre-restore generation token from an old worker that attempts a late write-back AFTER restore
+        let pre_restore_lease = state.begin_workspace_lease().unwrap();
+        let old_gen = pre_restore_lease.generation();
+        drop(pre_restore_lease);
+
+        let streams_drained_before_swap = Arc::new(AtomicBool::new(false));
+        let streams_drained_flag = Arc::clone(&streams_drained_before_swap);
+        let state_for_hook = Arc::clone(&state);
+
+        let state_for_restore = Arc::clone(&state);
+        let bp_clone = backup_path.clone();
+        let restore_handle = tokio::task::spawn_blocking(move || {
+            let hook = || {
+                let empty = state_for_hook.streams.lock().unwrap().is_empty();
+                streams_drained_flag.store(empty, Ordering::SeqCst);
+                Ok(())
+            };
+            restore_snapshot_blocking_with_options(
+                &state_for_restore,
+                &bp_clone,
+                "barrier-pass-123",
+                Duration::from_secs(5),
+                Some(&hook),
+            )
+        });
+
+        let restore_res = restore_handle.await.unwrap().unwrap();
+        assert_eq!(restore_res.restored_files, 2);
+        llm_release.notify_waiters();
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        assert!(
+            streams_drained_before_swap.load(Ordering::SeqCst),
+            "Active streams must be cancelled and drained BEFORE directory/SQLite swap begins"
+        );
+
+        // Simulate late write-back from a detached pre-restore worker holding old generation `old_gen`
+        let late_write_res = state.db_write_in_generation(old_gen).and_then(|conn| {
+            conn.execute(
+                "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+                 VALUES ('c_late_pollution', 'Stale Pre-Restore Worker Output', 0, ?1, ?1)",
+                [now],
+            )?;
+            Ok(())
+        });
+        assert!(
+            late_write_res.is_err(),
+            "Late write-back from pre-restore generation must be rejected"
+        );
+
+        // Verify restored DB is 100% clean: zero stale worker rows and zero post-snapshot tutor messages!
+        let reader = state.db_read().unwrap();
+        let late_courses: i64 = reader
+            .query_row(
+                "SELECT COUNT(*) FROM course WHERE id = 'c_late_pollution'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(late_courses, 0, "Restored DB was polluted by late worker write-back");
+
+        let tutor_msgs: i64 = reader
+            .query_row("SELECT COUNT(*) FROM tutor_message", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            tutor_msgs, 0,
+            "Restored DB was polluted by late in-flight tutor stream finalization"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn tdd_2_concurrent_local_restore_and_remote_pull_reject_contender_with_backup_busy() {
+        type GetGate = (
+            tokio::sync::oneshot::Sender<()>,
+            std::sync::mpsc::Receiver<()>,
+        );
+        struct GatedGetObjectResponder {
+            blob: Arc<Mutex<Option<Vec<u8>>>>,
+            get_gate: Arc<Mutex<Option<GetGate>>>,
+        }
+        impl Respond for GatedGetObjectResponder {
+            fn respond(&self, request: &Request) -> ResponseTemplate {
+                match request.method.as_str() {
+                    "PUT" => {
+                        *self.blob.lock().unwrap() = Some(request.body.clone());
+                        ResponseTemplate::new(201)
+                    }
+                    "GET" => {
+                        let gate = self.get_gate.lock().unwrap().take();
+                        if let Some((started_tx, release_rx)) = gate {
+                            let _ = started_tx.send(());
+                            let _ = release_rx.recv_timeout(Duration::from_secs(5));
+                        }
+                        match self.blob.lock().unwrap().clone() {
+                            Some(bytes) => ResponseTemplate::new(200).set_body_bytes(bytes),
+                            None => ResponseTemplate::new(404),
+                        }
+                    }
+                    _ => ResponseTemplate::new(405),
+                }
+            }
+        }
+
+        let server = MockServer::start().await;
+        let stored_blob: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let get_gate: Arc<Mutex<Option<GetGate>>> = Arc::new(Mutex::new(None));
+
+        Mock::given(method("PUT"))
+            .and(path("/knowstar-sync/workspace.ksbackup"))
+            .and(header_exists("authorization"))
+            .respond_with(GatedGetObjectResponder {
+                blob: Arc::clone(&stored_blob),
+                get_gate: Arc::clone(&get_gate),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/knowstar-sync/workspace.ksbackup"))
+            .and(header_exists("authorization"))
+            .respond_with(GatedGetObjectResponder {
+                blob: Arc::clone(&stored_blob),
+                get_gate: Arc::clone(&get_gate),
+            })
+            .mount(&server)
+            .await;
+
+        let policy = DownloadPolicy::test_allow_http_loopback();
+        let dir = tempdir().unwrap();
+        let state = make_file_backed_state(dir.path());
+        {
+            let conn = state.db_write().unwrap();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+                 VALUES ('c_conc', 'Concurrent Barrier Course', 0, ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            set_sync_config_with_https_policy(
+                &conn,
+                state.secrets.as_ref(),
+                &RemoteSyncConfigInput {
+                    provider: RemoteSyncProvider::S3,
+                    endpoint_url: server.uri(),
+                    remote_path: "workspace.ksbackup".to_string(),
+                    username: String::new(),
+                    auth_mode: WebDavAuthMode::Basic,
+                    bucket: "knowstar-sync".to_string(),
+                    region: "auto".to_string(),
+                    access_key_id: "AKIA_CONC".to_string(),
+                    secret: Some("secret-conc".to_string()),
+                    clear_secret: None,
+                },
+                false,
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.path().join("materials")).unwrap();
+        fs::write(dir.path().join("materials").join("a.txt"), b"CONC").unwrap();
+
+        let local_backup = dir.path().join("local.ksbackup");
+        export_snapshot_blocking(&state, &local_backup, "conc-pass", false).unwrap();
+        push_snapshot_with_policy(&state, "conc-pass", false, policy)
+            .await
+            .unwrap();
+
+        // Phase A: Contenders arriving while local restore is mid-apply fast-fail immediately with backup_busy.
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered_tx = Mutex::new(Some(entered_tx));
+        let (release_tx, release_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release_rx = Mutex::new(release_rx);
+        let state_local = Arc::clone(&state);
+        let lb_clone = local_backup.clone();
+
+        let local_fut = tokio::task::spawn_blocking(move || {
+            let hook = || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Ok(())
+            };
+            restore_snapshot_blocking_with_options(
+                &state_local,
+                &lb_clone,
+                "conc-pass",
+                Duration::from_secs(5),
+                Some(&hook),
+            )
+        });
+
+        entered_rx.await.unwrap();
+        let remote_res = pull_snapshot_with_policy(&state, "conc-pass", false, policy).await;
+        let second_local_res =
+            restore_snapshot_blocking(&state, &local_backup, "conc-pass");
+        let _ = release_tx.send(());
+        let local_res = local_fut.await.unwrap();
+
+        assert!(
+            local_res.is_ok(),
+            "Primary in-progress local restore should succeed: {local_res:?}"
+        );
+        assert_eq!(
+            remote_res
+                .expect_err("Concurrent remote pull(dry_run=false) must be rejected while local restore is active")
+                .code,
+            "backup_busy"
+        );
+        assert_eq!(
+            second_local_res
+                .expect_err("Concurrent second local restore must be rejected with backup_busy")
+                .code,
+            "backup_busy"
+        );
+
+        // Phase B: Simultaneous race where remote pull(dry_run=false) starts while Open, downloads & decrypts,
+        // and collides at the barrier CAS after local restore enters Restoring.
+        let (get_started_tx, get_started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (allow_get_tx, allow_get_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        *get_gate.lock().unwrap() = Some((get_started_tx, allow_get_rx));
+
+        let state_pull = Arc::clone(&state);
+        let pull_task = tokio::spawn(async move {
+            pull_snapshot_with_policy(&state_pull, "conc-pass", false, policy).await
+        });
+
+        get_started_rx.await.unwrap();
+
+        let (entered2_tx, entered2_rx) = tokio::sync::oneshot::channel::<()>();
+        let entered2_tx = Mutex::new(Some(entered2_tx));
+        let (release2_tx, release2_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let release2_rx = Mutex::new(release2_rx);
+        let state_local2 = Arc::clone(&state);
+        let lb_clone2 = local_backup.clone();
+
+        let local_fut2 = tokio::task::spawn_blocking(move || {
+            let hook = || {
+                if let Some(tx) = entered2_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                let _ = release2_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(5));
+                Ok(())
+            };
+            restore_snapshot_blocking_with_options(
+                &state_local2,
+                &lb_clone2,
+                "conc-pass",
+                Duration::from_secs(5),
+                Some(&hook),
+            )
+        });
+
+        entered2_rx.await.unwrap();
+        let _ = allow_get_tx.send(());
+
+        let pull_race_res = pull_task.await.unwrap();
+        let _ = release2_tx.send(());
+        let local_race_res = local_fut2.await.unwrap();
+
+        assert!(local_race_res.is_ok(), "Barrier winner must succeed: {local_race_res:?}");
+        assert_eq!(
+            pull_race_res
+                .expect_err("Barrier contender racing after download/preflight must fail with backup_busy")
+                .code,
+            "backup_busy"
+        );
+    }
+
+    #[test]
+    fn tdd_3_drain_timeout_and_preflight_failures_never_replace_original_workspace() {
+        let dir = tempdir().unwrap();
+        let state = make_file_backed_state(dir.path());
+        let now = now_millis();
+
+        // Create Snapshot A ("Snapshot Old")
+        {
+            let conn = state.db_write().unwrap();
+            conn.execute(
+                "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+                 VALUES ('c_orig', 'Snapshot Old', 0, ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.path().join("materials")).unwrap();
+        fs::write(dir.path().join("materials").join("live.pdf"), b"SNAP_OLD").unwrap();
+
+        let backup_path = dir.path().join("snap.ksbackup");
+        export_snapshot_blocking(&state, &backup_path, "valid-pass", false).unwrap();
+
+        // Advance workspace to live state ("Original Live Course" + "LIVE_BYTES")
+        {
+            let conn = state.db_write().unwrap();
+            conn.execute(
+                "UPDATE course SET title = 'Original Live Course' WHERE id = 'c_orig'",
+                [],
+            )
+            .unwrap();
+        }
+        fs::write(dir.path().join("materials").join("live.pdf"), b"LIVE_BYTES").unwrap();
+
+        // Hold an uncancellable active WorkspaceLease
+        let _active_lease = state.begin_workspace_lease().unwrap();
+
+        // 1. Preflight / decrypt failures fail BEFORE entering barrier (even while lease is held!)
+        let wrong_pw_err = restore_snapshot_blocking_with_options(
+            &state,
+            &backup_path,
+            "wrong-pass",
+            Duration::from_millis(40),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(wrong_pw_err.code, "backup_auth_failed");
+
+        let corrupt_zip = crypto::encrypt_bytes(b"not-a-valid-zip", "valid-pass").unwrap();
+        let corrupt_path = dir.path().join("corrupt.ksbackup");
+        fs::write(&corrupt_path, corrupt_zip).unwrap();
+        let corrupt_err = restore_snapshot_blocking_with_options(
+            &state,
+            &corrupt_path,
+            "valid-pass",
+            Duration::from_millis(40),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(corrupt_err.code, "backup_corrupt");
+
+        // 2. Drain timeout while uncancellable lease remains active -> returns backup_busy without touching DB or files!
+        let timeout_err = restore_snapshot_blocking_with_options(
+            &state,
+            &backup_path,
+            "valid-pass",
+            Duration::from_millis(50),
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(timeout_err.code, "backup_busy");
+
+        drop(_active_lease);
+
+        let reader = state.db_read().unwrap();
+        let live_title: String = reader
+            .query_row("SELECT title FROM course WHERE id = 'c_orig'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(live_title, "Original Live Course");
+        assert_eq!(
+            fs::read(dir.path().join("materials").join("live.pdf")).unwrap(),
+            b"LIVE_BYTES"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tdd_4_remote_pull_dry_run_skips_barrier_while_apply_shares_barrier_and_preserves_device_id() {
+        let server = MockServer::start().await;
+        let stored_blob: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+
+        Mock::given(method("PUT"))
+            .and(path("/knowstar-sync/workspace.ksbackup"))
+            .and(header_exists("authorization"))
+            .respond_with(InMemoryObjectResponder {
+                blob: Arc::clone(&stored_blob),
+            })
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/knowstar-sync/workspace.ksbackup"))
+            .and(header_exists("authorization"))
+            .respond_with(InMemoryObjectResponder {
+                blob: Arc::clone(&stored_blob),
+            })
+            .mount(&server)
+            .await;
+
+        let policy = DownloadPolicy::test_allow_http_loopback();
+
+        // Remote device pushes snapshot
+        let dir_remote = tempdir().unwrap();
+        let state_remote = make_file_backed_state(dir_remote.path());
+        {
+            let conn = state_remote.db_write().unwrap();
+            let now = now_millis();
+            conn.execute(
+                "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+                 VALUES ('c_rem', 'Remote Snapshot Course', 0, ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            set_sync_config_with_https_policy(
+                &conn,
+                state_remote.secrets.as_ref(),
+                &RemoteSyncConfigInput {
+                    provider: RemoteSyncProvider::S3,
+                    endpoint_url: server.uri(),
+                    remote_path: "workspace.ksbackup".to_string(),
+                    username: String::new(),
+                    auth_mode: WebDavAuthMode::Basic,
+                    bucket: "knowstar-sync".to_string(),
+                    region: "auto".to_string(),
+                    access_key_id: "AKIA_REMOTE".to_string(),
+                    secret: Some("secret-remote".to_string()),
+                    clear_secret: None,
+                },
+                false,
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir_remote.path().join("materials")).unwrap();
+        fs::write(dir_remote.path().join("materials").join("rem.pdf"), b"%PDF-remote").unwrap();
+        push_snapshot_with_policy(&state_remote, "shared-pass", false, policy)
+            .await
+            .unwrap();
+
+        // Local device configures sync
+        let dir_local = tempdir().unwrap();
+        let state_local = make_file_backed_state(dir_local.path());
+        let local_dev_id = {
+            let conn = state_local.db_write().unwrap();
+            set_sync_config_with_https_policy(
+                &conn,
+                state_local.secrets.as_ref(),
+                &RemoteSyncConfigInput {
+                    provider: RemoteSyncProvider::S3,
+                    endpoint_url: server.uri(),
+                    remote_path: "workspace.ksbackup".to_string(),
+                    username: String::new(),
+                    auth_mode: WebDavAuthMode::Basic,
+                    bucket: "knowstar-sync".to_string(),
+                    region: "auto".to_string(),
+                    access_key_id: "AKIA_LOCAL".to_string(),
+                    secret: Some("secret-local".to_string()),
+                    clear_secret: None,
+                },
+                false,
+            )
+            .unwrap()
+            .device_id
+        };
+
+        // Hold an active WorkspaceLease: dry_run=true MUST skip the barrier and succeed without mutating!
+        let active_lease = state_local.begin_workspace_lease().unwrap();
+        let preview = pull_snapshot_with_policy(&state_local, "shared-pass", true, policy)
+            .await
+            .unwrap();
+        assert!(preview.dry_run);
+        assert!(!preview.applied);
+
+        // dry_run=false MUST share the barrier and time out with backup_busy while active_lease is held!
+        let busy_err = pull_snapshot_with_policy_and_timeout(
+            &state_local,
+            "shared-pass",
+            false,
+            policy,
+            Duration::from_millis(50),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(busy_err.code, "backup_busy");
+
+        // Verify local DB was NOT overwritten on drain timeout
+        {
+            let reader = state_local.db_read().unwrap();
+            let cnt: i64 = reader
+                .query_row("SELECT COUNT(*) FROM course WHERE id = 'c_rem'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(cnt, 0);
+        }
+
+        // Release lease -> dry_run=false now succeeds and preserves local device_id & sync config
+        drop(active_lease);
+        let applied = pull_snapshot_with_policy(&state_local, "shared-pass", false, policy)
+            .await
+            .unwrap();
+        assert!(applied.applied);
+
+        let reader = state_local.db_read().unwrap();
+        let title: String = reader
+            .query_row("SELECT title FROM course WHERE id = 'c_rem'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Remote Snapshot Course");
+        let view = get_sync_config_view(&reader, state_local.secrets.as_ref()).unwrap();
+        assert_eq!(view.device_id, local_dev_id);
+        assert_eq!(view.access_key_id, "AKIA_LOCAL");
+        assert!(view.last_pulled_at.is_some());
+    }
+
+    #[test]
+    fn tdd_5_first_post_restore_read_observes_atomic_snapshot_and_new_tasks_succeed() {
+        let dir = tempdir().unwrap();
+        let state = make_file_backed_state(dir.path());
+        let now = now_millis();
+
+        // 1. Seed target snapshot state ("V2_RESTORED" + "ASSET_V2_RESTORED" + ui_lang = "en-US")
+        {
+            let conn = state.db_write().unwrap();
+            conn.execute(
+                "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+                 VALUES ('c_atom', 'V2_RESTORED', 0, ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+            crate::settings::set_settings(
+                &conn,
+                &crate::settings::AppSettings {
+                    ui_lang: "en-US".to_string(),
+                    ..crate::settings::AppSettings::default()
+                },
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(dir.path().join("materials")).unwrap();
+        fs::write(dir.path().join("materials").join("atom.txt"), b"ASSET_V2_RESTORED").unwrap();
+
+        let backup_path = dir.path().join("atomic.ksbackup");
+        export_snapshot_blocking(&state, &backup_path, "atomic-pass", false).unwrap();
+
+        // 2. Mutate live workspace to pre-restore state ("V1_OLD" + "ASSET_V1_OLD" + ui_lang = "zh-CN") and warm DbReadPool & settings cache
+        {
+            let conn = state.db_write().unwrap();
+            conn.execute("UPDATE course SET title = 'V1_OLD' WHERE id = 'c_atom'", [])
+                .unwrap();
+            crate::settings::set_settings(
+                &conn,
+                &crate::settings::AppSettings {
+                    ui_lang: "zh-CN".to_string(),
+                    ..crate::settings::AppSettings::default()
+                },
+            )
+            .unwrap();
+        }
+        fs::write(dir.path().join("materials").join("atom.txt"), b"ASSET_V1_OLD").unwrap();
+        {
+            let warm_reader = state.db_read().unwrap();
+            assert!(warm_reader.is_pooled());
+            let t: String = warm_reader
+                .query_row("SELECT title FROM course WHERE id = 'c_atom'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(t, "V1_OLD");
+            assert_eq!(crate::settings::get_settings(&warm_reader).unwrap().ui_lang, "zh-CN");
+        }
+
+        // 3. During post_dir_swap_hook (materials/ already swapped to V2, SQLite not yet overwritten),
+        // launch concurrent DB + URI asset readers calling state.db_read() and state.with_uri_asset_read()!
+        let (hook_tx, hook_rx) = std::sync::mpsc::channel::<()>();
+        let (asset_hook_tx, asset_hook_rx) = std::sync::mpsc::channel::<()>();
+        let state_reader = Arc::clone(&state);
+        let asset_path = dir.path().join("materials").join("atom.txt");
+        let asset_path2 = asset_path.clone();
+        let reader_handle = std::thread::spawn(move || {
+            hook_rx.recv().unwrap();
+            let conn = state_reader.db_read().unwrap();
+            let db_title: String = conn
+                .query_row("SELECT title FROM course WHERE id = 'c_atom'", [], |r| r.get(0))
+                .unwrap();
+            let ui_lang = crate::settings::get_settings(&conn).unwrap().ui_lang;
+            let file_bytes = fs::read(&asset_path).unwrap();
+            (conn.is_pooled(), db_title, ui_lang, file_bytes)
+        });
+        let state_uri_reader = Arc::clone(&state);
+        let uri_reader_handle = std::thread::spawn(move || {
+            asset_hook_rx.recv().unwrap();
+            state_uri_reader.with_uri_asset_read(|| {
+                let conn = state_uri_reader.db_read().unwrap();
+                let db_title: String = conn
+                    .query_row("SELECT title FROM course WHERE id = 'c_atom'", [], |r| r.get(0))
+                    .unwrap();
+                let bytes = fs::read(&asset_path2).unwrap();
+                (db_title, bytes)
+            })
+        });
+
+        let hook = || {
+            let _ = hook_tx.send(());
+            let _ = asset_hook_tx.send(());
+            std::thread::sleep(Duration::from_millis(40));
+            Ok(())
+        };
+        restore_snapshot_blocking_with_options(
+            &state,
+            &backup_path,
+            "atomic-pass",
+            Duration::from_secs(5),
+            Some(&hook),
+        )
+        .unwrap();
+
+        let (is_pooled, first_db_title, first_ui_lang, first_file_bytes) =
+            reader_handle.join().unwrap();
+        let (uri_db_title, uri_file_bytes) = uri_reader_handle.join().unwrap();
+        assert!(is_pooled, "Post-restore DbReadPool must be re-initialized for WAL reads");
+        assert_eq!(
+            first_db_title, "V2_RESTORED",
+            "First post-restore db_read() observed torn pre-restore DB row alongside post-restore filesystem"
+        );
+        assert_eq!(first_ui_lang, "en-US", "Settings cache must be invalidated on restore");
+        assert_eq!(first_file_bytes, b"ASSET_V2_RESTORED");
+        assert_eq!(uri_db_title, "V2_RESTORED");
+        assert_eq!(uri_file_bytes, b"ASSET_V2_RESTORED");
+
+        // 4. Verify new leases and writes succeed cleanly after restore
+        let post_lease = state.begin_workspace_lease().unwrap();
+        {
+            let conn = state.db_write_in_generation(post_lease.generation()).unwrap();
+            crate::materials::course_create(&conn, "Post-Restore New Course", None).unwrap();
+        }
+        drop(post_lease);
+    }
+
+    #[test]
+    fn tdd_6_complete_rollback_reopens_workspace_while_incomplete_rollback_blocks_subsequent_writes() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let state = make_file_backed_state(root);
+        let now = now_millis();
+
+        // 1. Export Snapshot A
+        {
+            let conn = state.db_write().unwrap();
+            conn.execute(
+                "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+                 VALUES ('c_rb', 'Snapshot A', 0, ?1, ?1)",
+                [now],
+            )
+            .unwrap();
+        }
+        fs::create_dir_all(root.join("materials")).unwrap();
+        fs::write(root.join("materials").join("doc.txt"), b"SNAP_A").unwrap();
+        let backup_path = root.join("rb.ksbackup");
+        export_snapshot_blocking(&state, &backup_path, "rb-pass", false).unwrap();
+
+        // Advance workspace to Live State B
+        {
+            let conn = state.db_write().unwrap();
+            conn.execute("UPDATE course SET title = 'Live State B' WHERE id = 'c_rb'", [])
+                .unwrap();
+        }
+        fs::write(root.join("materials").join("doc.txt"), b"LIVE_B").unwrap();
+
+        // Part A: Mid-apply failure with COMPLETE rollback -> restores Live State B and reopens workspace!
+        let fail_clean = || Err(AppError::unknown("simulated mid-apply error"));
+        let err_a = restore_snapshot_blocking_with_options(
+            &state,
+            &backup_path,
+            "rb-pass",
+            Duration::from_secs(5),
+            Some(&fail_clean),
+        )
+        .unwrap_err();
+        assert_eq!(err_a.code, "unknown");
+
+        {
+            let reader = state.db_read().unwrap();
+            assert!(reader.is_pooled());
+            let title: String = reader
+                .query_row("SELECT title FROM course WHERE id = 'c_rb'", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(title, "Live State B");
+        }
+        assert_eq!(fs::read(root.join("materials").join("doc.txt")).unwrap(), b"LIVE_B");
+
+        // Workspace must accept new leases & writes after a complete rollback
+        {
+            let lease = state.begin_workspace_lease().unwrap();
+            let conn = state.db_write_in_generation(lease.generation()).unwrap();
+            conn.execute("UPDATE course SET title = 'Live State B2' WHERE id = 'c_rb'", [])
+                .unwrap();
+        }
+
+        // Part B: Mid-apply failure with INCOMPLETE rollback -> preserves .restore-safety/ and blocks all subsequent writes/leases!
+        let fail_incomplete = || {
+            let newest_safety = fs::read_dir(root.join(".restore-safety"))
+                .unwrap()
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| p.is_dir())
+                .max()
+                .unwrap();
+            fs::rename(newest_safety.join("materials"), newest_safety.join("moved-materials"))?;
+            fs::rename(newest_safety.join("knowstar.db"), newest_safety.join("moved.db"))?;
+            fs::write(newest_safety.join("knowstar.db"), b"")?;
+            Err(AppError::unknown("injected catastrophic apply failure"))
+        };
+        let err_b = restore_snapshot_blocking_with_options(
+            &state,
+            &backup_path,
+            "rb-pass",
+            Duration::from_secs(5),
+            Some(&fail_incomplete),
+        )
+        .unwrap_err();
+        assert_eq!(err_b.code, "backup_rollback_incomplete");
+        assert!(
+            err_b.message.contains(".restore-safety"),
+            "Incomplete rollback error must surface safety backup recovery path: {err_b}"
+        );
+
+        // Verify .restore-safety/<dir>/.rollback-incomplete marker exists
+        let has_marker = fs::read_dir(root.join(".restore-safety"))
+            .unwrap()
+            .filter_map(|e| e.ok().map(|x| x.path()))
+            .any(|p| p.join(crate::backup::snapshot::INCOMPLETE_ROLLBACK_MARKER).is_file());
+        assert!(has_marker, "Incomplete rollback safety directory must be marked for retention");
+
+        // Subsequent writes and new background leases MUST be blocked with backup_rollback_incomplete!
+        let write_err = match state.db_write() {
+            Ok(_) => panic!("state.db_write() must be blocked after backup_rollback_incomplete"),
+            Err(e) => e,
+        };
+        assert_eq!(write_err.code, "backup_rollback_incomplete");
+
+        let lease_err = match state.begin_workspace_lease() {
+            Ok(_) => panic!("state.begin_workspace_lease() must be blocked after backup_rollback_incomplete"),
+            Err(e) => e,
+        };
+        assert_eq!(lease_err.code, "backup_rollback_incomplete");
     }
 }

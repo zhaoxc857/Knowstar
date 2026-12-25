@@ -56,6 +56,7 @@ struct ReadPoolInner {
     idle: Vec<Connection>,
     checked_out: usize,
     max_readers: usize,
+    quiescing: bool,
 }
 
 /// Drop guard that releases a reserved reader slot if opening a connection fails or unwinds.
@@ -80,7 +81,7 @@ impl Drop for SlotReservation<'_> {
             && let Ok(mut guard) = self.inner.0.lock()
         {
             guard.checked_out = guard.checked_out.saturating_sub(1);
-            self.inner.1.notify_one();
+            self.inner.1.notify_all();
         }
     }
 }
@@ -105,6 +106,7 @@ impl DbReadPool {
                     idle,
                     checked_out: 0,
                     max_readers: cap,
+                    quiescing: false,
                 }),
                 Condvar::new(),
             )),
@@ -118,6 +120,11 @@ impl DbReadPool {
             .lock()
             .map_err(|_| AppError::db("DB read pool lock poisoned"))?;
         loop {
+            if guard.quiescing {
+                return Err(AppError::backup_busy(
+                    "Database read pool is quiescing for workspace restore",
+                ));
+            }
             if let Some(conn) = guard.idle.pop() {
                 guard.checked_out += 1;
                 drop(guard);
@@ -141,6 +148,51 @@ impl DbReadPool {
                 .wait(guard)
                 .map_err(|_| AppError::db("DB read pool lock poisoned"))?;
         }
+    }
+
+    /// Drops all idle connections immediately, marks the pool quiescent so returning
+    /// connections close instead of pooling, and waits up to `deadline` for active
+    /// checked-out readers to reach zero.
+    pub(crate) fn quiesce_and_wait(&self, deadline: std::time::Instant) -> bool {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.quiescing = true;
+        let idle_conns = std::mem::take(&mut guard.idle);
+        cvar.notify_all();
+        drop(guard);
+        drop(idle_conns);
+
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        while guard.checked_out > 0 {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return false;
+            }
+            guard = match cvar.wait_timeout(guard, deadline - now) {
+                Ok((g, _)) => g,
+                Err(e) => e.into_inner().0,
+            };
+        }
+        let trailing_idle = std::mem::take(&mut guard.idle);
+        drop(guard);
+        drop(trailing_idle);
+        true
+    }
+
+    pub(crate) fn unquiesce(&self) {
+        let (lock, cvar) = &*self.inner;
+        let mut guard = match lock.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.quiescing = false;
+        cvar.notify_all();
     }
 
     pub fn path(&self) -> &Path {
@@ -193,13 +245,37 @@ impl Drop for DbReadConn {
         let conn = self.conn.take();
         let (lock, cvar) = &*self.pool;
         if let Ok(mut guard) = lock.lock() {
-            guard.checked_out = guard.checked_out.saturating_sub(1);
-            if let Some(c) = conn
-                && guard.idle.len() < guard.max_readers
-            {
-                guard.idle.push(c);
+            if !guard.quiescing && conn.is_some() && guard.idle.len() < guard.max_readers {
+                guard.checked_out = guard.checked_out.saturating_sub(1);
+                if let Some(c) = conn {
+                    guard.idle.push(c);
+                }
+                cvar.notify_all();
+            } else {
+                // Close the SQLite file handle BEFORE decrementing checked_out to 0
+                // so a waiting restore barrier knows all OS file locks are released.
+                drop(guard);
+                drop(conn);
+                if let Ok(mut g2) = lock.lock() {
+                    g2.checked_out = g2.checked_out.saturating_sub(1);
+                    cvar.notify_all();
+                }
             }
-            cvar.notify_one();
+        }
+    }
+}
+
+enum DbReadGuardInner<'a> {
+    Pooled(DbReadConn),
+    Writer(MutexGuard<'a, Connection>),
+}
+
+struct ReleaseHook(Option<Box<dyn FnOnce() + Send>>);
+
+impl Drop for ReleaseHook {
+    fn drop(&mut self) {
+        if let Some(hook) = self.0.take() {
+            hook();
         }
     }
 }
@@ -207,14 +283,35 @@ impl Drop for DbReadConn {
 /// Unified read guard returned by [`DbPool::read`] and [`crate::state::AppState::db_read`].
 /// Uses a pooled WAL read-only connection for file-backed DBs and falls back transparently
 /// to the writer `MutexGuard<Connection>` for `:memory:` DBs.
-pub enum DbReadGuard<'a> {
-    Pooled(DbReadConn),
-    Writer(MutexGuard<'a, Connection>),
+pub struct DbReadGuard<'a> {
+    // Field order matters: `inner` drops FIRST (releasing the SQLite connection),
+    // and `_release_hook` drops SECOND (notifying the workspace maintenance barrier).
+    inner: DbReadGuardInner<'a>,
+    _release_hook: ReleaseHook,
 }
 
-impl DbReadGuard<'_> {
+impl<'a> DbReadGuard<'a> {
+    fn pooled(conn: DbReadConn) -> Self {
+        Self {
+            inner: DbReadGuardInner::Pooled(conn),
+            _release_hook: ReleaseHook(None),
+        }
+    }
+
+    fn writer(guard: MutexGuard<'a, Connection>) -> Self {
+        Self {
+            inner: DbReadGuardInner::Writer(guard),
+            _release_hook: ReleaseHook(None),
+        }
+    }
+
+    pub(crate) fn with_release_hook(mut self, hook: impl FnOnce() + Send + 'static) -> Self {
+        self._release_hook = ReleaseHook(Some(Box::new(hook)));
+        self
+    }
+
     pub fn is_pooled(&self) -> bool {
-        matches!(self, Self::Pooled(_))
+        matches!(self.inner, DbReadGuardInner::Pooled(_))
     }
 }
 
@@ -222,9 +319,9 @@ impl Deref for DbReadGuard<'_> {
     type Target = Connection;
 
     fn deref(&self) -> &Self::Target {
-        match self {
-            Self::Pooled(conn) => conn,
-            Self::Writer(guard) => guard,
+        match &self.inner {
+            DbReadGuardInner::Pooled(conn) => conn,
+            DbReadGuardInner::Writer(guard) => guard,
         }
     }
 }
@@ -291,9 +388,9 @@ impl DbPool {
     /// Acquires a concurrent read-only connection (or falls back to the writer on `:memory:` DBs).
     pub fn read(&self) -> AppResult<DbReadGuard<'_>> {
         if let Some(pool) = &self.read_pool {
-            return Ok(DbReadGuard::Pooled(pool.acquire()?));
+            return Ok(DbReadGuard::pooled(pool.acquire()?));
         }
-        Ok(DbReadGuard::Writer(self.write()?))
+        Ok(DbReadGuard::writer(self.write()?))
     }
 
     pub fn is_pooled(&self) -> bool {
@@ -397,6 +494,47 @@ pub(crate) fn has_state_read_pool(key: StatePoolKey, witness: &Arc<StateWitness>
         .unwrap_or(false)
 }
 
+pub(crate) fn quiesce_and_drain_state_read_pool(
+    key: StatePoolKey,
+    witness: &Arc<StateWitness>,
+    deadline: std::time::Instant,
+) -> bool {
+    let weak = Arc::downgrade(witness);
+    let pool_opt = registry().read().ok().and_then(|map| {
+        map.get(&key).and_then(|entry| {
+            if entry.witness.ptr_eq(&weak)
+                && let StatePoolSlot::Pooled(pool) = &entry.slot
+            {
+                Some(Arc::clone(pool))
+            } else {
+                None
+            }
+        })
+    });
+    match pool_opt {
+        Some(pool) => pool.quiesce_and_wait(deadline),
+        None => true,
+    }
+}
+
+pub(crate) fn unquiesce_state_read_pool(key: StatePoolKey, witness: &Arc<StateWitness>) {
+    let weak = Arc::downgrade(witness);
+    let pool_opt = registry().read().ok().and_then(|map| {
+        map.get(&key).and_then(|entry| {
+            if entry.witness.ptr_eq(&weak)
+                && let StatePoolSlot::Pooled(pool) = &entry.slot
+            {
+                Some(Arc::clone(pool))
+            } else {
+                None
+            }
+        })
+    });
+    if let Some(pool) = pool_opt {
+        pool.unquiesce();
+    }
+}
+
 pub(crate) fn read_for_state<'a>(
     key: StatePoolKey,
     witness: &Arc<StateWitness>,
@@ -413,14 +551,14 @@ pub(crate) fn read_for_state<'a>(
             StatePoolSlot::Pooled(pool) => {
                 let pool = Arc::clone(pool);
                 drop(map);
-                return Ok(DbReadGuard::Pooled(pool.acquire()?));
+                return Ok(DbReadGuard::pooled(pool.acquire()?));
             }
             StatePoolSlot::MemoryFallback => {
                 drop(map);
                 let guard = writer
                     .lock()
                     .map_err(|_| AppError::db("DB lock poisoned"))?;
-                return Ok(DbReadGuard::Writer(guard));
+                return Ok(DbReadGuard::writer(guard));
             }
         }
     }
@@ -443,7 +581,7 @@ pub(crate) fn read_for_state<'a>(
                 },
             );
         }
-        return Ok(DbReadGuard::Writer(writer_guard));
+        return Ok(DbReadGuard::writer(writer_guard));
     };
 
     // Release writer lock before opening the read-only pool.
@@ -472,13 +610,13 @@ pub(crate) fn read_for_state<'a>(
             } else {
                 new_pool
             };
-            Ok(DbReadGuard::Pooled(active_pool.acquire()?))
+            Ok(DbReadGuard::pooled(active_pool.acquire()?))
         }
         Err(_) => {
             let guard = writer
                 .lock()
                 .map_err(|_| AppError::db("DB lock poisoned"))?;
-            Ok(DbReadGuard::Writer(guard))
+            Ok(DbReadGuard::writer(guard))
         }
     }
 }

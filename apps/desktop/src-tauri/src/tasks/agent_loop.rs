@@ -990,10 +990,7 @@ pub async fn run_agent_loop_with_events(
         cost_cny += turn_cost;
 
         if turn_usage.prompt_tokens > 0 || turn_usage.completion_tokens > 0 {
-            let conn = state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_write()?;
             let _ = providers::record_usage_for_task(
                 &conn,
                 used_provider_id,
@@ -1371,10 +1368,7 @@ pub async fn run_agent_loop_with_events(
                     now_millis(),
                 );
                 if synth_usage.prompt_tokens > 0 || synth_usage.completion_tokens > 0 {
-                    let conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let conn = state.db_write()?;
                     let _ = providers::record_usage_for_task(
                         &conn,
                         synth_pid,
@@ -1403,10 +1397,7 @@ pub async fn run_agent_loop_with_events(
     }
 
     let (epistemic_report, distilled_memories) = {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_write()?;
         let distilled = if !structured_mutation_outputs.is_empty() {
             distill_post_run_memories(
                 &conn,

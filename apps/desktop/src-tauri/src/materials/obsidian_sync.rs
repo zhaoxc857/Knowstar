@@ -468,6 +468,9 @@ pub async fn obsidian_vault_sync_notes(
         )));
     }
 
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
     let vault_root = {
         let conn = state.db_read()?;
         resolve_vault_root(&conn, req.vault_path.as_deref())?
@@ -481,6 +484,9 @@ pub async fn obsidian_vault_sync_notes(
     let mut warnings = Vec::new();
 
     for raw_rel in &req.relative_paths {
+        if lease.is_cancelled() {
+            return Err(AppError::cancelled("Workspace restore in progress"));
+        }
         let (norm_rel, canon_path) = match resolve_safe_note_path(&vault_root, raw_rel) {
             Ok(pair) => pair,
             Err(err) => {
@@ -520,7 +526,7 @@ pub async fn obsidian_vault_sync_notes(
         let bkey = binding_key(&scope_key, &canon_path);
 
         let existing_binding: Option<(ObsidianSyncBindingRecord, Option<Material>)> = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             let bindings = load_bindings(&conn)?;
             if let Some(rec) = bindings.get(&bkey).cloned() {
                 let mat = get_material(&conn, &rec.material_id).ok().map(|(m, _)| m);
@@ -563,7 +569,7 @@ pub async fn obsidian_vault_sync_notes(
         };
 
         {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_write_in_generation(generation)?;
             let mut bindings = load_bindings(&conn)?;
             bindings.insert(
                 bkey,

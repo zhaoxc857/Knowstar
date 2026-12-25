@@ -58,6 +58,7 @@ enum TutorTurnOutcome {
 #[allow(clippy::too_many_arguments)]
 fn finalize_tutor_stream_turn(
     state: &AppState,
+    generation: u64,
     emitter: &TutorEmitter,
     stream_id: String,
     session_id: String,
@@ -80,7 +81,7 @@ fn finalize_tutor_stream_turn(
     let token_out = usage.as_ref().map(|u| u.completion_tokens).unwrap_or(0);
     let mut resolved_citations = Vec::new();
 
-    if let Ok(conn) = state.db.lock() {
+    if let Ok(conn) = state.db_write_in_generation(generation) {
         if delete_if_empty && normalized.trim().is_empty() {
             let _ = delete_message(&conn, &assistant_msg_id);
         } else {
@@ -175,6 +176,9 @@ pub async fn tutor_send_with_emitter(
         return Err(AppError::invalid_input("Message content cannot be empty"));
     }
 
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
     // The drawer and the full chat page can submit to the same session. Reserve
     // the turn before persisting either message and hold it through finalization.
     let turn = super::agent_session::acquire_session_turn_mutex(&input.session_id)
@@ -214,7 +218,7 @@ pub async fn tutor_send_with_emitter(
         page_summary,
         verify_sources,
     ) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_write_in_generation(generation)?;
         let row = agent_session_get_row(&conn, &input.session_id)?;
         if row.agent_id.trim() != "general_tutor" {
             return Err(AppError::invalid_input(format!(
@@ -383,230 +387,279 @@ pub async fn tutor_send_with_emitter(
 
     let user_query = trimmed_content.to_string();
     tokio::spawn(async move {
+        let _lease = lease;
         let _turn = turn;
         let _guard = StreamCleanupGuard {
             streams: Arc::clone(&state.streams),
             stream_id: stream_id.clone(),
         };
 
-        let mut auto_selected_skill_ids: Vec<String> = Vec::new();
-        let mut effective_addon_guidance = manual_addon_guidance;
+        _lease
+            .scope(async {
+                let mut auto_selected_skill_ids: Vec<String> = Vec::new();
+                let mut effective_addon_guidance = manual_addon_guidance;
 
-        if smart_skill_enabled {
-            let selected_res = tokio::select! {
-                biased;
-                _ = cancel.cancelled() => {
-                    if let Ok(conn) = state.db.lock() {
-                        let _ = delete_message(&conn, &assistant_msg_id);
-                        let _ = touch_session_updated(&conn, &session.id, &now_iso());
-                    }
-                    emitter(TutorStreamEvent::Done(LlmDonePayload {
-                        stream_id: stream_id.clone(),
-                        session_id: session.id.clone(),
-                        message_id: assistant_msg_id.clone(),
-                        content: String::new(),
-                        citations: Vec::new(),
-                        usage: None,
-                        cancelled: true,
-                        auto_selected_skill_ids: Vec::new(),
-                    }));
-                    return;
-                }
-                res = select_smart_skills(SmartSkillSelectRequest {
-                    state: &state,
-                    manual_skill_ids: &manual_skill_ids,
-                    user_query: &user_query,
-                    context_snippet: clean_snippet.as_deref(),
-                    out_lang: &out_lang,
-                    provider_id: &router_provider_id,
-                    provider: Arc::clone(&router_provider),
-                    model: &router_model,
-                    role: router_role,
-                    cancel: cancel.clone(),
-                }) => res,
-            };
-
-            match selected_res {
-                Ok(selected) if !selected.is_empty() => {
-                    if let Ok(conn) = state.db_read() {
-                        let (applied_auto, resolved_guidance) = resolve_merged_addon_guidance(
-                            &conn,
-                            &manual_skill_ids,
-                            &selected,
-                        );
-                        auto_selected_skill_ids = applied_auto;
-                        if resolved_guidance.is_some() {
-                            effective_addon_guidance = resolved_guidance;
+                if smart_skill_enabled {
+                    let selected_res = tokio::select! {
+                        biased;
+                        _ = cancel.cancelled() => {
+                            if let Ok(conn) = state.db_write_in_generation(generation) {
+                                let _ = delete_message(&conn, &assistant_msg_id);
+                                let _ = touch_session_updated(&conn, &session.id, &now_iso());
+                            }
+                            emitter(TutorStreamEvent::Done(LlmDonePayload {
+                                stream_id: stream_id.clone(),
+                                session_id: session.id.clone(),
+                                message_id: assistant_msg_id.clone(),
+                                content: String::new(),
+                                citations: Vec::new(),
+                                usage: None,
+                                cancelled: true,
+                                auto_selected_skill_ids: Vec::new(),
+                            }));
+                            return;
                         }
-                    }
-                }
-                Ok(_) => {}
-                Err(err) if err.code == "cancelled" => {
-                    if let Ok(conn) = state.db.lock() {
-                        let _ = delete_message(&conn, &assistant_msg_id);
-                        let _ = touch_session_updated(&conn, &session.id, &now_iso());
-                    }
-                    emitter(TutorStreamEvent::Done(LlmDonePayload {
-                        stream_id: stream_id.clone(),
-                        session_id: session.id.clone(),
-                        message_id: assistant_msg_id.clone(),
-                        content: String::new(),
-                        citations: Vec::new(),
-                        usage: None,
-                        cancelled: true,
-                        auto_selected_skill_ids: Vec::new(),
-                    }));
-                    return;
-                }
-                Err(err) => {
-                    log::warn!("Smart skill selection skipped due to error: {err}");
-                }
-            }
-        }
-
-        let exclude_ids = [user_msg_id.as_str(), assistant_msg_id.as_str()];
-        let assembled = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => {
-                if let Ok(conn) = state.db.lock() {
-                    let _ = delete_message(&conn, &assistant_msg_id);
-                    let _ = touch_session_updated(&conn, &session.id, &now_iso());
-                }
-                emitter(TutorStreamEvent::Done(LlmDonePayload {
-                    stream_id: stream_id.clone(),
-                    session_id: session.id.clone(),
-                    message_id: assistant_msg_id.clone(),
-                    content: String::new(),
-                    citations: Vec::new(),
-                    usage: None,
-                    cancelled: true,
-                    auto_selected_skill_ids,
-                }));
-                return;
-            }
-            res = build_tutor_context_for_turn(
-                &state,
-                BuildTutorContextParams {
-                    session: &session,
-                    user_query: &user_query,
-                    context_snippet: clean_snippet.as_deref(),
-                    focus_material_id: focus_material_id.as_deref(),
-                    focus_kp_id: focus_kp_id.as_deref(),
-                    focus_mistake_id: focus_mistake_id.as_deref(),
-                    focus_artifact_id: focus_artifact_id.as_deref(),
-                    top_k,
-                    context_window,
-                    out_lang: &out_lang,
-                    exclude_msg_ids: &exclude_ids,
-                },
-                effective_addon_guidance.as_deref(),
-                page_summary,
-            ) => res,
-        };
-
-        let prompt = match assembled {
-            Ok(p) => p,
-            Err(err) => {
-                if let Ok(conn) = state.db.lock() {
-                    let _ = delete_message(&conn, &assistant_msg_id);
-                    let _ = touch_session_updated(&conn, &session.id, &now_iso());
-                }
-                emitter(TutorStreamEvent::Error(LlmErrorPayload {
-                    stream_id: stream_id.clone(),
-                    session_id: session.id.clone(),
-                    message_id: assistant_msg_id.clone(),
-                    code: err.code.to_string(),
-                    message: err.message,
-                }));
-                return;
-            }
-        };
-
-        let sources = TurnSources {
-            ids: &prompt.retrieved_chunk_ids,
-            target_page,
-            out_lang: &out_lang,
-        };
-        let (tx, mut rx) = mpsc::unbounded_channel();
-        let emitter_fwd = Arc::clone(&emitter);
-        let sid_fwd = stream_id.clone();
-        let sess_fwd = session.id.clone();
-        let mid_fwd = assistant_msg_id.clone();
-
-        let forward_handle = tokio::spawn(async move {
-            const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
-            const FLUSH_BYTES_THRESHOLD: usize = 256;
-
-            let mut acc_content = String::new();
-            let mut done_usage: Option<Usage> = None;
-            let mut stream_err: Option<(String, String)> = None;
-            let mut emitted_first = false;
-            let mut pending_delta = String::new();
-            let mut pending_reasoning = String::new();
-            let mut flush_deadline: Option<tokio::time::Instant> = None;
-
-            let flush_pending = |emit: &TutorEmitter,
-                                 sid: &str,
-                                 sess: &str,
-                                 mid: &str,
-                                 p_delta: &mut String,
-                                 p_reasoning: &mut String,
-                                 deadline: &mut Option<tokio::time::Instant>| {
-                if !p_delta.is_empty() || !p_reasoning.is_empty() {
-                    let delta = std::mem::take(p_delta);
-                    let reasoning_delta = if p_reasoning.is_empty() {
-                        None
-                    } else {
-                        Some(std::mem::take(p_reasoning))
+                        res = select_smart_skills(SmartSkillSelectRequest {
+                            state: &state,
+                            manual_skill_ids: &manual_skill_ids,
+                            user_query: &user_query,
+                            context_snippet: clean_snippet.as_deref(),
+                            out_lang: &out_lang,
+                            provider_id: &router_provider_id,
+                            provider: Arc::clone(&router_provider),
+                            model: &router_model,
+                            role: router_role,
+                            cancel: cancel.clone(),
+                        }) => res,
                     };
-                    emit(TutorStreamEvent::Delta(LlmDeltaPayload {
-                        stream_id: sid.to_string(),
-                        session_id: sess.to_string(),
-                        message_id: mid.to_string(),
-                        delta,
-                        reasoning_delta,
-                    }));
-                }
-                *deadline = None;
-            };
 
-            loop {
-                tokio::select! {
+                    match selected_res {
+                        Ok(selected) if !selected.is_empty() => {
+                            if let Ok(conn) = state.db_read() {
+                                let (applied_auto, resolved_guidance) =
+                                    resolve_merged_addon_guidance(
+                                        &conn,
+                                        &manual_skill_ids,
+                                        &selected,
+                                    );
+                                auto_selected_skill_ids = applied_auto;
+                                if resolved_guidance.is_some() {
+                                    effective_addon_guidance = resolved_guidance;
+                                }
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(err) if err.code == "cancelled" => {
+                            if let Ok(conn) = state.db_write_in_generation(generation) {
+                                let _ = delete_message(&conn, &assistant_msg_id);
+                                let _ = touch_session_updated(&conn, &session.id, &now_iso());
+                            }
+                            emitter(TutorStreamEvent::Done(LlmDonePayload {
+                                stream_id: stream_id.clone(),
+                                session_id: session.id.clone(),
+                                message_id: assistant_msg_id.clone(),
+                                content: String::new(),
+                                citations: Vec::new(),
+                                usage: None,
+                                cancelled: true,
+                                auto_selected_skill_ids: Vec::new(),
+                            }));
+                            return;
+                        }
+                        Err(err) => {
+                            log::warn!("Smart skill selection skipped due to error: {err}");
+                        }
+                    }
+                }
+
+                let exclude_ids = [user_msg_id.as_str(), assistant_msg_id.as_str()];
+                let assembled = tokio::select! {
                     biased;
-                    _ = async {
-                        if let Some(dl) = flush_deadline {
-                            tokio::time::sleep_until(dl).await;
+                    _ = cancel.cancelled() => {
+                        if let Ok(conn) = state.db_write_in_generation(generation) {
+                            let _ = delete_message(&conn, &assistant_msg_id);
+                            let _ = touch_session_updated(&conn, &session.id, &now_iso());
                         }
-                    }, if flush_deadline.is_some() => {
-                        flush_pending(
-                            &emitter_fwd,
-                            &sid_fwd,
-                            &sess_fwd,
-                            &mid_fwd,
-                            &mut pending_delta,
-                            &mut pending_reasoning,
-                            &mut flush_deadline,
-                        );
+                        emitter(TutorStreamEvent::Done(LlmDonePayload {
+                            stream_id: stream_id.clone(),
+                            session_id: session.id.clone(),
+                            message_id: assistant_msg_id.clone(),
+                            content: String::new(),
+                            citations: Vec::new(),
+                            usage: None,
+                            cancelled: true,
+                            auto_selected_skill_ids,
+                        }));
+                        return;
                     }
-                    maybe_ev = rx.recv() => {
-                        match maybe_ev {
-                            Some(ChatEvent::Delta { content }) => {
-                                if content.is_empty() {
-                                    continue;
+                    res = build_tutor_context_for_turn(
+                        &state,
+                        BuildTutorContextParams {
+                            session: &session,
+                            user_query: &user_query,
+                            context_snippet: clean_snippet.as_deref(),
+                            focus_material_id: focus_material_id.as_deref(),
+                            focus_kp_id: focus_kp_id.as_deref(),
+                            focus_mistake_id: focus_mistake_id.as_deref(),
+                            focus_artifact_id: focus_artifact_id.as_deref(),
+                            top_k,
+                            context_window,
+                            out_lang: &out_lang,
+                            exclude_msg_ids: &exclude_ids,
+                        },
+                        effective_addon_guidance.as_deref(),
+                        page_summary,
+                    ) => res,
+                };
+
+                let prompt = match assembled {
+                    Ok(p) => p,
+                    Err(err) => {
+                        if let Ok(conn) = state.db_write_in_generation(generation) {
+                            let _ = delete_message(&conn, &assistant_msg_id);
+                            let _ = touch_session_updated(&conn, &session.id, &now_iso());
+                        }
+                        emitter(TutorStreamEvent::Error(LlmErrorPayload {
+                            stream_id: stream_id.clone(),
+                            session_id: session.id.clone(),
+                            message_id: assistant_msg_id.clone(),
+                            code: err.code.to_string(),
+                            message: err.message,
+                        }));
+                        return;
+                    }
+                };
+
+                let sources = TurnSources {
+                    ids: &prompt.retrieved_chunk_ids,
+                    target_page,
+                    out_lang: &out_lang,
+                };
+                let (tx, mut rx) = mpsc::unbounded_channel();
+                let emitter_fwd = Arc::clone(&emitter);
+                let sid_fwd = stream_id.clone();
+                let sess_fwd = session.id.clone();
+                let mid_fwd = assistant_msg_id.clone();
+
+                let forward_handle = tokio::spawn(async move {
+                    const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
+                    const FLUSH_BYTES_THRESHOLD: usize = 256;
+
+                    let mut acc_content = String::new();
+                    let mut done_usage: Option<Usage> = None;
+                    let mut stream_err: Option<(String, String)> = None;
+                    let mut emitted_first = false;
+                    let mut pending_delta = String::new();
+                    let mut pending_reasoning = String::new();
+                    let mut flush_deadline: Option<tokio::time::Instant> = None;
+
+                    let flush_pending = |emit: &TutorEmitter,
+                                         sid: &str,
+                                         sess: &str,
+                                         mid: &str,
+                                         p_delta: &mut String,
+                                         p_reasoning: &mut String,
+                                         deadline: &mut Option<tokio::time::Instant>| {
+                        if !p_delta.is_empty() || !p_reasoning.is_empty() {
+                            let delta = std::mem::take(p_delta);
+                            let reasoning_delta = if p_reasoning.is_empty() {
+                                None
+                            } else {
+                                Some(std::mem::take(p_reasoning))
+                            };
+                            emit(TutorStreamEvent::Delta(LlmDeltaPayload {
+                                stream_id: sid.to_string(),
+                                session_id: sess.to_string(),
+                                message_id: mid.to_string(),
+                                delta,
+                                reasoning_delta,
+                            }));
+                        }
+                        *deadline = None;
+                    };
+
+                    loop {
+                        tokio::select! {
+                            biased;
+                            _ = async {
+                                if let Some(dl) = flush_deadline {
+                                    tokio::time::sleep_until(dl).await;
                                 }
-                                acc_content.push_str(&content);
-                                if !emitted_first {
-                                    emitted_first = true;
-                                    emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
-                                        stream_id: sid_fwd.clone(),
-                                        session_id: sess_fwd.clone(),
-                                        message_id: mid_fwd.clone(),
-                                        delta: content,
-                                        reasoning_delta: None,
-                                    }));
-                                } else {
-                                    pending_delta.push_str(&content);
-                                    if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
+                            }, if flush_deadline.is_some() => {
+                                flush_pending(
+                                    &emitter_fwd,
+                                    &sid_fwd,
+                                    &sess_fwd,
+                                    &mid_fwd,
+                                    &mut pending_delta,
+                                    &mut pending_reasoning,
+                                    &mut flush_deadline,
+                                );
+                            }
+                            maybe_ev = rx.recv() => {
+                                match maybe_ev {
+                                    Some(ChatEvent::Delta { content }) => {
+                                        if content.is_empty() {
+                                            continue;
+                                        }
+                                        acc_content.push_str(&content);
+                                        if !emitted_first {
+                                            emitted_first = true;
+                                            emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
+                                                stream_id: sid_fwd.clone(),
+                                                session_id: sess_fwd.clone(),
+                                                message_id: mid_fwd.clone(),
+                                                delta: content,
+                                                reasoning_delta: None,
+                                            }));
+                                        } else {
+                                            pending_delta.push_str(&content);
+                                            if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
+                                                flush_pending(
+                                                    &emitter_fwd,
+                                                    &sid_fwd,
+                                                    &sess_fwd,
+                                                    &mid_fwd,
+                                                    &mut pending_delta,
+                                                    &mut pending_reasoning,
+                                                    &mut flush_deadline,
+                                                );
+                                            } else if flush_deadline.is_none() {
+                                                flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
+                                            }
+                                        }
+                                    }
+                                    Some(ChatEvent::Reasoning { content }) => {
+                                        if content.is_empty() {
+                                            continue;
+                                        }
+                                        if !emitted_first {
+                                            emitted_first = true;
+                                            emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
+                                                stream_id: sid_fwd.clone(),
+                                                session_id: sess_fwd.clone(),
+                                                message_id: mid_fwd.clone(),
+                                                delta: String::new(),
+                                                reasoning_delta: Some(content),
+                                            }));
+                                        } else {
+                                            pending_reasoning.push_str(&content);
+                                            if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
+                                                flush_pending(
+                                                    &emitter_fwd,
+                                                    &sid_fwd,
+                                                    &sess_fwd,
+                                                    &mid_fwd,
+                                                    &mut pending_delta,
+                                                    &mut pending_reasoning,
+                                                    &mut flush_deadline,
+                                                );
+                                            } else if flush_deadline.is_none() {
+                                                flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
+                                            }
+                                        }
+                                    }
+                                    Some(ChatEvent::Done { usage }) => {
                                         flush_pending(
                                             &emitter_fwd,
                                             &sid_fwd,
@@ -616,27 +669,9 @@ pub async fn tutor_send_with_emitter(
                                             &mut pending_reasoning,
                                             &mut flush_deadline,
                                         );
-                                    } else if flush_deadline.is_none() {
-                                        flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
+                                        done_usage = usage;
                                     }
-                                }
-                            }
-                            Some(ChatEvent::Reasoning { content }) => {
-                                if content.is_empty() {
-                                    continue;
-                                }
-                                if !emitted_first {
-                                    emitted_first = true;
-                                    emitter_fwd(TutorStreamEvent::Delta(LlmDeltaPayload {
-                                        stream_id: sid_fwd.clone(),
-                                        session_id: sess_fwd.clone(),
-                                        message_id: mid_fwd.clone(),
-                                        delta: String::new(),
-                                        reasoning_delta: Some(content),
-                                    }));
-                                } else {
-                                    pending_reasoning.push_str(&content);
-                                    if pending_delta.len() + pending_reasoning.len() >= FLUSH_BYTES_THRESHOLD {
+                                    Some(ChatEvent::Error { code, message }) => {
                                         flush_pending(
                                             &emitter_fwd,
                                             &sid_fwd,
@@ -646,98 +681,50 @@ pub async fn tutor_send_with_emitter(
                                             &mut pending_reasoning,
                                             &mut flush_deadline,
                                         );
-                                    } else if flush_deadline.is_none() {
-                                        flush_deadline = Some(tokio::time::Instant::now() + FRAME_INTERVAL);
+                                        stream_err = Some((code, message));
+                                    }
+                                    None => {
+                                        flush_pending(
+                                            &emitter_fwd,
+                                            &sid_fwd,
+                                            &sess_fwd,
+                                            &mid_fwd,
+                                            &mut pending_delta,
+                                            &mut pending_reasoning,
+                                            &mut flush_deadline,
+                                        );
+                                        break;
                                     }
                                 }
                             }
-                            Some(ChatEvent::Done { usage }) => {
-                                flush_pending(
-                                    &emitter_fwd,
-                                    &sid_fwd,
-                                    &sess_fwd,
-                                    &mid_fwd,
-                                    &mut pending_delta,
-                                    &mut pending_reasoning,
-                                    &mut flush_deadline,
-                                );
-                                done_usage = usage;
-                            }
-                            Some(ChatEvent::Error { code, message }) => {
-                                flush_pending(
-                                    &emitter_fwd,
-                                    &sid_fwd,
-                                    &sess_fwd,
-                                    &mid_fwd,
-                                    &mut pending_delta,
-                                    &mut pending_reasoning,
-                                    &mut flush_deadline,
-                                );
-                                stream_err = Some((code, message));
-                            }
-                            None => {
-                                flush_pending(
-                                    &emitter_fwd,
-                                    &sid_fwd,
-                                    &sess_fwd,
-                                    &mid_fwd,
-                                    &mut pending_delta,
-                                    &mut pending_reasoning,
-                                    &mut flush_deadline,
-                                );
-                                break;
-                            }
                         }
                     }
-                }
-            }
 
-            (acc_content, done_usage, stream_err)
-        });
+                    (acc_content, done_usage, stream_err)
+                });
 
-        let stream_res = provider
-            .chat_stream(
-                ChatStreamRequest {
-                    model: model.clone(),
-                    messages: prompt.messages,
-                    temperature: None,
-                    max_tokens: Some(prompt.max_output_tokens),
-                },
-                cancel.clone(),
-                tx,
-            )
-            .await;
+                let stream_res = provider
+                    .chat_stream(
+                        ChatStreamRequest {
+                            model: model.clone(),
+                            messages: prompt.messages,
+                            temperature: None,
+                            max_tokens: Some(prompt.max_output_tokens),
+                        },
+                        cancel.clone(),
+                        tx,
+                    )
+                    .await;
 
-        let (acc_content, forward_usage, forward_err) =
-            forward_handle.await.unwrap_or_else(|_| (String::new(), None, None));
-        let was_cancelled = cancel.is_cancelled();
+                let (acc_content, forward_usage, forward_err) =
+                    forward_handle.await.unwrap_or_else(|_| (String::new(), None, None));
+                let was_cancelled = cancel.is_cancelled();
 
-        if was_cancelled {
-            let usage = stream_res.ok().flatten().or(forward_usage);
-            finalize_tutor_stream_turn(
-                &state,
-                &emitter,
-                stream_id,
-                session.id,
-                assistant_msg_id,
-                &acc_content,
-                usage,
-                &provider_id,
-                &model,
-                actual_role,
-                auto_selected_skill_ids,
-                sources,
-                TutorTurnOutcome::Done { cancelled: true },
-            );
-            return;
-        }
-
-        match stream_res {
-            Ok(ret_usage) => {
-                let mut usage = ret_usage.or(forward_usage);
-                if let Some((code, msg)) = forward_err {
+                if was_cancelled {
+                    let usage = stream_res.ok().flatten().or(forward_usage);
                     finalize_tutor_stream_turn(
                         &state,
+                        generation,
                         &emitter,
                         stream_id,
                         session.id,
@@ -749,70 +736,110 @@ pub async fn tutor_send_with_emitter(
                         actual_role,
                         auto_selected_skill_ids,
                         sources,
-                        TutorTurnOutcome::Error { code, message: msg },
+                        TutorTurnOutcome::Done { cancelled: true },
                     );
                     return;
                 }
 
-                let mut content = acc_content;
-                if verify_sources && content.contains("[cite:") && !sources.ids.is_empty() {
-                    let text = normalize_knowstar_markdown(&content);
-                    let batch = state.db_read().and_then(|conn| {
-                        semantic::prepare(&conn, &text, sources.ids, sources.target_page)
-                    }).ok();
-                    let (checked, extra) = semantic::verify(
-                        semantic::Verifier {
-                            gateway: &state.llm,
-                            provider: provider.as_ref(),
-                            model: &model,
-                            window: context_window.unwrap_or_default(),
-                        },
-                        &cancel, text, batch, &out_lang,
-                    ).await;
-                    content = checked;
-                    if let Some(extra) = extra {
-                        let total = usage.get_or_insert_with(Usage::default);
-                        total.prompt_tokens = total.prompt_tokens.saturating_add(extra.prompt_tokens);
-                        total.completion_tokens = total.completion_tokens.saturating_add(extra.completion_tokens);
+                match stream_res {
+                    Ok(ret_usage) => {
+                        let mut usage = ret_usage.or(forward_usage);
+                        if let Some((code, msg)) = forward_err {
+                            finalize_tutor_stream_turn(
+                                &state,
+                                generation,
+                                &emitter,
+                                stream_id,
+                                session.id,
+                                assistant_msg_id,
+                                &acc_content,
+                                usage,
+                                &provider_id,
+                                &model,
+                                actual_role,
+                                auto_selected_skill_ids,
+                                sources,
+                                TutorTurnOutcome::Error { code, message: msg },
+                            );
+                            return;
+                        }
+
+                        let mut content = acc_content;
+                        if verify_sources && content.contains("[cite:") && !sources.ids.is_empty() {
+                            let text = normalize_knowstar_markdown(&content);
+                            let batch = state
+                                .db_read()
+                                .and_then(|conn| {
+                                    semantic::prepare(&conn, &text, sources.ids, sources.target_page)
+                                })
+                                .ok();
+                            let (checked, extra) = semantic::verify(
+                                semantic::Verifier {
+                                    gateway: &state.llm,
+                                    provider: provider.as_ref(),
+                                    model: &model,
+                                    window: context_window.unwrap_or_default(),
+                                },
+                                &cancel,
+                                text,
+                                batch,
+                                &out_lang,
+                            )
+                            .await;
+                            content = checked;
+                            if let Some(extra) = extra {
+                                let total = usage.get_or_insert_with(Usage::default);
+                                total.prompt_tokens =
+                                    total.prompt_tokens.saturating_add(extra.prompt_tokens);
+                                total.completion_tokens = total
+                                    .completion_tokens
+                                    .saturating_add(extra.completion_tokens);
+                            }
+                        }
+                        finalize_tutor_stream_turn(
+                            &state,
+                            generation,
+                            &emitter,
+                            stream_id,
+                            session.id,
+                            assistant_msg_id,
+                            &content,
+                            usage,
+                            &provider_id,
+                            &model,
+                            actual_role,
+                            auto_selected_skill_ids,
+                            sources,
+                            TutorTurnOutcome::Done {
+                                cancelled: cancel.is_cancelled(),
+                            },
+                        );
+                    }
+                    Err(err) => {
+                        finalize_tutor_stream_turn(
+                            &state,
+                            generation,
+                            &emitter,
+                            stream_id,
+                            session.id,
+                            assistant_msg_id,
+                            &acc_content,
+                            forward_usage,
+                            &provider_id,
+                            &model,
+                            actual_role,
+                            auto_selected_skill_ids,
+                            sources,
+                            TutorTurnOutcome::Error {
+                                code: err.code.to_string(),
+                                message: err.message,
+                            },
+                        );
                     }
                 }
-                finalize_tutor_stream_turn(
-                    &state,
-                    &emitter,
-                    stream_id,
-                    session.id,
-                    assistant_msg_id,
-                    &content,
-                    usage,
-                    &provider_id,
-                    &model,
-                    actual_role,
-                    auto_selected_skill_ids,
-                    sources,
-                    TutorTurnOutcome::Done { cancelled: cancel.is_cancelled() },
-                );
-            }
-            Err(err) => {
-                finalize_tutor_stream_turn(
-                    &state,
-                    &emitter,
-                    stream_id,
-                    session.id,
-                    assistant_msg_id,
-                    &acc_content,
-                    forward_usage,
-                    &provider_id,
-                    &model,
-                    actual_role,
-                    auto_selected_skill_ids,
-                    sources,
-                    TutorTurnOutcome::Error {
-                        code: err.code.to_string(),
-                        message: err.message,
-                    },
-                );
-            }
-        }
+            })
+            .await;
+        drop(_guard);
     });
 
     Ok(ack)

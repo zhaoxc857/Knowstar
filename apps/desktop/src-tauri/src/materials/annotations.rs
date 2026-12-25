@@ -718,6 +718,13 @@ pub fn handle_ks_material_request(
     state: &AppState,
     req: &tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {
+    state.with_uri_asset_read(|| handle_ks_material_request_inner(state, req))
+}
+
+fn handle_ks_material_request_inner(
+    state: &AppState,
+    req: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
     let Ok(cors_origin) = resolve_ks_material_cors_origin(req) else {
         return build_ks_material_error_response(None, 403, "Disallowed ks-material request origin");
     };

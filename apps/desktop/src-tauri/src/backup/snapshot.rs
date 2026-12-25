@@ -27,7 +27,7 @@ pub const MAX_ARCHIVE_FILES: usize = 50_000;
 pub const MAX_TOTAL_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_MANIFEST_BYTES: u64 = 16 * 1024 * 1024; // 16 MiB
 const MAX_SAFETY_BACKUPS_KEPT: usize = 5;
-const INCOMPLETE_ROLLBACK_MARKER: &str = ".rollback-incomplete";
+pub(crate) const INCOMPLETE_ROLLBACK_MARKER: &str = ".rollback-incomplete";
 const SQLITE_HEADER_MAGIC: &[u8; 16] = b"SQLite format 3\0";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -963,9 +963,9 @@ pub fn restore_workspace_from_zip_bytes(
     )
 }
 
-type PostDirSwapHook<'a> = Option<&'a dyn Fn() -> AppResult<()>>;
+pub(crate) type PostDirSwapHook<'a> = Option<&'a dyn Fn() -> AppResult<()>>;
 
-fn restore_workspace_from_zip_bytes_with_hook(
+pub(crate) fn restore_workspace_from_zip_bytes_with_hook(
     writer_conn: &mut Connection,
     data_dir: &Path,
     zip_bytes: &[u8],
