@@ -1323,6 +1323,8 @@
     "invalid_pdf": "Downloaded content is not a valid PDF",
     "bibtex_parse_failed": "Failed to parse bibliography entries",
     "zotero_import_failed": "Zotero import failed",
+    "dataset_spec_frozen": "Dataset specification is frozen and cannot be modified until unfrozen",
+    "dataset_spec_conflict": "Dataset specification state changed; refresh and try again",
     "unknown": "Unknown error",
     "tutor_busy": "A reply is in progress in this conversation. Wait for it to finish."
   },
@@ -2855,9 +2857,12 @@
       "validated": "Validated",
       "frozen": "Frozen (Locked)"
     },
-    "frozenGuardHint": "Frozen specs are write-protected against agent overwrite. Unfreeze to Draft or Validated to edit fields.",
+    "frozenGuardHint": "Frozen specs are write-protected against edits and agent overwrite. Confirm unfreezing to Validated first, then submit edits separately.",
     "unfreezeBtn": "Unfreeze to Validated",
     "freezeBtn": "Freeze Spec",
+    "unfrozenNotice": "Dataset spec \"{{name}}\" unfrozen to Validated. You can now edit its fields.",
+    "unfreezeConfirmTitle": "Unfreeze Dataset Specification",
+    "unfreezeConfirmDesc": "Unfreeze \"{{name}}\" to Validated? Field edits are not applied during unfreeze and must be saved separately afterward.",
     "formCreateTitle": "New Dataset Specification",
     "formEditTitle": "Edit Dataset Specification",
     "nameLabel": "Dataset Name",

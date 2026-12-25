@@ -108,6 +108,7 @@ export const TAURI_COMMANDS = [
   "research_claim_audits_list",
   "research_compare_matrix_export_csv",
   "research_dataset_spec_delete",
+  "research_dataset_spec_unfreeze",
   "research_dataset_spec_upsert",
   "research_dataset_specs_list",
   "research_evidence_list",

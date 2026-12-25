@@ -125,6 +125,7 @@ export function WorkbenchDatasetPanel({
   const [draft, setDraft] = useState<DatasetSpecFormDraft | null>(null);
   const [advancedOpen, setAdvancedOpen] = useState(false);
   const [deleteTarget, setDeleteTarget] = useState<ResearchDatasetSpec | null>(null);
+  const [unfreezeTarget, setUnfreezeTarget] = useState<ResearchDatasetSpec | null>(null);
 
   const specsQuery = useQuery({
     queryKey: ["researchDatasetSpecs", projectId],
@@ -249,10 +250,34 @@ export function WorkbenchDatasetPanel({
       setNotice(null);
     },
     onSuccess: async (saved) => {
+      if (saved.status === "frozen") {
+        setDraft((prev) =>
+          prev && (prev.id === saved.id || (prev.id === null && prev.name.trim() === saved.name))
+            ? null
+            : prev,
+        );
+      }
       setNotice(t("researchDataset.savedNotice", { name: saved.name }));
       await invalidateResearchDatasetMutation(qc, projectId);
     },
     onError: (err) => setActionError(errorText(err)),
+  });
+
+  const unfreezeMutation = useMutation({
+    mutationFn: (id: string) => researchWorkbenchApi.datasetSpecUnfreeze(projectId, id),
+    onMutate: () => {
+      setActionError(null);
+      setNotice(null);
+    },
+    onSuccess: async (unfrozen) => {
+      setUnfreezeTarget(null);
+      setNotice(t("researchDataset.unfrozenNotice", { name: unfrozen.name }));
+      await invalidateResearchDatasetMutation(qc, projectId);
+    },
+    onError: (err) => {
+      setUnfreezeTarget(null);
+      setActionError(errorText(err));
+    },
   });
 
   const deleteMutation = useMutation({
@@ -293,6 +318,7 @@ export function WorkbenchDatasetPanel({
   };
 
   const openEditDraft = (spec: ResearchDatasetSpec) => {
+    if (spec.status === "frozen") return;
     setActionError(null);
     setNotice(null);
     setAdvancedOpen(
@@ -734,10 +760,12 @@ export function WorkbenchDatasetPanel({
                             variant="outline"
                             size="sm"
                             data-testid={`dataset-unfreeze-btn-${spec.id}`}
-                            disabled={quickStatusMutation.isPending}
-                            onClick={() =>
-                              quickStatusMutation.mutate({ spec, nextStatus: "validated" })
-                            }
+                            disabled={unfreezeMutation.isPending || quickStatusMutation.isPending}
+                            onClick={() => {
+                              setActionError(null);
+                              setNotice(null);
+                              setUnfreezeTarget(spec);
+                            }}
                           >
                             <Unlock className="size-3.5" />
                             {t("researchDataset.unfreezeBtn")}
@@ -857,6 +885,23 @@ export function WorkbenchDatasetPanel({
           )}
         </CardContent>
       </Card>
+
+      <ConfirmModal
+        isOpen={Boolean(unfreezeTarget)}
+        title={t("researchDataset.unfreezeConfirmTitle")}
+        description={t("researchDataset.unfreezeConfirmDesc", {
+          name: unfreezeTarget?.name ?? "",
+        })}
+        confirmLabel={t("researchDataset.unfreezeBtn")}
+        variant="default"
+        isPending={unfreezeMutation.isPending}
+        onCancel={() => setUnfreezeTarget(null)}
+        onConfirm={() => {
+          if (unfreezeTarget) {
+            unfreezeMutation.mutate(unfreezeTarget.id);
+          }
+        }}
+      />
 
       <ConfirmModal
         isOpen={Boolean(deleteTarget)}

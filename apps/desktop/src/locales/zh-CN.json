@@ -1323,6 +1323,8 @@
     "invalid_pdf": "下载内容不是有效的 PDF 文件",
     "bibtex_parse_failed": "参考文献格式解析失败",
     "zotero_import_failed": "Zotero 导入失败",
+    "dataset_spec_frozen": "该数据集规格处于冻结保护状态，需先人工确认解冻后方可修改",
+    "dataset_spec_conflict": "数据集规格状态已发生变更，请刷新后重试",
     "unknown": "未知错误",
     "tutor_busy": "当前对话正在回复，请稍后再发送。"
   },
@@ -2855,9 +2857,12 @@
       "validated": "已校验 (Validated)",
       "frozen": "已冻结锁定 (Frozen)"
     },
-    "frozenGuardHint": "已冻结规格受确定性防篡改保护：智能体无法覆盖，需人工解冻为已校验/草稿后方可编辑字段。",
+    "frozenGuardHint": "已冻结规格受确定性防篡改保护：普通保存与智能体均无法改写，需先人工确认单独解冻为已校验后方可另行编辑。",
     "unfreezeBtn": "解冻为已校验",
     "freezeBtn": "冻结锁定规格",
+    "unfrozenNotice": "数据集规格“{{name}}”已解冻为已校验状态，现在可以另行编辑字段。",
+    "unfreezeConfirmTitle": "解冻数据集规格",
+    "unfreezeConfirmDesc": "确定将数据集规格“{{name}}”解冻为已校验（Validated）吗？解冻操作仅变更锁定状态，任何字段修改均须在解冻后另行提交。",
     "formCreateTitle": "新建数据集规格",
     "formEditTitle": "编辑数据集规格",
     "nameLabel": "数据集名称",

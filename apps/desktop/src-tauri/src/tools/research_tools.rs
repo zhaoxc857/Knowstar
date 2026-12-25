@@ -4932,7 +4932,14 @@ mod tests {
             .unwrap_err();
         assert_eq!(cross_paper_err.code, "tool_access_denied");
 
-        // 5. Agent cannot set upsert_dataset_spec status='frozen' directly
+        // 5. Agent cannot set upsert_dataset_spec status='frozen' directly, has NO unfreeze tool,
+        // and calling upsert_dataset_spec on an existing frozen spec (by id or same-name) is strictly non-mutating advisory!
+        assert!(
+            !reg.registered_names()
+                .iter()
+                .any(|name| name.to_ascii_lowercase().contains("unfreeze")),
+            "Agent ToolRegistry must NOT expose any dataset unfreeze tool"
+        );
         let freeze_err = reg
             .dispatch_allowed(
                 &["upsert_dataset_spec".to_string()],
@@ -4950,5 +4957,80 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(freeze_err.code, "tool_access_denied");
+
+        let seeded_frozen = {
+            let conn = state.db.lock().unwrap();
+            crate::research::workbench::upsert_dataset_spec(
+                &conn,
+                crate::research::workbench::ResearchDatasetSpecUpsertInput {
+                    project_id: proj_a.clone(),
+                    name: "ImageNet-Clean".to_string(),
+                    role: Some(crate::research::workbench::DatasetRole::Benchmark),
+                    source_provenance: Some("Human curated frozen baseline".to_string()),
+                    bias_notes: Some("Original frozen bias notes".to_string()),
+                    status: Some(crate::research::workbench::DatasetSpecStatus::Frozen),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+        };
+
+        for (call_id, payload) in [
+            (
+                "frz_adv_by_id",
+                json!({
+                    "id": seeded_frozen.id,
+                    "name": "ImageNet-Clean",
+                    "status": "validated",
+                    "biasNotes": "Agent attempted unfreeze"
+                }),
+            ),
+            (
+                "frz_adv_same_name",
+                json!({
+                    "name": "ImageNet-Clean",
+                    "status": "draft",
+                    "sourceProvenance": "Agent attempted same-name overwrite"
+                }),
+            ),
+        ] {
+            let adv_out = reg
+                .dispatch_allowed(
+                    &["upsert_dataset_spec".to_string()],
+                    &ToolCall {
+                        id: call_id.to_string(),
+                        name: "upsert_dataset_spec".to_string(),
+                        arguments_json: payload.to_string(),
+                    },
+                    &ctx_a,
+                )
+                .await
+                .unwrap();
+            assert!(adv_out.content.contains("dataset_spec_frozen"));
+            let meta = adv_out.structured.expect("advisory structured payload");
+            assert_eq!(meta["applied"], json!(false));
+            assert_eq!(meta["frozen"], json!(true));
+            assert_eq!(meta["code"], json!("dataset_spec_frozen"));
+            assert_eq!(meta["recommendationOnly"], json!(true));
+        }
+
+        let after_agent_calls = {
+            let conn = state.db.lock().unwrap();
+            crate::research::workbench::list_dataset_specs(&conn, &proj_a)
+                .unwrap()
+                .into_iter()
+                .find(|s| s.id == seeded_frozen.id)
+                .unwrap()
+        };
+        assert_eq!(
+            after_agent_calls.status,
+            crate::research::workbench::DatasetSpecStatus::Frozen
+        );
+        assert_eq!(after_agent_calls.bias_notes, seeded_frozen.bias_notes);
+        assert_eq!(
+            after_agent_calls.source_provenance,
+            seeded_frozen.source_provenance
+        );
+        assert_eq!(after_agent_calls.updated_at, seeded_frozen.updated_at);
     }
 }

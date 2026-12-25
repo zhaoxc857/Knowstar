@@ -2060,16 +2060,10 @@ pub fn upsert_dataset_spec(
     if let Some(ref ex) = existing
         && ex.status == DatasetSpecStatus::Frozen
     {
-        let explicitly_unfreezing = matches!(
-            input.status,
-            Some(DatasetSpecStatus::Draft | DatasetSpecStatus::Validated)
-        );
-        if !explicitly_unfreezing {
-            return Err(AppError::invalid_input(format!(
-                "dataset_spec_frozen: Dataset spec '{}' is frozen and cannot be overwritten until unfrozen",
-                ex.name
-            )));
-        }
+        return Err(AppError::dataset_spec_frozen(format!(
+            "dataset_spec_frozen: Dataset spec '{}' is frozen and cannot be overwritten until unfrozen",
+            ex.name
+        )));
     }
 
     let now = now_millis();
@@ -2129,7 +2123,7 @@ pub fn upsert_dataset_spec(
             .optional()?
             && DatasetSpecStatus::from_db(&conflict_status_raw)? == DatasetSpecStatus::Frozen
         {
-            return Err(AppError::invalid_input(format!(
+            return Err(AppError::dataset_spec_frozen(format!(
                 "dataset_spec_frozen: Dataset spec '{conflict_name}' is frozen and cannot be overwritten until unfrozen"
             )));
         }
@@ -2137,7 +2131,7 @@ pub fn upsert_dataset_spec(
             "DELETE FROM research_dataset_spec WHERE project_id = ?1 AND name = ?2 AND id != ?3 AND status != 'frozen'",
             params![&project_id, &name, &target_id],
         )?;
-        conn.execute(
+        let updated = conn.execute(
             "UPDATE research_dataset_spec
              SET name = ?1,
                  role = ?2,
@@ -2151,7 +2145,7 @@ pub fn upsert_dataset_spec(
                  license = ?10,
                  status = ?11,
                  updated_at = ?12
-             WHERE id = ?13 AND project_id = ?14",
+             WHERE id = ?13 AND project_id = ?14 AND status != 'frozen'",
             params![
                 &name,
                 role.as_str(),
@@ -2169,6 +2163,11 @@ pub fn upsert_dataset_spec(
                 &project_id,
             ],
         )?;
+        if updated == 0 {
+            return Err(AppError::dataset_spec_frozen(format!(
+                "dataset_spec_frozen: Dataset spec '{name}' is frozen and cannot be overwritten until unfrozen"
+            )));
+        }
     } else {
         conn.execute(
             "INSERT INTO research_dataset_spec (
@@ -2237,7 +2236,7 @@ pub fn delete_dataset_spec(conn: &Connection, project_id: &str, id: &str) -> App
             )));
         }
         if DatasetSpecStatus::from_db(&status_raw)? == DatasetSpecStatus::Frozen {
-            return Err(AppError::invalid_input(format!(
+            return Err(AppError::dataset_spec_frozen(format!(
                 "dataset_spec_frozen: Dataset spec '{ds_name}' is frozen and cannot be deleted until unfrozen"
             )));
         }
@@ -2247,6 +2246,72 @@ pub fn delete_dataset_spec(conn: &Connection, project_id: &str, id: &str) -> App
         params![sid, pid],
     )?;
     Ok(deleted > 0)
+}
+
+pub fn unfreeze_dataset_spec(
+    conn: &Connection,
+    project_id: &str,
+    id: &str,
+) -> AppResult<ResearchDatasetSpec> {
+    let pid = project_id.trim();
+    let sid = id.trim();
+    if pid.is_empty() || sid.is_empty() {
+        return Err(AppError::invalid_input(
+            "projectId and dataset spec id cannot be empty",
+        ));
+    }
+    ensure_project_exists(conn, pid)?;
+
+    let now = now_millis();
+    let affected = conn.execute(
+        "UPDATE research_dataset_spec
+         SET status = 'validated',
+             updated_at = ?1
+         WHERE id = ?2
+           AND project_id = ?3
+           AND status = 'frozen'",
+        params![now, sid, pid],
+    )?;
+
+    if affected == 0 {
+        if let Some((owner_pid, ds_name, status_raw)) = conn
+            .query_row(
+                "SELECT project_id, name, status FROM research_dataset_spec WHERE id = ?1",
+                [sid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()?
+        {
+            if owner_pid != pid {
+                return Err(AppError::invalid_input(format!(
+                    "Dataset spec '{sid}' belongs to a different research project"
+                )));
+            }
+            return Err(AppError::dataset_spec_conflict(format!(
+                "dataset_spec_conflict: Dataset spec '{ds_name}' is not frozen (current status: '{status_raw}')"
+            )));
+        }
+        return Err(AppError::dataset_spec_conflict(format!(
+            "dataset_spec_conflict: Dataset spec '{sid}' was not found"
+        )));
+    }
+
+    conn.query_row(
+        "SELECT id, project_id, name, role, source_provenance, schema_json,
+                split_strategy_json, leakage_checks_json, bias_notes, quality_rubric,
+                sample_size_target, license, status, created_at, updated_at
+         FROM research_dataset_spec
+         WHERE id = ?1 AND project_id = ?2",
+        params![sid, pid],
+        map_dataset_spec_row,
+    )
+    .map_err(Into::into)
 }
 
 // ============================================================================
@@ -3816,21 +3881,103 @@ latency_ms,null,,,Baseline,\n";
         );
     }
 
+    fn assert_dataset_spec_unchanged(
+        actual: &ResearchDatasetSpec,
+        expected: &ResearchDatasetSpec,
+        context: &str,
+    ) {
+        assert_eq!(actual.id, expected.id, "{context}: id mutated");
+        assert_eq!(
+            actual.project_id, expected.project_id,
+            "{context}: project_id mutated"
+        );
+        assert_eq!(actual.name, expected.name, "{context}: name mutated");
+        assert_eq!(actual.role, expected.role, "{context}: role mutated");
+        assert_eq!(
+            actual.source_provenance, expected.source_provenance,
+            "{context}: source_provenance mutated"
+        );
+        assert_eq!(actual.schema, expected.schema, "{context}: schema mutated");
+        assert_eq!(
+            actual.schema_json, expected.schema_json,
+            "{context}: schema_json mutated"
+        );
+        assert_eq!(
+            actual.split_strategy, expected.split_strategy,
+            "{context}: split_strategy mutated"
+        );
+        assert_eq!(
+            actual.split_strategy_json, expected.split_strategy_json,
+            "{context}: split_strategy_json mutated"
+        );
+        assert_eq!(
+            actual.leakage_checks, expected.leakage_checks,
+            "{context}: leakage_checks mutated"
+        );
+        assert_eq!(
+            actual.leakage_checks_json, expected.leakage_checks_json,
+            "{context}: leakage_checks_json mutated"
+        );
+        assert_eq!(
+            actual.bias_notes, expected.bias_notes,
+            "{context}: bias_notes mutated"
+        );
+        assert_eq!(
+            actual.quality_rubric, expected.quality_rubric,
+            "{context}: quality_rubric mutated"
+        );
+        assert_eq!(
+            actual.sample_size_target, expected.sample_size_target,
+            "{context}: sample_size_target mutated"
+        );
+        assert_eq!(
+            actual.license, expected.license,
+            "{context}: license mutated"
+        );
+        assert_eq!(actual.status, expected.status, "{context}: status mutated");
+        assert_eq!(
+            actual.created_at, expected.created_at,
+            "{context}: created_at mutated"
+        );
+        assert_eq!(
+            actual.updated_at, expected.updated_at,
+            "{context}: updated_at mutated"
+        );
+    }
+
+    fn load_dataset_spec_by_id(
+        conn: &Connection,
+        project_id: &str,
+        id: &str,
+    ) -> ResearchDatasetSpec {
+        list_dataset_specs(conn, project_id)
+            .unwrap()
+            .into_iter()
+            .find(|s| s.id == id)
+            .expect("expected dataset spec to remain present")
+    }
+
     #[test]
     fn dataset_spec_frozen_guard_and_experiment_plan_fact_code_validation() {
         let conn = open_memory().unwrap();
         let (project_id, _) = seed_project_and_paper(&conn);
+        let (other_project_id, _) = seed_project_and_paper(&conn);
 
-        // 1. Create draft dataset spec, promote to frozen, then verify overwrite is refused
+        // 1. Create frozen dataset spec with all fields populated; ordinary upsert MUST NEVER unfreeze or mutate it
         let ds = upsert_dataset_spec(
             &conn,
             ResearchDatasetSpecUpsertInput {
                 project_id: project_id.clone(),
                 name: "LongBench-Clean-v1".to_string(),
                 role: Some(DatasetRole::Primary),
+                source_provenance: Some("2025-Q4 curated multi-domain corpus".to_string()),
                 schema: Some(serde_json::json!({"id": "string", "prompt": "string"})),
                 split_strategy: Some(serde_json::json!({"train": 0.8, "val": 0.1, "test": 0.1})),
                 leakage_checks: Some(serde_json::json!(["13-gram decontamination"])),
+                bias_notes: Some("English + Chinese balanced".to_string()),
+                quality_rubric: Some("Dual-annotator κ >= 0.85".to_string()),
+                sample_size_target: Some("10,000".to_string()),
+                license: Some("Apache-2.0".to_string()),
                 status: Some(DatasetSpecStatus::Frozen),
                 ..Default::default()
             },
@@ -3838,33 +3985,165 @@ latency_ms,null,,,Baseline,\n";
         .unwrap();
         assert_eq!(ds.status, DatasetSpecStatus::Frozen);
 
-        let frozen_err = upsert_dataset_spec(
+        // (a) Ordinary upsert by ID even with Validated or Draft MUST be rejected with dataset_spec_frozen
+        for attempted_status in [
+            Some(DatasetSpecStatus::Validated),
+            Some(DatasetSpecStatus::Draft),
+            Some(DatasetSpecStatus::Frozen),
+            None,
+        ] {
+            let res = upsert_dataset_spec(
+                &conn,
+                ResearchDatasetSpecUpsertInput {
+                    id: Some(ds.id.clone()),
+                    project_id: project_id.clone(),
+                    name: "LongBench-Tampered".to_string(),
+                    role: Some(DatasetRole::Synthetic),
+                    source_provenance: Some("Tampered provenance".to_string()),
+                    schema: Some(serde_json::json!({"tampered": true})),
+                    split_strategy: Some(serde_json::json!({"test": 1.0})),
+                    leakage_checks: Some(serde_json::json!(["none"])),
+                    bias_notes: Some("Attempted silent mutation while frozen".to_string()),
+                    quality_rubric: Some("Tampered rubric".to_string()),
+                    sample_size_target: Some("1".to_string()),
+                    license: Some("Proprietary".to_string()),
+                    status: attempted_status,
+                    ..Default::default()
+                },
+            );
+            let err = res.expect_err(&format!(
+                "ordinary upsert by id with status {attempted_status:?} must not modify or unfreeze a frozen record"
+            ));
+            assert_eq!(err.code, "dataset_spec_frozen");
+            assert!(err.message.contains("dataset_spec_frozen"));
+            let reloaded = load_dataset_spec_by_id(&conn, &project_id, &ds.id);
+            assert_dataset_spec_unchanged(
+                &reloaded,
+                &ds,
+                &format!("by-id status={attempted_status:?}"),
+            );
+        }
+
+        // (b) Same-name "New Spec" (`id: None`) with Draft or Validated MUST NOT unfreeze or overwrite
+        for attempted_status in [
+            Some(DatasetSpecStatus::Draft),
+            Some(DatasetSpecStatus::Validated),
+            None,
+        ] {
+            let err = upsert_dataset_spec(
+                &conn,
+                ResearchDatasetSpecUpsertInput {
+                    id: None,
+                    project_id: project_id.clone(),
+                    name: "LongBench-Clean-v1".to_string(),
+                    role: Some(DatasetRole::Evaluation),
+                    source_provenance: Some("New Spec accidental overwrite".to_string()),
+                    bias_notes: Some("Overwritten via same-name new spec".to_string()),
+                    status: attempted_status,
+                    ..Default::default()
+                },
+            )
+            .expect_err("same-name id=None upsert must not unfreeze or overwrite frozen spec");
+            assert_eq!(err.code, "dataset_spec_frozen");
+            assert!(err.message.contains("dataset_spec_frozen"));
+            let reloaded = load_dataset_spec_by_id(&conn, &project_id, &ds.id);
+            assert_dataset_spec_unchanged(
+                &reloaded,
+                &ds,
+                &format!("same-name id=None status={attempted_status:?}"),
+            );
+        }
+
+        // (c) Rename conflict from another spec ID MUST NOT clobber the frozen spec
+        let other_ds = upsert_dataset_spec(
             &conn,
             ResearchDatasetSpecUpsertInput {
-                id: Some(ds.id.clone()),
                 project_id: project_id.clone(),
-                name: "LongBench-Clean-v1".to_string(),
-                bias_notes: Some("Attempted silent mutation while frozen".to_string()),
-                status: Some(DatasetSpecStatus::Frozen),
+                name: "Aux-Draft-Spec".to_string(),
+                status: Some(DatasetSpecStatus::Draft),
                 ..Default::default()
             },
         )
-        .unwrap_err();
-        assert!(frozen_err.message.contains("dataset_spec_frozen"));
-
-        // Explicit human unfreeze to Validated succeeds cleanly
-        let unfrozen = upsert_dataset_spec(
+        .unwrap();
+        let rename_err = upsert_dataset_spec(
             &conn,
             ResearchDatasetSpecUpsertInput {
-                id: Some(ds.id.clone()),
+                id: Some(other_ds.id.clone()),
                 project_id: project_id.clone(),
                 name: "LongBench-Clean-v1".to_string(),
                 status: Some(DatasetSpecStatus::Validated),
                 ..Default::default()
             },
         )
-        .unwrap();
+        .expect_err("renaming another spec onto frozen spec name must fail");
+        assert_eq!(rename_err.code, "dataset_spec_frozen");
+        assert_dataset_spec_unchanged(
+            &load_dataset_spec_by_id(&conn, &project_id, &ds.id),
+            &ds,
+            "rename collision from other spec",
+        );
+
+        // (d) Delete & cross-project hijack MUST fail and leave frozen spec untouched
+        let del_err = delete_dataset_spec(&conn, &project_id, &ds.id).unwrap_err();
+        assert_eq!(del_err.code, "dataset_spec_frozen");
+        assert_dataset_spec_unchanged(
+            &load_dataset_spec_by_id(&conn, &project_id, &ds.id),
+            &ds,
+            "delete frozen spec",
+        );
+
+        let cross_upsert_err = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                id: Some(ds.id.clone()),
+                project_id: other_project_id.clone(),
+                name: "LongBench-Clean-v1".to_string(),
+                status: Some(DatasetSpecStatus::Draft),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert_eq!(cross_upsert_err.code, "invalid_input");
+        let cross_del_err = delete_dataset_spec(&conn, &other_project_id, &ds.id).unwrap_err();
+        assert_eq!(cross_del_err.code, "invalid_input");
+        assert_dataset_spec_unchanged(
+            &load_dataset_spec_by_id(&conn, &project_id, &ds.id),
+            &ds,
+            "cross-project upsert/delete",
+        );
+
+        // (e) Dedicated unfreeze_dataset_spec atomically transitions Frozen -> Validated (status + updated_at ONLY)
+        let unfrozen = unfreeze_dataset_spec(&conn, &project_id, &ds.id).unwrap();
         assert_eq!(unfrozen.status, DatasetSpecStatus::Validated);
+        assert!(unfrozen.updated_at >= ds.updated_at);
+        let mut expected_after_unfreeze = ds.clone();
+        expected_after_unfreeze.status = DatasetSpecStatus::Validated;
+        expected_after_unfreeze.updated_at = unfrozen.updated_at;
+        assert_dataset_spec_unchanged(&unfrozen, &expected_after_unfreeze, "after atomic unfreeze");
+
+        // Second immediate unfreeze hits 0-row conflict -> explicit dataset_spec_conflict
+        let second_unfreeze_err = unfreeze_dataset_spec(&conn, &project_id, &ds.id).unwrap_err();
+        assert_eq!(second_unfreeze_err.code, "dataset_spec_conflict");
+
+        // Subsequent edit must be submitted separately and now succeeds
+        let edited = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                id: Some(ds.id.clone()),
+                project_id: project_id.clone(),
+                name: "LongBench-Clean-v1".to_string(),
+                bias_notes: Some("Updated after explicit human unfreeze".to_string()),
+                status: Some(DatasetSpecStatus::Validated),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(edited.status, DatasetSpecStatus::Validated);
+        assert_eq!(
+            edited.bias_notes.as_deref(),
+            Some("Updated after explicit human unfreeze")
+        );
+        assert!(delete_dataset_spec(&conn, &project_id, &other_ds.id).unwrap());
         assert_eq!(list_dataset_specs(&conn, &project_id).unwrap().len(), 1);
 
         // 2. Experiment plan rejects nonexistent boundFactCodes and accepts real result_fact codes
@@ -3920,6 +4199,190 @@ latency_ms,null,,,Baseline,\n";
     }
 
     #[test]
+    fn dataset_freeze_blocks_stale_edit_form_and_same_name_upserts_without_mutating_any_column() {
+        let conn = open_memory().unwrap();
+        let (project_id, _) = seed_project_and_paper(&conn);
+        let (project_b, _) = seed_project_and_paper(&conn);
+
+        // Simulate opening an edit form while spec is still Validated, then freezing before form save!
+        let initial_validated = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                project_id: project_id.clone(),
+                name: "SWE-bench-Verified".to_string(),
+                role: Some(DatasetRole::Benchmark),
+                source_provenance: Some("Official 500-instance split".to_string()),
+                schema: Some(serde_json::json!({"instance_id": "string", "patch": "diff"})),
+                split_strategy: Some(serde_json::json!({"test": 500})),
+                leakage_checks: Some(serde_json::json!(["SHA-256 commit cutoff"])),
+                bias_notes: Some("Python repositories only".to_string()),
+                quality_rubric: Some("Deterministic pytest pass".to_string()),
+                sample_size_target: Some("500".to_string()),
+                license: Some("MIT".to_string()),
+                status: Some(DatasetSpecStatus::Validated),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        // Stale form payload captured BEFORE freeze (carries status: Validated and edited fields)
+        let stale_form_payload = ResearchDatasetSpecUpsertInput {
+            id: Some(initial_validated.id.clone()),
+            project_id: project_id.clone(),
+            name: "SWE-bench-Verified-Edited".to_string(),
+            role: Some(DatasetRole::Evaluation),
+            source_provenance: Some("Stale form provenance".to_string()),
+            schema: Some(serde_json::json!({"stale": "schema"})),
+            split_strategy: Some(serde_json::json!({"train": 100, "test": 400})),
+            leakage_checks: Some(serde_json::json!(["stale check"])),
+            bias_notes: Some("Stale form bias edit".to_string()),
+            quality_rubric: Some("Stale rubric".to_string()),
+            sample_size_target: Some("999".to_string()),
+            license: Some("CC-BY-4.0".to_string()),
+            status: Some(DatasetSpecStatus::Validated),
+            ..Default::default()
+        };
+
+        // Spec is now promoted to Frozen
+        let frozen_snapshot = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                id: Some(initial_validated.id.clone()),
+                project_id: project_id.clone(),
+                name: initial_validated.name.clone(),
+                status: Some(DatasetSpecStatus::Frozen),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(frozen_snapshot.status, DatasetSpecStatus::Frozen);
+
+        // Submitting the stale pre-freeze edit form MUST fail with dataset_spec_frozen and preserve every column!
+        let stale_err = upsert_dataset_spec(&conn, stale_form_payload)
+            .expect_err("stale pre-freeze form carrying status=Validated must be rejected");
+        assert_eq!(stale_err.code, "dataset_spec_frozen");
+        assert_dataset_spec_unchanged(
+            &load_dataset_spec_by_id(&conn, &project_id, &frozen_snapshot.id),
+            &frozen_snapshot,
+            "stale pre-freeze edit form submission",
+        );
+
+        // Submitting "New Dataset Spec" (`id: None`, `status: Draft`) with same name MUST also fail cleanly
+        let same_name_err = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                id: None,
+                project_id: project_id.clone(),
+                name: "  SWE-bench-Verified  ".to_string(),
+                role: Some(DatasetRole::Primary),
+                source_provenance: Some("Clobber attempt".to_string()),
+                status: Some(DatasetSpecStatus::Draft),
+                ..Default::default()
+            },
+        )
+        .expect_err("New Spec with same name as frozen dataset must be rejected");
+        assert_eq!(same_name_err.code, "dataset_spec_frozen");
+        assert_dataset_spec_unchanged(
+            &load_dataset_spec_by_id(&conn, &project_id, &frozen_snapshot.id),
+            &frozen_snapshot,
+            "same-name New Spec submission",
+        );
+
+        // Cross-project unfreeze attempt MUST fail with invalid_input and leave frozen spec untouched
+        let cross_unfreeze_err =
+            unfreeze_dataset_spec(&conn, &project_b, &frozen_snapshot.id).unwrap_err();
+        assert_eq!(cross_unfreeze_err.code, "invalid_input");
+        assert_dataset_spec_unchanged(
+            &load_dataset_spec_by_id(&conn, &project_id, &frozen_snapshot.id),
+            &frozen_snapshot,
+            "cross-project unfreeze attempt",
+        );
+    }
+
+    #[test]
+    fn dataset_freeze_unfreeze_atomic_transition_and_conflict_errors() {
+        let conn = open_memory().unwrap();
+        let (project_id, _) = seed_project_and_paper(&conn);
+
+        // Empty projectId or spec id -> invalid_input
+        assert_eq!(
+            unfreeze_dataset_spec(&conn, "", "ds_1").unwrap_err().code,
+            "invalid_input"
+        );
+        assert_eq!(
+            unfreeze_dataset_spec(&conn, &project_id, "   ")
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+        // Nonexistent project -> research_project_not_found
+        assert_eq!(
+            unfreeze_dataset_spec(&conn, "proj_missing", "ds_1")
+                .unwrap_err()
+                .code,
+            "research_project_not_found"
+        );
+        // Missing / deleted spec id -> dataset_spec_conflict (0-row update)
+        let missing_err = unfreeze_dataset_spec(&conn, &project_id, "ds_nonexistent").unwrap_err();
+        assert_eq!(missing_err.code, "dataset_spec_conflict");
+        assert!(missing_err.message.contains("dataset_spec_conflict"));
+
+        // Draft spec -> 0-row update -> dataset_spec_conflict without modifying draft record
+        let draft_ds = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                project_id: project_id.clone(),
+                name: "DraftOnlyCorpus".to_string(),
+                bias_notes: Some("Draft note".to_string()),
+                status: Some(DatasetSpecStatus::Draft),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let draft_unfreeze_err =
+            unfreeze_dataset_spec(&conn, &project_id, &draft_ds.id).unwrap_err();
+        assert_eq!(draft_unfreeze_err.code, "dataset_spec_conflict");
+        assert_dataset_spec_unchanged(
+            &load_dataset_spec_by_id(&conn, &project_id, &draft_ds.id),
+            &draft_ds,
+            "unfreeze on draft spec",
+        );
+
+        // Frozen spec -> atomic transition Frozen -> Validated touching ONLY status & updated_at
+        let frozen_ds = upsert_dataset_spec(
+            &conn,
+            ResearchDatasetSpecUpsertInput {
+                project_id: project_id.clone(),
+                name: "FrozenGoldCorpus".to_string(),
+                role: Some(DatasetRole::Evaluation),
+                source_provenance: Some("Gold holdout".to_string()),
+                schema: Some(serde_json::json!({"q": "string", "a": "string"})),
+                split_strategy: Some(serde_json::json!({"holdout": 1.0})),
+                leakage_checks: Some(serde_json::json!(["exact-hash", "minhash"])),
+                bias_notes: Some("Holdout bias note".to_string()),
+                quality_rubric: Some("Triple verified".to_string()),
+                sample_size_target: Some("2,500".to_string()),
+                license: Some("CC-BY-SA-4.0".to_string()),
+                status: Some(DatasetSpecStatus::Frozen),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let unfrozen = unfreeze_dataset_spec(&conn, &project_id, &frozen_ds.id).unwrap();
+        assert_eq!(unfrozen.status, DatasetSpecStatus::Validated);
+        assert!(unfrozen.updated_at >= frozen_ds.updated_at);
+        let mut expected = frozen_ds.clone();
+        expected.status = DatasetSpecStatus::Validated;
+        expected.updated_at = unfrozen.updated_at;
+        assert_dataset_spec_unchanged(&unfrozen, &expected, "atomic unfreeze field preservation");
+
+        // Repeat unfreeze on now-validated spec -> 0-row conflict -> dataset_spec_conflict
+        let repeat_err = unfreeze_dataset_spec(&conn, &project_id, &frozen_ds.id).unwrap_err();
+        assert_eq!(repeat_err.code, "dataset_spec_conflict");
+    }
+
+    #[test]
     fn guards_locks_cross_project_ids_partial_upserts_soft_delete_and_file_import_bounds() {
         use crate::research::library::research_project_delete;
         use crate::research::workbench_commands::delete_manuscript_section;
@@ -3951,6 +4414,7 @@ latency_ms,null,,,Baseline,\n";
         .unwrap();
 
         let del_frozen_err = delete_dataset_spec(&conn, &proj_a, &frozen_ds.id).unwrap_err();
+        assert_eq!(del_frozen_err.code, "dataset_spec_frozen");
         assert!(del_frozen_err.message.contains("dataset_spec_frozen"));
 
         let rename_clobber_err = upsert_dataset_spec(
@@ -3964,6 +4428,7 @@ latency_ms,null,,,Baseline,\n";
             },
         )
         .unwrap_err();
+        assert_eq!(rename_clobber_err.code, "dataset_spec_frozen");
         assert!(rename_clobber_err.message.contains("dataset_spec_frozen"));
         assert_eq!(list_dataset_specs(&conn, &proj_a).unwrap().len(), 2);
 

@@ -258,6 +258,14 @@ impl AppError {
     pub fn backup_rollback_incomplete(message: impl Into<String>) -> Self {
         Self::new("backup_rollback_incomplete", message)
     }
+
+    pub fn dataset_spec_frozen(message: impl Into<String>) -> Self {
+        Self::new("dataset_spec_frozen", message)
+    }
+
+    pub fn dataset_spec_conflict(message: impl Into<String>) -> Self {
+        Self::new("dataset_spec_conflict", message)
+    }
 }
 
 impl fmt::Display for AppError {
