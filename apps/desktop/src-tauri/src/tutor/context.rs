@@ -150,6 +150,7 @@ pub struct HydratedChunk {
 pub struct AssembledTutorPrompt {
     pub messages: Vec<ChatMessage>,
     pub retrieved_chunk_ids: Vec<String>,
+    pub max_output_tokens: u32,
 }
 
 struct KpContextBlock {
@@ -443,19 +444,93 @@ fn hydrate_chunks(conn: &Connection, chunk_ids: &[String]) -> AppResult<Vec<Hydr
         .collect())
 }
 
+pub(super) struct PageSummary {
+    pub page: i32,
+    chunks: Vec<HydratedChunk>,
+}
+
+// The chunker joins segments with a blank line and emits one box per positioned
+// segment. Only trim a spanning chunk when every segment can be matched.
+fn text_on_page(text: String, bbox_json: Option<String>, page: i32) -> String {
+    #[derive(serde::Deserialize)]
+    struct BoxPage {
+        page: i32,
+    }
+    let Some(boxes) = bbox_json.and_then(|json| serde_json::from_str::<Vec<BoxPage>>(&json).ok())
+    else {
+        return text;
+    };
+    let segments = text.split("\n\n");
+    if boxes.len() != segments.clone().count() {
+        return text;
+    }
+    segments
+        .zip(boxes)
+        .filter_map(|(segment, location)| (location.page == page).then_some(segment))
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+pub(super) fn load_page_summary(
+    conn: &Connection,
+    material_id: &str,
+    page: i32,
+    out_lang: &str,
+) -> AppResult<PageSummary> {
+    if page < 1 {
+        return Err(crate::error::AppError::invalid_input(
+            "Page numbers start at 1",
+        ));
+    }
+    let mut stmt = conn.prepare(
+        "SELECT c.id, m.title, s.title, c.text, c.page_start, c.page_end, c.bbox_json
+         FROM chunk c
+         JOIN section s ON s.id = c.section_id
+         JOIN material m ON m.id = c.material_id
+         JOIN course co ON co.id = m.course_id
+         WHERE c.material_id = ?1 AND ?2 BETWEEN c.page_start AND c.page_end
+           AND m.deleted_at IS NULL AND co.deleted_at IS NULL
+         ORDER BY c.ord, c.id LIMIT 64",
+    )?;
+    let rows = stmt.query_map(rusqlite::params![material_id, page], |r| {
+        let text: String = r.get(3)?;
+        let text = if r.get::<_, i32>(4)? != r.get::<_, i32>(5)? {
+            text_on_page(text, r.get(6)?, page)
+        } else {
+            text
+        };
+        Ok(HydratedChunk {
+            chunk_id: r.get(0)?,
+            material_title: r.get(1)?,
+            section_title: r.get(2)?,
+            page_start: page,
+            text,
+        })
+    })?;
+    let mut chunks = rows.collect::<Result<Vec<_>, _>>()?;
+    chunks.retain(|chunk| !chunk.text.trim().is_empty());
+    if chunks.is_empty() {
+        let message = if out_lang == "zh-CN" {
+            format!("第 {page} 页没有可总结的文字。请确认这页已完成文字识别，或选择其他页面。")
+        } else {
+            format!(
+                "No readable text on page {page}. Check that text recognition has finished or choose another page."
+            )
+        };
+        return Err(crate::error::AppError::new("tutor_empty_page", message));
+    }
+    Ok(PageSummary { page, chunks })
+}
+
 fn truncate_to_tokens(text: &str, max_tokens: usize) -> String {
     if estimate_tokens(text) <= max_tokens {
         return text.to_string();
     }
-    let approx_chars = max_tokens.saturating_mul(3);
-    let mut out = String::new();
-    for (idx, ch) in text.chars().enumerate() {
-        if idx >= approx_chars {
-            break;
-        }
-        out.push(ch);
+    if max_tokens == 0 {
+        return String::new();
     }
-    format!("{out}…")
+    let head = crate::skills::executor::trim_str_to_max_tokens(text, max_tokens - 1);
+    format!("{head}…")
 }
 
 fn format_attempt_answer_preview(answer_json: &str) -> Option<String> {
@@ -965,9 +1040,17 @@ pub async fn build_tutor_context_with_addons(
     params: BuildTutorContextParams<'_>,
     addon_guidance: Option<&str>,
 ) -> AppResult<AssembledTutorPrompt> {
+    build_tutor_context_for_turn(state, params, addon_guidance, None).await
+}
+
+pub(super) async fn build_tutor_context_for_turn(
+    state: &Arc<AppState>,
+    params: BuildTutorContextParams<'_>,
+    addon_guidance: Option<&str>,
+    page_summary: Option<PageSummary>,
+) -> AppResult<AssembledTutorPrompt> {
     let session = params.session;
     let user_query = params.user_query;
-    let out_lang = params.out_lang;
     let exclude_msg_ids = params.exclude_msg_ids;
     let eff_material_id = normalize_opt(params.focus_material_id)
         .or_else(|| session.material_id.clone())
@@ -1010,8 +1093,20 @@ pub async fn build_tutor_context_with_addons(
     } else {
         cw
     };
-    let chunk_budget = (((effective_cw as f64) * 0.45) as usize).clamp(1_500, 16_000);
-    let history_budget = (((effective_cw as f64) * 0.35) as usize).clamp(1_000, 16_000);
+    // Page summaries exclude selections, previous turns, paper notes, linked
+    // knowledge points and memories which could refer to another page.
+    if let Some(summary) = page_summary {
+        return assemble_tutor_prompt(
+            &params,
+            addon_guidance,
+            effective_cw,
+            PromptSources {
+                target_page: Some(summary.page),
+                hydrated: summary.chunks,
+                ..Default::default()
+            },
+        );
+    }
     let research_notes_budget = (((effective_cw as f64) * 0.08) as usize).clamp(200, 1_000);
     let project_papers_budget = (((effective_cw as f64) * 0.10) as usize).clamp(300, 1_400);
     let memories_char_budget = (((effective_cw as f64) * 0.06) as usize * 3).clamp(600, 2_400);
@@ -1333,12 +1428,26 @@ pub async fn build_tutor_context_with_addons(
             ));
         }
 
-        let (mut mem_scope, mut mem_scope_id) =
+        let (mut mem_scope, mut mem_scope_id) = if session.scope_type == "paper"
+            && let Some(project_id) = session.paper_project_id.as_deref()
+        {
+            // Re-check on every turn, including after removal from the project.
+            let bound = crate::tutor::memory::paper_project_id(
+                &conn,
+                session.scope_id.as_deref().unwrap_or_default(),
+                Some(project_id),
+            );
+            match bound {
+                Some(pid) => (crate::tutor::memory::AgentMemoryScope::ResearchProject, pid),
+                None => (crate::tutor::memory::AgentMemoryScope::Global, String::new()),
+            }
+        } else {
             crate::tutor::memory::resolve_memory_scope_for_context(
                 &conn,
                 &session.scope_type,
                 session.scope_id.as_deref().unwrap_or(""),
-            );
+            )
+        };
         if mem_scope == crate::tutor::memory::AgentMemoryScope::Global
             && session.scope_type == "global"
         {
@@ -1442,104 +1551,183 @@ pub async fn build_tutor_context_with_addons(
         hydrate_chunks(&conn, &candidate_ids)?
     };
 
-    let mut kept_chunks: Vec<HydratedChunk> = Vec::new();
-    let mut chunk_tokens = 0usize;
+    assemble_tutor_prompt(
+        &params,
+        addon_guidance,
+        effective_cw,
+        PromptSources {
+            target_page: None,
+            hydrated,
+            has_mistake_context,
+            clean_snippet,
+            entity_sections,
+            prior_messages,
+        },
+    )
+}
+
+#[derive(Default)]
+struct PromptSources {
+    target_page: Option<i32>,
+    hydrated: Vec<HydratedChunk>,
+    has_mistake_context: bool,
+    clean_snippet: Option<String>,
+    entity_sections: Vec<String>,
+    prior_messages: Vec<crate::tutor::types::TutorMessage>,
+}
+
+fn assemble_tutor_prompt(
+    params: &BuildTutorContextParams<'_>,
+    addon_guidance: Option<&str>,
+    effective_cw: usize,
+    sources: PromptSources,
+) -> AppResult<AssembledTutorPrompt> {
+    let PromptSources {
+        target_page,
+        hydrated,
+        has_mistake_context,
+        clean_snippet,
+        entity_sections,
+        prior_messages,
+    } = sources;
+    let out_lang = params.out_lang;
+    let user_query = params.user_query;
+    let cw = params.context_window.unwrap_or(32_768) as usize;
+    let chunk_budget = (((effective_cw as f64) * 0.45) as usize).clamp(1_500, 16_000);
+    let history_budget = (((effective_cw as f64) * 0.35) as usize).clamp(1_000, 16_000);
+    let output = (cw / 4).clamp(1, 4096);
+    let input_budget = cw.saturating_sub(output);
+    let error = || {
+        crate::error::AppError::new(
+            "context_budget_exceeded",
+            "The question and tutoring instructions exceed the model window. Shorten the question or choose a larger model.",
+        )
+    };
+    let mut system = build_system_prompt(
+        out_lang,
+        !hydrated.is_empty(),
+        has_mistake_context,
+        addon_guidance,
+    );
+    if let Some(page) = target_page {
+        if out_lang == "zh-CN" {
+            system.push_str(&format!(
+                "\n仅根据下方资料总结第 {page} 页。跨页片段中无法确认属于本页的内容请略过。"
+            ));
+        } else {
+            system.push_str(&format!("\nSummarize page {page} only, using the supplied passages. Omit details from spanning passages that cannot be attributed to this page."));
+        }
+    }
+    let question = user_query.trim();
+    let fixed = estimate_tokens(&system) + estimate_tokens(question) + 16;
+    if fixed > input_budget {
+        return Err(error());
+    }
+    let mut available = input_budget.saturating_sub(fixed + 24);
+    let mut sections = Vec::new();
+    if let Some(snippet) = clean_snippet {
+        let selected = format!("### Selected / Focused Excerpt\n{snippet}");
+        let excerpt = truncate_to_tokens(&selected, available / 2);
+        if !excerpt.is_empty() {
+            available = available.saturating_sub(estimate_tokens(&excerpt) + 2);
+            sections.push(excerpt);
+        }
+    }
+    if !entity_sections.is_empty() {
+        let cap = if hydrated.is_empty() {
+            available
+        } else {
+            available * 2 / 3
+        };
+        let context = truncate_to_tokens(&entity_sections.join("\n\n"), cap);
+        if !context.is_empty() {
+            available = available.saturating_sub(estimate_tokens(&context) + 2);
+            sections.push(context);
+        }
+    }
+
+    let mut retrieved_chunk_ids = Vec::new();
+    let mut chunks = String::from("### Retrieved Source Chunks");
+    let mut room = available
+        .min(chunk_budget)
+        .saturating_sub(estimate_tokens(&chunks) + 2);
     for chunk in hydrated {
-        let formatted = format!(
-            "[chunk:{}|p.{}] ({} - {})\n{}",
+        let label = format!(
+            "\n\n[chunk:{}|p.{}] ({} - {})\n",
             chunk.chunk_id,
             chunk.page_start.max(1),
             chunk.material_title,
-            chunk.section_title,
-            chunk.text.trim()
+            chunk.section_title
         );
-        let tok = estimate_tokens(&formatted);
-        if !kept_chunks.is_empty() && chunk_tokens + tok > chunk_budget {
+        if room <= estimate_tokens(&label) + 4 {
             break;
         }
-        chunk_tokens += tok;
-        kept_chunks.push(chunk);
+        room -= estimate_tokens(&label);
+        let text = truncate_to_tokens(chunk.text.trim(), room);
+        if !text.trim().is_empty() {
+            chunks.push_str(&label);
+            chunks.push_str(&text);
+            room = room.saturating_sub(estimate_tokens(&text));
+            retrieved_chunk_ids.push(chunk.chunk_id);
+        }
     }
-
-    let retrieved_chunk_ids: Vec<String> = kept_chunks.iter().map(|c| c.chunk_id.clone()).collect();
-    let chunks_block = if kept_chunks.is_empty() {
-        None
+    if !retrieved_chunk_ids.is_empty() {
+        sections.push(chunks);
+    } else if target_page.is_some() {
+        return Err(error());
+    }
+    let user_turn_content = if sections.is_empty() {
+        question.to_owned()
     } else {
-        let joined = kept_chunks
-            .iter()
-            .map(|c| {
-                format!(
-                    "[chunk:{}|p.{}] ({} - {})\n{}",
-                    c.chunk_id,
-                    c.page_start.max(1),
-                    c.material_title,
-                    c.section_title,
-                    c.text.trim()
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n\n");
-        Some(format!("### Retrieved Source Chunks\n{joined}"))
+        format!(
+            "{}\n\n### Learner Question\n{}",
+            sections.join("\n\n"),
+            question
+        )
     };
 
-    // Assemble messages: System -> Bounded History -> Ephemeral grounded current user turn
-    let mut messages = Vec::new();
-    messages.push(ChatMessage {
-        role: ChatRole::System,
-        content: build_system_prompt(
-            out_lang,
-            !kept_chunks.is_empty(),
-            has_mistake_context,
-            addon_guidance,
-        ),
-    });
-
-    let mut history_kept: Vec<ChatMessage> = Vec::new();
-    let mut hist_tokens = 0usize;
+    let mut messages = vec![
+        ChatMessage::system(system),
+        ChatMessage::user(user_turn_content),
+    ];
+    let mut room = input_budget
+        .checked_sub(crate::skills::executor::estimate_messages_tokens(&messages))
+        .ok_or_else(error)?
+        .min(history_budget);
     for msg in prior_messages.iter().rev().take(16) {
-        let tok = estimate_tokens(&msg.content);
-        if !history_kept.is_empty() && hist_tokens + tok > history_budget {
+        if room < 24 {
             break;
         }
+        let content = if msg.role == "user"
+            && let Some(snippet) = msg
+                .context_snippet
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+        {
+            format!(
+                "{}\n\n### Previously Selected Excerpt\n{}",
+                msg.content,
+                truncate_to_tokens(snippet, 384)
+            )
+        } else {
+            msg.content.clone()
+        };
+        let content = truncate_to_tokens(&content, room - 8);
+        room = room.saturating_sub(estimate_tokens(&content) + 8);
         let role = if msg.role == "assistant" {
             ChatRole::Assistant
         } else {
             ChatRole::User
         };
-        hist_tokens += tok;
-        history_kept.push(ChatMessage {
-            role,
-            content: msg.content.clone(),
-        });
+        messages.insert(1, ChatMessage { role, content });
     }
-    history_kept.reverse();
-    messages.extend(history_kept);
-
-    let mut current_parts: Vec<String> = Vec::new();
-    current_parts.extend(entity_sections);
-    if let Some(snip) = clean_snippet {
-        current_parts.push(format!("### Selected / Focused Excerpt\n{snip}"));
+    if crate::skills::executor::estimate_messages_tokens(&messages) > input_budget {
+        return Err(error());
     }
-    if let Some(cb) = chunks_block {
-        current_parts.push(cb);
-    }
-    let user_turn_content = if current_parts.is_empty() {
-        user_query.trim().to_string()
-    } else {
-        format!(
-            "{}\n\n### Learner Question\n{}",
-            current_parts.join("\n\n"),
-            user_query.trim()
-        )
-    };
-    messages.push(ChatMessage {
-        role: ChatRole::User,
-        content: user_turn_content,
-    });
-
     Ok(AssembledTutorPrompt {
         messages,
         retrieved_chunk_ids,
+        max_output_tokens: output as u32,
     })
 }
 
@@ -2316,6 +2504,118 @@ mod addon_tests {
             !mem_user.contains("UNRELATED_COURSE_MEMORY_SHOULD_NOT_LEAK"),
             "unrelated course memory leaked: {mem_user}"
         );
+    }
+
+    #[tokio::test]
+    async fn page_summary_uses_only_the_requested_page_and_refuses_blank_scans() {
+        use super::{BuildTutorContextParams, build_tutor_context_for_turn, load_page_summary};
+        use crate::tutor::citations::resolve_turn_citations;
+        use crate::tutor::repo::tutor_session_create;
+        use crate::tutor::types::{CreateTutorSessionInput, TutorSendInput};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO course (id, title, created_at, updated_at)
+             VALUES ('c_pages', 'Course', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('m_pages', 'c_pages', 'pdf', 'Book', 'p.pdf', 's1', 'ready', ?1, ?1),
+                    ('m_other', 'c_pages', 'pdf', 'Book', 'q.pdf', 's2', 'ready', ?1, ?1)",
+            params![now],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO section (id, material_id, title, level, ord, page_start, page_end)
+             VALUES ('s1', 'm_pages', 'Introduction', 1, 0, 1, 1),
+                    ('s2', 'm_pages', 'Introduction', 1, 1, 2, 4),
+                    ('s3', 'm_other', 'Introduction', 1, 0, 1, 4);
+             INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count, bbox_json)
+             VALUES ('first', 'm_pages', 's1', 0, 1, 1, 'irrelevant chapter', 8, NULL),
+                    ('span', 'm_pages', 's2', 1, 2, 3, 'previous page\n\nbridging text', 8, '[{\"page\":2},{\"page\":3}]'),
+                    ('exact', 'm_pages', 's2', 2, 3, 3, 'current page', 8, NULL),
+                    ('blank', 'm_pages', 's2', 3, 4, 4, '   ', 1, NULL),
+                    ('other', 'm_other', 's3', 0, 3, 3, 'different book', 8, NULL);",
+        )
+        .unwrap();
+        let session = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("material".into()),
+                scope_id: Some("m_pages".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let input: TutorSendInput = serde_json::from_value(serde_json::json!({
+            "sessionId": session.id,
+            "content": "Summarize this page",
+            "targetPage": 3,
+            "materialId": "m_pages"
+        }))
+        .unwrap();
+        let page = input.target_page.unwrap();
+        let material = input.material_id.as_deref().unwrap();
+        let summary = load_page_summary(&conn, material, page, "en-US").unwrap();
+        let blank = load_page_summary(&conn, material, 4, "zh-CN")
+            .err()
+            .unwrap();
+        assert_eq!(blank.code, "tutor_empty_page");
+        assert!(blank.message.contains("第 4 页"));
+        assert!(load_page_summary(&conn, material, 0, "en-US").is_err());
+
+        let state = build_test_state(conn, tmp.path().to_path_buf());
+        let assembled = build_tutor_context_for_turn(
+            &state,
+            BuildTutorContextParams {
+                session: &session,
+                user_query: &input.content,
+                context_snippet: Some("stale selection"),
+                focus_material_id: Some(material),
+                focus_kp_id: None,
+                focus_mistake_id: None,
+                focus_artifact_id: None,
+                top_k: 1,
+                context_window: Some(32_000),
+                out_lang: "en-US",
+                exclude_msg_ids: &[],
+            },
+            None,
+            Some(summary),
+        )
+        .await
+        .unwrap();
+        assert_eq!(assembled.retrieved_chunk_ids, ["span", "exact"]);
+        let text = &assembled.messages.last().unwrap().content;
+        for included in [
+            "[chunk:span|p.3]",
+            "[chunk:exact|p.3]",
+            "current page",
+            "bridging text",
+        ] {
+            assert!(text.contains(included), "{text}");
+        }
+        for excluded in [
+            "previous page",
+            "stale selection",
+            "different book",
+            "irrelevant chapter",
+        ] {
+            assert!(!text.contains(excluded), "{text}");
+        }
+        let (citations, _) = resolve_turn_citations(
+            &state.db.lock().unwrap(),
+            "[[cite:span|p.3]] [[cite:first|p.1]] [[cite:other|p.3]]",
+            Some((page, &assembled.retrieved_chunk_ids)),
+        )
+        .unwrap();
+        assert_eq!(citations.len(), 1);
+        assert_eq!(citations[0].chunk_id, "span");
+        assert_eq!(citations[0].page_start, 3);
     }
 
     #[test]

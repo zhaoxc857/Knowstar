@@ -494,7 +494,13 @@ fn distill_post_run_memories(
                         .get("name")
                         .and_then(|v| v.as_str())
                         .unwrap_or("dataset");
-                    if matches!(status, "validated" | "frozen") {
+                    if matches!(status, "validated" | "frozen")
+                        && let Some(spec_id) = spec
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    {
                         let role = spec
                             .get("role")
                             .and_then(|v| v.as_str())
@@ -503,17 +509,6 @@ fn distill_post_run_memories(
                             .get("splitStrategy")
                             .map(|s| serde_json::to_string(s).unwrap_or_default())
                             .unwrap_or_default();
-                        let key_slug: String = name
-                            .chars()
-                            .map(|c| {
-                                if c.is_ascii_alphanumeric() {
-                                    c.to_ascii_lowercase()
-                                } else {
-                                    '_'
-                                }
-                            })
-                            .take(48)
-                            .collect();
                         if let Ok(rec) = upsert_agent_memory(
                             conn,
                             AgentMemoryUpsertInput {
@@ -521,7 +516,7 @@ fn distill_post_run_memories(
                                 scope_kind: scope.as_str().to_string(),
                                 scope_id: scope_id_opt.clone(),
                                 category: Some("dataset_spec".to_string()),
-                                memory_key: Some(format!("dataset_{key_slug}")),
+                                memory_key: Some(format!("dataset_{spec_id}")),
                                 content: truncate_chars(
                                     &format!(
                                         "Dataset '{name}' (role={role}, status={status}): split={split}"
@@ -642,15 +637,26 @@ fn emit_live_event(on_event: &Option<AgentLiveEmitter>, ev: AgentLoopLiveEvent) 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn stream_agent_turn(
     state: &Arc<AppState>,
     provider: &dyn ChatProvider,
     fallback: Option<(&dyn ChatProvider, &str)>,
-    req: ToolCompletionRequest,
+    mut req: ToolCompletionRequest,
+    remaining: u64,
     cancel: &CancellationToken,
     turn: u32,
     on_event: &Option<AgentLiveEmitter>,
 ) -> AppResult<(ToolCompletionResponse, bool)> {
+    let mut window =
+        providers::effective_context_window(&provider.capabilities(&req.model), &req.model);
+    if let Some((fb, model)) = fallback {
+        window = window.min(providers::effective_context_window(
+            &fb.capabilities(model),
+            model,
+        ));
+    }
+    let estimated = crate::llm::fit_tool_request(&mut req, window, remaining)?;
     emit_live_event(on_event, AgentLoopLiveEvent::TurnStarted { turn });
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let fwd = async {
@@ -674,7 +680,9 @@ async fn stream_agent_turn(
             .stream_with_tools_with_failover(provider, fallback, req, cancel.clone(), tx),
         fwd
     );
-    res
+    let (mut response, used_fallback) = res?;
+    crate::llm::estimate_tool_response_usage(&mut response, estimated);
+    Ok((response, used_fallback))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -832,8 +840,10 @@ pub async fn run_agent_loop_with_events(
 
     let (target, fallback_target) = {
         let conn = state.db_read()?;
-        providers::check_monthly_budget(&conn)?;
         let target = resolve_role_target(&conn, state.secrets.as_ref(), requested_role)?;
+        if !providers::budget_exempt(&target.config) {
+            providers::check_monthly_budget(&conn)?;
+        }
         let fallback_target = providers::resolve_role_fallback_target(
             &conn,
             state.secrets.as_ref(),
@@ -921,7 +931,7 @@ pub async fn run_agent_loop_with_events(
             (Some(fb_p), Some(fb_t)) => Some((fb_p.as_ref(), fb_t.model.as_str())),
             _ => None,
         };
-        let (resp, used_fallback) = stream_agent_turn(
+        let (resp, used_fallback) = match stream_agent_turn(
             state,
             provider.as_ref(),
             fallback_ref,
@@ -933,11 +943,23 @@ pub async fn run_agent_loop_with_events(
                 temperature: req.temperature.or(Some(0.2)),
                 max_tokens: req.max_tokens_per_turn,
             },
+            budgets
+                .max_total_tokens
+                .saturating_sub(prompt_tokens)
+                .saturating_sub(completion_tokens),
             cancel,
             turn,
             &on_event,
         )
-        .await?;
+        .await
+        {
+            Ok(result) => result,
+            Err(error) if error.code == "context_budget_exceeded" => {
+                stop_reason = "max_total_tokens".to_string();
+                break;
+            }
+            Err(error) => return Err(error),
+        };
 
         turns_used = turn;
         let turn_usage = Usage {
@@ -1295,7 +1317,7 @@ pub async fn run_agent_loop_with_events(
                     (Some(fb_p), Some(fb_t)) => Some((fb_p.as_ref(), fb_t.model.as_str())),
                     _ => None,
                 };
-                let (synth_resp, synth_used_fallback) = stream_agent_turn(
+                let (synth_resp, synth_used_fallback) = match stream_agent_turn(
                     state,
                     provider.as_ref(),
                     fallback_ref,
@@ -1307,11 +1329,23 @@ pub async fn run_agent_loop_with_events(
                         temperature: req.temperature.or(Some(0.2)),
                         max_tokens: req.max_tokens_per_turn,
                     },
+                    budgets
+                        .max_total_tokens
+                        .saturating_sub(prompt_tokens)
+                        .saturating_sub(completion_tokens),
                     cancel,
                     synth_turn,
                     &on_event,
                 )
-                .await?;
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) if error.code == "context_budget_exceeded" => {
+                        stop_reason = "max_total_tokens".to_string();
+                        break;
+                    }
+                    Err(error) => return Err(error),
+                };
                 turns_used = turns_used.saturating_add(1);
                 let synth_usage = Usage {
                     prompt_tokens: synth_resp.usage.prompt_tokens,
@@ -1633,6 +1667,31 @@ mod tests {
     use crate::settings::{AppSettings, ModelRef, set_settings};
     use crate::sidecar::SidecarManager;
 
+    #[test]
+    fn dataset_memory_tracks_stable_ids_across_chinese_names_and_renames() {
+        let conn = open_memory().unwrap();
+        let save = |id: &str, name: &str| {
+            distill_post_run_memories(
+                &conn,
+                "dataset-architect",
+                "research_project",
+                "p",
+                &[(
+                    "upsert_dataset_spec".to_string(),
+                    json!({"spec": {"id":id, "name":name, "status":"validated"}}),
+                )],
+            )
+            .remove(0)
+        };
+        let train = save("x1", "训练集");
+        let test = save("x2", "测试集");
+        assert_ne!(train.id, test.id);
+        let renamed = save("x1", "新名称");
+        assert_eq!(renamed.id, train.id);
+        assert!(renamed.content.contains("新名称"));
+        assert_eq!(save("x2", "测试集").id, test.id);
+    }
+
     struct SequenceJsonResponder {
         idx: Arc<AtomicUsize>,
         bodies: Vec<serde_json::Value>,
@@ -1947,7 +2006,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(cap_tokens.stop_reason, "max_total_tokens");
-        assert_eq!(cap_tokens.turns_used, 1);
+        assert_eq!(cap_tokens.turns_used, 0);
+        assert_eq!(cap_tokens.total_tokens, 0);
 
         // 3. Cancellation check
         let cancel = CancellationToken::new();

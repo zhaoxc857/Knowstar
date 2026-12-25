@@ -20,7 +20,6 @@ use zip::{CompressionMethod, DateTime as ZipDateTime, ZipArchive, ZipWriter};
 
 use crate::db::{LATEST_SCHEMA_VERSION, ensure_sqlite_vec, now_millis, run_migrations};
 use crate::error::{AppError, AppResult};
-use crate::settings::AppSettings;
 
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 1;
 pub const KV_DEVICE_ID_KEY: &str = "backup_device_id";
@@ -172,26 +171,38 @@ pub fn restore_sqlite_from_file(src_path: &Path, dst_conn: &mut Connection) -> A
         .map_err(|(_, err)| AppError::db(format!("Failed closing staged SQLite handle: {err}")))?;
 
     run_migrations(dst_conn)?;
-    refresh_settings_cache_if_present(dst_conn);
+    crate::settings::invalidate_settings_cache(dst_conn);
+    crate::appearance::invalidate_appearance_cache(dst_conn);
     Ok(())
 }
 
-fn refresh_settings_cache_if_present(conn: &Connection) {
-    let raw: Option<String> = conn
-        .query_row(
-            "SELECT value FROM kv WHERE key = 'settings'",
-            [],
-            |row| row.get(0),
-        )
-        .optional()
-        .ok()
-        .flatten();
-
-    if let Some(json) = raw
-        && let Ok(parsed) = serde_json::from_str::<AppSettings>(&json)
-    {
-        let _ = crate::settings::set_settings(conn, &parsed);
+// The restore limits count the manifest as an entry and include its uncompressed bytes.
+fn check_export_limits(files: usize, data_bytes: u64, manifest_bytes: u64) -> AppResult<()> {
+    if files >= MAX_ARCHIVE_FILES {
+        return Err(AppError::export_failed(
+            "Backup exceeds the archive file count limit",
+        ));
     }
+    if manifest_bytes > MAX_MANIFEST_BYTES {
+        return Err(AppError::export_failed(
+            "Backup manifest exceeds the 16 MiB restore limit",
+        ));
+    }
+    if data_bytes.saturating_add(manifest_bytes) > MAX_TOTAL_UNCOMPRESSED_BYTES {
+        return Err(AppError::export_failed(
+            "Backup exceeds the 2 GiB restore limit",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) fn check_output_size(bytes: u64, max_bytes: u64) -> AppResult<()> {
+    if bytes > max_bytes {
+        return Err(AppError::export_failed(format!(
+            "Encrypted backup exceeds the restore limit of {max_bytes} bytes"
+        )));
+    }
+    Ok(())
 }
 
 /// Validates a relative path inside a `.ksbackup` ZIP archive against zip-slip,
@@ -347,6 +358,7 @@ fn collect_regular_files_recursively(
             if meta.is_dir() {
                 stack.push((path, rel_path));
             } else if meta.is_file() {
+                check_export_limits(out.len() + 1, meta.len(), 0)?;
                 let validated = validate_archive_rel_path(&rel_path)?;
                 out.push((validated, path));
             }
@@ -384,6 +396,15 @@ pub fn build_workspace_snapshot_zip(
     }
 
     sources.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut names = HashSet::with_capacity(sources.len());
+    let mut source_bytes = 0u64;
+    for (name, path) in &sources {
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err(AppError::export_failed(format!("Duplicate archive path: {name}")));
+        }
+        source_bytes = source_bytes.saturating_add(fs::metadata(path)?.len());
+    }
+    check_export_limits(sources.len(), source_bytes, 0)?;
 
     let mut cursor = Cursor::new(Vec::new());
     let mut manifest_files: Vec<BackupFileEntry> = Vec::with_capacity(sources.len());
@@ -408,6 +429,9 @@ pub fn build_workspace_snapshot_zip(
                 if n == 0 {
                     break;
                 }
+                // A source can grow after the preflight metadata check.
+                total_bytes = total_bytes.saturating_add(n as u64);
+                check_export_limits(sources.len(), total_bytes, 0)?;
                 hasher.update(&buf[..n]);
                 zip.write_all(&buf[..n])
                     .map_err(|e| AppError::export_failed(format!("ZIP write failed: {e}")))?;
@@ -415,7 +439,6 @@ pub fn build_workspace_snapshot_zip(
             }
 
             let sha256 = hex_encode(&hasher.finalize());
-            total_bytes = total_bytes.saturating_add(file_bytes);
             manifest_files.push(BackupFileEntry {
                 rel_path: rel_path.clone(),
                 sha256,
@@ -435,6 +458,7 @@ pub fn build_workspace_snapshot_zip(
         };
 
         let manifest_json = serde_json::to_vec_pretty(&manifest)?;
+        check_export_limits(sources.len(), total_bytes, manifest_json.len() as u64)?;
         zip.start_file("manifest.json", options)
             .map_err(|e| AppError::export_failed(format!("ZIP start_file failed: {e}")))?;
         zip.write_all(&manifest_json)
@@ -677,6 +701,77 @@ fn safe_join_under(root: &Path, rel_path: &str) -> AppResult<PathBuf> {
         joined.push(seg);
     }
     Ok(joined)
+}
+
+// Older snapshots store absolute paths from the exporting machine. Use the same
+// validated, platform-independent asset names as the ZIP entries when relocating.
+fn relocated_asset(data_dir: &Path, folder: &str, raw: &str) -> AppResult<Option<String>> {
+    let normalized = raw.replace('\\', "/");
+    let marker = format!("{folder}/");
+    let Some(tail) = normalized
+        .rsplit_once(&format!("/{marker}"))
+        .map(|(_, t)| t)
+        .or_else(|| normalized.strip_prefix(&marker))
+    else {
+        return Ok(None);
+    };
+    let path = safe_join_under(data_dir, &format!("{marker}{tail}"))?;
+    let new_path = path.to_string_lossy();
+    Ok((new_path != raw).then(|| new_path.into_owned()))
+}
+
+fn relocate_workspace_assets(conn: &Connection, data_dir: &Path) -> AppResult<()> {
+    for (table, column, folder, json_key) in [
+        ("material", "file_path", "materials", None),
+        ("material_slide", "image_path", "materials", None),
+        ("mistake", "source_image_path", "mistakes", None),
+        (
+            "material_cache",
+            "slides_json",
+            "materials",
+            Some("image_path"),
+        ),
+        ("kv", "value", "wallpapers", Some("filePath")),
+    ] {
+        let mut query = format!("SELECT rowid, {column} FROM {table} WHERE {column} IS NOT NULL");
+        if table == "kv" {
+            query.push_str(" AND key = ?1");
+        }
+        let mut select = conn.prepare(&query)?;
+        let mut update = conn.prepare(&format!(
+            "UPDATE {table} SET {column} = ?1 WHERE rowid = ?2"
+        ))?;
+        let mut rows = if table == "kv" {
+            select.query([crate::appearance::WALLPAPERS_KEY])?
+        } else {
+            select.query([])?
+        };
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let raw: String = row.get(1)?;
+            let replacement = if let Some(key) = json_key {
+                let mut entries: Vec<serde_json::Value> = serde_json::from_str(&raw)?;
+                let mut changed = false;
+                for entry in &mut entries {
+                    if let Some(old) = entry.get(key).and_then(|v| v.as_str())
+                        && let Some(new) = relocated_asset(data_dir, folder, old)?
+                    {
+                        entry[key] = new.into();
+                        changed = true;
+                    }
+                }
+                changed
+                    .then(|| serde_json::to_string(&entries))
+                    .transpose()?
+            } else {
+                relocated_asset(data_dir, folder, &raw)?
+            };
+            if let Some(new) = replacement {
+                update.execute(params![new, id])?;
+            }
+        }
+    }
+    Ok(())
 }
 
 fn ensure_no_symlink_components(root: &Path, target_dir: &Path) -> AppResult<()> {
@@ -930,14 +1025,19 @@ fn restore_workspace_from_zip_bytes_with_hook(
 
         restore_sqlite_from_file(&staged_db, writer_conn)?;
 
+        let tx = writer_conn.transaction()?;
+        relocate_workspace_assets(&tx, data_dir)?;
+        crate::materials::recover_interrupted_imports(&tx)?;
+        crate::tasks::recover_interrupted_tasks(&tx)?;
         let now = now_millis();
         for (key, value) in &preserved_kv {
-            writer_conn.execute(
+            tx.execute(
                 "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)
                  ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
                 params![key, value, now],
             )?;
         }
+        tx.commit()?;
         Ok(())
     })();
 
@@ -969,6 +1069,11 @@ fn restore_workspace_from_zip_bytes_with_hook(
 
 /// Atomically writes bytes to `output_path` via a temp file in the destination parent directory.
 pub fn write_atomic_file(output_path: &Path, data: &[u8]) -> AppResult<u64> {
+    write_limited_backup(output_path, data, MAX_TOTAL_UNCOMPRESSED_BYTES)
+}
+
+fn write_limited_backup(output_path: &Path, data: &[u8], max_bytes: u64) -> AppResult<u64> {
+    check_output_size(data.len() as u64, max_bytes)?;
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1007,6 +1112,125 @@ mod tests {
             zip.finish().unwrap();
         }
         cursor.into_inner()
+    }
+
+    #[test]
+    fn export_enforces_restore_limits_before_replacing_a_backup() {
+        let max_data = MAX_TOTAL_UNCOMPRESSED_BYTES - MAX_MANIFEST_BYTES;
+        check_export_limits(MAX_ARCHIVE_FILES - 1, max_data, MAX_MANIFEST_BYTES).unwrap();
+        assert!(check_export_limits(MAX_ARCHIVE_FILES, 1, 1).is_err());
+        assert!(check_export_limits(1, max_data + 1, MAX_MANIFEST_BYTES).is_err());
+        assert!(check_export_limits(1, 1, MAX_MANIFEST_BYTES + 1).is_err());
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("latest.ksbackup");
+        write_limited_backup(&file, b"old", 4).unwrap();
+        write_limited_backup(&file, b"good", 4).unwrap();
+        assert!(write_limited_backup(&file, b"large", 4).is_err());
+        assert_eq!(fs::read(&file).unwrap(), b"good");
+        let limit = crate::backup::remote::MAX_REMOTE_SNAPSHOT_BYTES;
+        check_output_size(limit, limit).unwrap();
+        assert!(check_output_size(limit + 1, limit).is_err());
+    }
+
+    #[test]
+    fn restore_between_workspaces_relocates_assets_and_keeps_source_intact() {
+        let source = tempdir().unwrap();
+        let target = tempdir().unwrap();
+        let a = source.path();
+        let b = target.path();
+        let conn = open_db(&a.join("knowstar.db")).unwrap();
+        let mut dest = open_db(&b.join("knowstar.db")).unwrap();
+        let mut appearance = crate::appearance::get_appearance(&dest).unwrap();
+        appearance.high_contrast_text = !appearance.high_contrast_text;
+        crate::appearance::set_appearance(&dest, &appearance).unwrap();
+        let course = crate::materials::course_create(&conn, "Restore", None).unwrap();
+        conn.execute(
+            "INSERT INTO task (id, kind, scope_kind, scope_id, title, status, created_at, updated_at)
+             VALUES ('lost', 'skill', 'course', ?1, 'Restore task', 'running', 1, 1)",
+            [&course.id],
+        ).unwrap();
+        fs::create_dir_all(a.join("materials/m/slides")).unwrap();
+        let original = a.join("materials/m.pdf");
+        let slide = a.join("materials/m/slides/1.png");
+        fs::write(&original, b"original").unwrap();
+        fs::write(&slide, b"slide").unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES ('m', ?1, 'pdf', 'Notes', ?2, 'abc', 1, 'ready', 1, 1)",
+            params![course.id, original.to_string_lossy()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO material_slide (material_id, page, image_path) VALUES ('m', 1, ?1)",
+            [slide.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO material_cache (sha256, kind, page_count, embeddings_blob, slides_json, created_at, updated_at)
+            VALUES ('abc', 'pdf', 1, X'', ?1, 1, 1)",
+            [serde_json::json!([{"page":1, "image_path":slide}]).to_string()]).unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, source_image_path, created_at, updated_at)
+            VALUES ('err', ?1, ?2, 1, 1)",
+            params![course.id, r"D:\old\mistakes\err.png"],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO kv (key, value, updated_at) VALUES ('wallpapers', ?1, 1)",
+            [r#"[{"filePath":"/old/wallpapers/bg.jpg"}]"#],
+        )
+        .unwrap();
+
+        let (zip, _) = build_workspace_snapshot_zip(&conn, a, "0.5.0", true).unwrap();
+        restore_workspace_from_zip_bytes(&mut dest, b, &zip, &[]).unwrap();
+        let status: String = dest
+            .query_row("SELECT status FROM task WHERE id = 'lost'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "paused");
+        assert_eq!(
+            crate::appearance::get_appearance(&dest).unwrap(),
+            crate::appearance::get_appearance(&conn).unwrap()
+        );
+        assert_eq!(
+            crate::materials::material_read_bytes(&dest, b, "m").unwrap(),
+            b"original"
+        );
+        for (query, relative) in [
+            (
+                "SELECT image_path FROM material_slide",
+                "materials/m/slides/1.png",
+            ),
+            (
+                "SELECT json_extract(slides_json, '$[0].image_path') FROM material_cache",
+                "materials/m/slides/1.png",
+            ),
+            ("SELECT source_image_path FROM mistake", "mistakes/err.png"),
+            (
+                "SELECT json_extract(value, '$[0].filePath') FROM kv WHERE key = 'wallpapers'",
+                "wallpapers/bg.jpg",
+            ),
+        ] {
+            let path: String = dest.query_row(query, [], |r| r.get(0)).unwrap();
+            assert_eq!(Path::new(&path), b.join(relative));
+        }
+        crate::materials::material_delete(&mut dest, "m").unwrap();
+        assert!(!b.join("materials/m.pdf").exists());
+        assert!(b.join("materials/m/slides/1.png").exists());
+        // A previously restored database may still point at the original directory.
+        restore_workspace_from_zip_bytes(&mut dest, b, &zip, &[]).unwrap();
+        dest.execute(
+            "UPDATE material SET file_path = ?1",
+            [original.to_string_lossy()],
+        )
+        .unwrap();
+        dest.execute(
+            "UPDATE material_slide SET image_path = ?1",
+            [slide.to_string_lossy()],
+        )
+        .unwrap();
+        crate::materials::material_delete(&mut dest, "m").unwrap();
+        assert_eq!(fs::read(original).unwrap(), b"original");
+        assert_eq!(fs::read(slide).unwrap(), b"slide");
     }
 
     #[test]

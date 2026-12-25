@@ -1304,18 +1304,22 @@ struct SupersededFiles {
 }
 
 fn remove_superseded_files(old: &SupersededFiles, new_dest_file: &Path) {
+    let Some(root) = new_dest_file.parent() else { return };
     let old_file = Path::new(&old.file_path);
-    if old_file != new_dest_file && old_file.exists() {
+    if old_file != new_dest_file && super::managed_path(root, old_file) {
         let _ = std::fs::remove_file(old_file);
     }
     for slide_path in &old.slide_paths {
         let p = Path::new(slide_path);
+        if !super::managed_path(root, p) {
+            continue;
+        }
         if p.exists() {
             let _ = std::fs::remove_file(p);
         }
-        if let Some(slides_dir) = p.parent() {
+        if let Some(slides_dir) = p.parent().filter(|d| super::managed_path(root, d)) {
             let _ = std::fs::remove_dir(slides_dir);
-            if let Some(asset_dir) = slides_dir.parent() {
+            if let Some(asset_dir) = slides_dir.parent().filter(|d| super::managed_path(root, d)) {
                 let _ = std::fs::remove_dir(asset_dir);
             }
         }
@@ -1325,6 +1329,7 @@ fn remove_superseded_files(old: &SupersededFiles, new_dest_file: &Path) {
     if old_file.parent() == new_dest_file.parent()
         && old_asset_dir != new_asset_dir
         && old_asset_dir.is_dir()
+        && super::managed_path(root, &old_asset_dir)
     {
         let _ = std::fs::remove_dir_all(&old_asset_dir);
     }
@@ -1709,12 +1714,12 @@ where
     F: Fn(ImportEvent) + Send + Sync + 'static,
 {
     let emit = Arc::new(on_event);
-    let existing = {
+    let (existing, path) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let (mat, _) = get_material(&conn, &material_id)?;
-        mat
+        let path = super::resolve_material_file_path(&conn, &state.data_dir, &material_id)?;
+        (mat, path.to_string_lossy().into_owned())
     };
-    let path = existing.file_path.clone();
     let course_id = Some(existing.course_id.clone());
     let res = import_material_inner(
         state,
@@ -1906,7 +1911,7 @@ where
         .await
         .map_err(|e| AppError::unknown(format!("Hash task panicked: {e}")))??;
 
-    let want_vision = enable_vision.unwrap_or(true);
+    let want_vision = enable_vision.unwrap_or(false);
     let mut upgrading_existing: Option<Material> = force_existing;
     let mut cache_hit_for_hydration: Option<(CachedMaterialRecord, Option<Material>)> = None;
 
@@ -2224,7 +2229,9 @@ where
         let mut ocr_unavailable_logged = false;
         for (idx, pending) in pending_ocr_pages.into_iter().enumerate() {
             let img_path = PathBuf::from(&pending.image_path);
-            match crate::ocr::recognize_image_for_state(state, &img_path, pending.page).await {
+            match crate::ocr::recognize_import_page(state, &img_path, pending.page, want_vision)
+                .await
+            {
                 Ok(ocr_out) => {
                     recognized_pages.push((pending, ocr_out));
                 }

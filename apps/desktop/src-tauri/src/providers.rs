@@ -447,9 +447,11 @@ pub fn upsert_provider(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let tx = conn.unchecked_transaction()?;
+    let updating = existing_id.is_some();
     let id = match existing_id {
         Some(id) => {
-            let changed = conn.execute(
+            let changed = tx.execute(
                 "UPDATE provider SET name = ?1, kind = ?2, base_url = ?3, updated_at = ?4 WHERE id = ?5",
                 params![name, input.kind.as_str(), base_url, now, id],
             )?;
@@ -460,7 +462,7 @@ pub fn upsert_provider(
         }
         None => {
             let id = Uuid::now_v7().to_string();
-            conn.execute(
+            tx.execute(
                 "INSERT INTO provider (id, name, kind, base_url, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
                 params![id, name, input.kind.as_str(), base_url, now, now],
             )?;
@@ -468,16 +470,34 @@ pub fn upsert_provider(
         }
     };
 
-    if let Some(key) = input
+    let mut view = get_provider_view(&tx, secrets, &id)?;
+    let Some(key) = input
         .api_key
         .as_deref()
         .map(str::trim)
         .filter(|k| !k.is_empty())
-    {
-        secrets.set(&id, key)?;
-    }
+    else {
+        tx.commit()?;
+        return Ok(view);
+    };
 
-    get_provider_view(conn, secrets, &id)
+    // Keep database changes uncommitted until the external store has succeeded.
+    let previous = if updating { secrets.get(&id)? } else { None };
+    secrets.set(&id, key)?;
+    if let Err(err) = tx.commit() {
+        let compensation = match previous {
+            Some(old) => secrets.set(&id, &old),
+            None => secrets.delete(&id),
+        };
+        if compensation.is_err() {
+            return Err(AppError::db(
+                "Provider commit failed and the previous key could not be restored",
+            ));
+        }
+        return Err(err.into());
+    }
+    view.has_key = true;
+    Ok(view)
 }
 
 pub fn delete_provider(conn: &Connection, secrets: &dyn SecretStore, id: &str) -> AppResult<()> {
@@ -578,61 +598,47 @@ pub fn save_fetched_models(
 
     let tx = conn.transaction()?;
 
-    let mut existing: HashMap<String, (String, i64)> = HashMap::new();
-    {
-        let mut stmt = tx.prepare(
-            "SELECT model_id, caps_json, user_edited FROM provider_model WHERE provider_id = ?1",
-        )?;
-        let rows = stmt.query_map([provider_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (model_id, caps_json, user_edited) = row?;
-            existing.insert(model_id, (caps_json, user_edited));
-        }
-    }
-
+    let settings = crate::settings::get_settings(&tx)?;
+    let mut retained = load_models_for_provider(&tx, provider_id)?;
+    let pinned: std::collections::HashSet<_> = settings
+        .roles
+        .values()
+        .chain(settings.role_fallbacks.values())
+        .filter(|binding| binding.provider_id == provider_id)
+        .map(|binding| binding.model.as_str())
+        .collect();
+    // A partial model list must not invalidate manual, edited or bound models.
     tx.execute(
-        "DELETE FROM provider_model WHERE provider_id = ?1",
+        "DELETE FROM provider_model WHERE provider_id = ?1 AND user_edited = 0",
         [provider_id],
     )?;
-
-    let mut seen = std::collections::HashSet::with_capacity(model_ids.len());
-    let mut out = Vec::with_capacity(model_ids.len());
-    for raw_id in model_ids {
-        let model_id = raw_id.trim();
+    let mut seen = std::collections::HashSet::new();
+    retained.retain(|model| pinned.contains(model.id.as_str()));
+    for model_id in model_ids
+        .iter()
+        .map(|id| id.trim())
+        .chain(retained.iter().map(|model| model.id.as_str()))
+    {
         if model_id.is_empty() || !seen.insert(model_id.to_string()) {
             continue;
         }
-        let (caps, caps_json, user_edited) = match existing.get(model_id) {
-            Some((prev_json, 1)) => {
-                let parsed: ModelCaps = serde_json::from_str(prev_json)?;
-                (parsed, prev_json.clone(), 1i64)
-            }
-            _ => {
-                let guessed = guess_model_caps(model_id);
-                let json = serde_json::to_string(&guessed)?;
-                (guessed, json, 0i64)
-            }
-        };
-
+        let caps = guess_model_caps(model_id);
         tx.execute(
-            "INSERT INTO provider_model (provider_id, model_id, caps_json, user_edited) VALUES (?1, ?2, ?3, ?4)",
-            params![provider_id, model_id, caps_json, user_edited],
+            "INSERT OR IGNORE INTO provider_model (provider_id, model_id, caps_json, user_edited)
+             VALUES (?1, ?2, ?3, 0)",
+            params![provider_id, model_id, serde_json::to_string(&caps)?],
         )?;
-
-        out.push(ModelInfo {
-            id: model_id.to_string(),
-            caps,
-        });
     }
-
+    let mut models = load_models_for_provider(&tx, provider_id)?;
+    let order: HashMap<_, _> = model_ids
+        .iter()
+        .enumerate()
+        .rev()
+        .map(|(i, id)| (id.trim(), i))
+        .collect();
+    models.sort_by_key(|m| order.get(m.id.as_str()).copied().unwrap_or(usize::MAX));
     tx.commit()?;
-    Ok(out)
+    Ok(models)
 }
 
 pub fn set_model_caps(
@@ -687,9 +693,23 @@ pub fn record_usage_for_task(
 ) -> AppResult<()> {
     let id = Uuid::now_v7().to_string();
     let now = now_millis();
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM provider WHERE id = ?1",
+            [provider_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let cost = estimate_usage_cost_cny(
+        kind.as_deref(),
+        model,
+        usage.prompt_tokens,
+        usage.completion_tokens,
+        now,
+    );
     conn.execute(
-        "INSERT INTO llm_usage (id, provider_id, model, role, prompt_tokens, completion_tokens, created_at, task_id, task_step_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        "INSERT INTO llm_usage (id, provider_id, model, role, prompt_tokens, completion_tokens, created_at, task_id, task_step_id, provider_kind, estimated_cny)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         params![
             id,
             provider_id,
@@ -699,7 +719,9 @@ pub fn record_usage_for_task(
             usage.completion_tokens as i64,
             now,
             task_id,
-            task_step_id
+            task_step_id,
+            kind,
+            cost
         ],
     )?;
     Ok(())
@@ -881,23 +903,9 @@ pub fn get_usage_summary(conn: &Connection, since_ms: Option<i64>) -> AppResult<
     let mut today_cost_cny = 0.0f64;
     let mut total_cost_cny = 0.0f64;
     {
-        let mut cost_stmt = conn.prepare(
-            "SELECT p.kind, u.model, COALESCE(u.prompt_tokens, 0), COALESCE(u.completion_tokens, 0), u.created_at
-             FROM llm_usage u
-             LEFT JOIN provider p ON p.id = u.provider_id",
-        )?;
-        let cost_rows = cost_stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, Option<String>>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?.max(0) as u64,
-                r.get::<_, i64>(3)?.max(0) as u64,
-                r.get::<_, i64>(4)?,
-            ))
-        })?;
-        for row in cost_rows {
-            let (kind, model, pt, ct, ts) = row?;
-            let cost = estimate_usage_cost_cny(kind.as_deref(), &model, pt, ct, ts);
+        let mut cost_stmt = conn.prepare(USAGE_COST_QUERY)?;
+        for row in cost_stmt.query_map([i64::MIN], usage_cost_from_row)? {
+            let (ts, cost) = row?;
             total_cost_cny += cost;
             if ts >= cutoff {
                 today_cost_cny += cost;
@@ -969,26 +977,29 @@ pub fn current_month_start_millis(now_ms: i64) -> i64 {
         .unwrap_or(0)
 }
 
+const USAGE_COST_QUERY: &str = "SELECT created_at, estimated_cny, provider_kind, model,
+    COALESCE(prompt_tokens, 0), COALESCE(completion_tokens, 0) FROM llm_usage WHERE created_at >= ?1";
+
+fn usage_cost_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<(i64, f64)> {
+    let ts = row.get(0)?;
+    let cost = match row.get::<_, Option<f64>>(1)? {
+        Some(cost) => cost,
+        None => estimate_usage_cost_cny(
+            row.get::<_, Option<String>>(2)?.as_deref(),
+            &row.get::<_, String>(3)?,
+            row.get::<_, i64>(4)?.max(0) as u64,
+            row.get::<_, i64>(5)?.max(0) as u64,
+            ts,
+        ),
+    };
+    Ok((ts, cost))
+}
+
 pub fn get_month_cost_cny(conn: &Connection, month_start_ms: i64) -> AppResult<f64> {
-    let mut stmt = conn.prepare(
-        "SELECT p.kind, u.model, COALESCE(u.prompt_tokens, 0), COALESCE(u.completion_tokens, 0), u.created_at
-         FROM llm_usage u
-         LEFT JOIN provider p ON p.id = u.provider_id
-         WHERE u.created_at >= ?1",
-    )?;
-    let rows = stmt.query_map([month_start_ms], |r| {
-        Ok((
-            r.get::<_, Option<String>>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, i64>(2)?.max(0) as u64,
-            r.get::<_, i64>(3)?.max(0) as u64,
-            r.get::<_, i64>(4)?,
-        ))
-    })?;
+    let mut stmt = conn.prepare(USAGE_COST_QUERY)?;
     let mut total_cny = 0.0_f64;
-    for row in rows {
-        let (kind, model, pt, ct, ts) = row?;
-        total_cny += estimate_usage_cost_cny(kind.as_deref(), &model, pt, ct, ts);
+    for row in stmt.query_map([month_start_ms], usage_cost_from_row)? {
+        total_cny += row?.1;
     }
     Ok(total_cny)
 }
@@ -999,6 +1010,18 @@ pub fn get_month_cost_cny(conn: &Connection, month_start_ms: i64) -> AppResult<f
 /// (with `warning: true` at >= 80% utilization).
 pub fn check_monthly_budget(conn: &Connection) -> AppResult<MonthlyBudgetStatus> {
     check_monthly_budget_at(conn, now_millis())
+}
+
+pub fn budget_exempt(cfg: &ProviderConfig) -> bool {
+    cfg.kind == ProviderKind::Local && is_loopback_base_url(&cfg.base_url)
+}
+
+pub fn enforce_request_budget(conn: &Connection) -> AppResult<()> {
+    let settings = crate::settings::get_settings(conn)?;
+    if settings.budget_hard_stop && settings.monthly_budget_cny.is_some() {
+        check_monthly_budget(conn)?;
+    }
+    Ok(())
 }
 
 pub fn check_monthly_budget_at(conn: &Connection, now_ms: i64) -> AppResult<MonthlyBudgetStatus> {
@@ -1204,6 +1227,84 @@ mod tests {
         assert_eq!(refetched[0].caps, custom_caps);
         assert!(refetched[1].caps.reasoning);
         assert!(refetched[2].caps.vision);
+
+        // Neither a partial page nor an empty page may remove manual or bound entries.
+        let mut settings = AppSettings::default();
+        settings.roles.insert(
+            ModelRole::Fast,
+            ModelRef {
+                provider_id: prov.id.clone(),
+                model: "gpt-4o".into(),
+            },
+        );
+        set_settings(&conn, &settings).unwrap();
+        let partial = save_fetched_models(&mut conn, &prov.id, &["listed".into()]).unwrap();
+        assert_eq!(partial.len(), 3);
+        let empty = save_fetched_models(&mut conn, &prov.id, &[]).unwrap();
+        assert_eq!(empty.len(), 2);
+        assert!(
+            empty
+                .iter()
+                .any(|m| m.id == "deepseek-chat" && m.caps == custom_caps)
+        );
+        assert!(empty.iter().any(|m| m.id == "gpt-4o"));
+    }
+
+    #[test]
+    fn provider_write_failure_rolls_back_edits_and_history_retains_local_cost() {
+        struct Reject;
+        impl SecretStore for Reject {
+            fn get(&self, _: &str) -> AppResult<Option<String>> {
+                Ok(None)
+            }
+            fn set(&self, _: &str, _: &str) -> AppResult<()> {
+                Err(AppError::keyring("failed"))
+            }
+            fn delete(&self, _: &str) -> AppResult<()> {
+                Ok(())
+            }
+        }
+        let conn = open_memory().unwrap();
+        let input = ProviderInput {
+            id: None,
+            name: "Local".into(),
+            kind: ProviderKind::Local,
+            base_url: "http://127.0.0.1:11434/v1".into(),
+            api_key: Some("fixture".into()),
+        };
+        let secrets = MemoryStore::new();
+        assert!(upsert_provider(&conn, &Reject, input.clone()).is_err());
+        assert!(list_providers(&conn, &secrets).unwrap().is_empty());
+        let saved = upsert_provider(&conn, &secrets, input.clone()).unwrap();
+        let remote = ProviderInput {
+            id: Some(saved.id.clone()),
+            name: "Remote".into(),
+            kind: ProviderKind::Deepseek,
+            ..input
+        };
+        assert!(upsert_provider(&conn, &Reject, remote.clone()).is_err());
+        assert_eq!(
+            list_providers(&conn, &secrets).unwrap().as_slice(),
+            std::slice::from_ref(&saved)
+        );
+        record_usage(
+            &conn,
+            &saved.id,
+            "deepseek-r1:8b",
+            ModelRole::Main,
+            &Usage {
+                prompt_tokens: 1_000_000,
+                completion_tokens: 0,
+            },
+        )
+        .unwrap();
+        upsert_provider(&conn, &secrets, remote).unwrap();
+        assert_eq!(get_month_cost_cny(&conn, 0).unwrap(), 0.0);
+        delete_provider(&conn, &secrets, &saved.id).unwrap();
+        assert_eq!(
+            get_usage_summary(&conn, Some(0)).unwrap().total_cost_cny,
+            0.0
+        );
     }
 
     #[test]

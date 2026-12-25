@@ -580,11 +580,31 @@ pub fn resolve_and_serialize_citations(
     conn: &Connection,
     markdown: &str,
 ) -> AppResult<(Vec<ResolvedChunk>, String)> {
-    let chunk_ids = extract_citation_ids(markdown);
+    resolve_turn_citations(conn, markdown, None)
+}
+
+pub(super) fn resolve_turn_citations(
+    conn: &Connection,
+    markdown: &str,
+    page_sources: Option<(i32, &[String])>,
+) -> AppResult<(Vec<ResolvedChunk>, String)> {
+    let mut chunk_ids = extract_citation_ids(markdown);
+    if let Some((_, sources)) = page_sources {
+        chunk_ids.retain(|id| sources.contains(id));
+    }
     if chunk_ids.is_empty() {
         return Ok((Vec::new(), "[]".to_string()));
     }
-    let resolved = tasks::chunks_resolve(conn, &chunk_ids)?;
+    let mut resolved = tasks::chunks_resolve(conn, &chunk_ids)?;
+    if let Some((page, _)) = page_sources {
+        // Preserve the page-specific citation in both the stream and saved
+        // message so reopening a spanning chunk lands on the summarized page.
+        resolved.retain(|chunk| (chunk.page_start..=chunk.page_end).contains(&page));
+        for chunk in &mut resolved {
+            chunk.page_start = page;
+            chunk.page_end = page;
+        }
+    }
     let json = serde_json::to_string(&resolved)?;
     Ok((resolved, json))
 }

@@ -64,18 +64,14 @@ struct AnthropicWireMessage {
 }
 
 fn ensure_leading_user_message(out: &mut Vec<AnthropicWireMessage>, block_array: bool) {
-    if out.is_empty() {
-        return;
-    }
-    if let Some(first_user_idx) = out.iter().position(|m| m.role == "user") {
-        if first_user_idx > 0 {
-            out.drain(..first_user_idx);
-        }
-    } else {
+    // A tutor can start the conversation. Keep that question so a short first
+    // reply still has its context on providers requiring a user-first exchange.
+    if out.first().is_some_and(|msg| msg.role == "assistant") {
+        let opener = "Start the conversation with your opening question or explanation.";
         let content = if block_array {
-            json!([{ "type": "text", "text": "[Conversation context]" }])
+            json!([{ "type": "text", "text": opener }])
         } else {
-            json!("[Conversation context]")
+            json!(opener)
         };
         out.insert(0, AnthropicWireMessage { role: "user", content });
     }
@@ -1877,17 +1873,20 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn strips_leading_assistant_on_truncated_history_and_paginates_list_models() {
+    async fn preserves_leading_assistant_and_paginates_list_models() {
         use wiremock::{Request, Respond};
 
-        // 1. Leading assistant message after sliding-window truncation is stripped
+        // 1. Keep the opening question when the assistant spoke first.
         let (_, text_msgs) = split_text_messages(&[
-            ChatMessage::assistant("Orphaned opening"),
-            ChatMessage::user("Follow-up question"),
+            ChatMessage::assistant("Do you agree?"),
+            ChatMessage::user("Yes"),
         ])
         .unwrap();
-        assert_eq!(text_msgs.len(), 1);
+        assert_eq!(text_msgs.len(), 3);
         assert_eq!(text_msgs[0].role, "user");
+        assert_eq!(text_msgs[1].role, "assistant");
+        assert_eq!(text_msgs[1].content, "Do you agree?");
+        assert_eq!(text_msgs[2].content, "Yes");
 
         // Orphaned tool_result without preceding tool_use degrades safely to text block
         let (_, tool_msgs) = split_tool_messages(&[
@@ -1898,6 +1897,7 @@ mod tests {
         .unwrap();
         assert_eq!(tool_msgs[0].role, "user");
         assert_eq!(tool_msgs[0].content[0]["type"], "text");
+        assert_eq!(tool_msgs[1].content[0]["text"], "Orphaned");
 
         // 2. list_models consumes has_more + last_id/after_id pagination
         struct PagedAnthropicModels;

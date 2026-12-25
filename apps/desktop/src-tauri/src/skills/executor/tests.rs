@@ -842,6 +842,21 @@ fn resolve_role_target_fast_uses_fast_when_configured_and_falls_back_to_main() {
 }
 
 #[test]
+fn prompt_budget_respects_multibyte_boundaries_in_newline_search() {
+    for text in ["汉", "🪐", "题目 🧑‍🎓 test\n解析"] {
+        for budget in [96, 251, 750] {
+            let mut messages = vec![ChatMessage {
+                role: ChatRole::User,
+                content: format!("{}\n\n请总结。", text.repeat(4000)),
+            }];
+            assert!(enforce_prompt_token_budget(&mut messages, budget));
+            assert!(estimate_messages_tokens(&messages) <= budget);
+            assert!(messages[0].content.ends_with("请总结。"));
+        }
+    }
+}
+
+#[test]
 fn enforce_prompt_token_budget_trims_oversized_user_context_and_preserves_system_and_tail() {
     let mut small = vec![
         ChatMessage {

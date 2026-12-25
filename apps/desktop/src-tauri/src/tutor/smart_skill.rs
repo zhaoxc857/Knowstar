@@ -421,6 +421,34 @@ fn parse_router_response(
     Some(selected)
 }
 
+/// Rank locally first so a relevant skill at the end of a large catalog is
+/// considered before truncation. Preserve complete JSON entries and cap output too.
+fn bounded_catalog(
+    entries: &[CatalogEntry],
+    query: &str,
+    snippet: Option<&str>,
+    auto_cap: usize,
+    window: u32,
+) -> Vec<SmartSkillCandidate> {
+    let query_tokens = extract_keywords(&format!(
+        "{}\n{}",
+        truncate_chars(query, 600),
+        truncate_chars(snippet.unwrap_or_default(), 240)
+    ));
+    let mut ranked: Vec<_> = entries.iter().collect();
+    ranked.sort_by_cached_key(|e| std::cmp::Reverse(score_candidate(&query_tokens, e)));
+    let limit = window.saturating_sub(ROUTER_MAX_TOKENS).min(4096) as usize;
+    let mut selected = Vec::new();
+    for entry in ranked.into_iter().take(48) {
+        selected.push(entry.candidate.clone());
+        let messages = build_router_messages(&selected, query, snippet, auto_cap);
+        if crate::skills::executor::estimate_messages_tokens(&messages) > limit {
+            selected.pop();
+        }
+    }
+    selected
+}
+
 pub async fn select_smart_skills(req: SmartSkillSelectRequest<'_>) -> AppResult<Vec<String>> {
     if req.cancel.is_cancelled() {
         return Err(AppError::cancelled("Cancelled"));
@@ -440,10 +468,25 @@ pub async fn select_smart_skills(req: SmartSkillSelectRequest<'_>) -> AppResult<
         return Ok(Vec::new());
     }
 
-    let candidates: Vec<SmartSkillCandidate> =
-        entries.iter().map(|e| e.candidate.clone()).collect();
-    let messages = build_router_messages(&candidates, req.user_query, req.context_snippet, auto_cap);
-    let json_mode = req.provider.capabilities(req.model).json;
+    let caps = req.provider.capabilities(req.model);
+    let candidates = bounded_catalog(
+        &entries,
+        req.user_query,
+        req.context_snippet,
+        auto_cap,
+        providers::effective_context_window(&caps, req.model),
+    );
+    if candidates.is_empty() {
+        return Ok(keyword_fallback_select_entries(
+            &entries,
+            req.user_query,
+            req.context_snippet,
+            auto_cap,
+        ));
+    }
+    let messages =
+        build_router_messages(&candidates, req.user_query, req.context_snippet, auto_cap);
+    let json_mode = caps.json;
 
     let call_fut = req.provider.complete_text(
         TextCompletionRequest {
@@ -654,6 +697,37 @@ mod tests {
             resource_dir: None,
             app_version: "0.1.0".to_string(),
         })
+    }
+
+    #[test]
+    fn router_limits_catalog_by_estimated_tokens_and_keeps_relevant_tail() {
+        let entries: Vec<_> = (0..260)
+            .map(|i| {
+                let name = if i == 259 {
+                    "eigenvalue analysis"
+                } else {
+                    "history"
+                };
+                CatalogEntry {
+                    candidate: SmartSkillCandidate {
+                        slug: format!("skill-{i}"),
+                        name: name.into(),
+                        description: "矩阵分析".repeat(200),
+                    },
+                    search_corpus: name.into(),
+                }
+            })
+            .collect();
+        let query = "eigenvalue";
+        let catalog = bounded_catalog(&entries, query, None, 2, 1024);
+        assert_eq!(catalog.first().unwrap().slug, "skill-259");
+        let messages = build_router_messages(&catalog, query, None, 2);
+        assert!(
+            crate::skills::executor::estimate_messages_tokens(&messages)
+                + ROUTER_MAX_TOKENS as usize
+                <= 1024
+        );
+        assert!(bounded_catalog(&entries, query, None, 2, 100).is_empty());
     }
 
     #[test]

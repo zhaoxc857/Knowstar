@@ -3830,6 +3830,15 @@ output:
         resume_task_to_completion(Arc::clone(&state), paused_view.id.clone(), noop_emitter()).await;
     assert_eq!(bad_resume.unwrap_err().code, "task_invalid_state");
 
+    let stale = super::approve_skill_checkpoint_bg(
+        Arc::clone(&state),
+        paused_view.id.clone(),
+        "stale-step-id".to_owned(),
+        noop_emitter(),
+    )
+    .await;
+    assert_eq!(stale.unwrap_err().code, "task_invalid_state");
+
     // Phase 2: Approve checkpoint with human decision and resume cleanly to completion
     let decision_json = serde_json::json!({
         "approved": true,

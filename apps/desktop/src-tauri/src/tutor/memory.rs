@@ -333,27 +333,31 @@ fn resolve_plan_active_course_id(conn: &Connection, plan_id: &str) -> Option<Str
 }
 
 fn resolve_paper_active_project_id(conn: &Connection, paper_id: &str) -> Option<String> {
+    paper_project_id(conn, paper_id, None)
+}
+
+pub(super) fn paper_project_id(
+    conn: &Connection,
+    paper_id: &str,
+    requested_project: Option<&str>,
+) -> Option<String> {
     let pid = paper_id.trim();
     if pid.is_empty() {
         return None;
     }
+    // A paper may belong to several projects. A legacy or library session
+    // without explicit provenance can only infer an unambiguous association.
     conn.query_row(
-        "SELECT rpp.project_id
+        "SELECT MIN(rpp.project_id)
          FROM research_project_paper rpp
          JOIN paper p ON p.id = rpp.paper_id
          JOIN research_project rp ON rp.id = rpp.project_id
          WHERE rpp.paper_id = ?1
            AND p.deleted_at IS NULL
            AND rp.deleted_at IS NULL
-         ORDER BY CASE rpp.role
-                    WHEN 'core' THEN 0
-                    WHEN 'baseline' THEN 1
-                    WHEN 'survey' THEN 2
-                    ELSE 3
-                  END ASC,
-                  rpp.added_at DESC
-         LIMIT 1",
-        [pid],
+           AND (?2 IS NULL OR rpp.project_id = ?2)
+         HAVING COUNT(*) = 1",
+        params![pid, requested_project],
         |r| r.get::<_, String>(0),
     )
     .optional()
@@ -869,6 +873,14 @@ pub fn upsert_agent_memory(
             && let Some(existing) = get_agent_memory_by_id(conn, existing_id)?
         {
             let pinned_val = i64::from(input.pinned.unwrap_or(existing.pinned));
+            if existing.scope_kind != scope_kind
+                || existing.scope_id != scope_id
+                || existing.category != category
+                || existing.memory_key != memory_key
+                || existing.content != content
+            {
+                conn.execute("DELETE FROM memory_vec WHERE memory_id = ?1", [existing_id])?;
+            }
             let eff_source = source_agent_id.clone().or(existing.source_agent_id);
             // Remove any conflicting row with the same (scope_kind, scope_id, memory_key) if id differs
             let conflicting_ids: Vec<String> = {
@@ -934,10 +946,19 @@ pub fn upsert_agent_memory(
                 .map(|(p, _)| *p)
                 .unwrap_or(0),
         };
+        let new_id = Uuid::now_v7().to_string();
+        if existing_pinned_and_source.is_some() {
+            conn.execute(
+                "DELETE FROM memory_vec WHERE memory_id IN (
+                    SELECT id FROM agent_memories
+                    WHERE scope_kind = ?1 AND scope_id = ?2 AND memory_key = ?3
+                      AND (category != ?4 OR content != ?5)
+                )",
+                params![scope_kind.as_str(), &scope_id, &memory_key, category.as_str(), &content],
+            )?;
+        }
         let eff_source =
             source_agent_id.or_else(|| existing_pinned_and_source.and_then(|(_, src)| src));
-
-        let new_id = Uuid::now_v7().to_string();
         conn.execute(
             "INSERT INTO agent_memories (
                 id, scope_kind, scope_id, category, memory_key, content,
@@ -1083,6 +1104,19 @@ pub fn upsert_memory_embedding(
     let emb_bytes = f32_slice_to_le_bytes(embedding);
     conn.execute_batch("SAVEPOINT sp_upsert_memory_vec;")?;
     let res: AppResult<()> = (|| {
+        // The embedding may have been in flight during an edit, a move or a deletion.
+        // Compare its actual source as well as the timestamp (two edits may share a millisecond).
+        let current = get_agent_memory_by_id(conn, &record.id)?;
+        if !current.is_some_and(|latest| {
+            latest.updated_at == record.updated_at
+                && latest.scope_kind == record.scope_kind
+                && latest.scope_id == record.scope_id
+                && latest.category == record.category
+                && latest.memory_key == record.memory_key
+                && latest.content == record.content
+        }) {
+            return Err(AppError::invalid_input("Memory changed while embedding"));
+        }
         conn.execute("DELETE FROM memory_vec WHERE memory_id = ?1", [&record.id])?;
         conn.execute(
             "INSERT INTO memory_vec (memory_id, scope_kind, scope_id, embedding)
@@ -1114,12 +1148,7 @@ pub async fn sync_memory_embedding_best_effort(
     state: &Arc<AppState>,
     record: &AgentMemoryRecord,
 ) -> bool {
-    let embed_text = format!(
-        "[{}] {}: {}",
-        record.category.as_str(),
-        record.memory_key,
-        record.content
-    );
+    let embed_text = embedding_text(record);
     let resp = match state
         .sidecar
         .embed(EmbedParams {
@@ -1265,27 +1294,35 @@ fn format_selected_memories_lines(
     (lines.join("\n"), used_ids)
 }
 
-fn has_memory_vectors_for_scope(
+fn embedding_text(record: &AgentMemoryRecord) -> String {
+    format!(
+        "[{}] {}: {}",
+        record.category.as_str(),
+        record.memory_key,
+        record.content
+    )
+}
+
+fn missing_memory_embeddings(
     conn: &Connection,
     scope: AgentMemoryScope,
     scope_id: &str,
-) -> bool {
-    let scoped_exists: bool = conn
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM memory_vec WHERE scope_kind = ?1 AND scope_id = ?2)",
-            params![scope.as_str(), scope_id],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
-    if scoped_exists || scope == AgentMemoryScope::Global {
-        return scoped_exists;
-    }
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM memory_vec WHERE scope_kind = 'global' AND scope_id = '')",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap_or(false)
+) -> AppResult<Vec<AgentMemoryRecord>> {
+    // Repair old and temporarily offline records in bounded batches without
+    // blocking startup or sending another scope's notes to the embedding model.
+    let mut stmt = conn.prepare(
+        "SELECT id, scope_kind, scope_id, category, memory_key, content, source_agent_id,
+                confidence, pinned, access_count, created_at, updated_at
+         FROM agent_memories m
+         WHERE ((scope_kind = ?1 AND scope_id = ?2) OR (scope_kind = 'global' AND scope_id = ''))
+           AND NOT EXISTS (
+               SELECT 1 FROM memory_vec v WHERE v.memory_id = m.id
+                 AND v.scope_kind = m.scope_kind AND v.scope_id = m.scope_id
+           )
+         ORDER BY updated_at DESC, id LIMIT 8",
+    )?;
+    let rows = stmt.query_map(params![scope.as_str(), scope_id], map_memory_row)?;
+    Ok(rows.collect::<Result<_, _>>()?)
 }
 
 fn search_memory_vec_scope(
@@ -1322,6 +1359,8 @@ fn search_memory_vec_scope(
 fn hydrate_memories_by_ids(
     conn: &Connection,
     ids: &[String],
+    scope: AgentMemoryScope,
+    scope_id: &str,
 ) -> AppResult<HashMap<String, AgentMemoryRecord>> {
     let mut map = HashMap::new();
     if ids.is_empty() {
@@ -1332,9 +1371,12 @@ fn hydrate_memories_by_ids(
         "SELECT id, scope_kind, scope_id, category, memory_key, content, source_agent_id,
                 confidence, pinned, access_count, created_at, updated_at
          FROM agent_memories
-         WHERE id IN ({placeholders})"
+         WHERE id IN ({placeholders})
+           AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'global' AND scope_id = ''))"
     );
-    let binds: Vec<SqlValue> = ids.iter().cloned().map(SqlValue::Text).collect();
+    let mut binds: Vec<SqlValue> = ids.iter().cloned().map(SqlValue::Text).collect();
+    binds.push(SqlValue::Text(scope.as_str().to_string()));
+    binds.push(SqlValue::Text(scope_id.to_string()));
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(binds), map_memory_row)?;
     for row in rows {
@@ -1361,7 +1403,7 @@ pub async fn recall_relevant_memories(
         return Ok(String::new());
     }
 
-    let (resolved_scope, resolved_id, pinned_records, recent_records, has_vecs) = {
+    let (resolved_scope, resolved_id, pinned_records, recent_records, missing) = {
         let conn = state.db_read()?;
         let (scope, sid) = resolve_memory_scope_for_context(&conn, raw_scope_kind, raw_scope_id);
         let scope_id_opt = if scope == AgentMemoryScope::Global {
@@ -1390,8 +1432,8 @@ pub async fn recall_relevant_memories(
                 ..Default::default()
             }),
         )?;
-        let has_vecs = has_memory_vectors_for_scope(&conn, scope, &sid);
-        (scope, sid, pinned, recent, has_vecs)
+        let missing = missing_memory_embeddings(&conn, scope, &sid).unwrap_or_default();
+        (scope, sid, pinned, recent, missing)
     };
 
     if pinned_records.is_empty() && recent_records.is_empty() {
@@ -1400,25 +1442,33 @@ pub async fn recall_relevant_memories(
 
     let mut semantic_records: Vec<AgentMemoryRecord> = Vec::new();
     let trimmed_query = query_text.trim();
-    if has_vecs && !trimmed_query.is_empty() {
-        let clamped_q = clamp_chars(trimmed_query, 512);
+    if !trimmed_query.is_empty() {
+        let mut texts = vec![clamp_chars(trimmed_query, 512)];
+        texts.extend(missing.iter().map(embedding_text));
         if let Ok(resp) = state
             .sidecar
             .embed(EmbedParams {
-                texts: vec![clamped_q],
-                batch_size: Some(1),
+                batch_size: Some(texts.len()),
+                texts,
             })
             .await
             && let Some(query_emb) = resp
                 .embeddings
-                .into_iter()
-                .next()
+                .first()
                 .filter(|v| v.len() == EMBEDDING_DIM)
         {
+            if !missing.is_empty()
+                && resp.embeddings.len() == missing.len() + 1
+                && let Ok(conn) = state.db_write()
+            {
+                for (record, vector) in missing.iter().zip(&resp.embeddings[1..]) {
+                    let _ = upsert_memory_embedding(&conn, record, vector);
+                }
+            }
             let conn = state.db_read()?;
             let mut scored_hits: Vec<(String, f64)> = Vec::new();
             if let Ok(scoped_hits) =
-                search_memory_vec_scope(&conn, &query_emb, resolved_scope, &resolved_id, 16)
+                search_memory_vec_scope(&conn, query_emb, resolved_scope, &resolved_id, 16)
             {
                 for (mid, dist) in scoped_hits {
                     if dist <= MEMORY_SEMANTIC_MAX_COSINE_DISTANCE {
@@ -1434,7 +1484,7 @@ pub async fn recall_relevant_memories(
             }
             if resolved_scope != AgentMemoryScope::Global
                 && let Ok(global_hits) =
-                    search_memory_vec_scope(&conn, &query_emb, AgentMemoryScope::Global, "", 8)
+                    search_memory_vec_scope(&conn, query_emb, AgentMemoryScope::Global, "", 8)
             {
                 for (mid, dist) in global_hits {
                     if dist <= MEMORY_SEMANTIC_MAX_COSINE_DISTANCE {
@@ -1444,7 +1494,7 @@ pub async fn recall_relevant_memories(
             }
             scored_hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
             let ids: Vec<String> = scored_hits.iter().map(|(id, _)| id.clone()).collect();
-            if let Ok(mut hydrated) = hydrate_memories_by_ids(&conn, &ids) {
+            if let Ok(mut hydrated) = hydrate_memories_by_ids(&conn, &ids, resolved_scope, &resolved_id) {
                 for (mid, _) in scored_hits {
                     if let Some(rec) = hydrated.remove(&mid) {
                         semantic_records.push(rec);
@@ -1506,6 +1556,44 @@ pub async fn recall_relevant_memories(
 mod tests {
     use super::*;
     use crate::db::open_memory;
+
+    #[test]
+    fn moving_or_rewriting_memory_invalidates_vectors_and_rejects_late_results() {
+        let conn = open_memory().unwrap();
+        let input = |id, scope: &str, text: &str| AgentMemoryUpsertInput {
+            id,
+            scope_kind: "research_project".into(),
+            scope_id: Some(scope.into()),
+            category: None,
+            memory_key: Some("active_result".into()),
+            content: text.into(),
+            source_agent_id: None,
+            confidence: None,
+            pinned: None,
+        };
+        let record = upsert_agent_memory(&conn, input(None, "a", "old")).unwrap();
+        let vec = vec![1.0; EMBEDDING_DIM];
+        let scope = AgentMemoryScope::ResearchProject;
+        let missing = |sid| missing_memory_embeddings(&conn, scope, sid).unwrap();
+        assert_eq!(missing("a").len(), 1);
+        upsert_memory_embedding(&conn, &record, &vec).unwrap();
+        assert!(missing("a").is_empty());
+        let moved = upsert_agent_memory(&conn, input(Some(record.id.clone()), "b", "new")).unwrap();
+        let ids = [record.id.clone()];
+        assert!(search_memory_vec_scope(&conn, &vec, scope, "a", 1).unwrap().is_empty());
+        // A stale hit from an old database must not load another project's current content.
+        assert!(hydrate_memories_by_ids(&conn, &ids, scope, "a").unwrap().is_empty());
+        assert_eq!(hydrate_memories_by_ids(&conn, &ids, scope, "b").unwrap().len(), 1);
+        assert_eq!(missing("b").len(), 1);
+        upsert_memory_embedding(&conn, &moved, &vec).unwrap();
+        assert!(upsert_memory_embedding(&conn, &record, &vec).is_err());
+        assert!(missing("b").is_empty());
+        let rewritten = upsert_agent_memory(&conn, input(None, "b", "rewritten")).unwrap();
+        assert_eq!(missing("b").len(), 1);
+        assert!(upsert_memory_embedding(&conn, &moved, &vec).is_err());
+        delete_agent_memory(&conn, &record.id).unwrap();
+        assert!(upsert_memory_embedding(&conn, &rewritten, &vec).is_err());
+    }
 
     #[test]
     fn agent_memories_crud_scope_normalization_pruning_and_prompt_formatting() {
@@ -1700,6 +1788,26 @@ mod tests {
             resolve_memory_scope_for_context(&conn, "artifact", "art_research"),
             (AgentMemoryScope::ResearchProject, "rp_active".to_string())
         );
+
+        // Sharing a paper never licenses picking the project with the highest role.
+        conn.execute(
+            "INSERT INTO research_project (id, title, status, created_at, updated_at)
+             VALUES ('rp_second', 'Other Project', 'active', ?1, ?1)",
+            [now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
+             VALUES ('rp_second', 'paper_1', 'core', ?1)",
+            [now],
+        ).unwrap();
+        assert_eq!(
+            resolve_memory_scope_for_context(&conn, "paper", "paper_1"),
+            (AgentMemoryScope::Global, String::new())
+        );
+        for id in ["rp_active", "rp_second"] {
+            assert_eq!(paper_project_id(&conn, "paper_1", Some(id)).as_deref(), Some(id));
+        }
+        assert_eq!(paper_project_id(&conn, "paper_1", Some("rp_deleted")), None);
 
         // Transactional id-rename conflict replacement in upsert_agent_memory
         let m1 = upsert_agent_memory(
@@ -1905,6 +2013,8 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM memory_vec", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(vec_count, 4);
+            // Legacy memories without an index are repaired in the same batch as the query.
+            conn.execute("DELETE FROM memory_vec WHERE memory_id = ?1", [&kalman.id]).unwrap();
         }
 
         // Recall with query about Kalman state estimation -> pinned first, then Kalman semantic hit BEFORE newer Fourier,
@@ -1928,6 +2038,7 @@ mod tests {
         // Delete & clear remove rows from memory_vec cleanly
         {
             let conn = state.db_write().unwrap();
+            assert!(missing_memory_embeddings(&conn, AgentMemoryScope::Course, "c_ctrl").unwrap().is_empty());
             assert!(delete_agent_memory(&conn, &kalman.id).unwrap());
             let left_kalman: i64 = conn
                 .query_row(

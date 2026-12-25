@@ -11,8 +11,10 @@ use crate::providers;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
 use crate::state::AppState;
-use crate::tutor::citations::{normalize_tutor_citations, resolve_and_serialize_citations};
-use crate::tutor::context::{BuildTutorContextParams, build_tutor_context_with_addons};
+use crate::tutor::citations::{normalize_tutor_citations, resolve_turn_citations};
+use crate::tutor::context::{
+    BuildTutorContextParams, build_tutor_context_for_turn, load_page_summary,
+};
 use crate::tutor::repo::{
     InsertTutorMessageParams, agent_session_get_row, delete_message, insert_message,
     maybe_auto_title_session, normalize_opt, now_iso, touch_session_updated,
@@ -58,6 +60,7 @@ fn finalize_tutor_stream_turn(
     model: &str,
     actual_role: ModelRole,
     auto_selected_skill_ids: Vec<String>,
+    page_sources: Option<(i32, &[String])>,
     outcome: TutorTurnOutcome,
 ) {
     let delete_if_empty = match outcome {
@@ -77,7 +80,7 @@ fn finalize_tutor_stream_turn(
         if delete_if_empty && normalized.trim().is_empty() {
             let _ = delete_message(&conn, &assistant_msg_id);
         } else {
-            let (resolved, cjson) = resolve_and_serialize_citations(&conn, &normalized)
+            let (resolved, cjson) = resolve_turn_citations(&conn, &normalized, page_sources)
                 .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
             resolved_citations = resolved;
             let _ = update_assistant_message(
@@ -160,8 +163,14 @@ pub async fn tutor_send_with_emitter(
         return Err(AppError::invalid_input("Message content cannot be empty"));
     }
 
+    // The drawer and the full chat page can submit to the same session. Reserve
+    // the turn before persisting either message and hold it through finalization.
+    let turn = super::agent_session::acquire_session_turn_mutex(&input.session_id)
+        .try_lock_owned()
+        .map_err(|_| AppError::new("tutor_busy", "This conversation is already generating a reply"))?;
     let role = input.role.unwrap_or(ModelRole::Main);
     let focus_material_id = normalize_opt(input.material_id.as_deref());
+    let target_page = input.target_page;
     let focus_kp_id = normalize_opt(input.kp_id.as_deref());
     let focus_mistake_id = normalize_opt(input.mistake_id.as_deref());
     let focus_artifact_id = normalize_opt(input.artifact_id.as_deref());
@@ -190,6 +199,7 @@ pub async fn tutor_send_with_emitter(
         out_lang,
         context_window,
         manual_addon_guidance,
+        page_summary,
     ) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let row = agent_session_get_row(&conn, &input.session_id)?;
@@ -220,10 +230,15 @@ pub async fn tutor_send_with_emitter(
             None
         };
 
-        let explicit_provider =
-            normalize_opt(input.provider_id.as_deref()).or_else(|| session.provider_id.clone());
-        let explicit_model =
-            normalize_opt(input.model_id.as_deref()).or_else(|| session.model_id.clone());
+        // Never combine a provider from one destination with a model from another.
+        let (explicit_provider, explicit_model) = match (
+            normalize_opt(input.provider_id.as_deref()),
+            normalize_opt(input.model_id.as_deref()),
+        ) {
+            (None, None) => (session.provider_id.clone(), session.model_id.clone()),
+            pair @ (Some(_), Some(_)) => pair,
+            _ => return Err(AppError::invalid_input("Specify both provider and model")),
+        };
 
         let (provider_id, model, actual_role, cfg, caps) =
             match (explicit_provider, explicit_model) {
@@ -249,6 +264,23 @@ pub async fn tutor_send_with_emitter(
             .filter(|l| matches!(l.as_str(), "zh-CN" | "en-US"))
             .or(app_settings.output_lang)
             .unwrap_or(app_settings.ui_lang);
+
+        // Do not persist a failed exchange or invoke the skill router on an empty page.
+        let page_summary = if let Some(page) = target_page {
+            let material_id = focus_material_id
+                .as_deref()
+                .or(session.material_id.as_deref())
+                .or_else(|| {
+                    session
+                        .scope_id
+                        .as_deref()
+                        .filter(|_| session.scope_type == "material")
+                })
+                .ok_or_else(|| AppError::invalid_input("A page summary requires a material"))?;
+            Some(load_page_summary(&conn, material_id, page, &out_lang)?)
+        } else {
+            None
+        };
 
         let provider = state.llm.provider_for(&cfg, caps);
         let model_caps = provider.capabilities(&model);
@@ -313,6 +345,7 @@ pub async fn tutor_send_with_emitter(
             out_lang,
             context_window,
             manual_addon_guidance,
+            page_summary,
         )
     };
 
@@ -333,6 +366,7 @@ pub async fn tutor_send_with_emitter(
 
     let user_query = trimmed_content.to_string();
     tokio::spawn(async move {
+        let _turn = turn;
         let _guard = StreamCleanupGuard {
             streams: Arc::clone(&state.streams),
             stream_id: stream_id.clone(),
@@ -433,7 +467,7 @@ pub async fn tutor_send_with_emitter(
                 }));
                 return;
             }
-            res = build_tutor_context_with_addons(
+            res = build_tutor_context_for_turn(
                 &state,
                 BuildTutorContextParams {
                     session: &session,
@@ -449,6 +483,7 @@ pub async fn tutor_send_with_emitter(
                     exclude_msg_ids: &exclude_ids,
                 },
                 effective_addon_guidance.as_deref(),
+                page_summary,
             ) => res,
         };
 
@@ -470,6 +505,7 @@ pub async fn tutor_send_with_emitter(
             }
         };
 
+        let page_sources = target_page.map(|page| (page, prompt.retrieved_chunk_ids.as_slice()));
         let (tx, mut rx) = mpsc::unbounded_channel();
         let emitter_fwd = Arc::clone(&emitter);
         let sid_fwd = stream_id.clone();
@@ -644,7 +680,7 @@ pub async fn tutor_send_with_emitter(
                     model: model.clone(),
                     messages: prompt.messages,
                     temperature: None,
-                    max_tokens: None,
+                    max_tokens: Some(prompt.max_output_tokens),
                 },
                 cancel.clone(),
                 tx,
@@ -669,6 +705,7 @@ pub async fn tutor_send_with_emitter(
                 &model,
                 actual_role,
                 auto_selected_skill_ids,
+                page_sources,
                 TutorTurnOutcome::Done { cancelled: true },
             );
             return;
@@ -690,6 +727,7 @@ pub async fn tutor_send_with_emitter(
                         &model,
                         actual_role,
                         auto_selected_skill_ids,
+                        page_sources,
                         TutorTurnOutcome::Error { code, message: msg },
                     );
                     return;
@@ -707,6 +745,7 @@ pub async fn tutor_send_with_emitter(
                     &model,
                     actual_role,
                     auto_selected_skill_ids,
+                    page_sources,
                     TutorTurnOutcome::Done { cancelled: false },
                 );
             }
@@ -723,6 +762,7 @@ pub async fn tutor_send_with_emitter(
                     &model,
                     actual_role,
                     auto_selected_skill_ids,
+                    page_sources,
                     TutorTurnOutcome::Error {
                         code: err.code.to_string(),
                         message: err.message,

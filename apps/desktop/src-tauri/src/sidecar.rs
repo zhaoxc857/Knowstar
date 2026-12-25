@@ -310,9 +310,7 @@ struct RpcError {
 type CommandBuilder = Box<dyn Fn() -> AppResult<Command> + Send + Sync>;
 
 pub struct SidecarManager {
-    #[cfg_attr(debug_assertions, allow(dead_code))]
     resource_dir: Option<PathBuf>,
-    #[cfg_attr(debug_assertions, allow(dead_code))]
     data_dir: Option<PathBuf>,
     #[cfg(test)]
     command_builder: Option<CommandBuilder>,
@@ -823,7 +821,7 @@ impl SidecarManager {
         }
 
         #[cfg(debug_assertions)]
-        {
+        let mut cmd = {
             let sidecar_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join("../../..")
                 .join("sidecar");
@@ -835,19 +833,11 @@ impl SidecarManager {
                 .arg("-m")
                 .arg("ks_sidecar")
                 .current_dir(&sidecar_dir);
-            if std::env::var_os("KNOWSTAR_MODELS_DIR").is_none()
-                && let Some(ref data_dir) = self.data_dir
-            {
-                let data_models = data_dir.join("models");
-                if data_models.is_dir() && !sidecar_dir.join("models").is_dir() {
-                    cmd.env("KNOWSTAR_MODELS_DIR", &data_models);
-                }
-            }
-            Ok(cmd)
-        }
+            cmd
+        };
 
         #[cfg(not(debug_assertions))]
-        {
+        let mut cmd = {
             let res_dir = self.resource_dir.as_ref().ok_or_else(|| {
                 AppError::sidecar_unavailable("Application resource directory unavailable")
             })?;
@@ -872,32 +862,16 @@ impl SidecarManager {
             if let Some(parent) = exe.parent() {
                 cmd.current_dir(parent);
             }
-            let has_override = std::env::var_os("KNOWSTAR_MODELS_DIR").is_some();
-            let exe_models = exe.parent().map(|p| p.join("models"));
-            let parent_models = exe.parent().and_then(|p| p.parent()).map(|p| p.join("models"));
-            let data_models = self.data_dir.as_ref().map(|d| d.join("models"));
-            let exe_models_ok = exe_models.as_ref().is_some_and(|p| p.is_dir());
-            let parent_models_ok = parent_models.as_ref().is_some_and(|p| p.is_dir());
-            let data_models_ok = data_models.as_ref().is_some_and(|p| p.is_dir());
+            cmd
+        };
 
-            if !has_override && !exe_models_ok && !parent_models_ok {
-                if let Some(ref dm) = data_models {
-                    cmd.env("KNOWSTAR_MODELS_DIR", dm);
-                }
-                if !data_models_ok {
-                    let searched: Vec<String> = [exe_models, parent_models, data_models]
-                        .into_iter()
-                        .flatten()
-                        .map(|p| p.display().to_string())
-                        .collect();
-                    log::warn!(
-                        "Sidecar models directory not yet present in release paths ({}); models can be downloaded into data_dir/models in Settings",
-                        searched.join(", ")
-                    );
-                }
-            }
-            Ok(cmd)
+        if let Some(dir) = crate::binaries::models::runtime_models_dir(
+            self.data_dir.as_deref(),
+            self.resource_dir.as_deref(),
+        ) {
+            cmd.env("KNOWSTAR_MODELS_DIR", dir);
         }
+        Ok(cmd)
     }
 }
 

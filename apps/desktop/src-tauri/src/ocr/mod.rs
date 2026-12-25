@@ -596,16 +596,43 @@ pub async fn recognize_image_for_state(
     path: &Path,
     page: u32,
 ) -> AppResult<OcrPageOutput> {
+    recognize_import_page(state, path, page, true).await
+}
+
+/// Scanned PDF pages follow the same explicit opt-in as image enrichment.
+pub async fn recognize_import_page(
+    state: &crate::state::AppState,
+    path: &Path,
+    page: u32,
+    allow_vision: bool,
+) -> AppResult<OcrPageOutput> {
     recognize_image_with_vision_fallback(path, page, || {
-        crate::llm::vision_bridge::transcribe_image_ocr(
-            &state.llm,
-            &state.db,
-            state.secrets.as_ref(),
-            path,
-            page,
-        )
+        vision_if_enabled(allow_vision, || {
+            crate::llm::vision_bridge::transcribe_image_ocr(
+                &state.llm,
+                &state.db,
+                state.secrets.as_ref(),
+                path,
+                page,
+            )
+        })
     })
     .await
+}
+
+async fn vision_if_enabled<F, Fut>(
+    allow_vision: bool,
+    fallback: F,
+) -> AppResult<Option<OcrPageOutput>>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = AppResult<Option<OcrPageOutput>>>,
+{
+    if allow_vision {
+        fallback().await
+    } else {
+        Ok(None)
+    }
 }
 
 fn round2(val: f64) -> f64 {
@@ -1148,6 +1175,19 @@ level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theigh
         assert_eq!(res.blocks.len(), 2);
         assert!(res.text.contains("线性代数"));
         assert!(res.text.contains("Eigenvalue Decomposition"));
+
+        let blocked = recognize_with_native_and_vision_fallback(
+            &img_path,
+            3,
+            |_p, _pg| Err(NativeOcrError::MissingLanguagePack("unavailable".into())),
+            || {
+                vision_if_enabled(false, || async {
+                    panic!("disabled OCR must not invoke the model")
+                })
+            },
+        )
+        .await;
+        assert!(blocked.is_err());
 
         // 2. BackendUnavailable + NO Vision LLM configured (Ok(None)) -> preserves actionable native error.
         let unconfigured_err = recognize_with_native_and_vision_fallback(

@@ -11,9 +11,10 @@ def get_sidecar_root() -> Path:
 
 
 def get_models_search_paths() -> list[Path]:
-    override = os.environ.get("KNOWSTAR_MODELS_DIR", "").strip()
-    if override:
-        return [Path(override).expanduser().resolve()]
+    for key in ("KNOWSTAR_MODELS_DIR", "KS_MODELS_DIR"):
+        override = os.environ.get(key, "").strip()
+        if override:
+            return [Path(override).expanduser().resolve()]
 
     if getattr(sys, "frozen", False):
         exe_dir = Path(sys.executable).resolve().parent
@@ -57,6 +58,10 @@ def get_models_search_paths() -> list[Path]:
 
 
 def get_models_dir() -> Path:
+    files = find_bge_m3_files()
+    if files is not None:
+        # tokenizer.json is always at the model root, even with nested onnx/ layouts.
+        return files[1].parent.parent
     candidates = get_models_search_paths()
     for candidate in candidates:
         if candidate.is_dir():
@@ -65,6 +70,9 @@ def get_models_dir() -> Path:
 
 
 def get_bge_m3_dir() -> Path:
+    files = find_bge_m3_files()
+    if files is not None:
+        return files[1].parent
     for models_dir in get_models_search_paths():
         for name in ("bge-m3", "bge-m3-int8"):
             candidate = models_dir / name

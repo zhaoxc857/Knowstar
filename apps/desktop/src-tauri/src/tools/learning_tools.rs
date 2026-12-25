@@ -291,7 +291,10 @@ fn count_session_created_gap_flashcards(conn: &Connection, session_id: Option<&s
          FROM tutor_message
          WHERE session_id = ?1
            AND role = 'tool'
-           AND visibility = 'internal'",
+           AND visibility = 'internal'
+         UNION
+         SELECT json_extract(result_json, '$.content')
+         FROM tutor_write_receipt WHERE session_id = ?1",
     )?;
     let rows = stmt.query_map([sid], |r| r.get::<_, String>(0))?;
     let mut total = 0usize;

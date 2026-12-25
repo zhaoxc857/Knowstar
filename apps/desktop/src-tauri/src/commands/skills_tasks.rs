@@ -179,6 +179,19 @@ pub fn task_get(state: State<'_, Arc<AppState>>, task_id: String) -> AppResult<T
 }
 
 #[tauri::command]
+pub async fn task_approve_checkpoint(
+    app: tauri::AppHandle,
+    state: State<'_, Arc<AppState>>,
+    task_id: String,
+    step_id: String,
+    on_event: Channel<TaskEvent>,
+) -> AppResult<TaskView> {
+    let state = Arc::clone(state.inner());
+    let emit = make_task_emitter(app, Arc::clone(&state), on_event);
+    tasks::approve_skill_checkpoint_bg(state, task_id, step_id, emit).await
+}
+
+#[tauri::command]
 pub async fn task_resume(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,

@@ -1,5 +1,6 @@
 mod artifact_writer;
 mod context;
+pub(crate) use context::{estimate_messages_tokens, trim_str_to_max_tokens};
 mod retrieval;
 mod sanitize;
 mod schema;

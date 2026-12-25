@@ -514,6 +514,78 @@ async fn context_assembly_scoping_enrichment_and_sidecar_offline_fallback() {
     assert!(user_msg.contains("Av = lambda v")); // context_snippet
     assert!(user_msg.contains("[chunk:ck_la_1|p.12]"));
 
+    // The first retrieved chunk and the most recent history entry are budgeted too.
+    {
+        let conn = state_online.db.lock().unwrap();
+        for (id, snippet) in [("previous1", "第一段选区"), ("previous2", "第二段选区")] {
+            crate::tutor::repo::insert_message(
+                &conn,
+                crate::tutor::repo::InsertTutorMessageParams {
+                    id,
+                    session_id: &s_course.id,
+                    role: "user",
+                    content: "explain",
+                    citations_json: None,
+                    context_snippet: Some(snippet),
+                    created_at: "2026-01-01T00:00:00.000Z",
+                },
+            )
+            .unwrap();
+        }
+    }
+    let history = build_tutor_context(
+        &state_online,
+        BuildTutorContextParams {
+            session: &s_course,
+            user_query: "刚才那段呢？",
+            context_snippet: None,
+            focus_material_id: None,
+            focus_kp_id: None,
+            focus_mistake_id: None,
+            focus_artifact_id: None,
+            top_k: 6,
+            context_window: Some(32_000),
+            out_lang: "zh-CN",
+            exclude_msg_ids: &[],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(history.messages[1].content.contains("第一段选区"));
+    assert!(history.messages[2].content.contains("第二段选区"));
+    let long = "试验内容".repeat(4_000);
+    let small = build_tutor_context(
+        &state_online,
+        BuildTutorContextParams {
+            session: &s_course,
+            user_query: "请用中文解释特征值",
+            context_snippet: Some(&long),
+            focus_material_id: None,
+            focus_kp_id: None,
+            focus_mistake_id: None,
+            focus_artifact_id: None,
+            top_k: 6,
+            context_window: Some(2048),
+            out_lang: "zh-CN",
+            exclude_msg_ids: &[],
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::skills::executor::estimate_messages_tokens(&small.messages)
+            + small.max_output_tokens as usize
+            <= 2048
+    );
+    assert!(
+        small
+            .messages
+            .last()
+            .unwrap()
+            .content
+            .ends_with("请用中文解释特征值")
+    );
+
     // 2. Offline sidecar: graceful lexical + KP fallback
     let mut conn2 = open_db(&tmp.path().join("ctx_offline.db")).unwrap();
     let fx2 = seed_fixtures(&mut conn2);
@@ -622,6 +694,24 @@ async fn streaming_persistence_cancellation_and_errors() {
         )
         .unwrap()
     };
+
+    // A second surface must not persist messages while this conversation is busy.
+    let first = super::agent_session::acquire_session_turn_mutex(&s_global.id)
+        .try_lock_owned()
+        .unwrap();
+    let busy = tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: s_global.id.clone(),
+            content: "Another question".into(),
+            ..Default::default()
+        },
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(busy.code, "tutor_busy");
+    drop(first);
 
     // 1. Missing role fails synchronously without orphan messages
     let no_role_err = tutor_send_with_emitter(

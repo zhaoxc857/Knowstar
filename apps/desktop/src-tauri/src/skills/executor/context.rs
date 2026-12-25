@@ -788,14 +788,14 @@ pub fn compute_prompt_token_budget(context_window: u32) -> usize {
     cw.saturating_sub(reserve).max(256)
 }
 
-pub(super) fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
+pub(crate) fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
     messages
         .iter()
         .map(|m| estimate_tokens(&m.content) + 8)
         .sum()
 }
 
-fn trim_str_to_max_tokens(text: &str, max_tokens: usize) -> &str {
+pub(crate) fn trim_str_to_max_tokens(text: &str, max_tokens: usize) -> &str {
     if estimate_tokens(text) <= max_tokens {
         return text;
     }
@@ -820,7 +820,7 @@ fn trim_str_to_max_tokens(text: &str, max_tokens: usize) -> &str {
     }
     let cut = boundaries[lo];
     if cut > 0 && cut < text.len() {
-        let window_start = cut.saturating_sub(160).max(cut / 2);
+        let window_start = text.ceil_char_boundary(cut.saturating_sub(160).max(cut / 2));
         if let Some(rel_nl) = text[window_start..cut].rfind('\n') {
             return &text[..window_start + rel_nl];
         }

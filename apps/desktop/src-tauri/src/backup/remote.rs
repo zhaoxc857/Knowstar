@@ -790,6 +790,7 @@ pub async fn push_remote_snapshot_bytes(
     encrypted_bytes: Vec<u8>,
     policy: DownloadPolicy,
 ) -> AppResult<String> {
+    super::snapshot::check_output_size(encrypted_bytes.len() as u64, MAX_REMOTE_SNAPSHOT_BYTES)?;
     match cfg.provider {
         RemoteSyncProvider::Disabled => Err(sync_not_configured(
             "Remote sync is disabled; configure WebDAV or S3 first",

@@ -116,23 +116,31 @@ pub fn run() {
             let http = http_client_builder()
                 .connect_timeout(Duration::from_secs(15))
                 .build()?;
-            let llm = Arc::new(LlmGateway::new(http.clone()));
-
-            let state = Arc::new(AppState {
-                db: Mutex::new(conn),
-                secrets: Arc::new(KeyringStore),
-                http,
-                llm,
-                streams: Arc::new(Mutex::new(HashMap::new())),
-                tasks: Arc::new(Mutex::new(HashMap::new())),
-                import_locks: Arc::new(Mutex::new(HashMap::new())),
-                sidecar: Arc::new(SidecarManager::with_dirs(
-                    resource_dir.clone(),
-                    Some(data_dir.clone()),
-                )),
-                data_dir,
-                resource_dir,
-                app_version: app.package_info().version.to_string(),
+            let state = Arc::new_cyclic(|weak: &std::sync::Weak<AppState>| {
+                let workspace = weak.clone();
+                let llm = LlmGateway::new(http.clone()).with_budget_check(move || {
+                    let workspace = workspace
+                        .upgrade()
+                        .ok_or_else(|| crate::error::AppError::cancelled("Workspace closed"))?;
+                    let conn = workspace.db_read()?;
+                    providers::enforce_request_budget(&conn)
+                });
+                AppState {
+                    db: Mutex::new(conn),
+                    secrets: Arc::new(KeyringStore),
+                    http,
+                    llm: Arc::new(llm),
+                    streams: Arc::new(Mutex::new(HashMap::new())),
+                    tasks: Arc::new(Mutex::new(HashMap::new())),
+                    import_locks: Arc::new(Mutex::new(HashMap::new())),
+                    sidecar: Arc::new(SidecarManager::with_dirs(
+                        resource_dir.clone(),
+                        Some(data_dir.clone()),
+                    )),
+                    data_dir,
+                    resource_dir,
+                    app_version: app.package_info().version.to_string(),
+                }
             });
             state.init_read_pool(&db_path)?;
 
@@ -211,6 +219,7 @@ pub fn run() {
             commands::task_list,
             commands::task_get,
             commands::task_resume,
+            commands::task_approve_checkpoint,
             commands::task_retry_failed,
             commands::task_cancel,
             commands::knowledge_points_list,

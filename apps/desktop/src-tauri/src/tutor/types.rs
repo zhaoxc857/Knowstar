@@ -13,6 +13,7 @@ pub struct TutorSession {
     pub title: String,
     pub scope_type: String,
     pub scope_id: Option<String>,
+    pub paper_project_id: Option<String>,
     pub material_id: Option<String>,
     pub kp_id: Option<String>,
     pub mistake_id: Option<String>,
@@ -29,6 +30,7 @@ pub struct CreateTutorSessionInput {
     pub title: Option<String>,
     pub scope_type: Option<String>,
     pub scope_id: Option<String>,
+    pub paper_project_id: Option<String>,
     pub material_id: Option<String>,
     pub kp_id: Option<String>,
     pub mistake_id: Option<String>,
@@ -66,6 +68,8 @@ pub struct TutorSessionDetail {
 pub struct TutorSendInput {
     pub session_id: String,
     pub content: String,
+    /// One-based page for the reader's explicit page summary action only.
+    pub target_page: Option<i32>,
     pub context_snippet: Option<String>,
     pub out_lang: Option<String>,
     pub role: Option<ModelRole>,

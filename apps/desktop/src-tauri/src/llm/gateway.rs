@@ -376,8 +376,37 @@ pub fn is_failover_eligible_error(err: &AppError) -> bool {
     retryable
 }
 
+type BudgetCheck = Arc<dyn Fn() -> AppResult<()> + Send + Sync>;
+
+/// Run after queueing, immediately before *each* network attempt. Discovery
+/// GETs never generate tokens and must remain available to reconfigure models.
+struct MeteredTransport {
+    inner: Arc<dyn Transport>,
+    check: BudgetCheck,
+}
+
+#[async_trait::async_trait]
+impl Transport for MeteredTransport {
+    async fn send(&self, req: TransportRequest) -> AppResult<TransportResponse> {
+        if req.method == super::transport::TransportMethod::Post {
+            (self.check)()?;
+        }
+        self.inner.send(req).await
+    }
+
+    async fn send_stream(
+        &self,
+        req: TransportRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<ByteStream> {
+        (self.check)()?;
+        self.inner.send_stream(req, cancel).await
+    }
+}
+
 pub struct LlmGateway {
     transport: Arc<dyn Transport>,
+    budget_check: Option<BudgetCheck>,
     retry: RetryConfig,
     default_concurrency: usize,
     limiters: Mutex<HashMap<String, Arc<Semaphore>>>,
@@ -389,6 +418,7 @@ impl LlmGateway {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
             transport: Arc::new(DirectHttpTransport::new(http)),
+            budget_check: None,
             retry: RetryConfig::default(),
             default_concurrency: 5,
             limiters: Mutex::new(HashMap::new()),
@@ -404,12 +434,21 @@ impl LlmGateway {
     ) -> Self {
         Self {
             transport,
+            budget_check: None,
             retry,
             default_concurrency: default_concurrency.max(1),
             limiters: Mutex::new(HashMap::new()),
             circuit_breaker: CircuitBreakerConfig::default(),
             circuits: Mutex::new(HashMap::new()),
         }
+    }
+
+    pub fn with_budget_check(
+        mut self,
+        check: impl Fn() -> AppResult<()> + Send + Sync + 'static,
+    ) -> Self {
+        self.budget_check = Some(Arc::new(check));
+        self
     }
 
     pub fn with_circuit_breaker(mut self, cfg: CircuitBreakerConfig) -> Self {
@@ -494,7 +533,13 @@ impl LlmGateway {
         model_caps: HashMap<String, ModelCaps>,
     ) -> Arc<dyn ChatProvider> {
         let limiter = self.limiter_for(&cfg.id);
-        let transport = Arc::clone(&self.transport);
+        let transport: Arc<dyn Transport> = match &self.budget_check {
+            Some(check) if !crate::providers::budget_exempt(cfg) => Arc::new(MeteredTransport {
+                inner: Arc::clone(&self.transport),
+                check: Arc::clone(check),
+            }),
+            _ => Arc::clone(&self.transport),
+        };
         let retry = self.retry.clone();
         match cfg.kind {
             ProviderKind::Deepseek | ProviderKind::OpenaiCompatible | ProviderKind::Local => {
@@ -1275,6 +1320,88 @@ mod tests {
             base_url: uri.to_string(),
             api_key: "sk-test".to_string(),
         }
+    }
+
+    #[tokio::test]
+    async fn monthly_budget_blocks_concurrent_posts_and_streams_on_retry_but_not_local() {
+        use crate::settings::{AppSettings, set_settings};
+        let conn = crate::db::open_memory().unwrap();
+        let hard_stop = AppSettings {
+            monthly_budget_cny: Some(0.0),
+            budget_hard_stop: true,
+            ..Default::default()
+        };
+        set_settings(&conn, &hard_stop).unwrap();
+        let conn = Mutex::new(conn);
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(SequenceStatusResponder {
+                calls: Arc::new(AtomicUsize::new(0)),
+                responses: vec![
+                    (429, Some("0"), "retry".into()),
+                    (
+                        200,
+                        None,
+                        r#"{"choices":[{"message":{"content":"ok"}}]}"#.into(),
+                    ),
+                ],
+            })
+            .mount(&server)
+            .await;
+        let gw = fast_gateway().with_budget_check(move || {
+            crate::providers::enforce_request_budget(&conn.lock().unwrap())
+        });
+        let remote = cfg_for("r", &server.uri());
+        let cloud = gw.provider_for(&remote, HashMap::new());
+        let request = TextCompletionRequest {
+            model: "gpt-4o".into(),
+            messages: vec![ChatMessage::user("test")],
+            json_mode: false,
+            temperature: None,
+            max_tokens: Some(8),
+        };
+        let cancel = CancellationToken::new();
+        let (a, b) = tokio::join!(
+            cloud.complete_text(request.clone(), cancel.clone()),
+            cloud.chat_stream(
+                super::super::ChatStreamRequest {
+                    model: request.model.clone(),
+                    messages: request.messages.clone(),
+                    temperature: None,
+                    max_tokens: Some(8),
+                },
+                cancel.clone(),
+                mpsc::unbounded_channel().0
+            ),
+        );
+        assert_eq!(a.unwrap_err().code, "budget_exceeded");
+        assert_eq!(b.unwrap_err().code, "budget_exceeded");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        // The first attempt hits HTTP 429 and the budget is exhausted by the retry.
+        let checks = AtomicUsize::new(0);
+        let retries = fast_gateway().with_budget_check(move || {
+            if checks.fetch_add(1, Ordering::SeqCst) == 0 {
+                Ok(())
+            } else {
+                Err(AppError::new("budget_exceeded", "hard stop"))
+            }
+        });
+        let cloud = retries.provider_for(&remote, HashMap::new());
+        let result = cloud.complete_text(request.clone(), cancel.clone()).await;
+        assert_eq!(result.unwrap_err().code, "budget_exceeded");
+        let local = gw.provider_for(
+            &ProviderConfig {
+                kind: ProviderKind::Local,
+                ..remote
+            },
+            HashMap::new(),
+        );
+        assert_eq!(
+            local.complete_text(request, cancel).await.unwrap().content,
+            "ok"
+        );
+        assert_eq!(server.received_requests().await.unwrap().len(), 2);
     }
 
     #[tokio::test]

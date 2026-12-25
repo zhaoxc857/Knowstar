@@ -183,9 +183,7 @@ pub fn provider_set_model_caps(
 #[tauri::command]
 pub async fn sidecar_ping(state: State<'_, Arc<AppState>>) -> AppResult<SidecarInfo> {
     let mut info = state.sidecar.ping().await?;
-    let rust_bge_ready =
-        crate::binaries::models::bge_m3_ready(&state.data_dir, state.resource_dir.as_deref());
-    info.bge_m3_ready = Some(info.bge_m3_ready.unwrap_or(false) || rust_bge_ready);
+    // Only the running worker can report which embedding weights it can see.
     info.rapidocr_ready = Some(crate::ocr::is_ocr_ready(state.inner()));
     Ok(info)
 }

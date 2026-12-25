@@ -1,4 +1,6 @@
 pub mod anthropic;
+mod budget;
+pub(crate) use budget::{estimate_tool_response_usage, fit_tool_request};
 pub mod gateway;
 pub mod gemini;
 pub mod openai_compat;

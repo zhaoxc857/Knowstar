@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 
-pub const LATEST_SCHEMA_VERSION: i32 = 14;
+pub const LATEST_SCHEMA_VERSION: i32 = 16;
 pub const RESEARCH_LIBRARY_COURSE_ID: &str = "__research_library__";
 
 pub fn ensure_research_library_course(conn: &Connection) -> AppResult<()> {
@@ -98,6 +98,16 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 14,
         sql: include_str!("../migrations/0014_memory_vec.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 15,
+        sql: include_str!("../migrations/0015_usage_cost_snapshot.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 16,
+        sql: include_str!("../migrations/0016_tutor_write_receipts.sql"),
         disable_foreign_keys: false,
     },
 ];
@@ -877,7 +887,7 @@ mod tests {
     }
 
     #[test]
-    fn upgrade_v13_to_v14_creates_memory_vec_and_is_idempotent() {
+    fn upgrade_v13_to_latest_creates_memory_vec_and_is_idempotent() {
         ensure_sqlite_vec();
         let mut conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
@@ -916,14 +926,18 @@ mod tests {
         )
         .unwrap();
 
-        run_migrations(&mut conn).expect("v13 -> v14 upgrade should succeed");
+        run_migrations(&mut conn).expect("v13 -> latest upgrade should succeed");
         let ver_after: i32 = conn
             .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
-        assert_eq!(ver_after, 14);
+        assert_eq!(ver_after, LATEST_SCHEMA_VERSION);
+        conn.prepare("SELECT provider_kind, estimated_cny FROM llm_usage")
+            .expect("usage cost snapshots should be available after upgrading");
+        conn.prepare("SELECT session_id, action_key, result_json FROM tutor_write_receipt")
+            .expect("retries should have a receipt table after upgrading");
 
         // Idempotent re-run must succeed cleanly
-        run_migrations(&mut conn).expect("re-running v14 migration should be idempotent");
+        run_migrations(&mut conn).expect("re-running latest migration should be idempotent");
 
         // Verify memory_vec supports 1024-dim cosine KNN filtered by scope_kind & scope_id
         let mut emb1 = vec![0.0_f32; 1024];

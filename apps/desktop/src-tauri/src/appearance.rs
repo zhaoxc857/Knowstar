@@ -14,7 +14,7 @@ use crate::settings::db_main_file_path;
 use crate::state::AppState;
 
 const APPEARANCE_KEY: &str = "appearance";
-const WALLPAPERS_KEY: &str = "wallpapers";
+pub(crate) const WALLPAPERS_KEY: &str = "wallpapers";
 const DEFAULT_BUILTIN_WALLPAPER_ID: &str = "aurora-indigo";
 pub const MAX_WALLPAPER_BYTES: usize = 25 * 1024 * 1024;
 pub const MAX_VIDEO_WALLPAPER_BYTES: u64 = 150 * 1024 * 1024;
@@ -34,6 +34,12 @@ const KS_MEDIA_ALLOWED_ORIGINS: &[&str] = &[
 ];
 
 static APPEARANCE_CACHE: OnceLock<Mutex<HashMap<String, AppearanceSettings>>> = OnceLock::new();
+
+pub(crate) fn invalidate_appearance_cache(conn: &Connection) {
+    if let Ok(mut cache) = appearance_cache().lock() {
+        cache.remove(&db_main_file_path(conn));
+    }
+}
 
 fn appearance_cache() -> &'static Mutex<HashMap<String, AppearanceSettings>> {
     APPEARANCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))

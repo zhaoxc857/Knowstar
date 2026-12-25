@@ -163,6 +163,31 @@ def test_embed_emits_zero_progress_before_model_load(monkeypatch: pytest.MonkeyP
     assert events[-1] == ("progress", ("embed", 2, 2))
 
 
+@pytest.mark.parametrize("key", ["KNOWSTAR_MODELS_DIR", "KS_MODELS_DIR"])
+def test_model_override_is_exclusive_and_tracks_downloads(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, key: str
+) -> None:
+    from ks_sidecar.paths import find_bge_m3_files, get_model_diagnostics  # noqa: PLC0415
+
+    models = tmp_path / "custom models"
+    monkeypatch.setenv("KNOWSTAR_MODELS_DIR", " ")
+    monkeypatch.setenv("KS_MODELS_DIR", str(tmp_path / "other"))
+    monkeypatch.setenv(key, f" {models} ")
+    diag = get_model_diagnostics()
+    assert diag["models_dir"] == str(models.resolve())
+    assert diag["searched_paths"] == [str(models.resolve())]
+    assert diag["bge_m3_ready"] is False
+    weights = models / "bge-m3"
+    weights.mkdir(parents=True)
+    onnx = weights / "model_int8.onnx"
+    tokenizer = weights / "tokenizer.json"
+    onnx.write_bytes(b"\x08\x09")
+    assert find_bge_m3_files() is None
+    tokenizer.write_text("{}", encoding="utf-8")
+    assert find_bge_m3_files() == (onnx.resolve(), tokenizer.resolve())
+    assert get_model_diagnostics()["bge_m3_ready"] is True
+
+
 def test_frozen_models_search_paths_includes_appdata_and_diagnostics(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -170,6 +195,7 @@ def test_frozen_models_search_paths_includes_appdata_and_diagnostics(
     from ks_sidecar.paths import get_model_diagnostics, get_models_search_paths  # noqa: PLC0415
 
     monkeypatch.delenv("KNOWSTAR_MODELS_DIR", raising=False)
+    monkeypatch.delenv("KS_MODELS_DIR", raising=False)
     monkeypatch.setattr(sys, "frozen", True, raising=False)
     monkeypatch.setattr(sys, "executable", str(tmp_path / "dist" / "ks-sidecar.exe"))
     if sys.platform == "win32":
@@ -187,3 +213,13 @@ def test_frozen_models_search_paths_includes_appdata_and_diagnostics(
     assert diag["bge_m3_ready"] is False
     assert diag["rapidocr_ready"] is False
     assert diag["reranker_ready"] is False
+
+    # An empty executable-adjacent directory must not hide bundled weights.
+    paths[0].mkdir(parents=True)
+    bundled = paths[1] / "bge-m3-int8"
+    (bundled / "onnx").mkdir(parents=True)
+    (bundled / "onnx" / "model.onnx").write_bytes(b"\x08\x09")
+    (bundled / "tokenizer.json").write_text("{}", encoding="utf-8")
+    diag = get_model_diagnostics()
+    assert diag["bge_m3_ready"] is True
+    assert diag["models_dir"] == str(paths[1])

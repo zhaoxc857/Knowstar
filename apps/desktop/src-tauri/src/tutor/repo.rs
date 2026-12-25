@@ -323,6 +323,7 @@ fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<TutorSession> {
         title: r.get(1)?,
         scope_type: r.get(2)?,
         scope_id: r.get(3)?,
+        paper_project_id: r.get(12)?,
         material_id: r.get(4)?,
         kp_id: r.get(5)?,
         mistake_id: r.get(6)?,
@@ -385,7 +386,8 @@ pub fn tutor_session_list(
 
     let mut sql = String::from(
         "SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
-                artifact_id, provider_id, model_id, created_at, updated_at
+                artifact_id, provider_id, model_id, created_at, updated_at,
+                CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.paperProjectId') END
          FROM tutor_session
          WHERE agent_id = 'general_tutor'",
     );
@@ -414,6 +416,19 @@ pub fn tutor_session_create(
     input: CreateTutorSessionInput,
 ) -> AppResult<TutorSession> {
     let refs = validate_session_scope_and_refs(conn, &input)?;
+    let mut session_state = serde_json::json!({});
+    if let Some(project_id) = normalize_opt(input.paper_project_id.as_deref()) {
+        if refs.scope_type != "paper"
+            || super::memory::paper_project_id(
+                conn,
+                refs.scope_id.as_deref().unwrap_or_default(),
+                Some(&project_id),
+            ).is_none()
+        {
+            return Err(AppError::invalid_input("Paper is not in this research project"));
+        }
+        session_state["paperProjectId"] = serde_json::Value::String(project_id);
+    }
     let explicit_title = normalize_opt(input.title.as_deref());
     let title = explicit_title
         .or(refs.derived_title)
@@ -426,8 +441,8 @@ pub fn tutor_session_create(
     conn.execute(
         "INSERT INTO tutor_session (
             id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
-            artifact_id, provider_id, model_id, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
+            artifact_id, provider_id, model_id, created_at, updated_at, state_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
         params![
             id,
             title,
@@ -441,6 +456,7 @@ pub fn tutor_session_create(
             model_id,
             now,
             now,
+            session_state.to_string(),
         ],
     )?;
 
@@ -455,7 +471,8 @@ pub fn get_session(conn: &Connection, session_id: &str) -> AppResult<TutorSessio
     let session = conn
         .query_row(
             "SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
-                    artifact_id, provider_id, model_id, created_at, updated_at
+                    artifact_id, provider_id, model_id, created_at, updated_at,
+                    CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.paperProjectId') END
              FROM tutor_session
              WHERE id = ?1",
             [trimmed],
@@ -846,6 +863,9 @@ pub fn save_tutor_to_note(
             && let Some(obj) = meta.as_object_mut()
         {
             obj.insert("paperId".to_string(), serde_json::Value::String(pid.clone()));
+            if let Some(ref project_id) = detail.session.paper_project_id {
+                obj.insert("researchProjectId".into(), project_id.clone().into());
+            }
         }
         "research"
     } else if detail.session.scope_type == "research_project" {
@@ -926,6 +946,7 @@ fn map_agent_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgentS
             title: r.get(1)?,
             scope_type: r.get(2)?,
             scope_id: r.get(3)?,
+            paper_project_id: None,
             material_id: r.get(4)?,
             kp_id: r.get(5)?,
             mistake_id: r.get(6)?,
@@ -1316,6 +1337,7 @@ mod tests {
             CreateTutorSessionInput {
                 scope_type: Some("paper".to_string()),
                 scope_id: Some(paper_id.clone()),
+                paper_project_id: Some(proj_id.clone()),
                 material_id: None,
                 kp_id: None,
                 mistake_id: None,
@@ -1352,12 +1374,14 @@ mod tests {
         assert_eq!(paper_note.summary.stage, "research");
         let meta: serde_json::Value = serde_json::from_str(&paper_note.metadata_json).unwrap();
         assert_eq!(meta["paperId"].as_str(), Some(paper_id.as_str()));
+        assert_eq!(meta["researchProjectId"].as_str(), Some(proj_id.as_str()));
 
         let proj_sess = tutor_session_create(
             &conn,
             CreateTutorSessionInput {
                 scope_type: Some("research_project".to_string()),
                 scope_id: Some(proj_id.clone()),
+                paper_project_id: None,
                 material_id: None,
                 kp_id: None,
                 mistake_id: None,

@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::path::Path;
 
@@ -395,6 +395,12 @@ pub struct ManuscriptSectionUpsertInput {
     pub id: Option<String>,
     pub project_id: String,
     #[serde(default)]
+    pub expected_version: Option<i64>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_parent_change",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub parent_id: Option<String>,
     #[serde(default)]
     pub ord: Option<i64>,
@@ -408,6 +414,15 @@ pub struct ManuscriptSectionUpsertInput {
     pub glossary: Option<BTreeMap<String, String>>,
     #[serde(default)]
     pub status: Option<ManuscriptSectionStatus>,
+}
+
+// Omission preserves the parent. JSON null is an explicit move to the top
+// level, equivalent to the empty parent accepted by the existing Rust API.
+fn deserialize_parent_change<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Ok(Some(Option::<String>::deserialize(deserializer)?.unwrap_or_default()))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -741,7 +756,9 @@ fn next_fact_code_number(conn: &Connection, project_id: &str) -> AppResult<u32> 
             max_num = num;
         }
     }
-    Ok(max_num + 1)
+    max_num
+        .checked_add(1)
+        .ok_or_else(|| AppError::invalid_input("Fact code range exhausted"))
 }
 
 // ============================================================================
@@ -1531,6 +1548,7 @@ pub fn upsert_manuscript_section(
         parent_id: Option<String>,
         ord: i64,
         slug: String,
+        title: String,
         version: i64,
         outline_json: String,
         draft_md: String,
@@ -1539,7 +1557,7 @@ pub fn upsert_manuscript_section(
     }
     let existing: Option<ExistingSectionMeta> = conn
         .query_row(
-            "SELECT project_id, parent_id, ord, slug, version, outline_json, draft_md, glossary_json, status
+            "SELECT project_id, parent_id, ord, slug, version, outline_json, draft_md, glossary_json, status, title
              FROM manuscript_section
              WHERE id = ?1",
             [&id],
@@ -1552,6 +1570,7 @@ pub fn upsert_manuscript_section(
                     parent_id: r.get(1)?,
                     ord: r.get(2)?,
                     slug: r.get(3)?,
+                    title: r.get(9)?,
                     version: r.get(4)?,
                     outline_json: r.get(5)?,
                     draft_md: r.get(6)?,
@@ -1562,6 +1581,13 @@ pub fn upsert_manuscript_section(
         )
         .optional()?;
 
+    if let Some(expected) = input.expected_version
+        && existing.as_ref().map(|s| s.version) != Some(expected)
+    {
+        return Err(AppError::invalid_input(
+            "Manuscript section has changed or been deleted. Reload before saving.",
+        ));
+    }
     if let Some(ref ex) = existing {
         if ex.project_id != project_id {
             return Err(AppError::invalid_input(format!(
@@ -1590,25 +1616,24 @@ pub fn upsert_manuscript_section(
         Some(ref raw) => opt_trimmed(Some(raw)),
         None => existing.as_ref().and_then(|e| e.parent_id.clone()),
     };
-    if let Some(ref pid_sec) = parent_id {
-        if pid_sec == &id {
+    let mut ancestor = parent_id.clone();
+    let mut seen = HashSet::from([id.clone()]);
+    while let Some(pid_sec) = ancestor {
+        if !seen.insert(pid_sec.clone()) {
             return Err(AppError::invalid_input(
-                "Manuscript section cannot be its own parent",
+                "Manuscript section parent would create a cycle",
             ));
         }
-        if let Some(parent_proj) = conn
+        ancestor = conn
             .query_row(
-                "SELECT project_id FROM manuscript_section WHERE id = ?1",
-                [pid_sec],
-                |r| r.get::<_, String>(0),
+                "SELECT parent_id FROM manuscript_section WHERE id = ?1 AND project_id = ?2",
+                params![&pid_sec, &project_id],
+                |r| r.get::<_, Option<String>>(0),
             )
             .optional()?
-            && parent_proj != project_id
-        {
-            return Err(AppError::invalid_input(format!(
-                "Parent manuscript section '{pid_sec}' belongs to a different research project"
-            )));
-        }
+            .ok_or_else(|| AppError::invalid_input(format!(
+                "Parent manuscript section '{pid_sec}' not found in this research project"
+            )))?;
     }
 
     let outline_json = match input.outline {
@@ -1636,9 +1661,14 @@ pub fn upsert_manuscript_section(
             .map(|e| e.status)
             .unwrap_or(ManuscriptSectionStatus::Outline),
     };
+    let ord = input.ord.or_else(|| existing.as_ref().map(|e| e.ord)).unwrap_or(0);
     let version = match existing {
         Some(ref ex) => {
-            if ex.draft_md != draft_md || ex.outline_json != outline_json {
+            if ex.draft_md != draft_md || ex.outline_json != outline_json
+                || ex.glossary_json != glossary_json || ex.status != status
+                || ex.title != title || ex.slug != slug || ex.parent_id != parent_id
+                || ex.ord != ord
+            {
                 ex.version + 1
             } else {
                 ex.version
@@ -1646,11 +1676,6 @@ pub fn upsert_manuscript_section(
         }
         None => 1,
     };
-    let ord = input
-        .ord
-        .or_else(|| existing.as_ref().map(|e| e.ord))
-        .unwrap_or(0);
-
     conn.execute(
         "INSERT INTO manuscript_section (
             id, project_id, parent_id, ord, slug, title,
@@ -3214,11 +3239,21 @@ fn persist_parsed_facts(
     ensure_project_exists(conn, &pid)?;
     let src = source_file.trim().to_string();
 
+    // Reserve explicit codes before allocating any automatic ones, regardless of row order.
+    let mut reserved = HashSet::new();
+    for code in rows.iter().filter_map(|row| row.fact_code.as_ref()) {
+        if !reserved.insert(code.trim().to_ascii_uppercase()) {
+            return Err(AppError::invalid_input(format!(
+                "Duplicate fact code: {code}"
+            )));
+        }
+    }
+    let tx = conn.transaction()?;
     // Load existing `(source_file, locator) -> fact_code` and max N### for deterministic idempotency
     let mut existing_by_locator: HashMap<(String, String), String> = HashMap::new();
     let mut max_num = 0u32;
     {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT fact_code, source_file, locator FROM result_fact WHERE project_id = ?1",
         )?;
         let qrows = stmt.query_map([&pid], |r| {
@@ -3242,28 +3277,28 @@ fn persist_parsed_facts(
     }
 
     let now = now_millis();
-    let tx = conn.transaction()?;
     let mut assigned_codes = Vec::with_capacity(rows.len());
 
     for row in rows {
         let code = if let Some(explicit) = row.fact_code {
-            let explicit = explicit.trim().to_ascii_uppercase();
-            if let Some(n) = parse_fact_code_num(&explicit)
-                && n > max_num
-            {
-                max_num = n;
-            }
-            explicit
+            explicit.trim().to_ascii_uppercase()
         } else if let Some(existing) = existing_by_locator.get(&(src.clone(), row.locator.clone()))
         {
             existing.clone()
         } else {
-            max_num += 1;
-            format!("N{max_num:03}")
+            loop {
+                max_num = max_num
+                    .checked_add(1)
+                    .ok_or_else(|| AppError::invalid_input("Fact code range exhausted"))?;
+                let candidate = format!("N{max_num:03}");
+                if !reserved.contains(&candidate) {
+                    break candidate;
+                }
+            }
         };
 
         let id = Uuid::now_v7().to_string();
-        tx.execute(
+        let changed = tx.execute(
             "INSERT INTO result_fact (
                 id, project_id, fact_code, metric, value, uncertainty, unit,
                 condition, source_file, locator, sha256, status, created_at, updated_at
@@ -3278,7 +3313,9 @@ fn persist_parsed_facts(
                 locator = excluded.locator,
                 sha256 = excluded.sha256,
                 status = excluded.status,
-                updated_at = excluded.updated_at",
+                updated_at = excluded.updated_at
+             WHERE result_fact.source_file = excluded.source_file
+               AND result_fact.locator = excluded.locator",
             params![
                 &id,
                 &pid,
@@ -3295,6 +3332,11 @@ fn persist_parsed_facts(
                 now
             ],
         )?;
+        if changed == 0 {
+            return Err(AppError::invalid_input(format!(
+                "Fact code {code} belongs to another record"
+            )));
+        }
         assigned_codes.push(code);
     }
     tx.commit()?;
@@ -3645,6 +3687,61 @@ mod tests {
     }
 
     #[test]
+    fn manuscript_moves_clear_parents_reject_cycles_and_guard_against_stale_saves() {
+        let conn = open_memory().unwrap();
+        let (pid, _) = seed_project_and_paper(&conn);
+        let save = |id: &str, parent: Option<&str>| upsert_manuscript_section(
+            &conn,
+            ManuscriptSectionUpsertInput {
+                id: Some(id.into()),
+                project_id: pid.clone(),
+                slug: id.into(),
+                title: id.into(),
+                parent_id: parent.map(str::to_owned),
+                ..Default::default()
+            }
+        );
+        save("a", None).unwrap();
+        let b = save("b", Some("a")).unwrap();
+        save("c", Some("b")).unwrap();
+        assert!(save("a", Some("b")).is_err());
+        assert!(save("a", Some("c")).is_err());
+        assert!(save("c", Some("missing")).is_err());
+        let mut raw = serde_json::json!({"id":"b","slug":"b","title":"b","projectId":pid});
+        let update = |value| upsert_manuscript_section(&conn, serde_json::from_value(value).unwrap());
+        assert_eq!(update(raw.clone()).unwrap().parent_id, b.parent_id);
+        raw["parentId"] = serde_json::Value::Null;
+        raw["expectedVersion"] = b.version.into();
+        assert_eq!(update(raw.clone()).unwrap().parent_id, None);
+        raw["draftMd"] = "stale contents".into();
+        assert!(update(raw).is_err());
+        assert_eq!(save("c", Some("a")).unwrap().parent_id.as_deref(), Some("a"));
+        assert!(list_manuscript_sections(&conn, &pid).unwrap().iter().all(|s| s.draft_md.is_empty()));
+    }
+
+    #[test]
+    fn fact_import_reserves_explicit_codes_and_rolls_back_conflicts() {
+        let mut conn = open_memory().unwrap();
+        let (pid, _) = seed_project_and_paper(&conn);
+        let csv = b"metric,value,fact_code\naccuracy,91,\nlatency,50,N001\n";
+        for _ in 0..2 {
+            let report = import_result_facts_from_csv(&mut conn, &pid, "a.csv", csv).unwrap();
+            assert_eq!(report.facts[0].fact_code, "N002");
+            assert_eq!(report.facts[0].metric, "accuracy");
+            assert_eq!(report.facts[1].fact_code, "N001");
+        }
+        for invalid in [
+            "metric,value,fact_code\na,1,N005\nb,2,n005\n",
+            "metric,value,fact_code\na,1,\nb,2,N001\n",
+        ] {
+            let err = import_result_facts_from_csv(&mut conn, &pid, "b.csv", invalid.as_bytes())
+                .unwrap_err();
+            assert_eq!(err.code, "invalid_input");
+        }
+        assert_eq!(list_result_facts(&conn, &pid).unwrap().len(), 2);
+    }
+
+    #[test]
     fn csv_and_json_result_fact_importers_are_deterministic_with_sha256() {
         let mut conn = open_memory().unwrap();
         let (project_id, _) = seed_project_and_paper(&conn);
@@ -3918,6 +4015,7 @@ latency_ms,null,,,Baseline,\n";
                 draft_md: Some("Draft v1".to_string()),
                 glossary: Some(gloss),
                 status: Some(ManuscriptSectionStatus::Draft),
+                expected_version: None,
             },
         )
         .unwrap();

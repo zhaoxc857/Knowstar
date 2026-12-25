@@ -584,6 +584,14 @@ pub fn material_get(conn: &Connection, id: &str) -> AppResult<MaterialDetail> {
     })
 }
 
+// Never infer ownership from the name of a directory on another workspace.
+fn managed_path(root: &Path, path: &Path) -> bool {
+    let (Ok(root), Ok(path)) = (root.canonicalize(), path.canonicalize()) else {
+        return false;
+    };
+    path != root && path.starts_with(root)
+}
+
 pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
     let (mat, _) = get_material(conn, id)?;
     let now = now_millis();
@@ -651,34 +659,44 @@ pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
 
     // Clean up managed material copy & unreferenced slide/image assets under `materials/` outside transaction.
     let file_path = Path::new(&mat.file_path);
-    let in_managed_materials_dir = file_path
-        .parent()
-        .and_then(|d| d.file_name())
-        .and_then(|n| n.to_str())
-        == Some("materials");
-    if shared_file_refs == 0 && in_managed_materials_dir {
-        if file_path.is_file() {
+    let Some(data_dir) = conn
+        .path()
+        .filter(|p| !p.is_empty())
+        .and_then(|p| Path::new(p).parent())
+    else {
+        return Ok(());
+    };
+    let root = data_dir.join("materials");
+    if shared_file_refs == 0 {
+        if file_path.is_file() && managed_path(&root, file_path) {
             let _ = std::fs::remove_file(file_path);
         }
-        let cache_raw = cache_slides_json.as_deref().unwrap_or("");
+        let cached_slides = cache_slides_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<serde_json::Value>>(s).ok())
+            .unwrap_or_default();
+        let cached_paths: std::collections::HashSet<&str> = cached_slides
+            .iter()
+            .filter_map(|slide| slide["image_path"].as_str())
+            .collect();
         for sp in &slide_paths {
-            if !cache_raw.contains(sp.as_str()) {
-                let p = Path::new(sp);
+            let p = Path::new(sp);
+            if !cached_paths.contains(sp.as_str()) && managed_path(&root, p) {
                 if p.is_file() {
                     let _ = std::fs::remove_file(p);
                 }
-                if let Some(sdir) = p.parent() {
+                if let Some(sdir) = p.parent().filter(|d| managed_path(&root, d)) {
                     let _ = std::fs::remove_dir(sdir);
-                    if let Some(adir) = sdir.parent() {
+                    if let Some(adir) = sdir.parent().filter(|d| managed_path(&root, d)) {
                         let _ = std::fs::remove_dir(adir);
                     }
                 }
             }
         }
         let sibling_asset_dir = file_path.with_extension("");
-        if sibling_asset_dir.is_dir() {
+        if sibling_asset_dir.is_dir() && managed_path(&root, &sibling_asset_dir) {
             let images_sub = sibling_asset_dir.join("images");
-            if images_sub.is_dir() {
+            if images_sub.is_dir() && managed_path(&root, &images_sub) {
                 let _ = std::fs::remove_dir_all(&images_sub);
             }
             let slides_sub = sibling_asset_dir.join("slides");
@@ -2695,7 +2713,7 @@ mod tests {
         std::fs::write(&pdf_file, b"%PDF-1.4 state read").unwrap();
         std::fs::write(&slide_file, b"\x89PNG\r\n\x1a\n").unwrap();
 
-        let conn = open_memory().unwrap();
+        let conn = crate::db::open_db(&dir.path().join("knowstar.db")).unwrap();
         let now = now_millis();
         let course = course_create(&conn, "State Read Course", None).unwrap();
         conn.execute(

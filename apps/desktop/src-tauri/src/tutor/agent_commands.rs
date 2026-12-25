@@ -56,8 +56,16 @@ pub fn agent_memory_upsert(
     state: State<'_, Arc<AppState>>,
     input: AgentMemoryUpsertInput,
 ) -> AppResult<AgentMemoryRecord> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-    memory::upsert_agent_memory(&conn, input)
+    let saved = {
+        let conn = state.db_write()?;
+        memory::upsert_agent_memory(&conn, input)?
+    };
+    let pending = saved.clone();
+    let app = Arc::clone(state.inner());
+    tauri::async_runtime::spawn(async move {
+        memory::sync_memory_embedding_best_effort(&app, &pending).await;
+    });
+    Ok(saved)
 }
 
 #[tauri::command]

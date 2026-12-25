@@ -729,6 +729,139 @@ fn load_attempt_by_id(conn: &Connection, attempt_id: &str) -> AppResult<AttemptV
     row.ok_or_else(|| AppError::attempt_not_found(trimmed_id))
 }
 
+fn grade_language_is_zh(conn: &Connection) -> bool {
+    let app_settings = settings::get_settings(conn).ok();
+    app_settings
+        .as_ref()
+        .map(|s| s.output_lang.as_deref().unwrap_or(&s.ui_lang))
+        .unwrap_or("zh-CN")
+        .to_ascii_lowercase()
+        .starts_with("zh")
+}
+
+fn reconcile_mistake(
+    conn: &Connection,
+    q: &QuestionView,
+    attempt_id: &str,
+    is_correct: bool,
+    is_zh: bool,
+    now: i64,
+) -> AppResult<()> {
+    // A single open mistake may represent several wrong attempts. Keep historical
+    // links for audit, but never make an old appeal displace a newer wrong answer.
+    let linked: Option<(String, Option<String>, String)> = conn
+        .query_row(
+            "SELECT id, error_reason, status
+             FROM mistake
+             WHERE question_id = ?1 AND deleted_at IS NULL
+               AND (attempt_id = ?2 OR id = (SELECT mistake_id FROM attempt WHERE id = ?2)
+                    OR (?3 = 0 AND status = 'open'))
+             ORDER BY (status = 'open') DESC, updated_at DESC, created_at DESC, id DESC
+             LIMIT 1",
+            params![&q.id, attempt_id, is_correct],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+
+    if is_correct {
+        crate::learning::mistakes::resolve_mistakes_for_passed_variant(
+            conn, &q.id, attempt_id, now,
+        )?;
+        if linked
+            .as_ref()
+            .is_none_or(|(_, _, status)| status == "resolved")
+        {
+            return Ok(());
+        }
+    } else {
+        // Downgrading the recorded verification only reopens the parent if no
+        // other passing variant attempt still verifies it.
+        conn.execute(
+            "UPDATE mistake SET verified_by_attempt_id = parent.replacement,
+                    status = CASE WHEN parent.replacement IS NULL THEN 'open' ELSE 'resolved' END,
+                    updated_at = ?1
+             FROM (
+                 SELECT m.id AS parent_id,
+                        (SELECT a.id FROM mistake_variant mv
+                         JOIN attempt a ON a.question_id = mv.question_id
+                         WHERE mv.mistake_id = m.id AND a.is_correct = 1
+                           AND a.deleted_at IS NULL AND a.created_at >= mv.created_at
+                         ORDER BY a.created_at DESC, a.id DESC LIMIT 1) AS replacement
+                 FROM mistake m
+                 WHERE m.verified_by_attempt_id = ?2 AND m.status = 'resolved' AND m.deleted_at IS NULL
+             ) AS parent
+             WHERE mistake.id = parent.parent_id",
+            params![now, attempt_id],
+        )?;
+    }
+
+    let (mistake_id, old_reason, old_status) = if let Some(existing) = linked {
+        existing
+    } else {
+        let id = Uuid::now_v7().to_string();
+        conn.execute(
+            "INSERT INTO mistake (
+                id, course_id, question_id, attempt_id, kp_id, status,
+                error_type, stem, created_at, updated_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, 'open', 'knowledge_gap', ?6, ?7, ?7)",
+            params![&id, &q.course_id, &q.id, attempt_id, &q.kp_id, &q.stem, now],
+        )?;
+        (id, None, "open".to_string())
+    };
+
+    if !is_correct {
+        conn.execute(
+            "UPDATE attempt SET mistake_id = ?1 WHERE id = ?2",
+            params![&mistake_id, attempt_id],
+        )?;
+    }
+
+    let latest: Option<(String, i64)> = conn
+        .query_row(
+            "SELECT id, COUNT(*) OVER ()
+             FROM attempt
+             WHERE question_id = ?1 AND is_correct = 0 AND deleted_at IS NULL
+               AND (mistake_id = ?2 OR id = (SELECT attempt_id FROM mistake WHERE id = ?2))
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![&q.id, &mistake_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    if let Some((latest_id, count)) = latest {
+        let status = if is_correct {
+            old_status.as_str()
+        } else {
+            "open"
+        };
+        let reason = old_reason
+            .filter(|r| {
+                let trimmed = r.trim();
+                !trimmed.is_empty()
+                    && !trimmed.starts_with("wrong_attempt")
+                    && !trimmed.starts_with("作答错误")
+            })
+            .unwrap_or_else(|| match (is_zh, count) {
+                (true, 1) => "作答错误（待 AI 归因分析）".into(),
+                (true, _) => format!("作答错误（累计答错 {count} 次，待 AI 归因分析）"),
+                (false, 1) => "wrong_attempt".into(),
+                (false, _) => format!("wrong_attempt (x{count})"),
+            });
+        conn.execute(
+            "UPDATE mistake SET attempt_id = ?1, kp_id = COALESCE(kp_id, ?2),
+                    error_reason = ?3, status = ?4, updated_at = ?5,
+                    verified_by_attempt_id = NULL
+             WHERE id = ?6",
+            params![latest_id, &q.kp_id, reason, status, now, mistake_id],
+        )?;
+    } else {
+        conn.execute(
+            "UPDATE mistake SET status = 'resolved', updated_at = ?1 WHERE id = ?2",
+            params![now, mistake_id],
+        )?;
+    }
+    Ok(())
+}
+
 pub async fn question_submit_attempt(
     state: &Arc<AppState>,
     req: QuestionSubmitRequest,
@@ -749,13 +882,7 @@ pub async fn question_submit_attempt_cancellable(
     let (q, is_zh) = {
         let conn = state.db_read()?;
         let q = question_get(&conn, req.question_id.trim())?;
-        let app_settings = settings::get_settings(&conn).ok();
-        let lang = app_settings
-            .as_ref()
-            .and_then(|s| s.output_lang.as_deref().or(Some(s.ui_lang.as_str())))
-            .unwrap_or("zh-CN");
-        let is_zh = lang.to_ascii_lowercase().starts_with("zh");
-        (q, is_zh)
+        (q, grade_language_is_zh(&conn))
     };
 
     let (is_correct, score, feedback, grading_mode, rubric_breakdown) =
@@ -804,94 +931,7 @@ pub async fn question_submit_attempt_cancellable(
         ],
     )?;
 
-    if is_correct {
-        crate::learning::mistakes::resolve_mistakes_for_passed_variant(
-            &tx,
-            &q.id,
-            &attempt_id,
-            now,
-        )?;
-    } else {
-        let existing_open: Option<(String, Option<String>)> = tx
-            .query_row(
-                "SELECT id, error_reason
-                 FROM mistake
-                 WHERE question_id = ?1 AND status = 'open' AND deleted_at IS NULL
-                 ORDER BY updated_at DESC, created_at DESC
-                 LIMIT 1",
-                [&q.id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-
-        let mistake_id = if let Some((existing_id, existing_reason)) = existing_open {
-            let wrong_attempts: i64 = tx
-                .query_row(
-                    "SELECT COUNT(*)
-                     FROM attempt
-                     WHERE question_id = ?1 AND is_correct = 0 AND deleted_at IS NULL",
-                    [&q.id],
-                    |r| r.get(0),
-                )
-                .unwrap_or(2)
-                .max(2);
-            let can_update_reason = existing_reason.as_deref().is_none_or(|r| {
-                let tr = r.trim();
-                tr.is_empty()
-                    || tr.starts_with("wrong_attempt")
-                    || tr.starts_with("作答错误")
-            });
-            let next_reason = if can_update_reason {
-                if is_zh {
-                    Some(format!(
-                        "作答错误（累计答错 {wrong_attempts} 次，待 AI 归因分析）"
-                    ))
-                } else {
-                    Some(format!("wrong_attempt (x{wrong_attempts})"))
-                }
-            } else {
-                existing_reason
-            };
-            tx.execute(
-                "UPDATE mistake
-                 SET attempt_id = ?1,
-                     kp_id = COALESCE(kp_id, ?2),
-                     error_reason = ?3,
-                     updated_at = ?4
-                 WHERE id = ?5",
-                params![&attempt_id, &q.kp_id, &next_reason, now, &existing_id],
-            )?;
-            existing_id
-        } else {
-            let fresh_id = Uuid::now_v7().to_string();
-            let default_reason = if is_zh {
-                "作答错误（待 AI 归因分析）"
-            } else {
-                "wrong_attempt"
-            };
-            tx.execute(
-                "INSERT INTO mistake (
-                    id, course_id, question_id, attempt_id, kp_id, status,
-                    error_type, error_reason, stem, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, 'open', 'knowledge_gap', ?6, ?7, ?8, ?8)",
-                params![
-                    &fresh_id,
-                    &q.course_id,
-                    &q.id,
-                    &attempt_id,
-                    &q.kp_id,
-                    default_reason,
-                    &q.stem,
-                    now,
-                ],
-            )?;
-            fresh_id
-        };
-        tx.execute(
-            "UPDATE attempt SET mistake_id = ?1 WHERE id = ?2",
-            params![&mistake_id, &attempt_id],
-        )?;
-    }
+    reconcile_mistake(&tx, &q, &attempt_id, is_correct, is_zh, now)?;
 
     tx.commit()?;
     load_attempt_by_id(&conn, &attempt_id)
@@ -953,7 +993,7 @@ pub async fn attempt_appeal_cancellable(
 
     let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     let tx = conn.transaction()?;
-    tx.execute(
+    let changed = tx.execute(
         "UPDATE attempt
          SET original_score = COALESCE(original_score, score),
              original_feedback = COALESCE(original_feedback, feedback),
@@ -979,31 +1019,17 @@ pub async fn attempt_appeal_cancellable(
         ],
     )?;
 
-    if res.is_correct {
-        tx.execute(
-            "UPDATE mistake
-             SET status = 'resolved', updated_at = ?1
-             WHERE (attempt_id = ?2 OR (?3 IS NOT NULL AND id = ?3))
-               AND status IN ('open', 'reviewed')
-               AND deleted_at IS NULL",
-            params![now, &attempt.id, &attempt.mistake_id],
-        )?;
-        crate::learning::mistakes::resolve_mistakes_for_passed_variant(
-            &tx,
-            &q.id,
-            &attempt.id,
-            now,
-        )?;
-    } else {
-        tx.execute(
-            "UPDATE mistake
-             SET status = 'open', updated_at = ?1
-             WHERE (attempt_id = ?2 OR (?3 IS NOT NULL AND id = ?3))
-               AND status = 'resolved'
-               AND deleted_at IS NULL",
-            params![now, &attempt.id, &attempt.mistake_id],
-        )?;
+    if changed == 0 {
+        return Err(AppError::attempt_not_found(&attempt.id));
     }
+    reconcile_mistake(
+        &tx,
+        &q,
+        &attempt.id,
+        res.is_correct,
+        grade_language_is_zh(&tx),
+        now,
+    )?;
 
     tx.commit()?;
     load_attempt_by_id(&conn, &attempt.id)
@@ -1072,6 +1098,84 @@ mod tests {
         let mc_multi = sample_question("multi_choice", vec!["A. x = 1", "B. x = 2", "C. x = 3"], "A, B");
         assert!(grade_objective(&mc_multi, "\"A, B\"").unwrap().0);
         assert!(!grade_objective(&mc_multi, "\"A, C\"").unwrap().0);
+    }
+
+    #[test]
+    fn appeals_keep_the_latest_remaining_error_and_create_missing_mistakes() {
+        let conn = crate::db::open_memory().unwrap();
+        let course = course_create(&conn, "Appeals", None).unwrap();
+        conn.execute(
+            "INSERT INTO question (id, course_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+             VALUES ('q', ?1, 'mcq', 'basic', 'Pick zero', '[]', 'A', 1, 1)",
+            [&course.id],
+        ).unwrap();
+        let q = question_get(&conn, "q").unwrap();
+        let grade = |id: &str, correct: bool, time: i64| {
+            conn.execute(
+                "INSERT INTO attempt (id, question_id, answer_json, is_correct, created_at, updated_at)
+                 VALUES (?1, 'q', '[]', ?2, ?3, ?3)
+                 ON CONFLICT(id) DO UPDATE SET is_correct = ?2, updated_at = ?3",
+                params![id, correct, time],
+            ).unwrap();
+            reconcile_mistake(&conn, &q, id, correct, false, time).unwrap();
+            load_attempt_by_id(&conn, id).unwrap().mistake_id
+        };
+        let current = |id: &str| -> (String, String, String) {
+            conn.query_row(
+                "SELECT status, attempt_id, error_reason FROM mistake WHERE id = ?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap()
+        };
+        assert!(grade("a", true, 1).is_none());
+        let id = grade("a", false, 2).unwrap();
+        assert_eq!(current(&id).0, "open");
+        assert_eq!(grade("b", false, 3).unwrap(), id);
+        assert_eq!(current(&id).2, "wrong_attempt (x2)");
+        grade("a", true, 4);
+        assert_eq!(
+            current(&id),
+            ("open".into(), "b".into(), "wrong_attempt".into())
+        );
+        grade("a", false, 5);
+        assert_eq!(current(&id).1, "b");
+        grade("b", true, 6);
+        assert_eq!(
+            current(&id),
+            ("open".into(), "a".into(), "wrong_attempt".into())
+        );
+        grade("a", true, 7);
+        assert_eq!(current(&id).0, "resolved");
+        assert_eq!(grade("a", false, 8).unwrap(), id);
+        assert_eq!(current(&id).0, "open");
+
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, created_at, updated_at)
+             VALUES ('parent', ?1, 9, 9)",
+            [&course.id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO mistake_variant (mistake_id, question_id, created_at)
+             VALUES ('parent', 'q', 9)",
+            [],
+        )
+        .unwrap();
+        let verification = || -> (String, Option<String>) {
+            conn.query_row(
+                "SELECT status, verified_by_attempt_id FROM mistake WHERE id = 'parent'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+        };
+        grade("c", true, 10);
+        grade("d", true, 11);
+        grade("c", false, 12);
+        assert_eq!(verification(), ("resolved".into(), Some("d".into())));
+        grade("d", false, 13);
+        assert_eq!(verification(), ("open".into(), None));
     }
 
     #[tokio::test]

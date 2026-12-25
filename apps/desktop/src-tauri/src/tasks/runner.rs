@@ -992,11 +992,46 @@ pub async fn task_approve_checkpoint_bg(
     decision_json: String,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
+    approve_checkpoint_bg(state, task_id, decision_json, None, emit).await
+}
+
+pub async fn approve_skill_checkpoint_bg(
+    state: Arc<AppState>,
+    task_id: String,
+    step_id: String,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
+    approve_checkpoint_bg(state, task_id, r#"{"approved":true}"#.into(), Some(step_id), emit).await
+}
+
+async fn approve_checkpoint_bg(
+    state: Arc<AppState>,
+    task_id: String,
+    decision_json: String,
+    skill_step_id: Option<String>,
+    emit: TaskEmitter,
+) -> AppResult<TaskView> {
     let cancel = register_resume_token(&state, &task_id)?;
     let claim_res = {
         let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        ensure_task_skill_enabled(&conn, &task_id)
-            .and_then(|()| approve_checkpoint_and_claim(&mut conn, &task_id, &decision_json))
+        ensure_task_skill_enabled(&conn, &task_id).and_then(|()| {
+            // Match the step the user reviewed under the same lock as the claim.
+            // Agent tasks have dedicated approval flows and decision schemas.
+            if let Some(expected) = skill_step_id {
+                let detail = super::repo::task_get(&conn, &task_id)?;
+                if detail.task.kind != "skill"
+                    || !detail.steps.iter().any(|s| {
+                        s.id == expected
+                            && s.step_kind == "checkpoint"
+                            && s.status == TaskStepStatus::Paused
+                            && s.checkpoint_payload_json.is_some()
+                    })
+                {
+                    return Err(AppError::task_invalid_state("Skill checkpoint changed"));
+                }
+            }
+            approve_checkpoint_and_claim(&mut conn, &task_id, &decision_json)
+        })
     };
     let (task_view, approved_step, done_cnt, total_cnt) = match claim_res {
         Ok(v) => v,

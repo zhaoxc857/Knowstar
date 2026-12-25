@@ -4,6 +4,7 @@ use std::sync::{Arc, LazyLock};
 use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as SqlValue};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
@@ -43,7 +44,7 @@ static AGENT_SESSION_TURN_LOCKS: LazyLock<
     std::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
 > = LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-fn acquire_session_turn_mutex(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+pub(super) fn acquire_session_turn_mutex(session_id: &str) -> Arc<tokio::sync::Mutex<()>> {
     let key = session_id.trim().to_string();
     let mut guard = AGENT_SESSION_TURN_LOCKS
         .lock()
@@ -1593,6 +1594,7 @@ fn pre_hydrate_session_init(
         title: target_title,
         scope_type: final_scope_type,
         scope_id: final_scope_id,
+        paper_project_id: None,
         material_id,
         kp_id,
         mistake_id,
@@ -2189,6 +2191,65 @@ fn truncate_preview(text: &str, max_chars: usize) -> String {
     }
 }
 
+// A provider may assign different call IDs when retrying a failed turn. Scope
+// receipts to the learner's input, turn, tool and target, in invocation order.
+struct TurnWrites {
+    turn: String,
+    counts: HashMap<String, usize>,
+}
+
+impl TurnWrites {
+    fn new(turn: u32, input: Option<&str>) -> Self {
+        let digest = Sha256::digest(input.unwrap_or_default().trim().as_bytes());
+        Self {
+            turn: format!("{turn}:{digest:x}"),
+            counts: HashMap::new(),
+        }
+    }
+
+    async fn dispatch(
+        &mut self,
+        registry: &ToolRegistry,
+        allowed: &[String],
+        call: &ToolCall,
+        ctx: &ToolContext,
+    ) -> AppResult<ToolOutput> {
+        let name = call.name.trim();
+        let Some(session) = ctx.session_id.as_deref().filter(|_| {
+            allowed.iter().any(|entry| entry.trim() == name)
+                && registry.get(name).is_some_and(|tool| tool.access() == ToolAccess::MutateState)
+        }) else {
+            return registry.dispatch_allowed(allowed, call, ctx).await;
+        };
+        let args = serde_json::from_str::<serde_json::Value>(&call.arguments_json).unwrap_or_default();
+        let target = ["kp_id", "kpId", "question_id", "questionId", "mistake_id", "mistakeId"]
+            .iter()
+            .filter_map(|key| args.get(key)?.as_str())
+            .collect::<Vec<_>>();
+        let scope = serde_json::to_string(&(name, target))?;
+        let index = self.counts.entry(scope.clone()).or_default();
+        *index += 1;
+        let key = format!("{}:{scope}:{index}", self.turn);
+        let saved: Option<String> = ctx.state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?
+            .query_row(
+                "SELECT result_json FROM tutor_write_receipt WHERE session_id = ?1 AND action_key = ?2",
+                (session, &key),
+                |r| r.get(0),
+            ).optional()?;
+        if let Some(raw) = saved {
+            return Ok(serde_json::from_str(&raw)?);
+        }
+        let output = registry.dispatch_allowed(allowed, call, ctx).await?;
+        if !output.is_error {
+            ctx.state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?.execute(
+                "INSERT INTO tutor_write_receipt(session_id, action_key, result_json) VALUES (?1, ?2, ?3)",
+                (session, &key, serde_json::to_string(&output)?),
+            )?;
+        }
+        Ok(output)
+    }
+}
+
 async fn execute_agent_llm_turn(
     state: &Arc<AppState>,
     row: &StoredAgentSessionRow,
@@ -2260,7 +2321,7 @@ async fn execute_agent_llm_turn(
 
     let fixed_tokens = estimate_tokens(&system_prompt)
         .saturating_add(estimate_tokens(&rendered_user_section))
-        .saturating_add(256);
+        .saturating_add(2048.min(cw_usize / 4));
     let remaining_for_history = cw_usize.saturating_sub(fixed_tokens).max(64);
     let history_token_budget = ((cw_usize * 35) / 100)
         .min(remaining_for_history)
@@ -2316,6 +2377,7 @@ async fn execute_agent_llm_turn(
     }
 
     let tool_registry = ToolRegistry::with_learning_tools();
+    let mut writes = TurnWrites::new(session_state.turn_count, latest_learner_input);
     let allowed_tool_defs = tool_registry.tool_defs_for_allowlist(&manifest.allowed_tools);
     let tool_ctx = ToolContext {
         state: Arc::clone(state),
@@ -2339,6 +2401,14 @@ async fn execute_agent_llm_turn(
     let mut observed_tool_outputs: Vec<String> = Vec::new();
     let mut inserted_internal_msg_ids: Vec<String> = Vec::new();
 
+    // Visible assistant turns already include their internal tool rounds.
+    let mut remaining_tokens =
+        prior_visible
+            .iter()
+            .fold(manifest.budgets.max_total_tokens, |left, msg| {
+                left.saturating_sub(msg.token_in)
+                    .saturating_sub(msg.token_out)
+            });
     for round in 0..=MAX_TOOL_ROUNDS_PER_TURN {
         let turn = (round + 1) as u32;
         let remaining_budget = manifest
@@ -2348,7 +2418,7 @@ async fn execute_agent_llm_turn(
         let allow_tools_this_round =
             round < MAX_TOOL_ROUNDS_PER_TURN && remaining_budget > 0 && !allowed_tool_defs.is_empty();
 
-        let req = ToolCompletionRequest {
+        let mut req = ToolCompletionRequest {
             model: model.clone(),
             messages: messages.clone(),
             tools: if allow_tools_this_round {
@@ -2380,13 +2450,16 @@ async fn execute_agent_llm_turn(
                 }
             }
         };
-        let (stream_res, ()) = tokio::join!(
-            state
+        let request = async {
+            let estimated = crate::llm::fit_tool_request(&mut req, effective_cw, remaining_tokens)?;
+            let mut reply = state
                 .llm
-                .stream_with_tools(provider.as_ref(), req, cancel.clone(), stream_tx),
-            fwd_stream
-        );
-
+                .stream_with_tools(provider.as_ref(), req, cancel.clone(), stream_tx)
+                .await?;
+            crate::llm::estimate_tool_response_usage(&mut reply, estimated);
+            Ok::<_, AppError>(reply)
+        };
+        let (stream_res, ()) = tokio::join!(request, fwd_stream);
         let resp = match stream_res {
             Ok(r) => r,
             Err(err) => {
@@ -2401,6 +2474,9 @@ async fn execute_agent_llm_turn(
             }
         };
 
+        remaining_tokens = remaining_tokens
+            .saturating_sub(resp.usage.prompt_tokens)
+            .saturating_sub(resp.usage.completion_tokens);
         total_usage.prompt_tokens = total_usage
             .prompt_tokens
             .saturating_add(resp.usage.prompt_tokens);
@@ -2522,8 +2598,8 @@ async fn execute_agent_llm_turn(
                     tool_name: call.name.clone(),
                     args_preview: truncate_preview(&call.arguments_json, 180),
                 });
-                let res = tool_registry
-                    .dispatch_allowed(&manifest.allowed_tools, call, &tool_ctx)
+                let res = writes
+                    .dispatch(&tool_registry, &manifest.allowed_tools, call, &tool_ctx)
                     .await;
                 batch_dispatches.push((call, Some(res)));
                 call_idx += 1;
@@ -2924,11 +3000,12 @@ pub async fn agent_session_start_with_events(
                 let target_qid = normalize_opt(input.question_id.as_deref());
                 let target_kp = normalize_opt(input.kp_id.as_deref());
                 let target_mistake = normalize_opt(input.mistake_id.as_deref());
+                let target_selection = normalize_opt(input.selected_text.as_deref());
                 let recent = agent_session_list_recent(
                     &conn,
                     &manifest.id,
-                    None,
-                    None,
+                    input.scope_kind.as_deref(),
+                    input.scope_id.as_deref(),
                     target_kp.as_deref(),
                     10,
                 )?;
@@ -2937,6 +3014,8 @@ pub async fn agent_session_start_with_events(
                         && !parsed.completed
                         && parsed.question_id == target_qid
                         && parsed.mistake_id == target_mistake
+                        && parsed.selected_text == target_selection
+                        && parsed.defense_mode == input.defense_mode.unwrap_or(false)
                         && (target_kp.is_none() || parsed.kp_id == target_kp)
                     {
                         if let Some(ep_mode) = input.epistemic_mode {
@@ -3464,6 +3543,58 @@ mod tests {
             );
         }
         assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    async fn retry_after_a_write_reuses_its_result_and_keeps_the_card_limit() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("retry.db")).unwrap();
+        let (course, kp, _, _) = seed_course_kp_question(&conn);
+        let state = test_state(conn, dir.path());
+        let session = agent_session_start(
+            Arc::clone(&state),
+            AgentSessionStartInput {
+                agent_id: "feynman-examiner".into(),
+                kp_id: Some(kp.clone()),
+                generate_opening: Some(false),
+                ..Default::default()
+            },
+        ).await.unwrap();
+        let ctx = ToolContext {
+            state: Arc::clone(&state),
+            scope_kind: "course".into(),
+            scope_id: course,
+            session_id: Some(session.session.id),
+            task_id: None,
+            agent_id: "feynman-examiner".into(),
+        };
+        let registry = ToolRegistry::with_learning_tools();
+        let allowed = vec!["create_gap_flashcards".to_string()];
+        let mut call = ToolCall {
+            id: "call_one".into(),
+            name: allowed[0].clone(),
+            arguments_json: json!({
+                "kp_id": kp,
+                "cards": [
+                    {"front":"Question A","back":"Answer A"},
+                    {"front":"Question B","back":"Answer B"},
+                    {"front":"Question C","back":"Answer C"}
+                ]
+            }).to_string(),
+        };
+        let first = TurnWrites::new(1, Some("teach me"))
+            .dispatch(&registry, &allowed, &call, &ctx).await.unwrap();
+        // No assistant message is committed when the next model round fails.
+        call.id = "retry_with_new_id".into();
+        let retry = TurnWrites::new(1, Some("teach me"))
+            .dispatch(&registry, &allowed, &call, &ctx).await.unwrap();
+        assert_eq!(first, retry);
+        let next = TurnWrites::new(2, Some("teach me"))
+            .dispatch(&registry, &allowed, &call, &ctx).await.unwrap();
+        assert_eq!(next.structured.unwrap()["createdCount"], 2);
+        let count: i64 = state.db.lock().unwrap()
+            .query_row("SELECT COUNT(*) FROM flashcard", [], |row| row.get(0)).unwrap();
+        assert_eq!(count, 5);
     }
 
     #[tokio::test]

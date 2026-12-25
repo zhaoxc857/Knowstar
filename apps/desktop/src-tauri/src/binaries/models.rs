@@ -77,29 +77,36 @@ const TEXT_ERROR_PREFIXES: &[&[u8]] = &[
     b"accessdenied",
 ];
 
-/// Resolves the writable target `models/` directory (`KS_MODELS_DIR` / `KNOWSTAR_MODELS_DIR` -> `{data_dir}/models`).
-pub fn resolve_writable_models_dir(data_dir: &Path) -> PathBuf {
-    for key in ["KS_MODELS_DIR", "KNOWSTAR_MODELS_DIR"] {
-        if let Ok(raw) = std::env::var(key) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
-            }
+fn models_override(read: impl Fn(&str) -> Option<String>) -> Option<PathBuf> {
+    // Resolve relative paths before the worker changes its working directory.
+    ["KNOWSTAR_MODELS_DIR", "KS_MODELS_DIR"].into_iter().find_map(|key| {
+        let raw = read(key)?;
+        let value = raw.trim();
+        if value.is_empty() {
+            return None;
         }
-    }
-    data_dir.join("models")
+        let path = PathBuf::from(value);
+        let expanded = path.strip_prefix("~").ok()
+            .and_then(|rest| std::env::home_dir().map(|home| home.join(rest)))
+            .unwrap_or(path);
+        Some(std::path::absolute(&expanded).unwrap_or(expanded))
+    })
+}
+
+fn configured_models_dir() -> Option<PathBuf> {
+    models_override(|key| std::env::var(key).ok())
+}
+
+/// Downloads always use the explicit location or writable app data.
+pub fn resolve_writable_models_dir(data_dir: &Path) -> PathBuf {
+    configured_models_dir().unwrap_or_else(|| data_dir.join("models"))
 }
 
 /// Returns ordered candidate `models/` directories checked for `bge-m3` readiness across
 /// on-demand app data, bundled Full offline installer resources, and dev workspace paths.
 pub fn models_search_dirs(data_dir: &Path, resource_dir: Option<&Path>) -> Vec<PathBuf> {
-    for key in ["KS_MODELS_DIR", "KNOWSTAR_MODELS_DIR"] {
-        if let Ok(raw) = std::env::var(key) {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() {
-                return vec![PathBuf::from(trimmed)];
-            }
-        }
+    if let Some(dir) = configured_models_dir() {
+        return vec![dir];
     }
 
     let mut dirs = Vec::new();
@@ -112,6 +119,9 @@ pub fn models_search_dirs(data_dir: &Path, resource_dir: Option<&Path>) -> Vec<P
     push_unique(data_dir.join("models"));
     if let Some(res) = resource_dir {
         push_unique(res.join("sidecar").join("models"));
+        push_unique(res.join("sidecar/ks-sidecar/models"));
+        push_unique(res.join("sidecar/_internal/models"));
+        push_unique(res.join("sidecar/ks-sidecar/_internal/models"));
         push_unique(res.join("models"));
     }
     if let Ok(exe) = std::env::current_exe()
@@ -131,6 +141,21 @@ pub fn models_search_dirs(data_dir: &Path, resource_dir: Option<&Path>) -> Vec<P
         }
     }
     dirs
+}
+
+fn preferred_models_dir(dirs: &[PathBuf]) -> Option<&PathBuf> {
+    // An empty installation folder must not mask a complete model elsewhere.
+    // When nothing is installed, watch the future download location.
+    dirs.iter().find(|dir| bge_m3_ready_in_dir(dir)).or_else(|| dirs.first())
+}
+
+pub(crate) fn runtime_models_dir(data_dir: Option<&Path>, resource_dir: Option<&Path>) -> Option<PathBuf> {
+    let Some(data_dir) = data_dir else {
+        // Standalone test/dev workers can use their own package discovery.
+        return configured_models_dir();
+    };
+    let dirs = models_search_dirs(data_dir, resource_dir);
+    preferred_models_dir(&dirs).map(|dir| std::path::absolute(dir).unwrap_or_else(|_| dir.clone()))
 }
 
 /// Validates a downloaded `bge-m3` artifact on disk (size threshold + ONNX protobuf `0x08`
@@ -543,6 +568,42 @@ mod tests {
     use tokio::net::TcpListener;
 
     use super::*;
+
+    #[test]
+    fn model_override_precedence_matches_the_sidecar() {
+        let resolve = |primary: &str, alias: &str| {
+            models_override(|key| match key {
+                "KNOWSTAR_MODELS_DIR" => Some(primary.to_owned()),
+                "KS_MODELS_DIR" => Some(alias.to_owned()),
+                _ => None,
+            })
+        };
+        assert_eq!(resolve(" ", ""), None);
+        assert_eq!(resolve(" ", " custom "), Some(std::path::absolute("custom").unwrap()));
+        assert_eq!(resolve("main", "custom"), Some(std::path::absolute("main").unwrap()));
+    }
+
+    #[test]
+    fn model_selection_skips_empty_directories_but_prefers_a_complete_download() {
+        fn create_weights(directory: &Path) {
+            let model = directory.join("bge-m3");
+            std::fs::create_dir_all(&model).unwrap();
+            let path = model.join("model_int8.onnx");
+            std::fs::write(&path, [8, 9]).unwrap();
+            File::options().write(true).open(path).unwrap().set_len(50_000_000).unwrap();
+            File::create(model.join("tokenizer.json")).unwrap().set_len(1_000_000).unwrap();
+        }
+        let tmp = tempfile::tempdir().unwrap();
+        let data = tmp.path().join("data/models");
+        let bundled = tmp.path().join("sidecar/ks-sidecar/models");
+        std::fs::create_dir_all(&data).unwrap();
+        let dirs = [data.clone(), bundled.clone()];
+        assert_eq!(preferred_models_dir(&dirs), Some(&data));
+        create_weights(&bundled);
+        assert_eq!(preferred_models_dir(&dirs), Some(&bundled));
+        create_weights(&data);
+        assert_eq!(preferred_models_dir(&dirs), Some(&data));
+    }
 
     async fn read_request_line(socket: &mut tokio::net::TcpStream) -> String {
         let mut buf = Vec::with_capacity(1024);
