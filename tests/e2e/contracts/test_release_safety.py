@@ -46,6 +46,12 @@ def test_release_preserves_pending_work_and_tags_only_synced_versions(tmp_path: 
     assert git("diff", "--cached", "--name-only") == "notes.txt"
     git("restore", "--staged", "notes.txt")
     pending.unlink()
+    for options in ([], ["--dispatch"]):
+        preview = subprocess.check_output([*command, "--dry-run", *options], cwd=root, text=True)
+        assert "Preview complete" in preview
+        assert "pushed successfully" not in preview and "Dispatched" not in preview
+        assert git("ls-remote", "origin") == "" and git("tag") == ""
+        assert git("status", "--porcelain") == ""
     subprocess.run(command, cwd=root, check=True)
     assert git("rev-parse", "HEAD") == git("rev-parse", "v0.2.0^{commit}")
     assert git("ls-remote", "origin", "refs/tags/v0.2.0^{}").split()[0] == git("rev-parse", "HEAD")

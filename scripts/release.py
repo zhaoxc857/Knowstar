@@ -198,7 +198,7 @@ def main(argv: list[str] | None = None) -> int:
         help="Trigger release.yml via `gh workflow run` instead of pushing a v* tag directly",
     )
     parser.add_argument("--branch", default="main", help="Target branch to push before releasing (default: main)")
-    parser.add_argument("-m", "--message", default=None, help="Commit message for pending workspace changes")
+    parser.add_argument("-m", "--message", default=None, help="Commit message for the version update")
     parser.add_argument("--dry-run", action="store_true", help="Print planned actions without changing files or git")
     args = parser.parse_args(argv)
 
@@ -243,7 +243,8 @@ def main(argv: list[str] | None = None) -> int:
                 sys.stderr.write(commit_res.stderr or commit_res.stdout)
                 return commit_res.returncode
 
-    print(f"[release] Pushing {args.branch} to origin...")
+    if not args.dry_run:
+        print(f"[release] Pushing {args.branch} to origin...")
     git_push_ref(args.branch, dry_run=args.dry_run)
 
     use_dispatch = args.dispatch or args.bundle_mode != "lite"
@@ -251,12 +252,17 @@ def main(argv: list[str] | None = None) -> int:
         # Avoid pushing the tag locally before workflow_dispatch, because pushing v* would also
         # fire a separate tag-push Lite workflow run; release.yml prepare job creates the tag.
         dispatch_release_workflow(tag_name, args.bundle_mode, ref=args.branch, dry_run=args.dry_run)
-        print(f"[release] Dispatched {RELEASE_WORKFLOW} for {tag_name} (bundle_mode={args.bundle_mode}).")
+        if not args.dry_run:
+            print(f"[release] Dispatched {RELEASE_WORKFLOW} for {tag_name} (bundle_mode={args.bundle_mode}).")
     else:
         ensure_annotated_tag(tag_name, dry_run=args.dry_run)
-        print(f"[release] Pushing tag {tag_name} to origin (triggers tag-gated Lite release workflow)...")
         git_push_ref(tag_name, dry_run=args.dry_run)
-        print(f"[release] Tag {tag_name} pushed successfully!")
+        if not args.dry_run:
+            print(f"[release] Tag {tag_name} pushed successfully!")
+
+    if args.dry_run:
+        print("[release][dry-run] Preview complete. No files, commits, tags or remote refs changed.")
+        return 0
 
     print("  Actions : https://github.com/zhaoxc857/Knowstar/actions")
     print("  Releases: https://github.com/zhaoxc857/Knowstar/releases")
