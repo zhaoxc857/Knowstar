@@ -1,270 +1,111 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" viewBox="0 0 512 512" fill="none">
+  <title>智星 · KnowStar</title>
   <defs>
-    <!-- Deep Twilight Indigo -> Electric Sapphire -> Aurora Cyan Squircle Base -->
-    <linearGradient id="ks-bg" x1="28" y1="20" x2="484" y2="492" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#1E1B4B" />
-      <stop offset="38%" stop-color="#2E2A85" />
-      <stop offset="72%" stop-color="#1D4ED8" />
-      <stop offset="100%" stop-color="#06B6D4" />
+    <linearGradient id="porcelain" x1="0" y1="0" x2=".82" y2="1">
+      <stop stop-color="#fff"/>
+      <stop offset=".3" stop-color="#fbfcff"/>
+      <stop offset=".69" stop-color="#eef3f8"/>
+      <stop offset="1" stop-color="#e3e9ef"/>
     </linearGradient>
-
-    <!-- Top-Right Aurora Cyan Nebula Caustic -->
-    <radialGradient id="ks-nebula-top" cx="392" cy="104" r="276" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.52" />
-      <stop offset="48%" stop-color="#38BDF8" stop-opacity="0.22" />
-      <stop offset="100%" stop-color="#0EA5E9" stop-opacity="0" />
-    </radialGradient>
-
-    <!-- Bottom-Left Amethyst Starlight Nebula -->
-    <radialGradient id="ks-nebula-bottom" cx="116" cy="412" r="284" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#A78BFA" stop-opacity="0.44" />
-      <stop offset="52%" stop-color="#6366F1" stop-opacity="0.18" />
-      <stop offset="100%" stop-color="#1E1B4B" stop-opacity="0" />
-    </radialGradient>
-
-    <!-- iOS 26 Liquid-Glass Specular Outer Rim -->
-    <linearGradient id="ks-rim-outer" x1="16" y1="12" x2="496" y2="500" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.72" />
-      <stop offset="35%" stop-color="#BAE6FD" stop-opacity="0.28" />
-      <stop offset="70%" stop-color="#818CF8" stop-opacity="0.24" />
-      <stop offset="100%" stop-color="#67E8F9" stop-opacity="0.55" />
+    <linearGradient id="stem" x1=".16" y1="0" x2=".84" y2="1">
+      <stop stop-color="#9fa0f2"/>
+      <stop offset=".3" stop-color="#6568cf"/>
+      <stop offset=".65" stop-color="#4848b1"/>
+      <stop offset="1" stop-color="#3b288a"/>
     </linearGradient>
-
-    <!-- Inner Frosted Crystal Lens Refraction -->
-    <linearGradient id="ks-crystal-lens" x1="96" y1="84" x2="416" y2="428" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.18" />
-      <stop offset="45%" stop-color="#E0F2FE" stop-opacity="0.06" />
-      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0.14" />
+    <linearGradient id="indigo" x1=".22" y1="0" x2=".76" y2="1">
+      <stop stop-color="#7369d3"/>
+      <stop offset=".52" stop-color="#463695"/>
+      <stop offset="1" stop-color="#402778"/>
     </linearGradient>
-
-    <linearGradient id="ks-lens-stroke" x1="108" y1="92" x2="404" y2="420" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.55" />
-      <stop offset="50%" stop-color="#BAE6FD" stop-opacity="0.18" />
-      <stop offset="100%" stop-color="#A5F3FC" stop-opacity="0.42" />
+    <linearGradient id="star" x1=".18" y1=".2" x2=".88" y2=".7">
+      <stop stop-color="#aea6fa"/>
+      <stop offset=".55" stop-color="#6556c3"/>
+      <stop offset="1" stop-color="#803bb3"/>
     </linearGradient>
-
-    <!-- Golden-Ratio Starlight Orbit Gradient -->
-    <linearGradient id="ks-orbit-primary" x1="82" y1="170" x2="430" y2="342" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#67E8F9" stop-opacity="0.65" />
-      <stop offset="50%" stop-color="#FFFFFF" stop-opacity="0.28" />
-      <stop offset="100%" stop-color="#FDE68A" stop-opacity="0.68" />
+    <linearGradient id="arm" x1=".36" y1=".44" x2=".92" y2=".62">
+      <stop stop-color="#574cb4"/>
+      <stop offset="1" stop-color="#8240b1"/>
     </linearGradient>
-
-    <linearGradient id="ks-orbit-secondary" x1="94" y1="336" x2="418" y2="176" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#C4B5FD" stop-opacity="0.56" />
-      <stop offset="50%" stop-color="#E0F2FE" stop-opacity="0.22" />
-      <stop offset="100%" stop-color="#7DD3FC" stop-opacity="0.58" />
+    <linearGradient id="facet" x1=".07" y1=".88" x2=".96" y2=".06">
+      <stop stop-color="#4c4fb9"/>
+      <stop offset=".58" stop-color="#8360cd"/>
+      <stop offset="1" stop-color="#924ec3"/>
     </linearGradient>
-
-    <!-- Polaris Wisdom Core Ambient Halos -->
-    <radialGradient id="ks-core-aura" cx="256" cy="256" r="132" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FEF3C7" stop-opacity="0.88" />
-      <stop offset="34%" stop-color="#FBBF24" stop-opacity="0.42" />
-      <stop offset="68%" stop-color="#38BDF8" stop-opacity="0.18" />
-      <stop offset="100%" stop-color="#1E1B4B" stop-opacity="0" />
-    </radialGradient>
-
-    <!-- Faceted Polaris Star Lit & Shaded Crystal Planes -->
-    <linearGradient id="ks-star-lit" x1="164" y1="88" x2="316" y2="356" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFFFF" />
-      <stop offset="58%" stop-color="#F0F9FF" />
-      <stop offset="100%" stop-color="#BAE6FD" />
+    <linearGradient id="gleam" x1=".2" y1="0" x2=".75" y2="1">
+      <stop stop-color="#edeaff" stop-opacity=".76"/>
+      <stop offset=".57" stop-color="#b6a9ff" stop-opacity=".1"/>
+      <stop offset="1" stop-color="#dfaaff" stop-opacity=".36"/>
     </linearGradient>
-
-    <linearGradient id="ks-star-shade" x1="224" y1="156" x2="396" y2="412" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E0F2FE" />
-      <stop offset="55%" stop-color="#7DD3FC" />
-      <stop offset="100%" stop-color="#38BDF8" />
+    <linearGradient id="bronze" x1=".1" y1="0" x2=".75" y2="1">
+      <stop stop-color="#ffdbb6"/>
+      <stop offset=".42" stop-color="#b77153"/>
+      <stop offset=".7" stop-color="#de9e78"/>
+      <stop offset="1" stop-color="#8f492f"/>
     </linearGradient>
-
-    <linearGradient id="ks-diag-ray" x1="156" y1="156" x2="356" y2="356" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FEF3C7" stop-opacity="0.92" />
-      <stop offset="50%" stop-color="#E0F2FE" stop-opacity="0.78" />
-      <stop offset="100%" stop-color="#7DD3FC" stop-opacity="0.88" />
+    <linearGradient id="gold" x1=".12" y1=".36" x2=".87" y2=".58">
+      <stop stop-color="#ffe1b5"/>
+      <stop offset=".21" stop-color="#fff6da"/>
+      <stop offset=".47" stop-color="#efb087"/>
+      <stop offset=".78" stop-color="#ffdbab"/>
+      <stop offset="1" stop-color="#f4c39b"/>
     </linearGradient>
+    <linearGradient id="orbit" x1=".1" y1=".95" x2="1" y2=".16">
+      <stop stop-color="#ae6245"/>
+      <stop offset=".34" stop-color="#dda07c"/>
+      <stop offset=".6" stop-color="#ffdeb3"/>
+      <stop offset="1" stop-color="#d49066"/>
+    </linearGradient>
+    <filter id="shadow" x="-35%" y="-30%" width="170%" height="175%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="9"/>
+    </filter>
+    <filter id="contact" x="-30%" y="-30%" width="160%" height="160%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="4"/>
+    </filter>
 
-    <!-- Warm Amber-Gold Wisdom Core Jewel -->
-    <radialGradient id="ks-core-jewel" cx="246" cy="246" r="38" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FFFBEB" />
-      <stop offset="42%" stop-color="#FDE68A" />
-      <stop offset="78%" stop-color="#F59E0B" />
-      <stop offset="100%" stop-color="#D97706" />
-    </radialGradient>
-
-    <!-- Constellation Node Soft Glows -->
-    <radialGradient id="ks-node-gold" cx="382" cy="146" r="22" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#FEF3C7" stop-opacity="0.95" />
-      <stop offset="45%" stop-color="#FBBF24" stop-opacity="0.45" />
-      <stop offset="100%" stop-color="#F59E0B" stop-opacity="0" />
-    </radialGradient>
-    <radialGradient id="ks-node-cyan" cx="130" cy="158" r="20" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#E0F2FE" stop-opacity="0.95" />
-      <stop offset="45%" stop-color="#38BDF8" stop-opacity="0.45" />
-      <stop offset="100%" stop-color="#0284C7" stop-opacity="0" />
-    </radialGradient>
-    <radialGradient id="ks-node-ice" cx="390" cy="348" r="19" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#F0F9FF" stop-opacity="0.92" />
-      <stop offset="45%" stop-color="#67E8F9" stop-opacity="0.4" />
-      <stop offset="100%" stop-color="#06B6D4" stop-opacity="0" />
-    </radialGradient>
-    <radialGradient id="ks-node-violet" cx="122" cy="352" r="19" gradientUnits="userSpaceOnUse">
-      <stop offset="0%" stop-color="#EDE9FE" stop-opacity="0.92" />
-      <stop offset="45%" stop-color="#A78BFA" stop-opacity="0.42" />
-      <stop offset="100%" stop-color="#6366F1" stop-opacity="0" />
-    </radialGradient>
+    <!-- Master 01. Geometry is in the 672-unit design grid. -->
+    <path id="upright" d="M165 171 Q165 158 177 158 H229 Q242 158 242 171 V486 Q242 494 236 497 Q203 511 172 514 Q165 515 165 507Z"/>
+    <path id="spark" d="M332 66 Q336 56 340 66 L396 250 Q402 270 423 277 L609 333 Q616 337 609 341 L423 395 Q402 401 396 423 L340 610 Q336 617 332 610 L276 423 Q270 402 249 396 L63 341 Q56 337 63 333 L249 278 Q269 271 276 250Z"/>
+    <path id="inlay" d="M334 120 Q336 114 338 120 L380 258 Q388 276 405 283 L550 334 Q555 337 550 339 L408 381 Q390 387 381 406 L338 553 Q336 558 334 553 L291 407 Q284 387 262 382 L121 339 Q117 337 121 334 L261 293 Q281 285 291 264Z"/>
+    <path id="chevron" d="M282 330 L416 166 Q423 158 434 158 H512 Q520 158 515 165 L373 334 L515 510 Q520 516 512 516 H436 Q424 516 417 509 L282 343 Q276 337 282 330Z"/>
+    <path id="ring" d="M380 148 C500 80 571 105 570 176 C568 265 450 395 345 470 C211 565 98 567 95 484 Q93 439 141 374 C113 423 94 467 113 499 C144 553 256 510 337 454 C443 380 554 251 557 176 C559 109 489 99 380 148Z"/>
   </defs>
+  <g transform="scale(.76190476)" stroke-linejoin="round">
+    <rect x="1" y="1" width="670" height="670" rx="163" fill="url(#porcelain)" stroke="#fff" stroke-width="2"/>
+    <rect x="4" y="4" width="664" height="664" rx="160" stroke="#fff" stroke-opacity=".68" stroke-width="4"/>
 
-  <!-- Layer 1 & 2: iOS 26 Squircle Base, Nebula Field & Outer Specular Rim -->
-  <g id="ks-squircle-shell">
-    <rect width="512" height="512" rx="116" fill="url(#ks-bg)" />
-    <rect width="512" height="512" rx="116" fill="url(#ks-nebula-top)" />
-    <rect width="512" height="512" rx="116" fill="url(#ks-nebula-bottom)" />
-    <path
-      d="M116 10 H396 C454 10 502 58 502 116 V154 C432 196 346 214 256 214 C166 214 80 196 10 154 V116 C10 58 58 10 116 10 Z"
-      fill="#FFFFFF"
-      fill-opacity="0.09"
-    />
-    <path
-      d="M72 486 C132 462 192 452 256 452 C320 452 380 462 440 486 C426 494 411 498 396 498 H116 C101 498 86 494 72 486 Z"
-      fill="#67E8F9"
-      fill-opacity="0.11"
-    />
-    <rect x="6" y="6" width="500" height="500" rx="110" stroke="url(#ks-rim-outer)" stroke-width="3.5" />
-    <rect x="16" y="16" width="480" height="480" rx="100" stroke="#FFFFFF" stroke-opacity="0.1" stroke-width="1.5" />
-  </g>
+    <g transform="translate(1 14)" opacity=".26" fill="#332659" filter="url(#shadow)">
+      <use xlink:href="#upright"/>
+      <use xlink:href="#spark"/>
+      <use xlink:href="#chevron"/>
+      <use xlink:href="#ring"/>
+    </g>
+    <!-- Far side of the orbit disappears behind the star. -->
+    <path d="M197 289 Q259 224 333 169" stroke="url(#gold)" stroke-width="4"/>
+    <use xlink:href="#upright" fill="url(#stem)" stroke="url(#indigo)" stroke-width="4"/>
+    <path d="M171 506 V173 Q171 164 181 164 H228 Q236 164 236 173 V487 Q205 501 171 506Z" stroke="url(#gleam)" stroke-width="3"/>
+    <use xlink:href="#spark" transform="translate(0 7)" fill="#2f185c" opacity=".37" filter="url(#contact)"/>
+    <use xlink:href="#spark" fill="url(#indigo)"/>
+    <path d="M336 61 L336 117 L292 265 Q284 285 262 292 L121 335 L60 337 Q60 334 64 333 L249 278 Q269 271 276 250 L332 66 Q333 62 336 61Z" fill="url(#star)"/>
+    <path d="M336 62 L340 66 L396 250 Q402 270 423 277 L609 333 Q613 334 613 337 L552 337 L405 284 Q388 276 380 258 L336 119Z" fill="url(#star)" opacity=".72"/>
+    <path d="M336 614 L336 550 L381 406 Q390 387 408 381 L551 337 H613 L610 340 L423 395 Q402 401 396 423 L340 610Z" fill="#632f97" opacity=".42"/>
+    <use xlink:href="#inlay" transform="translate(0 4)" fill="#2b103a" opacity=".65" filter="url(#contact)"/>
+    <use xlink:href="#inlay" fill="url(#bronze)"/>
+    <path d="M336 117 L336 165 L303 267 Q295 296 268 305 L167 337 H119 L121 334 L261 293 Q281 285 291 264 L334 120Z" fill="url(#gold)"/>
+    <path d="M336 117 L338 120 L380 258 Q388 276 405 283 L550 334 L553 337 H505 L405 305 Q376 297 369 268 L336 165Z" fill="url(#gold)"/>
+    <path d="M336 555 L336 510 L369 405 Q376 376 405 368 L503 337 H553 L550 339 L408 381 Q390 387 381 406 L338 553Z" fill="url(#gold)" opacity=".72"/>
+    <path d="M336 167 L369 268 Q376 297 405 305 L503 337 L405 368 Q376 376 369 405 L336 510 L303 405 Q295 376 268 368 L167 337 L268 305 Q295 296 303 267Z" fill="url(#porcelain)" stroke="#9b5f46" stroke-width="3"/>
+    <path d="M335 119 L291 264 Q281 285 261 293 L121 335 M169 338 L268 368 Q295 376 303 405 L336 510 M369 405 Q376 376 405 368 L503 337" stroke="#fff6e6" stroke-width="2.6" stroke-opacity=".88"/>
 
-  <g id="ks-celestial-emblem">
-  <!-- Layer 3: Dual Liquid-Glass Refraction Lenses -->
-  <circle cx="256" cy="256" r="196" fill="url(#ks-crystal-lens)" stroke="url(#ks-lens-stroke)" stroke-width="2.2" />
-  <circle cx="256" cy="256" r="144" fill="#FFFFFF" fill-opacity="0.035" stroke="#BAE6FD" stroke-opacity="0.22" stroke-width="1.6" />
-  <!-- Inner Lens Top Caustic Arc -->
-  <path
-    d="M112 184 A162 162 0 0 1 400 184"
-    stroke="#FFFFFF"
-    stroke-opacity="0.34"
-    stroke-width="2.5"
-    stroke-linecap="round"
-  />
+    <use xlink:href="#chevron" transform="translate(-2 7)" fill="#261859" opacity=".46" filter="url(#contact)"/>
+    <use xlink:href="#chevron" fill="url(#arm)" stroke="url(#indigo)" stroke-width="4"/>
+    <path d="M280 336 L416 166 Q423 158 434 158 H512 Q519 158 515 165 L389 313 Q372 336 328 336Z" fill="url(#facet)"/>
+    <path d="M287 332 L419 171 Q426 164 436 164 H504 M502 167 L367 334 L504 509 H436 Q427 509 421 503 L287 341" stroke="url(#gleam)" stroke-width="3.2"/>
 
-  <!-- Layer 4: Celestial Astrolabe Compass Ring & Cardinal/30-Deg Ticks -->
-  <g stroke="#E0F2FE" stroke-linecap="round">
-    <!-- Cardinal N / E / S / W Major Degree Ticks -->
-    <line x1="256" y1="46" x2="256" y2="68" stroke="#FEF3C7" stroke-opacity="0.88" stroke-width="3.5" />
-    <line x1="466" y1="256" x2="444" y2="256" stroke="#BAE6FD" stroke-opacity="0.82" stroke-width="3.5" />
-    <line x1="256" y1="466" x2="256" y2="444" stroke="#BAE6FD" stroke-opacity="0.82" stroke-width="3.5" />
-    <line x1="46" y1="256" x2="68" y2="256" stroke="#BAE6FD" stroke-opacity="0.82" stroke-width="3.5" />
-
-    <!-- Intercardinal (45 deg) Ticks -->
-    <line x1="256" y1="54" x2="256" y2="68" stroke-opacity="0.52" stroke-width="2.4" transform="rotate(45 256 256)" />
-    <line x1="256" y1="54" x2="256" y2="68" stroke-opacity="0.52" stroke-width="2.4" transform="rotate(135 256 256)" />
-    <line x1="256" y1="54" x2="256" y2="68" stroke-opacity="0.52" stroke-width="2.4" transform="rotate(225 256 256)" />
-    <line x1="256" y1="54" x2="256" y2="68" stroke-opacity="0.52" stroke-width="2.4" transform="rotate(315 256 256)" />
-
-    <!-- 30 / 60 deg Precision Astrolabe Sub-Ticks -->
-    <line x1="256" y1="58" x2="256" y2="66" stroke-opacity="0.34" stroke-width="1.8" transform="rotate(30 256 256)" />
-    <line x1="256" y1="58" x2="256" y2="66" stroke-opacity="0.34" stroke-width="1.8" transform="rotate(60 256 256)" />
-    <line x1="256" y1="58" x2="256" y2="66" stroke-opacity="0.34" stroke-width="1.8" transform="rotate(120 256 256)" />
-    <line x1="256" y1="58" x2="256" y2="66" stroke-opacity="0.34" stroke-width="1.8" transform="rotate(150 256 256)" />
-    <line x1="256" y1="58" x2="256" y2="66" stroke-opacity="0.34" stroke-width="1.8" transform="rotate(210 256 256)" />
-    <line x1="256" y1="58" x2="256" y2="66" stroke-opacity="0.34" stroke-width="1.8" transform="rotate(240 256 256)" />
-    <line x1="256" y1="58" x2="256" y2="66" stroke-opacity="0.34" stroke-width="1.8" transform="rotate(300 256 256)" />
-    <line x1="256" y1="58" x2="256" y2="66" stroke-opacity="0.34" stroke-width="1.8" transform="rotate(330 256 256)" />
-  </g>
-  <!-- North Zenith Diamond Pip -->
-  <path d="M256 36 L262 44 L256 52 L250 44 Z" fill="#FDE68A" fill-opacity="0.95" />
-
-  <!-- Layer 5: Intersecting Golden-Ratio Starlight Orbits & Constellation Filaments -->
-  <ellipse
-    cx="256"
-    cy="256"
-    rx="178"
-    ry="84"
-    transform="rotate(-28 256 256)"
-    stroke="url(#ks-orbit-primary)"
-    stroke-width="3.2"
-  />
-  <ellipse
-    cx="256"
-    cy="256"
-    rx="174"
-    ry="82"
-    transform="rotate(32 256 256)"
-    stroke="url(#ks-orbit-secondary)"
-    stroke-width="2.8"
-    stroke-dasharray="12 9"
-  />
-
-  <!-- Gossamer Knowledge Constellation Filaments -->
-  <g stroke="#E0F2FE" stroke-opacity="0.26" stroke-width="1.6" stroke-linecap="round">
-    <line x1="130" y1="158" x2="256" y2="108" />
-    <line x1="382" y1="146" x2="256" y2="108" />
-    <line x1="382" y1="146" x2="390" y2="348" />
-    <line x1="130" y1="158" x2="122" y2="352" />
-    <line x1="122" y1="352" x2="256" y2="404" />
-    <line x1="390" y1="348" x2="256" y2="404" />
-  </g>
-
-  <!-- 4 Luminous Knowledge Constellation Nodes -->
-  <circle cx="382" cy="146" r="22" fill="url(#ks-node-gold)" />
-  <circle cx="382" cy="146" r="7.5" fill="#FEF3C7" />
-  <circle cx="380" cy="144" r="3" fill="#FFFFFF" />
-
-  <circle cx="130" cy="158" r="20" fill="url(#ks-node-cyan)" />
-  <circle cx="130" cy="158" r="7" fill="#BAE6FD" />
-  <circle cx="128" cy="156" r="2.8" fill="#FFFFFF" />
-
-  <circle cx="390" cy="348" r="19" fill="url(#ks-node-ice)" />
-  <circle cx="390" cy="348" r="6.5" fill="#E0F2FE" />
-  <circle cx="388" cy="346" r="2.5" fill="#FFFFFF" />
-
-  <circle cx="122" cy="352" r="19" fill="url(#ks-node-violet)" />
-  <circle cx="122" cy="352" r="6.5" fill="#DDD6FE" />
-  <circle cx="120" cy="350" r="2.5" fill="#FFFFFF" />
-
-  <!-- Layer 6: Faceted 8-Ray Polaris Wisdom Star (智星) -->
-  <!-- Warm Amber-Cyan Core Aura -->
-  <circle cx="256" cy="256" r="132" fill="url(#ks-core-aura)" />
-
-  <!-- Secondary 45-Degree Diagonal Faceted Rays (Rays 5..8) -->
-  <path
-    d="M256 256 L160 160 L232 214 Z M256 256 L352 160 L298 232 Z M256 256 L352 352 L280 298 Z M256 256 L160 352 L214 280 Z"
-    fill="url(#ks-diag-ray)"
-  />
-  <path
-    d="M256 256 L160 160 L214 232 Z M256 256 L352 160 L280 214 Z M256 256 L352 352 L298 280 Z M256 256 L160 352 L232 298 Z"
-    fill="#7DD3FC"
-    fill-opacity="0.52"
-  />
-
-  <!-- Primary 4-Point Cardinal Polaris Star Base Silhouette (Rays 1..4) -->
-  <path
-    d="M256 72 C266 178 290 222 440 256 C290 290 266 334 256 440 C246 334 222 290 72 256 C222 222 246 178 256 72 Z"
-    fill="url(#ks-star-lit)"
-  />
-
-  <!-- Cut-Crystal 3D Shaded Facet Half-Planes -->
-  <!-- North Ray Right Facet -->
-  <path d="M256 72 C266 178 278 214 292 220 L256 256 Z" fill="url(#ks-star-shade)" fill-opacity="0.65" />
-  <!-- East Ray Bottom Facet -->
-  <path d="M440 256 C334 266 298 278 292 292 L256 256 Z" fill="url(#ks-star-shade)" fill-opacity="0.72" />
-  <!-- South Ray Right Facet -->
-  <path d="M256 440 C266 334 278 298 292 292 L256 256 Z" fill="url(#ks-star-shade)" fill-opacity="0.78" />
-  <!-- West Ray Bottom Facet -->
-  <path d="M72 256 C178 266 214 278 220 292 L256 256 Z" fill="url(#ks-star-shade)" fill-opacity="0.58" />
-
-  <!-- Crisp Specular Ridge Spines -->
-  <path
-    d="M256 82 V430 M82 256 H430"
-    stroke="#FFFFFF"
-    stroke-opacity="0.68"
-    stroke-width="2"
-    stroke-linecap="round"
-  />
-
-  <!-- Layer 7: Radiant Polaris Wisdom Core Jewel -->
-  <circle cx="256" cy="256" r="34" fill="#FFFFFF" fill-opacity="0.28" />
-  <circle cx="256" cy="256" r="27" fill="url(#ks-core-jewel)" stroke="#FFFBEB" stroke-opacity="0.85" stroke-width="2" />
-  <circle cx="248" cy="248" r="8.5" fill="#FFFFFF" fill-opacity="0.92" />
-  <circle cx="263" cy="264" r="3.2" fill="#FEF3C7" fill-opacity="0.75" />
+    <!-- The near side passes over the K. -->
+    <use xlink:href="#ring" transform="translate(-2 6)" fill="#47253d" opacity=".32" filter="url(#contact)"/>
+    <use xlink:href="#ring" fill="url(#orbit)" stroke="#ad6a49" stroke-opacity=".72" stroke-width="1.4"/>
+    <path d="M380 148 C495 87 565 101 563 176 C560 258 444 386 340 460 C204 558 103 550 99 478 Q97 440 141 374 C113 423 94 467 113 499 C144 553 256 510 337 454 C443 380 554 251 557 176 C559 109 489 99 380 148Z" fill="url(#gold)"/>
+    <path d="M386 145 C495 90 559 105 557 176 C554 251 443 380 337 454 C256 510 144 553 113 499 Q87 462 138 380" stroke="#fff5df" stroke-width="2.6" stroke-opacity=".88"/>
   </g>
 </svg>

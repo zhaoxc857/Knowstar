@@ -2,7 +2,7 @@
 """Deterministic 5-Icon Desktop Generator & Verifier for 智星 · KnowStar.
 
 Rasterizes `apps/desktop/public/logo.svg` at 2048x2048 RGBA (4x supersampling) via
-PyMuPDF (`pymupdf` / `fitz`) and downsamples via Pillow `Image.Resampling.LANCZOS` to
+the desktop package's Tauri CLI and downsamples via Pillow `Image.Resampling.LANCZOS` to
 deterministically build the 5 active desktop icon assets configured in
 `apps/desktop/src-tauri/tauri.conf.json`:
   - `32x32.png`
@@ -12,7 +12,8 @@ deterministically build the 5 active desktop icon assets configured in
   - `icon.icns` (icp4..ic10 16..1024 macOS icon)
 
 Usage:
-    uv run --with pillow --with pymupdf python scripts/generate_icons.py
+    pnpm install --frozen-lockfile
+    uv run --with pillow python scripts/generate_icons.py
     uv run --with pillow python scripts/generate_icons.py --verify
 """
 
@@ -22,7 +23,9 @@ import argparse
 import io
 import json
 import struct
+import subprocess
 import sys
+import tempfile
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -56,21 +59,21 @@ ICNS_CHUNKS: list[tuple[bytes, int]] = [
 EXPECTED_BINARY_ICON_COUNT = len(DESKTOP_PNG_SPECS) + 2  # + icon.ico + icon.icns
 
 
-def _rasterize_svg_bytes(svg_bytes: bytes, target_px: int = SUPERSAMPLE_PX) -> Image.Image:
-    try:
-        import pymupdf
-    except ImportError:  # pragma: no cover
-        import fitz as pymupdf  # type: ignore[no-redef]
-
-    with pymupdf.open(stream=svg_bytes, filetype="svg") as doc:
-        page = doc[0]
-        scale_x = target_px / float(page.rect.width)
-        scale_y = target_px / float(page.rect.height)
-        pix = page.get_pixmap(matrix=pymupdf.Matrix(scale_x, scale_y), alpha=True)
-        if (pix.width, pix.height) != (target_px, target_px):
-            img = Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
-            return img.resize((target_px, target_px), Image.Resampling.LANCZOS)
-        return Image.frombytes("RGBA", (pix.width, pix.height), pix.samples)
+def _rasterize_svg(svg_path: Path, target_px: int = SUPERSAMPLE_PX) -> Image.Image:
+    # The PDF renderer discarded SVG paint servers, turning gradients black.
+    # Use the pinned desktop toolchain for generation. CI verification stays Node-free.
+    desktop = REPO_ROOT / "apps" / "desktop"
+    cli = desktop / "node_modules" / "@tauri-apps" / "cli" / "tauri.js"
+    if not cli.is_file():
+        raise FileNotFoundError("Run pnpm install --frozen-lockfile before generating icons")
+    with tempfile.TemporaryDirectory(prefix="knowstar-icon-") as output:
+        subprocess.run(
+            ["node", str(cli), "icon", str(svg_path.resolve()), "--png", str(target_px), "--output", output],
+            cwd=desktop,
+            check=True,
+        )
+        with Image.open(Path(output) / f"{target_px}x{target_px}.png") as img:
+            return img.convert("RGBA")
 
 
 def _encode_png_bytes(img: Image.Image) -> bytes:
@@ -133,8 +136,7 @@ def generate_all_icons(svg_path: Path = LOGO_SVG_PATH, icons_dir: Path = ICONS_D
     if not svg_path.is_file():
         raise FileNotFoundError(f"Master SVG not found: {svg_path}")
 
-    svg_bytes = svg_path.read_bytes()
-    master_rgba = _rasterize_svg_bytes(svg_bytes, SUPERSAMPLE_PX)
+    master_rgba = _rasterize_svg(svg_path)
 
     written = 0
 
@@ -182,6 +184,13 @@ def _verify_png(
             errors.append(f"Dimension mismatch in {path}: expected {expected_px}x{expected_px}, got {img.size}")
         if expected_mode is not None and img.mode != expected_mode:
             errors.append(f"Color mode mismatch in {path}: expected {expected_mode}, got {img.mode}")
+        if img.mode == "RGBA":
+            if img.getpixel((0, 0))[3] or not img.getpixel((img.width // 2, img.height // 2))[3]:
+                errors.append(f"Expected transparent corners and a filled center in {path}")
+            # Reject a missing or blacked-out gradient even if file dimensions are correct.
+            colors = img.getcolors(maxcolors=img.width * img.height) or []
+            if not any(b > r + 50 and b > 130 and a > 200 for _count, (r, _g, b, a) in colors):
+                errors.append(f"Missing violet emblem in {path}")
 
 
 def _verify_ico(path: Path, expected_sizes: list[int], errors: list[str]) -> None:

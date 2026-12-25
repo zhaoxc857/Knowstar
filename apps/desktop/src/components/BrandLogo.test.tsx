@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { render, screen } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
 import { BrandLogo } from "./BrandLogo";
@@ -5,14 +7,13 @@ import { BrandLogo } from "./BrandLogo";
 describe("BrandLogo", () => {
   it("renders the SVG brand mark with optional bilingual wordmark and subtitle", () => {
     const { rerender } = render(<BrandLogo size="sm" />);
-    const logo = screen.getByTestId("brand-logo");
-    const svg = logo.querySelector("svg");
-    expect(svg).toBeInTheDocument();
-    expect(svg).toHaveAttribute("viewBox", "0 0 512 512");
+    const logo = screen.getByRole("img", { name: "智星 · KnowStar" });
+    expect(logo).toHaveAttribute("src", "/logo.svg");
     expect(screen.queryByText(/智星/)).not.toBeInTheDocument();
     expect(screen.queryByText(/KnowStar/)).not.toBeInTheDocument();
 
     rerender(<BrandLogo size="lg" showWordmark subtitle="AI Studio" />);
+    expect(logo).toHaveAttribute("alt", "");
     expect(screen.getByText(/KnowStar/)).toBeInTheDocument();
     expect(screen.getByText(/智星/)).toBeInTheDocument();
     expect(screen.getByText("AI Studio")).toBeInTheDocument();
@@ -23,51 +24,35 @@ describe("BrandLogo", () => {
     const { rerender } = render(
       <BrandLogo size="xs" showWordmark wordmarkOrder="zh-first" />,
     );
-    expect(screen.getByTestId("brand-logo").querySelector("svg")).toHaveClass("size-6");
+    expect(screen.getByTestId("brand-logo").querySelector("img")).toHaveClass("size-6");
     expect(screen.getByTestId("brand-wordmark").textContent).toBe("智星·KnowStar");
 
     rerender(<BrandLogo size="sm" showWordmark wordmarkOrder="en-first" />);
-    expect(screen.getByTestId("brand-logo").querySelector("svg")).toHaveClass("size-7");
+    expect(screen.getByTestId("brand-logo").querySelector("img")).toHaveClass("size-7");
     expect(screen.getByTestId("brand-wordmark").textContent).toBe("KnowStar·智星");
 
     rerender(<BrandLogo size="md" />);
-    expect(screen.getByTestId("brand-logo").querySelector("svg")).toHaveClass("size-9");
+    expect(screen.getByTestId("brand-logo").querySelector("img")).toHaveClass("size-9");
 
     rerender(<BrandLogo size="lg" />);
-    expect(screen.getByTestId("brand-logo").querySelector("svg")).toHaveClass("size-12");
+    expect(screen.getByTestId("brand-logo").querySelector("img")).toHaveClass("size-12");
   });
 
-  it("isolates SVG gradient defs with unique useId() prefixes across multiple instances", () => {
-    const { container } = render(
-      <div>
-        <BrandLogo size="sm" showWordmark />
-        <BrandLogo size="lg" showWordmark wordmarkOrder="en-first" />
-      </div>,
-    );
-
-    const defsElements = Array.from(container.querySelectorAll("svg defs [id]"));
-    expect(defsElements.length).toBeGreaterThanOrEqual(20);
-    const ids = defsElements.map((el) => el.id);
+  it("uses the same vector file for the app and favicon, with self-contained gradients", () => {
+    const desktop = resolve(import.meta.dirname, "../..");
+    const html = readFileSync(resolve(desktop, "index.html"), "utf8");
+    const parse = new DOMParser();
+    const icon = parse.parseFromString(html, "text/html").querySelector('link[rel="icon"]');
+    const { container } = render(<BrandLogo />);
+    expect(container.querySelector("img")).toHaveAttribute("src", icon?.getAttribute("href"));
+    const xml = readFileSync(resolve(desktop, "public/logo.svg"), "utf8");
+    const svg = parse.parseFromString(xml, "image/svg+xml");
+    expect(svg.documentElement.getAttribute("viewBox")).toBe("0 0 512 512");
+    const ids = Array.from(svg.querySelectorAll("[id]"), (el) => el.id);
     expect(new Set(ids).size).toBe(ids.length);
-
-    // Every url(#...) reference inside an SVG must resolve within that same SVG instance.
-    const svgs = Array.from(container.querySelectorAll("svg"));
-    expect(svgs).toHaveLength(2);
-    for (const svg of svgs) {
-      const localIds = new Set(
-        Array.from(svg.querySelectorAll("defs [id]")).map((el) => el.id),
-      );
-      const urlAttrs = Array.from(svg.querySelectorAll("[fill^='url(#'], [stroke^='url(#']"));
-      expect(urlAttrs.length).toBeGreaterThan(0);
-      for (const node of urlAttrs) {
-        for (const attrName of ["fill", "stroke"]) {
-          const val = node.getAttribute(attrName);
-          if (val?.startsWith("url(#")) {
-            const refId = val.slice(5, -1);
-            expect(localIds.has(refId)).toBe(true);
-          }
-        }
-      }
+    expect(svg.querySelector("linearGradient")).not.toBeNull();
+    for (const [, target] of xml.matchAll(/(?:url\(#|xlink:href="#)([\w-]+)/g)) {
+      expect(ids).toContain(target);
     }
   });
 });
