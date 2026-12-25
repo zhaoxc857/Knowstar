@@ -767,6 +767,15 @@
     "deleteTitle": "Delete Custom Skill",
     "deleteConfirm": "Delete custom skill \"{{name}}\"? This cannot be undone, though previously generated artifacts will remain."
   },
+  "tutorModels": {
+    "switch": "Switch model",
+    "search": "Search models or providers",
+    "notFound": "No matching models",
+    "empty": "Connect a provider and fetch its models in Settings.",
+    "follow": "Use role default",
+    "scope": "This chat only",
+    "manage": "Manage models"
+  },
   "playground": {
     "title": "Model playground",
     "desc": "Verify your model configuration, grounded RAG citations, and persisted sessions.",
@@ -818,7 +827,17 @@
     "deleteSession": "Delete session",
     "deleteSessionConfirm": "Delete tutor session \"{{title}}\"?",
     "placeholder": "Ask the AI tutor…",
-    "inputHint": "Enter to send, Shift+Enter for a new line",
+    "inputHint": "Start a line with / for models or skills. Enter to send, Shift+Enter for a new line.",
+    "slash": {
+      "hint": "/ for models or skills",
+      "label": "Models and skills",
+      "model": "Switch model",
+      "on": "On",
+      "off": "Off",
+      "turnOff": "Turn off Smart Skill Selection",
+      "remove": "Remove skill {{name}}",
+      "noMatches": "No matching commands or skills"
+    },
     "emptyTitle": "What would you like to understand?",
     "emptyDesc": "Start with a question. When a source is cited, select the page number to open it.",
     "citationsTitle": "Cited sources ({{count}})",

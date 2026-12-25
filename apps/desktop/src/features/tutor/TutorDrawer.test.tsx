@@ -198,6 +198,37 @@ describe("TutorDrawer", () => {
     expect(screen.getByRole("textbox")).toHaveValue("for the first session");
   });
 
+  it("can choose a model without a default, keeping the override local to the created chat", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue({ ...SETTINGS_WITH_MAIN, roles: {} });
+    vi.spyOn(api, "providersList").mockResolvedValue([{
+      id: "desktop", name: "Local", kind: "local", baseUrl: "http://localhost", hasKey: false,
+      models: [{ id: "local-model", caps: { vision: false, json: false, tools: true, reasoning: false } }],
+    }]);
+    const session = { id: "drawer-choice", title: "New chat", scopeType: "global" } as TutorSession;
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    vi.spyOn(api, "tutorSessionCreate").mockResolvedValue(session);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session, messages: [] });
+    const send = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "stream-drawer", userMessageId: "user", assistantMessageId: "assistant",
+    });
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" });
+    renderWithProviders(<TutorDrawer />);
+    const field = await screen.findByRole("textbox");
+    fireEvent.change(field, { target: { value: "/model" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: /local-model/ }));
+    expect(screen.getByTestId("tutor-model-trigger")).toHaveTextContent("local-model");
+    fireEvent.change(field, { target: { value: "Can you explain this?" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      providerId: "desktop", modelId: "local-model", sessionId: "drawer-choice",
+    })));
+    expect(screen.getByTestId("tutor-model-trigger")).toHaveTextContent("local-model");
+    fireEvent.change(screen.getByTestId("tutor-session-select"), { target: { value: "" } });
+    expect(screen.getByTestId("tutor-model-trigger")).not.toHaveTextContent("local-model");
+    localStorage.removeItem("knowstar.tutorModel.drawer-choice");
+  });
+
   it("limits retrieval to the reader page only for the explicit page summary action", async () => {
     vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
     vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
@@ -968,12 +999,13 @@ describe("TutorDrawer", () => {
     useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: "sess_smart" });
     renderWithProviders(<TutorDrawer />);
 
-    const toggle = await screen.findByTestId("smart-skill-toggle");
-    expect(toggle).not.toBeChecked();
-    fireEvent.click(toggle);
-    expect(toggle).toBeChecked();
-
     const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    expect(screen.queryByTestId("smart-skill-toggle")).toBeNull();
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
+    fireEvent.change(input, { target: { value: "/smart" } });
+    fireEvent.click(await screen.findByTestId("smart-skill-toggle"));
+    expect(screen.getByTestId("smart-skill-chip")).toBeInTheDocument();
+    expect(input).toHaveValue("");
     await screen.findByText("deepseek-chat");
     fireEvent.change(input, { target: { value: "Summarize using smart skills" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
@@ -1061,8 +1093,8 @@ describe("TutorDrawer", () => {
     useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: session.id });
     renderWithProviders(<TutorDrawer />);
 
-    const toggle = await screen.findByTestId("smart-skill-toggle");
-    expect(toggle).not.toBeChecked();
+    expect(screen.queryByTestId("smart-skill-toggle")).toBeNull();
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
 
     const badge = await screen.findByTestId("auto-selected-skills-badge");
     expect(badge).toHaveTextContent("community.brainstorming");
@@ -1231,9 +1263,11 @@ describe("TutorDrawer", () => {
     });
     renderWithProviders(<TutorDrawer />);
 
-    const chip = await screen.findByTestId("skill-addon-chip-community.obsidian-markdown");
-    fireEvent.click(chip);
-    expect(chip).toHaveAttribute("aria-pressed", "true");
+    const composer = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    fireEvent.change(composer, { target: { value: "/obsidian" } });
+    fireEvent.click(await screen.findByTestId("tutor-skill-community.obsidian-markdown"));
+    expect(screen.getByTestId("skill-addon-chip-community.obsidian-markdown")).toBeInTheDocument();
+    expect(composer).toHaveValue("");
 
     // Switch drawer context to Course B
     act(() => {
@@ -1341,14 +1375,14 @@ describe("TutorDrawer", () => {
       </QueryClientProvider>,
     );
 
-    const toggle = (await screen.findByTestId("smart-skill-toggle")) as HTMLInputElement;
-    expect(toggle.checked).toBe(true);
+    const chip = await screen.findByTestId("smart-skill-chip");
+    expect(chip).toBeVisible();
     expect(useTutorDrawerStore.getState().smartSkillMode).toBe(true);
 
     // Toggling inside TutorDrawer updates store & localStorage without firing any CustomEvent
     dispatchSpy.mockClear();
-    fireEvent.click(toggle);
-    expect(toggle.checked).toBe(false);
+    fireEvent.click(chip);
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
     expect(useTutorDrawerStore.getState().smartSkillMode).toBe(false);
     expect(window.localStorage.getItem("knowstar.smartSkillMode")).toBe("false");
     expect(
@@ -1361,7 +1395,7 @@ describe("TutorDrawer", () => {
     act(() => {
       useTutorDrawerStore.getState().setSmartSkillMode(true);
     });
-    expect(toggle.checked).toBe(true);
+    expect(screen.getByTestId("smart-skill-chip")).toBeVisible();
 
     // Cross-window StorageEvent hydrates store reactively
     act(() => {
@@ -1370,7 +1404,7 @@ describe("TutorDrawer", () => {
         new StorageEvent("storage", { key: "knowstar.smartSkillMode", newValue: "false" }),
       );
     });
-    expect(toggle.checked).toBe(false);
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
 
     // Saving Tutor session to note invalidates artifacts, researchArtifacts, AND homeDashboardSummary
     const saveBtn = await screen.findByTestId("tutor-save-to-note-btn");

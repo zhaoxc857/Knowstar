@@ -14,13 +14,13 @@ import { useNavigate, useSearchParams } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
 import { PageHeader } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
-import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { Button } from "@/components/ui/button";
 import { Badge, Card } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { TutorChatPane } from "@/features/tutor/TutorChatPane";
+import { useTutorModel } from "@/features/tutor/useTutorModel";
 import {
   toAddonSelectorScopeKind,
   useDeleteTutorSessionMutation,
@@ -104,7 +104,6 @@ export function PlaygroundPage() {
   const [activeCoach, setActiveCoach] = useState<LearningAgentId | null>(null);
 
   const stream = useTutorStream();
-  const modelRef = settings?.roles[role];
 
   const sessionsQuery = useQuery({
     queryKey: ["tutorSessions"],
@@ -254,6 +253,8 @@ export function PlaygroundPage() {
     ? `${activeSession.scopeType}:${activeSession.scopeId ?? activeSession.materialId ?? activeSession.kpId ?? activeSession.mistakeId ?? activeSession.artifactId ?? ""}`
     : `${draftScopeType}:${effectiveTargetId ?? ""}`;
   const prevScopeKeyRef = useRef(effectiveScopeKey);
+  const selection = useTutorModel(sessionIdParam, effectiveScopeKey, settings?.roles[role]);
+  const modelRef = selection.model;
   useEffect(() => {
     if (prevScopeKeyRef.current !== effectiveScopeKey) {
       prevScopeKeyRef.current = effectiveScopeKey;
@@ -269,6 +270,7 @@ export function PlaygroundPage() {
   }, [effectiveScopeKey, sessionIdParam]);
 
   function selectSession(sessionId: string | null) {
+    selection.resetDraft();
     pendingCreation.current = null;
     stream.resetStream();
     setPageError(null);
@@ -328,6 +330,7 @@ export function PlaygroundPage() {
         void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
         if (pendingCreation.current !== request) return false;
         targetSessionId = created.id;
+        selection.onCreated(created.id);
         setSearchParams(
           (prev) => {
             const next = new URLSearchParams(prev);
@@ -476,7 +479,10 @@ export function PlaygroundPage() {
               aria-label={t("playground.role")}
               className="w-36"
               value={role}
-              onChange={(e) => setRole(e.target.value as ModelRole)}
+              onChange={(e) => {
+                selection.choose(null);
+                setRole(e.target.value as ModelRole);
+              }}
             >
               {ROLES.map((r) => (
                 <option key={r} value={r}>
@@ -629,6 +635,9 @@ export function PlaygroundPage() {
             lastUsage={stream.lastUsage}
             hasModel={Boolean(modelRef)}
             modelLabel={modelRef?.model ?? null}
+            modelProviderId={modelRef?.providerId}
+            modelPinned={selection.pinned}
+            onModelChange={selection.choose}
             placeholder={t("playground.placeholder")}
             emptyDesc={displayedScopeType === "global" ? t("tutor.globalDesc") : undefined}
             smartSkillMode={smartSkillMode}
@@ -636,15 +645,11 @@ export function PlaygroundPage() {
             onSend={handleSend}
             onCancel={stream.cancelStream}
             onNavigateCitation={handleNavigateCitation}
-            composerExtra={
-              <SkillAddonSelector
-                stage="tutor"
-                scopeKind={toAddonSelectorScopeKind(displayedScopeType)}
-                selectedIds={addonSkillIds}
-                onChange={setAddonSkillIds}
-                compact
-              />
-            }
+            skills={{
+              scopeKind: toAddonSelectorScopeKind(displayedScopeType),
+              selectedIds: addonSkillIds,
+              onChange: setAddonSkillIds,
+            }}
           />
         </Card>
       </div>

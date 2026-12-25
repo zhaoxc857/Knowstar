@@ -235,6 +235,12 @@ See the [OpenAI open-source integration guide](https://developers.openai.com/siw
 
 Defense-in-depth boundaries include **OS Keychain API secret storage**, **hard RBAC per-agent tool allowlists**, **frozen dataset write locks**, **zero-IPC `ks-sandbox://` widget isolation**, **TOCTOU-safe `ks-media://` canonical path containment**, and **per-hop DNS-pinned SSRF protection** for OA PDF downloads.
 
+### Switch models and skills in the tutor
+
+In the tutor drawer or Playground, click the model name under the message box, or type `/model` on a new line and press Enter. Search by model or provider, use ↑ and ↓ to navigate, then press Enter to select or Esc to cancel. The next message uses that model. Your history and draft stay in place. KnowStar saves the choice for this chat on this device. Select **Use role default** to follow Settings again.
+
+Type `/` at the start of a line to browse commands and skills. Use `/smart` to toggle automatic skill selection, or choose up to four skills by name. Click a selected skill above the message box to remove it.
+
 ### Use the floating timer
 
 Choose a 15, 25 or 45 minute focus session on the home screen. Starting a session opens a draggable, always-on-top clock. Closing it keeps the timer running. Click the countdown in the top bar or the window button on the home card to bring it back. After a focus session, you can start a five-minute break.

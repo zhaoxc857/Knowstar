@@ -1,13 +1,15 @@
-import { memo, useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
-import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { Bot, CheckCircle2, ExternalLink, NotebookPen, Quote, Send, Sparkles, Square, User } from "lucide-react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { ChatGptUsage } from "@/components/ChatGptUsage";
+import { Bot, CheckCircle2, ExternalLink, NotebookPen, Quote, Sparkles, User } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { DocRenderer } from "@/components/DocRenderer";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/form";
+import { TutorModelPicker } from "./TutorModelPicker";
+import { TutorComposer, type TutorSkills } from "./TutorComposer";
 import { useErrorText } from "@/lib/errors";
-import { api, type ArtifactDetail, type ResolvedChunk, type TutorMessage, type Usage } from "@/lib/ipc";
+import { api, type ArtifactDetail, type ModelRef, type ResolvedChunk, type TutorMessage, type Usage } from "@/lib/ipc";
 import { invalidateAfterArtifactMutation } from "@/lib/learningCacheSync";
 import { CitationList } from "./CitationList";
 import { normalizeTutorCitations, parseCitationsJson, toCitationMap } from "./citationNormalize";
@@ -39,6 +41,9 @@ export interface TutorChatPaneProps {
   lastUsage: Usage | null;
   hasModel: boolean;
   modelLabel?: string | null;
+  modelProviderId?: string;
+  modelPinned?: boolean;
+  onModelChange?: (ref: ModelRef | null) => void;
   placeholder?: string;
   emptyTitle?: string;
   emptyDesc?: string;
@@ -53,7 +58,7 @@ export interface TutorChatPaneProps {
   onNavigateCitation?: (resolved: ResolvedChunk) => void;
   onBeforeNavigateSettings?: () => void;
   headerExtra?: ReactNode;
-  composerExtra?: ReactNode;
+  skills?: TutorSkills;
   className?: string;
 }
 
@@ -261,6 +266,9 @@ export function TutorChatPane({
   lastUsage,
   hasModel,
   modelLabel,
+  modelProviderId,
+  modelPinned,
+  onModelChange,
   placeholder,
   emptyTitle,
   emptyDesc,
@@ -275,15 +283,32 @@ export function TutorChatPane({
   onNavigateCitation,
   onBeforeNavigateSettings,
   headerExtra,
-  composerExtra,
+  skills,
   className,
 }: TutorChatPaneProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const [pickerOpen, setPickerOpen] = useState(false);
+  const closePicker = useCallback((focusInput = false) => {
+    setPickerOpen(false);
+    if (focusInput) requestAnimationFrame(() => textareaRef.current?.focus());
+  }, []);
+  useEffect(() => closePicker(), [sessionId, closePicker]);
+  const { data: providers = [], isLoading } = useQuery({
+    queryKey: ["providers"],
+    queryFn: async () => (await api.providersList()) ?? [],
+    enabled: Boolean(modelProviderId) || pickerOpen,
+    staleTime: 60_000,
+  });
+  const plan = providers.find((p) => p.id === modelProviderId && p.kind === "chatgpt");
   const qc = useQueryClient();
   const [input, setInput] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const sendLock = useRef(false);
+  function onOpenModelPicker() {
+    if (!sendLock.current && onModelChange) setPickerOpen(true);
+  }
   const [savedNoteArtifact, setSavedNoteArtifact] = useState<ArtifactDetail | null>(null);
   const [saveNoteError, setSaveNoteError] = useState<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -349,13 +374,6 @@ export function TutorChatPane({
     } finally {
       sendLock.current = false;
       setSubmitting(false);
-    }
-  }
-
-  function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
-    if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
-      e.preventDefault();
-      void submitText(input);
     }
   }
 
@@ -485,78 +503,51 @@ export function TutorChatPane({
             </Link>
           </div>
         )}
-        {(composerExtra || onSmartSkillModeChange || (sessionId && turns.length > 0)) && (
-          <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-            <div className="min-w-0 flex-1">{composerExtra}</div>
-            <div className="flex flex-wrap items-center gap-2">
-              {onSmartSkillModeChange && (
-                <label
-                  title={t("tutor.smartSkillHint")}
-                  className="ks-glass-surface inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-[var(--ks-glass-border)] px-2.5 py-1 text-xs font-medium text-foreground hover:bg-accent/70"
-                >
-                  <input
-                    type="checkbox"
-                    data-testid="smart-skill-toggle"
-                    checked={Boolean(smartSkillMode)}
-                    onChange={(e) => onSmartSkillModeChange(e.target.checked)}
-                    className="size-3.5 rounded border-input accent-primary"
-                  />
-                  <Sparkles className="size-3 text-primary" />
-                  <span>{t("tutor.smartSkillMode")}</span>
-                </label>
-              )}
-              {sessionId && turns.length > 0 && (
-                <Button
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  data-testid="tutor-save-to-note-btn"
-                  disabled={isStreaming || saveNoteMutation.isPending}
-                  onClick={() => saveNoteMutation.mutate(undefined)}
-                >
-                  <NotebookPen className="size-3.5" />
-                  {saveNoteMutation.isPending ? t("tutor.savingNote") : t("tutor.saveToNote")}
-                </Button>
-              )}
-            </div>
-          </div>
-        )}
-        <div className="flex items-end gap-2">
-          <Textarea
-            rows={2}
-            className="min-w-0 flex-1 leading-relaxed"
-            title={t("tutor.inputHint")}
-            aria-label={placeholder ?? t("tutor.placeholder")}
-            value={input}
-            disabled={!hasModel}
-            placeholder={placeholder ?? t("tutor.placeholder")}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-          />
-          {isStreaming ? (
+        <TutorComposer
+          field={textareaRef}
+          input={input}
+          onInput={setInput}
+          placeholder={placeholder ?? t("tutor.placeholder")}
+          skills={skills}
+          smart={smartSkillMode}
+          onSmartChange={onSmartSkillModeChange}
+          onModelCommand={onOpenModelPicker}
+          hasModel={hasModel}
+          streaming={isStreaming}
+          submitting={submitting}
+          onSend={() => void submitText(input)}
+          onCancel={() => void onCancel()}
+          saveNote={sessionId && turns.length > 0 && (
             <Button
               type="button"
-              variant="destructive"
-              data-testid="tutor-stop-btn"
-              onClick={() => void onCancel()}
+              variant="outline"
+              size="sm"
+              data-testid="tutor-save-to-note-btn"
+              disabled={isStreaming || saveNoteMutation.isPending}
+              onClick={() => saveNoteMutation.mutate(undefined)}
             >
-              <Square className="size-4" />
-              {t("common.stop")}
-            </Button>
-          ) : (
-            <Button
-              type="button"
-              data-testid="tutor-send-btn"
-              disabled={!hasModel || !input.trim() || submitting}
-              onClick={() => void submitText(input)}
-            >
-              <Send className="size-4" />
-              {t("common.send")}
+              <NotebookPen className="size-3.5" />
+              {saveNoteMutation.isPending ? t("tutor.savingNote") : t("tutor.saveToNote")}
             </Button>
           )}
-        </div>
-        <div className="mt-1.5 flex min-h-4 flex-wrap items-center justify-between gap-x-2 text-xs text-muted-foreground">
-          <span className="truncate">{modelLabel ?? ""}</span>
+        />
+        <div className="relative mt-1 flex min-h-4 flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs text-muted-foreground">
+          {onModelChange ? (
+            <TutorModelPicker
+              providers={providers}
+              loading={isLoading}
+              model={modelLabel}
+              providerId={modelProviderId}
+              pinned={Boolean(modelPinned)}
+              open={pickerOpen}
+              disabled={submitting}
+              onOpen={onOpenModelPicker}
+              onClose={closePicker}
+              onChange={onModelChange}
+              onSettings={onBeforeNavigateSettings}
+            />
+          ) : <span className="truncate">{modelLabel}</span>}
+          {plan && <ChatGptUsage provider={plan} />}
           {lastUsage && (
             <span>
               {t("playground.usage", {

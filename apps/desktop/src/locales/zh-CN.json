@@ -767,6 +767,15 @@
     "deleteTitle": "删除自定义 Skill",
     "deleteConfirm": "确定删除自定义 Skill“{{name}}”？删除后将无法恢复，已生成的学习产物会保留。"
   },
+  "tutorModels": {
+    "switch": "切换模型",
+    "search": "搜索模型或服务商",
+    "notFound": "没有匹配的模型",
+    "empty": "请先在模型设置中连接服务商并获取模型列表。",
+    "follow": "恢复默认模型",
+    "scope": "仅用于当前对话",
+    "manage": "管理模型"
+  },
   "playground": {
     "title": "模型试运行",
     "desc": "验证模型配置、RAG 原文引用与持久化会话。",
@@ -818,7 +827,17 @@
     "deleteSession": "删除会话",
     "deleteSessionConfirm": "确定删除助教会话“{{title}}”？",
     "placeholder": "结合当前学习内容提问…",
-    "inputHint": "Enter 发送，Shift+Enter 换行",
+    "inputHint": "行首输入 / 选择模型或技能。Enter 发送，Shift+Enter 换行。",
+    "slash": {
+      "hint": "/ 选模型或技能",
+      "label": "模型和技能",
+      "model": "切换模型",
+      "on": "已开启",
+      "off": "已关闭",
+      "turnOff": "关闭智能选 Skill",
+      "remove": "移除技能「{{name}}」",
+      "noMatches": "没找到匹配的命令或技能"
+    },
     "emptyTitle": "想弄懂哪一点？",
     "emptyDesc": "从一个概念或一道题开始。有原文引用时，点击页码就能回到资料。",
     "citationsTitle": "参考原文（{{count}}）",
