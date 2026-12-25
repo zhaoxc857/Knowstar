@@ -1,0 +1,24 @@
+{"case_id":"calc-e1","chunk_ids":["mp1","mp3"],"claim":"对正整数 $n$，有 $\\frac{d}{dx}(x^n)=n x^{n-1}$。","expected":"supported","rationale":"mp1 给出系数 n，mp3 给出指数 n−1，两段合起来就是该公式。"}
+{"case_id":"calc-e1","chunk_ids":["mp4"],"claim":"在 x=3 处，把 x² 的函数值乘以 2 就能得到该点的斜率。","expected":"contradicted","rationale":"mp4 中直接乘以 2 得 18，实际斜率为 6，两者不同。"}
+{"case_id":"calc-e1","chunk_ids":["mp1","mp2"],"claim":"对正整数 $n$，有 $\\frac{d}{dx}(x^n)=n x^{n-1}$。","expected":"insufficient","rationale":"mp1 只说明系数如何变化，mp2 讲幂的乘方，缺少求导后指数减一的依据。"}
+{"case_id":"calc-e1","chunk_ids":["mp4"],"claim":"求 x² 在 x=3 处的斜率时，只把原式乘以 2 会比正确值多算 12。","expected":"supported","rationale":"mp4 给出错误结果 18 和正确结果 6，相差 12。"}
+{"case_id":"calc-e2","chunk_ids":["mu1","mu2"],"claim":"两个可导函数的乘积应按 $(uv)'=u'v+uv'$ 求导。","expected":"insufficient","rationale":"mu1 用一个例子排除 u′v′，mu2 讲和的导数，二者没有给出乘积求导的通式。"}
+{"case_id":"calc-e2","chunk_ids":["mu3","mu4"],"claim":"两个可导函数的乘积应按 $(uv)'=u'v+uv'$ 求导。","expected":"supported","rationale":"mu3 给出保留 v 的一项，mu4 给出保留 u 的一项并要求相加。"}
+{"case_id":"calc-e2","chunk_ids":["mu1"],"claim":"对两个可导函数，$(uv)'$ 并不总等于 $u'v'$。","expected":"supported","rationale":"mu1 给出的 x·x 在 x=2 处斜率为 4，而两个导数相乘为 1，足以否定全称命题。"}
+{"case_id":"calc-e2","chunk_ids":["mu1"],"claim":"对两个可导函数，$(uv)'$ 总等于 $u'v'$。","expected":"contradicted","rationale":"mu1 给出了斜率 4 与导数之积 1 不相等的反例。"}
+{"case_id":"calc-e3","chunk_ids":["mc3"],"claim":"当 y=(3x)² 时，在 x=1 处只算外层导数得到的 6 就是 dy/dx 的值。","expected":"contradicted","rationale":"mc3 区分了外层导数 6 与实际斜率 18。"}
+{"case_id":"calc-e3","chunk_ids":["mc1","mc2"],"claim":"若 $u=ax+b$ 且 $y=u^2$，则 $\\frac{dy}{dx}=2au$。","expected":"supported","rationale":"mc1 给出外层导数 2u，mc2 给出内层导数 a，并说明两者相乘。"}
+{"case_id":"calc-e3","chunk_ids":["mc2"],"claim":"内外层都可导时，求复合函数对 x 的导数时，要将 $\\frac{dy}{du}$ 乘以 $\\frac{du}{dx}$。","expected":"supported","rationale":"mc2 说明两层变化率相乘，分式记号表达了同一关系。"}
+{"case_id":"calc-e3","chunk_ids":["mc1","mc4"],"claim":"若 $u=ax+b$ 且 $y=u^2$，则 $\\frac{dy}{dx}=2au$。","expected":"insufficient","rationale":"mc1 只求到 dy/du，mc4 讲乘积求导，缺少内层变化率及复合求导依据。"}
+{"case_id":"phys-e1","chunk_ids":["pv2","pv3"],"claim":"平均速度按位移除以总时间计算，平均速率则用实际走过的总路程（折返段也累加）除以总时间。","expected":"supported","rationale":"pv2 给出平均速度的分子，pv3 说明折返仍计入路程，两者都除以总时间。"}
+{"case_id":"phys-e1","chunk_ids":["pv1"],"claim":"平均速率并不总等于平均速度的大小。","expected":"insufficient","rationale":"pv1 只说明同一时刻的速率与速度的关系，没有涉及一段时间的两个平均量。"}
+{"case_id":"phys-e1","chunk_ids":["pv4"],"claim":"平均速率总等于平均速度的大小。","expected":"contradicted","rationale":"pv4 里的往返运动平均速度为 0，平均速率为 3 m/s，构成反例。"}
+{"case_id":"phys-e1","chunk_ids":["pv4"],"claim":"平均速率并不总等于平均速度的大小。","expected":"supported","rationale":"pv4 给出的平均速率 3 m/s 与平均速度的大小 0 不等，足以说明二者有时不同。"}
+{"case_id":"phys-e2","chunk_ids":["pa2"],"claim":"例中小车第 4 秒末的速度为 +2 m/s。","expected":"contradicted","rationale":"pa2 给出的速度为 −2 m/s，2 m/s 是速率。"}
+{"case_id":"phys-e2","chunk_ids":["pa2"],"claim":"例中小车在第 3 秒末瞬时静止，到第 4 秒末速度变为 $-2\\,\\mathrm{m/s}$，速率已回升至 $2\\,\\mathrm{m/s}$。","expected":"supported","rationale":"pa2 在两个时刻给出的速度分别为 0 和 −2 m/s，并明确说明末速率为 2 m/s。"}
+{"case_id":"phys-e2","chunk_ids":["pa3"],"claim":"匀变速直线运动满足 $v=v_0+at$，当速度与加速度同向时速率增大。","expected":"insufficient","rationale":"pa3 只给出位移随时间的表达式，未给出速度公式或速度与速率的关系。"}
+{"case_id":"phys-e2","chunk_ids":["pa1","pa4"],"claim":"匀变速直线运动满足 $v=v_0+at$，当速度与加速度同向时速率增大。","expected":"supported","rationale":"pa1 给出速度公式，pa4 说明速度和加速度同向时速率增大。"}
+{"case_id":"phys-e3","chunk_ids":["pf1"],"claim":"相互作用的两个力等大反向，各自作用在不同物体上。","expected":"insufficient","rationale":"pf1 说明大小和方向，没有说明两个力分别由谁承受。"}
+{"case_id":"phys-e3","chunk_ids":["pf4"],"claim":"一对平衡力的受力对象是同一个物体。","expected":"supported","rationale":"pf4 明确说明平衡力作用在同一物体上，可以支持这个对比结论。"}
+{"case_id":"phys-e3","chunk_ids":["pf1","pf2"],"claim":"相互作用的两个力等大反向，各自作用在不同物体上。","expected":"supported","rationale":"pf1 说明两个力等大反向，pf2 说明两个物体各受其中一个力。"}
+{"case_id":"phys-e3","chunk_ids":["pf3"],"claim":"冰面上甲向右推乙 12 N，忽略其他水平力时，乙的水平合力为零。","expected":"contradicted","rationale":"pf3 说明乙的水平合力向右，大小为 12 N。反作用力施加在甲上。"}
