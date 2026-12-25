@@ -307,6 +307,37 @@ describe("TaskDrawer", () => {
     expect(agentKeys).not.toContainEqual(["flashcards"]);
   });
 
+  it("shows the exact skill checkpoint before approving the displayed step", async () => {
+    const task: TaskView = { ...TASKS[0], status: "awaiting_approval" };
+    const approve = vi.fn();
+    mockIPC((cmd, args) => {
+      if (cmd === "task_list") return [task];
+      if (cmd === "task_get") return {
+        task,
+        steps: [{
+          id: "review-1", taskId: task.id, ord: 1, title: "Outline",
+          stepKey: "review", stepKind: "checkpoint", status: "paused",
+          promptTokens: 0, completionTokens: 0, attempts: 1, errorCode: null, errorMessage: null,
+          createdAt: 0, updatedAt: 0, checkpointPayloadJson: '{"draft":"Check this summary"}',
+        }],
+      } satisfies TaskDetailView;
+      if (cmd === "task_approve_checkpoint") {
+        approve(args);
+        return { ...task, status: "running" };
+      }
+      return undefined;
+    });
+    await i18n.changeLanguage("en-US");
+    useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: task.id });
+    renderWithProviders(<TaskDrawer />);
+    await screen.findByText(/Check this summary/);
+    expect(screen.queryByTestId("task-open-approval-btn")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Approve and continue" }));
+    await waitFor(() => expect(approve).toHaveBeenCalledWith(
+      expect.objectContaining({ taskId: task.id, stepId: "review-1" }),
+    ));
+  });
+
   it("renders awaiting_approval badge cleanly and enables Cancel without interrupted notice or Resume", async () => {
     const awaitingTask: TaskView = {
       id: "t_awaiting",

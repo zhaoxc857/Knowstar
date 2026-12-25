@@ -161,6 +161,7 @@ const PRESET_MATRICES: Record<Exclude<SubjectProfileId, "auto">, PresetWeights> 
 };
 
 export interface QuestionGeneratorCardProps {
+  activeTool: "generate" | "exam" | "transfer" | null;
   scopeKind: "course" | "plan" | "material";
   scopeId: string;
   courseId?: string | null;
@@ -170,6 +171,7 @@ export interface QuestionGeneratorCardProps {
 }
 
 export function QuestionGeneratorCard({
+  activeTool,
   scopeKind,
   scopeId,
   courseId,
@@ -343,8 +345,8 @@ export function QuestionGeneratorCard({
   };
 
   return (
-    <div className="grid gap-4 lg:grid-cols-2">
-      <Card data-testid="practice-generator-card">
+    <>
+      <Card id="practice-tool-panel-generate" hidden={activeTool !== "generate"} data-testid="practice-generator-card">
         <CardHeader className="pb-3">
           <CardTitle className="flex items-center gap-2 text-base">
             <Sparkles className="size-4 text-primary" />
@@ -361,6 +363,7 @@ export function QuestionGeneratorCard({
                   key={tier}
                   type="button"
                   data-testid={`practice-difficulty-${tier}`}
+                  aria-pressed={difficulty === tier}
                   onClick={() => setDifficulty(tier)}
                   className={cn(
                     "rounded-md border px-3 py-1.5 text-xs font-medium transition-colors",
@@ -375,7 +378,7 @@ export function QuestionGeneratorCard({
             </div>
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
+          <div className="grid gap-3 @min-[480px]/practice:grid-cols-2">
             <div className="space-y-1.5">
               <Label htmlFor="practice-count-input">{t("practice.generate.countLabel")}</Label>
               <Input
@@ -401,138 +404,6 @@ export function QuestionGeneratorCard({
             </div>
           </div>
 
-          <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <Label htmlFor="practice-subject-profile" className="flex items-center gap-1.5">
-                <SlidersHorizontal className="size-3.5 text-primary" />
-                {t("practice.generate.subjectLabel")}
-              </Label>
-              <button
-                type="button"
-                data-testid="practice-matrix-toggle"
-                onClick={() => setShowMatrixEditor((v) => !v)}
-                className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
-              >
-                {showMatrixEditor
-                  ? t("practice.generate.matrixToggleHide")
-                  : t("practice.generate.matrixToggleShow")}
-                {showMatrixEditor ? (
-                  <ChevronUp className="size-3.5" />
-                ) : (
-                  <ChevronDown className="size-3.5" />
-                )}
-              </button>
-            </div>
-
-            <Select
-              id="practice-subject-profile"
-              data-testid="practice-subject-profile-select"
-              value={subjectProfile}
-              onChange={(e) => handleSelectSubjectProfile(e.target.value as SubjectProfileId)}
-            >
-              {SUBJECT_PROFILES.map((sp) => (
-                <option key={sp} value={sp}>
-                  {t(`practice.generate.subjects.${sp}`)}
-                </option>
-              ))}
-            </Select>
-
-            <p className="text-xs leading-relaxed text-muted-foreground">
-              {t("practice.generate.subjectHint")}
-            </p>
-
-            {showMatrixEditor && (
-              <div
-                data-testid="practice-weight-matrix-editor"
-                className="space-y-3 border-t border-border/60 pt-2.5 text-xs"
-              >
-                <div className="space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <span className="font-medium text-foreground">
-                      {t("practice.generate.matrixTypeWeights")}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const base =
-                          subjectProfile === "auto"
-                            ? PRESET_MATRICES.stem_engineering
-                            : PRESET_MATRICES[subjectProfile];
-                        setCustomTypeWeights({ ...base.types });
-                        setCustomFocusWeights({ ...base.focus });
-                        setMatrixCustomized(false);
-                      }}
-                      className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
-                    >
-                      <RotateCcw className="size-3" />
-                      {t("practice.generate.matrixReset")}
-                    </button>
-                  </div>
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {GENERATABLE_KINDS.map((kind) => (
-                      <label key={kind} className="space-y-0.5">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span>{t(`practice.kinds.${kind}`)}</span>
-                          <span className="font-mono text-muted-foreground">
-                            {normalizedTypePct[kind]}%
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={60}
-                          step={5}
-                          value={customTypeWeights[kind] ?? 0}
-                          onChange={(e) => {
-                            setMatrixCustomized(true);
-                            setCustomTypeWeights((prev) => ({
-                              ...prev,
-                              [kind]: Number(e.target.value),
-                            }));
-                          }}
-                          className="h-1.5 w-full accent-primary"
-                        />
-                      </label>
-                    ))}
-                  </div>
-                </div>
-
-                <div className="space-y-1.5">
-                  <span className="font-medium text-foreground">
-                    {t("practice.generate.matrixFocusWeights")}
-                  </span>
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    {FOCUS_DIMENSIONS.map((dim) => (
-                      <label key={dim} className="space-y-0.5">
-                        <div className="flex items-center justify-between text-[11px]">
-                          <span>{t(`practice.generate.dimensions.${dim}`)}</span>
-                          <span className="font-mono text-muted-foreground">
-                            {normalizedFocusPct[dim]}%
-                          </span>
-                        </div>
-                        <input
-                          type="range"
-                          min={0}
-                          max={60}
-                          step={5}
-                          value={customFocusWeights[dim] ?? 0}
-                          onChange={(e) => {
-                            setMatrixCustomized(true);
-                            setCustomFocusWeights((prev) => ({
-                              ...prev,
-                              [dim]: Number(e.target.value),
-                            }));
-                          }}
-                          className="h-1.5 w-full accent-primary"
-                        />
-                      </label>
-                    ))}
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
-
           <div className="space-y-1.5">
             <Label>{t("practice.generate.kindsLabel")}</Label>
             <div className="flex flex-wrap gap-2">
@@ -552,31 +423,172 @@ export function QuestionGeneratorCard({
             </div>
           </div>
 
-          {knowledgePoints.length > 0 && (
-            <div className="space-y-1.5">
-              <Label>{t("practice.generate.kpScopeLabel")}</Label>
-              <div className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-border p-2">
-                {knowledgePoints.map((kp) => (
-                  <label key={kp.id} className="flex cursor-pointer items-center gap-2 text-xs">
-                    <input
-                      type="checkbox"
-                      checked={selectedKpIds.includes(kp.id)}
-                      onChange={() => toggleKp(kp.id)}
-                    />
-                    <span className="truncate">{kp.title}</span>
-                  </label>
-                ))}
-              </div>
-            </div>
-          )}
+          <details className="group/advanced rounded-xl border bg-muted/15">
+            <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-3 py-2.5 text-sm font-medium hover:bg-muted/40">
+              <SlidersHorizontal className="size-4 text-primary" />
+              {t("practice.tools.advanced")}
+              <ChevronDown className="ml-auto size-4 shrink-0 group-open/advanced:rotate-180" />
+            </summary>
+            <div className="space-y-4 p-3 pt-1">
+              <div className="space-y-2 rounded-lg border border-border/80 bg-muted/20 p-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label htmlFor="practice-subject-profile" className="flex items-center gap-1.5">
+                    <SlidersHorizontal className="size-3.5 text-primary" />
+                    {t("practice.generate.subjectLabel")}
+                  </Label>
+                  <button
+                    type="button"
+                    data-testid="practice-matrix-toggle"
+                    onClick={() => setShowMatrixEditor((v) => !v)}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                  >
+                    {showMatrixEditor
+                      ? t("practice.generate.matrixToggleHide")
+                      : t("practice.generate.matrixToggleShow")}
+                    {showMatrixEditor ? (
+                      <ChevronUp className="size-3.5" />
+                    ) : (
+                      <ChevronDown className="size-3.5" />
+                    )}
+                  </button>
+                </div>
 
-          <SkillAddonSelector
-            stage="practice"
-            scopeKind={scopeKind}
-            selectedIds={addonSkillIds}
-            onChange={setAddonSkillIds}
-            compact
-          />
+                <Select
+                  id="practice-subject-profile"
+                  data-testid="practice-subject-profile-select"
+                  value={subjectProfile}
+                  onChange={(e) => handleSelectSubjectProfile(e.target.value as SubjectProfileId)}
+                >
+                  {SUBJECT_PROFILES.map((sp) => (
+                    <option key={sp} value={sp}>
+                      {t(`practice.generate.subjects.${sp}`)}
+                    </option>
+                  ))}
+                </Select>
+
+                <p className="text-xs leading-relaxed text-muted-foreground">
+                  {t("practice.generate.subjectHint")}
+                </p>
+
+                {showMatrixEditor && (
+                  <div
+                    data-testid="practice-weight-matrix-editor"
+                    className="space-y-3 border-t border-border/60 pt-2.5 text-xs"
+                  >
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <span className="font-medium text-foreground">
+                          {t("practice.generate.matrixTypeWeights")}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const base =
+                              subjectProfile === "auto"
+                                ? PRESET_MATRICES.stem_engineering
+                                : PRESET_MATRICES[subjectProfile];
+                            setCustomTypeWeights({ ...base.types });
+                            setCustomFocusWeights({ ...base.focus });
+                            setMatrixCustomized(false);
+                          }}
+                          className="inline-flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
+                        >
+                          <RotateCcw className="size-3" />
+                          {t("practice.generate.matrixReset")}
+                        </button>
+                      </div>
+                      <div className="grid gap-2 @min-[480px]/practice:grid-cols-2">
+                        {GENERATABLE_KINDS.map((kind) => (
+                          <label key={kind} className="space-y-0.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span>{t(`practice.kinds.${kind}`)}</span>
+                              <span className="font-mono text-muted-foreground">
+                                {normalizedTypePct[kind]}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={60}
+                              step={5}
+                              value={customTypeWeights[kind] ?? 0}
+                              onChange={(e) => {
+                                setMatrixCustomized(true);
+                                setCustomTypeWeights((prev) => ({
+                                  ...prev,
+                                  [kind]: Number(e.target.value),
+                                }));
+                              }}
+                              className="h-1.5 w-full accent-primary"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <span className="font-medium text-foreground">
+                        {t("practice.generate.matrixFocusWeights")}
+                      </span>
+                      <div className="grid gap-2 @min-[480px]/practice:grid-cols-2">
+                        {FOCUS_DIMENSIONS.map((dim) => (
+                          <label key={dim} className="space-y-0.5">
+                            <div className="flex items-center justify-between text-[11px]">
+                              <span>{t(`practice.generate.dimensions.${dim}`)}</span>
+                              <span className="font-mono text-muted-foreground">
+                                {normalizedFocusPct[dim]}%
+                              </span>
+                            </div>
+                            <input
+                              type="range"
+                              min={0}
+                              max={60}
+                              step={5}
+                              value={customFocusWeights[dim] ?? 0}
+                              onChange={(e) => {
+                                setMatrixCustomized(true);
+                                setCustomFocusWeights((prev) => ({
+                                  ...prev,
+                                  [dim]: Number(e.target.value),
+                                }));
+                              }}
+                              className="h-1.5 w-full accent-primary"
+                            />
+                          </label>
+                        ))}
+                      </div>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {knowledgePoints.length > 0 && (
+                <div className="space-y-1.5">
+                  <Label>{t("practice.generate.kpScopeLabel")}</Label>
+                  <div className="max-h-28 space-y-1 overflow-y-auto rounded-md border border-border p-2">
+                    {knowledgePoints.map((kp) => (
+                      <label key={kp.id} className="flex cursor-pointer items-center gap-2 text-xs">
+                        <input
+                          type="checkbox"
+                          checked={selectedKpIds.includes(kp.id)}
+                          onChange={() => toggleKp(kp.id)}
+                        />
+                        <span className="truncate">{kp.title}</span>
+                      </label>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <SkillAddonSelector
+                stage="practice"
+                scopeKind={scopeKind}
+                selectedIds={addonSkillIds}
+                onChange={setAddonSkillIds}
+                compact
+              />
+            </div>
+          </details>
 
           {genError && (
             <div
@@ -599,7 +611,7 @@ export function QuestionGeneratorCard({
         </CardContent>
       </Card>
 
-      <Card data-testid="practice-exam-import-card">
+      <Card id="practice-tool-panel-exam" hidden={activeTool !== "exam"} data-testid="practice-exam-import-card">
         <CardHeader className="pb-3">
           <CardTitle className="flex items-center gap-2 text-base">
             <FileUp className="size-4 text-primary" />
@@ -608,7 +620,7 @@ export function QuestionGeneratorCard({
           <CardDescription>{t("practice.examImport.desc")}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Button
               type="button"
               size="sm"
@@ -628,8 +640,9 @@ export function QuestionGeneratorCard({
           </div>
 
           {importMode === "file" ? (
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               <Input
+                className="min-w-0 flex-[1_1_15rem]"
                 value={filePath}
                 onChange={(e) => setFilePath(e.target.value)}
                 placeholder={t("practice.examImport.filePlaceholder")}
@@ -689,6 +702,6 @@ export function QuestionGeneratorCard({
           </Button>
         </CardContent>
       </Card>
-    </div>
+    </>
   );
 }

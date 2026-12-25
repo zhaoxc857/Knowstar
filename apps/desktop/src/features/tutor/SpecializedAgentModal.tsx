@@ -202,14 +202,8 @@ export function SpecializedAgentModal({
   const resolvedDefaultEpistemic: EpistemicMode =
     defaultEpistemicMode ?? (agentId === "socratic-coach" ? "exploration" : "grounded");
   const [epistemicMode, setEpistemicMode] = useState<EpistemicMode>(resolvedDefaultEpistemic);
-  const [epistemicExplicit, setEpistemicExplicit] = useState<boolean>(
-    Boolean(defaultEpistemicMode),
-  );
-  const epistemicRef = useRef<{ mode: EpistemicMode; explicit: boolean }>({
-    mode: resolvedDefaultEpistemic,
-    explicit: Boolean(defaultEpistemicMode),
-  });
-  epistemicRef.current = { mode: epistemicMode, explicit: epistemicExplicit };
+  const epistemicRef = useRef(epistemicMode);
+  epistemicRef.current = epistemicMode;
 
   const reqSeqRef = useRef(0);
   const notifiedCompletedSessionRef = useRef<string | null>(null);
@@ -280,7 +274,7 @@ export function SpecializedAgentModal({
         learnerDraft: learnerDraftRef.current ?? null,
         defenseMode: defenseMode || undefined,
         transferContext: transferContextRef.current?.trim() || null,
-        ...(epistemicRef.current.explicit ? { epistemicMode: epistemicRef.current.mode } : {}),
+        epistemicMode: epistemicRef.current,
         outLang: langRef.current,
         generateOpening: true,
       });
@@ -312,20 +306,9 @@ export function SpecializedAgentModal({
     selectedText,
   ]);
 
-  const defaultEpistemicRef = useRef<{ mode: EpistemicMode; explicit: boolean }>({
-    mode: resolvedDefaultEpistemic,
-    explicit: Boolean(defaultEpistemicMode),
-  });
-  defaultEpistemicRef.current = {
-    mode: resolvedDefaultEpistemic,
-    explicit: Boolean(defaultEpistemicMode),
-  };
-
   useEffect(() => {
-    const nextDefault = defaultEpistemicRef.current;
-    epistemicRef.current = nextDefault;
-    setEpistemicMode(nextDefault.mode);
-    setEpistemicExplicit(nextDefault.explicit);
+    epistemicRef.current = resolvedDefaultEpistemic;
+    setEpistemicMode(resolvedDefaultEpistemic);
 
     if (!isOpen) {
       reqSeqRef.current += 1;
@@ -349,7 +332,7 @@ export function SpecializedAgentModal({
     setIsSending(false);
     setMemoryModalOpen(false);
     void startSession();
-  }, [isOpen, startSession]);
+  }, [isOpen, startSession, resolvedDefaultEpistemic]);
 
   useEffect(() => {
     if (!isOpen) return;
@@ -427,7 +410,7 @@ export function SpecializedAgentModal({
           content: trimmed,
           requestReveal: opts?.requestReveal,
           finishAudit: opts?.finishAudit,
-          ...(epistemicRef.current.explicit ? { epistemicMode: epistemicRef.current.mode } : {}),
+          epistemicMode: epistemicRef.current,
           outLang: langRef.current,
         });
         if (reqSeqRef.current !== seq) return;
@@ -602,7 +585,6 @@ export function SpecializedAgentModal({
                 aria-pressed={epistemicMode === "exploration"}
                 onClick={() => {
                   setEpistemicMode("exploration");
-                  setEpistemicExplicit(true);
                 }}
                 className={cn(
                   "inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition-colors",
@@ -620,7 +602,6 @@ export function SpecializedAgentModal({
                 aria-pressed={epistemicMode === "grounded"}
                 onClick={() => {
                   setEpistemicMode("grounded");
-                  setEpistemicExplicit(true);
                 }}
                 className={cn(
                   "inline-flex items-center gap-1 rounded-lg px-2 py-1 font-medium transition-colors",

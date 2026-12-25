@@ -478,7 +478,8 @@ export function useTutorStream() {
           } else {
             void api.tutorCancel(res.streamId).catch(() => {});
           }
-          return null;
+          // Cancellation stops the reply, but the acknowledged user message is already persisted.
+          return wasInFlightCancelled ? res : null;
         }
         activeStreamIdRef.current = res.streamId;
         setStreamId(res.streamId);

@@ -380,8 +380,9 @@ describe("ReviewDocGeneratorModal & CourseDetailPage review doc flow", () => {
       extraRoutes: [<Route key="skills" path="/skills" element={<div>Skills</div>} />],
     });
 
-    await screen.findByTestId("course-review-doc-banner");
-    fireEvent.click(screen.getByTestId("course-banner-generate-review-btn"));
+    const generate = await screen.findByTestId("course-generate-review-doc-btn");
+    expect(generate).toBeEnabled();
+    fireEvent.click(generate);
     await screen.findByTestId("review-doc-generator-modal");
   });
 });

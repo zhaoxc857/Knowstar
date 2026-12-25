@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
@@ -10,6 +10,7 @@ import {
   Layers,
   Network,
   Repeat,
+  SlidersHorizontal,
   Sparkles,
 } from "lucide-react";
 import { Link } from "react-router";
@@ -91,6 +92,11 @@ export function ReviewPanel({
   const [subTab, setSubTab] = useState<ReviewSubTab>("flashcards");
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [showBack, setShowBack] = useState(false);
+  const answerRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (showBack) answerRef.current?.scrollIntoView?.({ block: "nearest" });
+  }, [showBack]);
+  const [cardToolsOpen, setCardToolsOpen] = useState(false);
   const [ankiFormat, setAnkiFormat] = useState<AnkiExportFormat>("apkg");
   const [ankiResult, setAnkiResult] = useState<ExportAnkiResult | null>(null);
   const [ankiError, setAnkiError] = useState<string | null>(null);
@@ -294,19 +300,16 @@ export function ReviewPanel({
   ]);
 
   return (
-    <div className="space-y-6" data-testid="review-panel">
+    <div className="@container/review min-w-0 space-y-4" data-testid="review-panel">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-lg font-semibold">{t("review.title")}</h2>
-          <p className="text-sm text-muted-foreground">{t("review.desc")}</p>
-        </div>
-
+        <h2 className="text-lg font-semibold @max-[720px]/review:sr-only">{t("review.title")}</h2>
         <div className="flex flex-wrap gap-2">
           <Button
             type="button"
             size="sm"
             variant={subTab === "flashcards" ? "default" : "outline"}
             data-testid="review-subtab-flashcards"
+            aria-pressed={subTab === "flashcards"}
             onClick={() => setSubTab("flashcards")}
           >
             <Repeat className="size-4" />
@@ -317,6 +320,7 @@ export function ReviewPanel({
             size="sm"
             variant={subTab === "graph" ? "default" : "outline"}
             data-testid="review-subtab-graph"
+            aria-pressed={subTab === "graph"}
             onClick={() => setSubTab("graph")}
           >
             <Network className="size-4" />
@@ -327,6 +331,7 @@ export function ReviewPanel({
             size="sm"
             variant={subTab === "cram" ? "default" : "outline"}
             data-testid="review-subtab-cram"
+            aria-pressed={subTab === "cram"}
             onClick={() => setSubTab("cram")}
           >
             <BookOpen className="size-4" />
@@ -344,7 +349,7 @@ export function ReviewPanel({
         </div>
       )}
 
-      {subTab !== "graph" && (
+      {subTab === "cram" && (
         <SkillAddonSelector
           stage="review"
           scopeKind={scopeKind}
@@ -357,21 +362,18 @@ export function ReviewPanel({
       {/* Sub-tab 1: FSRS Flashcard Reviewer & Anki Export */}
       {subTab === "flashcards" && (
         <div className="space-y-4" data-testid="review-flashcards-section">
-          <div className="ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-4">
-            <div className="space-y-0.5">
-              <div className="flex items-center gap-2">
-                <span className="text-sm font-semibold">{t("review.flashcards.title")}</span>
-                <Badge className="bg-primary/10 text-primary">
-                  {t("review.flashcards.dueCount", { count: dueCards.length })}
-                </Badge>
-              </div>
-              <p className="text-xs text-muted-foreground">{t("review.flashcards.desc")}</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-sm font-medium text-muted-foreground @max-[720px]/review:sr-only">{t("review.flashcards.title")}</span>
+              <Badge className="bg-primary/10 text-primary">
+                {t("review.flashcards.dueCount", { count: dueCards.length })}
+              </Badge>
             </div>
-
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 type="button"
                 size="sm"
+                variant={activeCard ? "outline" : "default"}
                 data-testid="review-generate-flashcards-btn"
                 disabled={generateFlashcardsMutation.isPending}
                 onClick={() => generateFlashcardsMutation.mutate()}
@@ -381,12 +383,35 @@ export function ReviewPanel({
                   ? t("review.flashcards.generating")
                   : t("review.flashcards.generate")}
               </Button>
-
+              <Button
+                type="button"
+                size="sm"
+                variant={cardToolsOpen ? "secondary" : "outline"}
+                aria-expanded={cardToolsOpen}
+                aria-controls="review-card-tools"
+                data-testid="review-card-tools-toggle"
+                onClick={() => setCardToolsOpen(!cardToolsOpen)}
+              >
+                <SlidersHorizontal />
+                {t("review.cardTools")}
+              </Button>
+            </div>
+          </div>
+          <div id="review-card-tools" hidden={!cardToolsOpen} className="ks-glass-chrome space-y-3 rounded-xl border p-4">
+            <p className="text-sm text-muted-foreground">{t("review.flashcards.desc")}</p>
+            <SkillAddonSelector
+              stage="review"
+              scopeKind={scopeKind}
+              selectedIds={addonSkillIds}
+              onChange={setAddonSkillIds}
+              compact
+            />
+            <div className="flex flex-wrap items-center gap-2">
               <Select
                 aria-label={t("review.anki.title")}
                 value={ankiFormat}
                 onChange={(e) => setAnkiFormat(e.target.value as AnkiExportFormat)}
-                className="h-8 w-auto text-xs"
+                className="h-9 w-auto max-w-full text-sm"
               >
                 <option value="apkg">{t("review.anki.formatApkg")}</option>
                 <option value="csv">{t("review.anki.formatCsv")}</option>
@@ -451,7 +476,7 @@ export function ReviewPanel({
                   ? t("review.flashcards.allCaughtUp")
                   : t("review.flashcards.empty")
               }
-              description={t("review.flashcards.emptyDesc")}
+              description={totalFlashcards > 0 ? t("review.flashcards.caughtUpDesc") : t("review.flashcards.emptyDesc")}
             />
           ) : (
             <Card data-testid={`review-card-${activeCard.id}`}>
@@ -462,7 +487,7 @@ export function ReviewPanel({
                       {t(`review.flashcards.state.${activeCard.state}`)}
                     </Badge>
                     {activeCard.kpTitle && (
-                      <Badge className="bg-primary/10 text-primary">{activeCard.kpTitle}</Badge>
+                      <Badge className="max-w-full whitespace-normal [overflow-wrap:anywhere] bg-primary/10 text-primary">{activeCard.kpTitle}</Badge>
                     )}
                   </div>
                   <span className="text-xs text-muted-foreground">
@@ -475,7 +500,7 @@ export function ReviewPanel({
               </CardHeader>
 
               <CardContent className="space-y-4">
-                <div className="ks-glass-surface rounded-2xl border p-4">
+                <div className="min-w-0 py-3 text-base leading-relaxed [overflow-wrap:anywhere]">
                   <DocRenderer content={activeCard.front} />
                 </div>
 
@@ -496,12 +521,9 @@ export function ReviewPanel({
                         Space
                       </kbd>
                     </Button>
-                    <span className="text-xs text-muted-foreground">
-                      {t("review.shortcuts.flipHint")}
-                    </span>
                   </div>
                 ) : (
-                  <div className="space-y-4">
+                  <div ref={answerRef} className="space-y-4">
                     <div
                       data-testid="review-card-back"
                       className="rounded-xl border border-primary/30 bg-primary/5 p-4"
@@ -510,7 +532,7 @@ export function ReviewPanel({
                     </div>
 
                     <div className="space-y-2">
-                      <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
+                      <div className="grid grid-cols-2 gap-2 @min-[620px]/review:grid-cols-4">
                         {([1, 2, 3, 4] as const).map((rating) => {
                           const interval = formatIntervalLabel(
                             activeCard.nextIntervalsDays?.[rating],

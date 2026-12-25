@@ -87,7 +87,7 @@ export function SearchPanel({
 
   return (
     <div className="flex h-full flex-col gap-3" data-testid="search-panel">
-      <div className="flex items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 text-sm font-semibold">
           <Search className="size-4 text-primary" />
           <span>{t("search.title")}</span>
@@ -127,6 +127,7 @@ export function SearchPanel({
 
       <form onSubmit={handleSubmit} className="flex gap-2">
         <Input
+          className="min-w-0 flex-1"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           placeholder={t("search.placeholder")}
@@ -155,11 +156,11 @@ export function SearchPanel({
 
       <div className="flex-1 space-y-2 overflow-y-auto">
         {sortedHits === null && !error && (
-          <p className="text-xs leading-5 text-muted-foreground">{t("search.idle")}</p>
+          <p className="ks-hint text-[13px]">{t("search.idle")}</p>
         )}
 
         {sortedHits !== null && sortedHits.length === 0 && (
-          <p className="text-xs text-muted-foreground">{t("search.empty")}</p>
+          <p className="ks-hint text-[13px]">{t("search.empty")}</p>
         )}
 
         {sortedHits?.map((hit) => {

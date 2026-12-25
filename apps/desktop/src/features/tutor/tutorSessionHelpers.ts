@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useEffectEvent } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { SkillAddonSelectorProps } from "@/components/SkillAddonSelector";
 import { useErrorText } from "@/lib/errors";
@@ -77,15 +77,24 @@ export function useDeleteTutorSessionMutation({
   const qc = useQueryClient();
   const errorText = useErrorText();
 
+  // Both chat surfaces can be open. Use the current selection at completion
+  // even if the user switched conversations while the deletion was pending.
+  const notifyActive = useEffectEvent((id: string) => {
+    if (activeSessionId === id) onDeletedActive(id);
+  });
+  useEffect(() => {
+    const onDeleted = (event: Event) => notifyActive((event as CustomEvent<string>).detail);
+    window.addEventListener("knowstar:tutor-session-deleted", onDeleted);
+    return () => window.removeEventListener("knowstar:tutor-session-deleted", onDeleted);
+  }, []);
+
   return useMutation({
     mutationFn: (sessionId: string) => api.tutorSessionDelete(sessionId),
     onMutate: () => {
       onMutateClearError?.();
     },
     onSuccess: async (_void, deletedId) => {
-      if (activeSessionId === deletedId) {
-        onDeletedActive(deletedId);
-      }
+      window.dispatchEvent(new CustomEvent("knowstar:tutor-session-deleted", { detail: deletedId }));
       await qc.invalidateQueries({ queryKey: ["tutorSessions"] });
       qc.removeQueries({ queryKey: ["tutorSession", deletedId] });
       onAfterDelete?.(deletedId);

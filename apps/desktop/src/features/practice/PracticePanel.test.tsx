@@ -188,6 +188,10 @@ describe("PracticePanel", () => {
     expect(await screen.findByText("Trace of [[4,1],[2,3]]?")).toBeInTheDocument();
     expect(screen.getByText("Prove symmetric matrices have real eigenvalues.")).toBeInTheDocument();
 
+    expect(screen.getByTestId("practice-generator-card")).not.toBeVisible();
+    expect(screen.getByTestId("practice-start-quiz-btn")).toBeVisible();
+    fireEvent.click(screen.getByTestId("practice-tool-generate"));
+    expect(screen.getByTestId("practice-generator-card")).toBeVisible();
     // Generate challenge questions
     fireEvent.click(screen.getByTestId("practice-difficulty-challenge"));
     fireEvent.click(screen.getByTestId("practice-generate-btn"));
@@ -195,6 +199,8 @@ describe("PracticePanel", () => {
     expect(genReqs[0].difficulty).toBe("challenge");
     expect(useTaskDrawerStore.getState().isOpen).toBe(true);
 
+    fireEvent.click(screen.getByTestId("practice-tool-exam"));
+    expect(screen.getByTestId("practice-generator-card")).not.toBeVisible();
     // Import exam via file picker
     fireEvent.click(screen.getByRole("button", { name: "选择文件" }));
     await waitFor(() =>
@@ -205,6 +211,10 @@ describe("PracticePanel", () => {
     expect(importReqs[0].filePath).toBe("C:\\exams\\midterm.pdf");
     expect(await screen.findByText(/已成功解析入库 1 道题目/)).toBeInTheDocument();
 
+    fireEvent.click(screen.getByTestId("practice-tool-generate"));
+    expect(screen.getByTestId("practice-difficulty-challenge")).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(screen.getByTestId("practice-tool-generate"));
+    fireEvent.click(screen.getByTestId("practice-filters-toggle"));
     // Filter bank by difficulty=challenge
     fireEvent.change(screen.getByLabelText("全部难度"), { target: { value: "challenge" } });
     await waitFor(() =>
@@ -409,7 +419,7 @@ describe("PracticePanel", () => {
       { route: "/courses/c1?tab=practice", path: "/courses/:courseId" },
     );
 
-    // Solve q2 -> back to bank -> delete q2 -> click practice-mode-quiz
+    // Solve q2 -> back to bank -> delete q2 -> click practice-start-quiz-btn
     fireEvent.click(await screen.findByTestId("question-solve-q2"));
     expect(await screen.findByTestId("quiz-question-q2")).toBeInTheDocument();
 
@@ -421,11 +431,11 @@ describe("PracticePanel", () => {
       expect(screen.queryByTestId("question-card-q2")).not.toBeInTheDocument(),
     );
 
-    fireEvent.click(screen.getByTestId("practice-mode-quiz"));
+    fireEvent.click(screen.getByTestId("practice-start-quiz-btn"));
     expect(await screen.findByTestId("quiz-question-q1")).toBeInTheDocument();
     expect(screen.queryByText(/Question not found/i)).not.toBeInTheDocument();
 
-    // Return to bank and delete remaining questions -> practice-mode-quiz must disable
+    // Return to bank and delete remaining questions -> practice-start-quiz-btn must disable
     fireEvent.click(screen.getByRole("button", { name: "返回题库" }));
     fireEvent.click(within(await screen.findByTestId("question-card-q1")).getByLabelText("删除"));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
@@ -437,7 +447,7 @@ describe("PracticePanel", () => {
     await waitFor(() =>
       expect(screen.queryByTestId("question-card-q3")).not.toBeInTheDocument(),
     );
-    expect(screen.getByTestId("practice-mode-quiz")).toBeDisabled();
+    expect(screen.getByTestId("practice-start-quiz-btn")).toBeDisabled();
   });
 
   it("keeps current question on questionIds reference update without snapping back to initialQuestionId", async () => {
@@ -534,6 +544,8 @@ describe("PracticePanel", () => {
       { route: "/courses/c1?tab=practice", path: "/courses/:courseId" },
     );
 
+    fireEvent.click(screen.getByTestId("practice-tool-generate"));
+    fireEvent.click(screen.getByText(/高级设置/));
     fireEvent.change(await screen.findByTestId("practice-subject-profile-select"), {
       target: { value: "humanities" },
     });

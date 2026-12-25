@@ -1,3 +1,4 @@
+import { Compass, FileUp, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -14,6 +15,13 @@ import {
   type QuestionKind,
   type QuestionSource,
 } from "@/lib/ipc";
+
+const practiceTools = [
+  { id: "generate", icon: Sparkles },
+  { id: "exam", icon: FileUp },
+  { id: "transfer", icon: Compass },
+] as const;
+type PracticeTool = (typeof practiceTools)[number]["id"];
 
 export interface PracticePanelProps {
   scopeKind: "course" | "plan" | "material";
@@ -42,6 +50,7 @@ export function PracticePanel({
 }: PracticePanelProps) {
   const { t } = useTranslation();
 
+  const [tool, setTool] = useState<PracticeTool | null>(null);
   const [mode, setMode] = useState<"bank" | "quiz">(initialQuestionIdProp ? "quiz" : "bank");
   const [difficultyFilter, setDifficultyFilter] = useState<QuestionDifficulty | "">("");
   const [kindFilter, setKindFilter] = useState<QuestionKind | "">("");
@@ -188,42 +197,37 @@ export function PracticePanel({
 
   const handleBackToBank = () => {
     setMode("bank");
+    setTool(null);
     setInitialQuestionId(null);
     setActiveQuizIds([]);
   };
 
   return (
-    <div className="space-y-6" data-testid="practice-panel">
-      <div className="flex flex-wrap items-center gap-2">
-        <Button
-          type="button"
-          size="sm"
-          variant={mode === "bank" ? "default" : "outline"}
-          data-testid="practice-mode-bank"
-          onClick={handleBackToBank}
-        >
-          {t("practice.tabs.bank")}
-        </Button>
-        <Button
-          type="button"
-          size="sm"
-          variant={mode === "quiz" ? "default" : "outline"}
-          data-testid="practice-mode-quiz"
-          disabled={quizQuestionIds.length === 0}
-          onClick={() => {
-            if (validActiveQuizIds.length === 0 && liveQuestionIds.length > 0) {
-              setActiveQuizIds(liveQuestionIds);
-            }
-            setMode("quiz");
-          }}
-        >
-          {t("practice.tabs.quiz")}
-        </Button>
-      </div>
-
+    <div className="@container/practice min-w-0 space-y-4" data-testid="practice-panel">
       {mode === "bank" ? (
         <>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-semibold">{t("practice.tools.bank")}</h2>
+            <div className="flex flex-wrap gap-2">
+              {practiceTools.map(({ id, icon: Icon }) => (
+                <Button
+                  key={id}
+                  type="button"
+                  size="sm"
+                  variant={tool === id ? "secondary" : "outline"}
+                  aria-expanded={tool === id}
+                  aria-controls={`practice-tool-panel-${id}`}
+                  data-testid={`practice-tool-${id}`}
+                  onClick={() => setTool(tool === id ? null : id)}
+                >
+                  <Icon className="text-primary" />
+                  {t(`practice.tools.${id}`)}
+                </Button>
+              ))}
+            </div>
+          </div>
           <QuestionGeneratorCard
+            activeTool={tool}
             scopeKind={scopeKind}
             scopeId={scopeId}
             courseId={courseId}
@@ -231,14 +235,16 @@ export function PracticePanel({
             materials={materials}
             knowledgePoints={knowledgePoints}
           />
-          <TransferChallengeCard
-            scopeKind={scopeKind}
-            scopeId={scopeId}
-            courseId={courseId}
-            materialId={materialId}
-            planId={planId}
-            materials={materials}
-          />
+          <div id="practice-tool-panel-transfer" hidden={tool !== "transfer"}>
+            <TransferChallengeCard
+              scopeKind={scopeKind}
+              scopeId={scopeId}
+              courseId={courseId}
+              materialId={materialId}
+              planId={planId}
+              materials={materials}
+            />
+          </div>
           <QuestionBank
             questions={questions}
             isLoading={questionsQuery.isLoading}

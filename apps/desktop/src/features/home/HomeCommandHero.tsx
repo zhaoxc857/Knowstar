@@ -4,6 +4,8 @@ import {
   BookOpen,
   BookOpenCheck,
   CalendarPlus,
+  ChevronDown,
+  Search,
   Cpu,
   FileText,
   FileUp,
@@ -73,19 +75,13 @@ export function HomeCommandHero({
   const [activeIndex, setActiveIndex] = useState(0);
   const [dropdownDismissed, setDropdownDismissed] = useState(false);
 
+  const [showIdeas, setShowIdeas] = useState(false);
   const hour = new Date().getHours();
-  const greetingText =
-    hour < 12
-      ? t("home.hero.greetingMorning", {
-          defaultValue: "上午好，今天想攻克哪部分知识？",
-        })
-      : hour < 18
-        ? t("home.hero.greetingAfternoon", {
-            defaultValue: "下午好，有什么学习或科研任务要交给我？",
-          })
-        : t("home.hero.greetingEvening", {
-            defaultValue: "晚上好，准备好开启高效专注学习了吗？",
-          });
+  const greetingText = hour < 12
+    ? t("home.hero.greetingMorning")
+    : hour < 18
+      ? t("home.hero.greetingAfternoon")
+      : t("home.hero.greetingEvening");
 
   const trimmedQuery = query.trim();
   const detectedUrl = useMemo(() => {
@@ -249,156 +245,28 @@ export function HomeCommandHero({
   return (
     <section
       data-testid="home-command-hero"
-      className="ks-glass-chrome relative z-20 min-w-0 rounded-3xl border px-5 py-6 sm:px-8 sm:py-7"
+      className="ks-glass-chrome @container/hero relative z-20 min-w-0 rounded-3xl border px-5 py-6"
     >
       {/* Decorative Clipped Radial Glow */}
       <div
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl"
       >
-        <div className="absolute -top-20 left-1/2 h-44 w-96 -translate-x-1/2 rounded-full bg-primary/12 blur-3xl" />
+        <div className="absolute -top-24 left-1/3 h-52 w-96 -translate-x-1/2 rounded-full bg-primary/12 blur-3xl" />
+        <div className="absolute -top-24 left-2/3 h-52 w-80 -translate-x-1/2 rounded-full bg-amber-400/10 blur-3xl" />
       </div>
 
       <div className="relative mx-auto flex w-full max-w-3xl flex-col items-center">
         {/* Time-of-day Greeting */}
         <h1
           data-testid="home-hero-greeting"
-          className="text-center text-xl font-semibold tracking-tight text-foreground sm:text-2xl"
+          className="ks-prompt-title text-center text-[clamp(1.375rem,4cqi,1.875rem)]"
         >
           {greetingText}
         </h1>
 
-        {/* 5 Quick-Intent Smoked-Glass Button Pills (NEVER <Link>!) */}
-        <div className="mt-4 flex flex-wrap items-center justify-center gap-2">
-          <button
-            type="button"
-            data-testid="home-pill-importCourseware"
-            onClick={() => navigate("/files")}
-            className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium text-foreground/90 transition-colors hover:border-primary/45 hover:text-primary"
-          >
-            <FileUp className="size-3.5 text-sky-500" />
-            <span>
-              {t("home.hero.pills.importCourseware", { defaultValue: "导入课件" })}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="home-pill-reviewStudio"
-            onClick={() => navigate("/review-studio")}
-            className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium text-foreground/90 transition-colors hover:border-primary/45 hover:text-primary"
-          >
-            <BookOpenCheck className="size-3.5 text-purple-500" />
-            <span>
-              {t("home.hero.pills.reviewStudio", { defaultValue: "复习工作台" })}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="home-pill-quickClip"
-            onClick={() =>
-              onOpenQuickClip({
-                mode: "markdown",
-                courseId: selectedCourseId || null,
-              })
-            }
-            className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium text-foreground/90 transition-colors hover:border-primary/45 hover:text-primary"
-          >
-            <Scissors className="size-3.5 text-cyan-500" />
-            <span>
-              {t("home.hero.pills.quickClip", { defaultValue: "网页剪藏" })}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="home-pill-newPlan"
-            onClick={() => navigate("/plans")}
-            className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium text-foreground/90 transition-colors hover:border-primary/45 hover:text-primary"
-          >
-            <CalendarPlus className="size-3.5 text-emerald-500" />
-            <span>
-              {t("home.hero.pills.newPlan", { defaultValue: "新建计划" })}
-            </span>
-          </button>
-
-          <button
-            type="button"
-            data-testid="home-pill-researchLibrary"
-            onClick={() => navigate("/research")}
-            className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium text-foreground/90 transition-colors hover:border-primary/45 hover:text-primary"
-          >
-            <GraduationCap className="size-3.5 text-amber-500" />
-            <span>
-              {t("home.hero.pills.researchLibrary", { defaultValue: "文献与 Zotero" })}
-            </span>
-          </button>
-        </div>
-
-        {/* Starter Prompt Row ("试试：") */}
-        <div className="mt-3 flex flex-wrap items-center justify-center gap-x-3 gap-y-1.5 text-xs text-muted-foreground">
-          <span className="font-medium text-foreground/70">
-            {t("home.hero.tryLabel", { defaultValue: "试试：" })}
-          </span>
-          <button
-            type="button"
-            data-testid="home-starter-reviewGuide"
-            onClick={() => navigate("/review-studio")}
-            className="transition-colors hover:text-foreground hover:underline"
-          >
-            {t("home.hero.starters.reviewGuide", {
-              defaultValue: "一键汇总多份课件复习导学",
-            })}
-          </button>
-          <span aria-hidden="true" className="text-border">
-            ·
-          </span>
-          <button
-            type="button"
-            data-testid="home-starter-clipArticle"
-            onClick={() =>
-              onOpenQuickClip({
-                mode: "url",
-                courseId: selectedCourseId || null,
-              })
-            }
-            className="transition-colors hover:text-foreground hover:underline"
-          >
-            {t("home.hero.starters.clipArticle", {
-              defaultValue: "剪藏技术博客或讲义网页",
-            })}
-          </button>
-          <span aria-hidden="true" className="text-border">
-            ·
-          </span>
-          <button
-            type="button"
-            data-testid="home-starter-examSprint"
-            onClick={() => navigate("/plans")}
-            className="transition-colors hover:text-foreground hover:underline"
-          >
-            {t("home.hero.starters.examSprint", {
-              defaultValue: "制定 7 天考前冲刺计划",
-            })}
-          </button>
-          <span aria-hidden="true" className="text-border">
-            ·
-          </span>
-          <button
-            type="button"
-            data-testid="home-starter-paperScout"
-            onClick={() => navigate("/research")}
-            className="transition-colors hover:text-foreground hover:underline"
-          >
-            {t("home.hero.starters.paperScout", {
-              defaultValue: "检索 arXiv 前沿论文",
-            })}
-          </button>
-        </div>
-
         {/* Compact Live Context Strip Above Composer */}
-        <div className="mt-5 flex w-full max-w-2xl flex-wrap items-center justify-between gap-2 px-1 text-[11px] text-muted-foreground">
+        <div className="mt-4 flex w-full max-w-2xl flex-wrap items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
           <div className="flex flex-wrap items-center gap-2.5">
             <span
               data-testid="home-context-courses"
@@ -407,7 +275,7 @@ export function HomeCommandHero({
               <span className="size-1.5 rounded-full bg-sky-500" />
               {t("home.hero.contextCourses", {
                 count: courses.length,
-                defaultValue: "{{count}} 门活跃课程",
+                defaultValue: "{{count}} 门课程",
               })}
             </span>
             <span aria-hidden="true" className="text-border">
@@ -445,12 +313,12 @@ export function HomeCommandHero({
                 type="button"
                 data-testid="home-context-model-unset"
                 onClick={handleModelSetupClick}
-                className="inline-flex items-center gap-1 font-medium text-amber-600 transition-colors hover:underline dark:text-amber-400"
+                className="inline-flex items-center gap-1 font-medium text-amber-800 transition-colors hover:underline dark:text-amber-400"
               >
                 <Cpu className="size-3 shrink-0" />
                 <span>
                   {t("home.hero.contextModelUnset", {
-                    defaultValue: "未配置大模型 · 点击配置",
+                    defaultValue: "设置 AI 模型",
                   })}
                 </span>
               </button>
@@ -465,11 +333,13 @@ export function HomeCommandHero({
             e.preventDefault();
             executeComposerSubmit();
           }}
-          className="ks-glass-dense relative mt-2 w-full max-w-2xl rounded-2xl border p-3 transition-colors focus-within:border-primary/50"
+          className="ks-glass-surface relative z-10 mt-2 w-full max-w-2xl rounded-2xl border p-3 transition-colors focus-within:border-primary/50"
         >
           <div className="flex items-center gap-2 px-1">
+            <Search aria-hidden="true" className="size-4 shrink-0 text-primary" />
             <input
               type="text"
+              aria-label={t("home.hero.composerPlaceholder")}
               data-testid="home-command-input"
               value={query}
               onChange={(e) => {
@@ -478,6 +348,7 @@ export function HomeCommandHero({
                 setDropdownDismissed(false);
               }}
               onKeyDown={(e) => {
+                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
                 if (e.key === "Escape") {
                   if (showSearchDropdown) {
                     e.preventDefault();
@@ -507,11 +378,8 @@ export function HomeCommandHero({
                   executeComposerSubmit();
                 }
               }}
-              placeholder={t("home.hero.composerPlaceholder", {
-                defaultValue:
-                  "搜索课程、资料与文档，粘贴 https:// 链接一键剪藏，或输入学习指令…",
-              })}
-              className="w-full min-w-0 bg-transparent py-1 text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
+              placeholder={t("home.hero.composerPlaceholder")}
+              className="ks-command-input w-full min-w-0 bg-transparent py-1 text-[15px] text-foreground focus:outline-none"
             />
           </div>
 
@@ -530,7 +398,7 @@ export function HomeCommandHero({
           )}
 
           {/* Bottom Action Bar */}
-          <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2">
+          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -565,13 +433,13 @@ export function HomeCommandHero({
                   setActiveIndex(0);
                 }}
                 aria-label={t("home.hero.composerAllCourses", {
-                  defaultValue: "全部星域 / 自动归档",
+                  defaultValue: "全部课程",
                 })}
                 className="ks-glass-pill h-7 max-w-[220px] min-w-0 truncate rounded-full border px-2.5 text-xs text-foreground/90 focus:border-primary/50 focus:outline-none"
               >
                 <option value="">
                   {t("home.hero.composerAllCourses", {
-                    defaultValue: "全部星域 / 自动归档",
+                    defaultValue: "全部课程",
                   })}
                 </option>
                 {courses.map((course) => (
@@ -612,7 +480,7 @@ export function HomeCommandHero({
                 >
                   <span>
                     {t("home.hero.composerNoMatches", {
-                      defaultValue: "无本地匹配项 · 按回车前往复习工作台",
+                      defaultValue: "没有找到匹配项，按回车打开复习工作台",
                     })}
                   </span>
                   <ArrowUp className="size-3.5 rotate-45" />
@@ -701,6 +569,58 @@ export function HomeCommandHero({
             </div>
           )}
         </form>
+
+        <div className="mt-4 grid w-full max-w-2xl grid-cols-3 gap-2 @min-[670px]/hero:flex @min-[670px]/hero:justify-center">
+          {[
+            { id: "importCourseware", icon: FileUp, run: () => navigate("/files") },
+            { id: "reviewStudio", icon: BookOpenCheck, run: () => navigate("/review-studio") },
+            { id: "quickClip", icon: Scissors, run: () => onOpenQuickClip({ mode: "markdown", courseId: selectedCourseId || null }) },
+            { id: "newPlan", icon: CalendarPlus, run: () => navigate("/plans") },
+            { id: "researchLibrary", icon: GraduationCap, run: () => navigate("/research") },
+          ].map(({ id, icon: Icon, run }) => (
+            <button
+              key={id}
+              type="button"
+              data-testid={`home-pill-${id}`}
+              onClick={run}
+              className="ks-glass-pill inline-flex min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2 py-2 text-[13px] font-medium text-foreground/90 transition-colors hover:text-primary @min-[710px]/hero:px-3"
+            >
+              <Icon aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
+              <span>{t(`home.hero.pills.${id}`)}</span>
+            </button>
+          ))}
+          <button
+            type="button"
+            aria-expanded={showIdeas}
+            aria-controls="home-ideas"
+            onClick={() => setShowIdeas((open) => !open)}
+            className="inline-flex items-center justify-center gap-1 rounded-xl px-2 py-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
+          >
+            {t("home.hero.tryLabel")}
+            <ChevronDown aria-hidden="true" className={cn("size-3.5", showIdeas && "rotate-180")} />
+          </button>
+        </div>
+        <div id="home-ideas" hidden={!showIdeas} className="mt-3 w-full max-w-2xl">
+          <div className="grid grid-cols-2 gap-2">
+            {[
+              { id: "reviewGuide", run: () => navigate("/review-studio") },
+              { id: "clipArticle", run: () => onOpenQuickClip({ mode: "url", courseId: selectedCourseId || null }) },
+              { id: "examSprint", run: () => navigate("/plans") },
+              { id: "paperScout", run: () => navigate("/research") },
+            ].map(({ id, run }) => (
+              <button
+                key={id}
+                type="button"
+                data-testid={`home-starter-${id}`}
+                onClick={run}
+                className="ks-hint flex items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] hover:bg-accent hover:text-foreground"
+              >
+                <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
+                {t(`home.hero.starters.${id}`)}
+              </button>
+            ))}
+          </div>
+        </div>
       </div>
     </section>
   );

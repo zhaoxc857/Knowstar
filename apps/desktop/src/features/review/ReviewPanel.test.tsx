@@ -194,6 +194,9 @@ describe("ReviewPanel & KnowledgeGraphView", () => {
     await waitFor(() => expect(cmds).toContain("review_submit_rating"));
 
     // 2. Anki Export
+    expect(screen.getByTestId("review-export-anki-btn")).not.toBeVisible();
+    fireEvent.click(screen.getByTestId("review-card-tools-toggle"));
+    expect(screen.getByTestId("review-export-anki-btn")).toBeVisible();
     fireEvent.click(screen.getByTestId("review-export-anki-btn"));
     await screen.findByTestId("review-anki-export-success");
 

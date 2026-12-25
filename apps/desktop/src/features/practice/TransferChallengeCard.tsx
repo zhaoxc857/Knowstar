@@ -199,7 +199,7 @@ export function TransferChallengeCard({
               </CardTitle>
               <CardDescription>{t("practice.transferChallenge.desc")}</CardDescription>
             </div>
-            <Badge className="border-indigo-500/35 bg-indigo-500/10 text-xs text-indigo-700 dark:text-indigo-300">
+            <Badge className="max-w-full whitespace-normal border-indigo-500/35 bg-indigo-500/10 text-xs text-indigo-700 dark:text-indigo-300">
               <ShieldCheck className="mr-1 size-3" />
               {t("practice.transferChallenge.weakContextHint")}
             </Badge>
@@ -217,7 +217,7 @@ export function TransferChallengeCard({
             </div>
           )}
 
-          <div className="grid gap-3 md:grid-cols-[auto_minmax(0,1fr)] md:items-end">
+          <div className="grid gap-3 @min-[720px]/practice:grid-cols-[auto_minmax(0,1fr)] @min-[720px]/practice:items-end">
             <div className="space-y-1.5">
               <Label>{t("practice.transferChallenge.detailLabel")}</Label>
               <div className="flex flex-wrap gap-2">

@@ -706,6 +706,7 @@ export function useResearchProjectWorkspace(projectId: string | undefined) {
       {
         scopeType: "paper",
         scopeId: artifactPaperId ?? targetReviewPaper.id,
+        paperProjectId: projectId,
         materialId: matchedPaper?.materialId ?? artifact.summary.materialId ?? null,
         artifactId: artifact.summary.id,
         label: matchedPaper?.title ?? artifact.summary.title,

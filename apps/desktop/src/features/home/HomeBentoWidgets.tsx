@@ -226,7 +226,7 @@ export function HomeBentoWidgets({
   const anyWidgetEnabled = BENTO_WIDGET_IDS.some((id) => enabledWidgets[id]);
 
   return (
-    <section className="min-w-0 space-y-3">
+    <section className="@container/widgets min-w-0 space-y-3">
       {/* p5 Segmented Capsule Toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div
@@ -270,7 +270,7 @@ export function HomeBentoWidgets({
           </button>
         </div>
 
-        <div ref={customizeContainerRef} className="relative">
+        <div ref={customizeContainerRef} className="relative ml-auto">
           <button
             type="button"
             data-testid="home-bento-customize-btn"
@@ -327,11 +327,11 @@ export function HomeBentoWidgets({
         </div>
       </div>
 
-      {/* p5 Responsive 3-Column Bento Small-Widget Grid */}
+      {/* The docked tutor and navigation both reduce the space available here. */}
       {widgetStyle === "bento" && anyWidgetEnabled && (
         <div
           data-testid="home-bento-grid"
-          className="grid gap-3.5 sm:grid-cols-2 lg:grid-cols-3"
+          className="grid gap-3.5 @min-[480px]/widgets:grid-cols-2 @min-[864px]/widgets:grid-cols-3"
         >
           {/* 1. Today's Study Pulse (SVG Progress Ring) */}
           {enabledWidgets.todayPulse && (
@@ -343,7 +343,7 @@ export function HomeBentoWidgets({
                 <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
                   <Activity className="size-4" />
                 </div>
-                <span className="truncate text-xs font-medium text-muted-foreground">
+                <span className="text-[13px] leading-5 font-medium text-foreground">
                   {t("home.bento.todayPulseTitle", {
                     defaultValue: "今日学习脉搏",
                   })}
@@ -355,7 +355,7 @@ export function HomeBentoWidgets({
                   <div className="text-2xl font-bold tracking-tight tabular-nums text-emerald-600 dark:text-emerald-400">
                     {progressPct}%
                   </div>
-                  <div className="truncate text-xs text-muted-foreground tabular-nums">
+                  <div className="text-xs leading-5 text-muted-foreground tabular-nums">
                     {totalTodayCount > 0
                       ? t("home.bento.todayPulseSub", {
                           done: completedTodayCount,
@@ -407,7 +407,7 @@ export function HomeBentoWidgets({
                     className="ks-glass-pill inline-flex max-w-full items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 transition-colors hover:border-emerald-500/55 hover:bg-emerald-500/18 dark:text-emerald-300"
                   >
                     <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
-                    <span className="truncate tabular-nums">
+                    <span className="text-balance tabular-nums">
                       {t("home.bento.dueReviewsAction", {
                         count: dueReviewCardsCount,
                         defaultValue: "{{count}} 张到期闪卡 · 去复习",
@@ -430,7 +430,7 @@ export function HomeBentoWidgets({
                   <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/15 text-amber-600 dark:text-amber-400">
                     <Timer className="size-4" />
                   </div>
-                  <span className="truncate text-xs font-medium text-muted-foreground">
+                  <span className="text-[13px] leading-5 font-medium text-foreground">
                     {t("home.bento.pomodoroTitle", { defaultValue: "专注番茄钟" })}
                   </span>
                 </div>
@@ -456,89 +456,84 @@ export function HomeBentoWidgets({
                 </div>
               </div>
 
-              <div className="flex items-end justify-between gap-2">
-                <div className="min-w-0 space-y-0.5">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <div
                     data-testid="pomodoro-countdown"
                     className="text-2xl font-bold tracking-tight tabular-nums text-amber-600 dark:text-amber-400"
                   >
                     {formattedClock}
                   </div>
-                  <div
-                    data-testid="pomodoro-sessions-today"
-                    className="truncate text-xs text-muted-foreground tabular-nums"
-                  >
-                    {pomodoro.status === "completed"
-                      ? `${t("home.bento.pomodoroDone", {
-                          defaultValue: "专注完成！休息一下",
-                        })} · ${t("home.bento.pomodoroSessions", {
-                          count: todayCompletedSessions,
-                          defaultValue: "今日已完成 {{count}} 轮",
-                        })}`
-                      : t("home.bento.pomodoroSessions", {
-                          count: todayCompletedSessions,
-                          defaultValue: "今日已完成 {{count}} 轮",
-                        })}
-                  </div>
-                  <div
-                    data-testid="pomodoro-focus-telemetry"
-                    className="inline-flex items-center gap-1 truncate text-[11px] font-medium text-amber-700/90 tabular-nums dark:text-amber-300/90"
-                  >
-                    <Flame className="size-3 shrink-0 text-amber-500" />
-                    <span className="truncate">
-                      {t("home.bento.focusStreakSummary", {
-                        minutes: todayFocusMinutes,
-                        days: focusStreakDays,
-                        defaultValue: "今日专注 {{minutes}} 分钟 · 连续 {{days}} 天",
+                  <div className="flex shrink-0 items-center gap-1.5">
+                    <button
+                      type="button"
+                      data-testid="pomodoro-start-pause-btn"
+                      onClick={() => startPausePomodoro()}
+                      className="ks-glass-pill inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-amber-500/45"
+                    >
+                      {pomodoro.status === "running" ? (
+                        <>
+                          <Pause className="size-3 text-amber-500" />
+                          <span>
+                            {t("home.bento.pomodoroPause", { defaultValue: "暂停" })}
+                          </span>
+                        </>
+                      ) : pomodoro.status === "paused" ? (
+                        <>
+                          <Play className="size-3 text-amber-500" />
+                          <span>
+                            {t("home.bento.pomodoroResume", { defaultValue: "继续" })}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Play className="size-3 text-amber-500" />
+                          <span>
+                            {t("home.bento.pomodoroStart", {
+                              defaultValue: "开始专注",
+                            })}
+                          </span>
+                        </>
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      data-testid="pomodoro-reset-btn"
+                      aria-label={t("home.bento.pomodoroReset", {
+                        defaultValue: "重置",
                       })}
-                    </span>
+                      onClick={resetPomodoro}
+                      className="ks-glass-pill inline-flex size-7 items-center justify-center rounded-full border text-muted-foreground transition-colors hover:text-foreground"
+                    >
+                      <RotateCcw className="size-3.5" />
+                    </button>
                   </div>
                 </div>
-
-                <div className="flex shrink-0 items-center gap-1.5">
-                  <button
-                    type="button"
-                    data-testid="pomodoro-start-pause-btn"
-                    onClick={() => startPausePomodoro()}
-                    className="ks-glass-pill inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-amber-500/45"
-                  >
-                    {pomodoro.status === "running" ? (
-                      <>
-                        <Pause className="size-3 text-amber-500" />
-                        <span>
-                          {t("home.bento.pomodoroPause", { defaultValue: "暂停" })}
-                        </span>
-                      </>
-                    ) : pomodoro.status === "paused" ? (
-                      <>
-                        <Play className="size-3 text-amber-500" />
-                        <span>
-                          {t("home.bento.pomodoroResume", { defaultValue: "继续" })}
-                        </span>
-                      </>
-                    ) : (
-                      <>
-                        <Play className="size-3 text-amber-500" />
-                        <span>
-                          {t("home.bento.pomodoroStart", {
-                            defaultValue: "开始专注",
-                          })}
-                        </span>
-                      </>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    data-testid="pomodoro-reset-btn"
-                    aria-label={t("home.bento.pomodoroReset", {
-                      defaultValue: "重置",
+                <div
+                  data-testid="pomodoro-sessions-today"
+                  className="text-xs leading-5 text-muted-foreground tabular-nums"
+                >
+                  {pomodoro.status === "completed" && (
+                    <>{t("home.bento.pomodoroDone", { defaultValue: "专注完成！休息一下" })} · </>
+                  )}
+                  {t("home.bento.pomodoroSessions", {
+                    count: todayCompletedSessions,
+                    defaultValue: "今日已完成 {{count}} 轮",
+                  })}
+                </div>
+                <div
+                  data-testid="pomodoro-focus-telemetry"
+                  className="flex items-center gap-1 text-xs leading-5 font-medium text-amber-700 tabular-nums dark:text-amber-300"
+                >
+                  <Flame className="size-3 shrink-0 text-amber-500" />
+                  <span>
+                    {t("home.bento.focusStreakSummary", {
+                      minutes: todayFocusMinutes,
+                      days: focusStreakDays,
+                      defaultValue: "今日专注 {{minutes}} 分钟 · 连续 {{days}} 天",
                     })}
-                    onClick={resetPomodoro}
-                    className="ks-glass-pill inline-flex size-7 items-center justify-center rounded-full border text-muted-foreground transition-colors hover:text-foreground"
-                  >
-                    <RotateCcw className="size-3.5" />
-                  </button>
+                  </span>
                 </div>
               </div>
 
@@ -550,7 +545,7 @@ export function HomeBentoWidgets({
                   <div className="flex items-center justify-between gap-2">
                     <span className="inline-flex min-w-0 items-center gap-1 font-medium">
                       <CheckCircle2 className="size-3.5 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                      <span className="truncate">
+                      <span className="text-balance">
                         {t("home.bento.focusStreakBannerTitle", {
                           minutes: pendingCompletionMinutes,
                           days: focusStreakDays,
@@ -577,6 +572,7 @@ export function HomeBentoWidgets({
                     <button
                       type="button"
                       data-testid="pomodoro-checkoff-task-btn"
+                      title={nextIncompleteTask?.title}
                       disabled={checkOffTaskMutation.isPending}
                       onClick={handleLogAndCheckOffTodayTask}
                       className="ks-glass-pill inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 transition-colors hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-100"
@@ -607,7 +603,7 @@ export function HomeBentoWidgets({
                   data-testid="pomodoro-checkoff-feedback"
                   className="flex items-center justify-between gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/8 px-2.5 py-1.5 text-[11px] text-emerald-800 dark:text-emerald-200"
                 >
-                  <span className="truncate">{checkoffFeedback}</span>
+                  <span className="min-w-0 [overflow-wrap:anywhere]">{checkoffFeedback}</span>
                   <button
                     type="button"
                     aria-label={t("home.bento.focusStreakDismiss", {
@@ -633,7 +629,7 @@ export function HomeBentoWidgets({
                 <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400">
                   <Layers className="size-4" />
                 </div>
-                <span className="truncate text-xs font-medium text-muted-foreground">
+                <span className="text-[13px] leading-5 font-medium text-foreground">
                   {t("home.bento.libraryTitle", {
                     defaultValue: "知识资产构成",
                   })}
@@ -680,7 +676,7 @@ export function HomeBentoWidgets({
                   )}
                 </div>
 
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-muted-foreground tabular-nums">
+                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums">
                   <button
                     type="button"
                     data-testid="bento-library-seg-courses"
@@ -740,12 +736,12 @@ export function HomeBentoWidgets({
               data-testid="bento-widget-modelQuota"
               className="ks-glass-surface flex min-w-0 flex-col justify-between gap-3 rounded-2xl border p-4"
             >
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex min-w-0 items-center gap-2.5">
                   <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-purple-500/15 text-purple-600 dark:text-purple-400">
                     <Cpu className="size-4" />
                   </div>
-                  <span className="truncate text-xs font-medium text-muted-foreground">
+                  <span className="text-[13px] leading-5 font-medium text-foreground">
                     {t("home.bento.quotaTitle", { defaultValue: "AI 网关与用量" })}
                   </span>
                 </div>
@@ -753,6 +749,7 @@ export function HomeBentoWidgets({
                 <button
                   type="button"
                   data-testid="bento-quota-settings-btn"
+                  title={providerSummaryLabel}
                   onClick={() => navigate("/settings?tab=models")}
                   className="ks-glass-pill max-w-[140px] shrink-0 truncate rounded-full border px-2.5 py-0.5 text-[11px] font-medium text-foreground/85 transition-colors hover:border-purple-500/45 hover:text-foreground"
                 >
@@ -792,7 +789,7 @@ export function HomeBentoWidgets({
                 <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-600 dark:text-cyan-400">
                   <Workflow className="size-4" />
                 </div>
-                <span className="truncate text-xs font-medium text-muted-foreground">
+                <span className="text-[13px] leading-5 font-medium text-foreground">
                   {t("home.bento.pipelineTitle", {
                     defaultValue: "采集与任务流水线",
                   })}
@@ -804,7 +801,7 @@ export function HomeBentoWidgets({
                   <span className="text-2xl font-bold tracking-tight tabular-nums text-cyan-600 dark:text-cyan-400">
                     {activeTaskCount}
                   </span>
-                  <span className="truncate text-xs text-muted-foreground">
+                  <span className="text-xs leading-5 text-muted-foreground">
                     {activeTaskCount > 0
                       ? t("home.bento.pipelineActive", {
                           count: activeTaskCount,

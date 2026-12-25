@@ -1249,6 +1249,61 @@ describe("Research Workbench Panels", () => {
     expect(charterSaves).toHaveLength(2);
   });
 
+  it.each([
+    ["save-section-btn", "research_manuscript_upsert"],
+    ["run-guarded-polish-btn", "research_polish_manuscript_section"],
+    ["run-manuscript-drafter-btn", "research_run_manuscript_drafter"],
+  ])("preserves text typed during %s and saves against the returned version", async (button, command) => {
+    const base: ManuscriptSection = {
+      id: "a", projectId: PROJECT_ID, parentId: null, ord: 0, slug: "intro", title: "Intro",
+      outline: [], draftMd: "Before", glossary: {}, version: 1, status: "draft", updatedAt: 1,
+    };
+    const sections = [
+      base,
+      { ...base, id: "b", ord: 1, title: "Child", parentId: "a" },
+      { ...base, id: "c", ord: 2, title: "Grandchild", parentId: "b" },
+    ];
+    let finish: (() => void) | undefined;
+    const saves: unknown[] = [];
+    mockIPC(async (cmd, args) => {
+      if (cmd === "research_manuscript_list") return [...sections];
+      if (cmd === "research_result_facts_list" || cmd === "research_claim_audits_list") return [];
+      if (cmd === "research_manuscript_upsert") saves.push((args as { input: unknown }).input);
+      if (cmd === command && !finish) {
+        await new Promise<void>((resolve) => { finish = resolve; });
+        sections[0] = { ...base, draftMd: "Saved copy", version: 2 };
+        return cmd === "research_manuscript_upsert"
+          ? sections[0]
+          : { applied: true, section: sections[0], unverifiedClaims: [], lintReport: null };
+      }
+      if (cmd === "research_manuscript_upsert") {
+        sections[0] = { ...base, draftMd: "Later edits", version: 3 };
+        return sections[0];
+      }
+      return null;
+    });
+    renderWithProviders(
+      <WorkbenchManuscriptPanel projectId={PROJECT_ID} onExportCompiledArtifact={vi.fn()} />,
+    );
+    const editor = await screen.findByDisplayValue("Before");
+    expect(screen.getByTestId("section-parent-select").querySelectorAll("option")).toHaveLength(1);
+    if (command === "research_manuscript_upsert") {
+      fireEvent.change(editor, { target: { value: "Saved copy" } });
+    }
+    fireEvent.click(screen.getByTestId(button));
+    await waitFor(() => expect(finish).toBeDefined());
+    fireEvent.change(editor, { target: { value: "Later edits" } });
+    finish!();
+    expect(await screen.findByTestId("section-saved-comparison")).toHaveTextContent("Saved copy");
+    expect(editor).toHaveValue("Later edits");
+    await waitFor(() => expect(screen.getByTestId("save-section-btn")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("save-section-btn"));
+    await waitFor(() => expect(saves.at(-1)).toMatchObject({
+      id: "a", expectedVersion: 2, parentId: null, draftMd: "Later edits",
+    }));
+    await waitFor(() => expect(screen.queryByTestId("section-saved-comparison")).not.toBeInTheDocument());
+  });
+
   it("WorkbenchManuscriptPanel avoids cross-section clobbering, locks immediately on status='locked', and flushes dirty title before polish (M2 edge-case)", async () => {
     await i18n.changeLanguage("en-US");
 
@@ -1395,7 +1450,8 @@ describe("Research Workbench Panels", () => {
       violations: [],
     });
 
-    await screen.findByTestId("polish-invariant-passed-badge");
+    await waitFor(() => expect(screen.getByTestId("run-guarded-polish-btn")).toBeEnabled());
+    expect(screen.queryByTestId("polish-invariant-passed-badge")).not.toBeInTheDocument();
     expect(screen.getByTestId("section-draft-textarea")).toHaveValue("Section B must stay intact.");
 
     // 2. Edit title (without changing draftMd) -> Polish flush-saves via manuscriptUpsert first!

@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 import {
   ArrowUpCircle,
   BookOpen,
@@ -18,6 +18,8 @@ import {
   Moon,
   PanelLeftClose,
   PanelLeftOpen,
+  PanelRightClose,
+  PanelRightOpen,
   Puzzle,
   Search,
   Settings,
@@ -45,7 +47,7 @@ import { Button } from "@/components/ui/button";
 import { api, isProviderReady } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
-import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import { MAX_TUTOR_PANEL_WIDTH, MIN_TUTOR_PANEL_WIDTH, useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import {
   setZenPeek,
   toggleZenPeek,
@@ -124,6 +126,13 @@ const PRIMARY_SPACES: ReadonlyArray<{
   },
 ] as const;
 
+function subscribeToResize(onResize: () => void) {
+  window.addEventListener("resize", onResize);
+  return () => window.removeEventListener("resize", onResize);
+}
+
+const viewportWidth = () => window.innerWidth;
+
 export function AppShell() {
   const { t } = useTranslation();
   const location = useLocation();
@@ -136,7 +145,18 @@ export function AppShell() {
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
   const taskDrawerOpen = useTaskDrawerStore((s) => s.isOpen);
   const tutorDrawerOpen = useTutorDrawerStore((s) => s.isOpen);
-  const [collapsed, setCollapsed] = useState<boolean>(loadSidebarCollapsed);
+  const toggleTutor = useTutorDrawerStore((s) => s.toggleTutor);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadSidebarCollapsed);
+  const width = useSyncExternalStore(subscribeToResize, viewportWidth);
+  // A temporary icon rail leaves the saved navigation preference intact.
+  const compactDock = tutorDrawerOpen && width < 1280;
+  const [expandInDock, setExpandInDock] = useState(false);
+  const collapsed = compactDock ? !expandInDock : sidebarCollapsed;
+  const shellWidth = (collapsed ? 64 : 224) + (uiStyle.chromeLayout === "floating" ? 40 : 0);
+  const tutorMaxWidth = Math.max(
+    MIN_TUTOR_PANEL_WIDTH,
+    Math.min(MAX_TUTOR_PANEL_WIDTH, Math.floor(width * 0.46), width - shellWidth - 540),
+  );
   const [learningSubnavOpen, setLearningSubnavOpen] = useState<boolean>(loadLearningSubnavOpen);
   const [spotlightOpen, setSpotlightOpen] = useState(false);
   const [manualOnboardingOpen, setManualOnboardingOpen] = useState(false);
@@ -225,7 +245,11 @@ export function AppShell() {
   ).length;
 
   const toggleCollapsed = () => {
-    setCollapsed((prev) => {
+    if (compactDock) {
+      setExpandInDock(!expandInDock);
+      return;
+    }
+    setSidebarCollapsed((prev) => {
       const next = !prev;
       try {
         window.localStorage?.setItem(SIDEBAR_COLLAPSED_KEY, next ? "true" : "false");
@@ -326,7 +350,8 @@ export function AppShell() {
         data-collapsed={collapsed ? "true" : "false"}
         data-chrome-layout={uiStyle.chromeLayout}
         className={cn(
-          "relative z-20 flex shrink-0 flex-col transition-[width] duration-200",
+          "relative z-20 flex shrink-0 flex-col",
+          !compactDock && "transition-[width] duration-200",
           isFloatingChrome
             ? "ks-glass-chrome rounded-2xl border"
             : "ks-glass-sidebar border-r",
@@ -340,9 +365,9 @@ export function AppShell() {
           )}
         >
           <BrandLogo
-            size="sm"
+            size="md"
             showWordmark={!collapsed}
-            subtitle={collapsed ? undefined : t("app.tagline")}
+            subtitle={collapsed ? undefined : t("app.shortTagline")}
             className={collapsed ? "" : "min-w-0 flex-1"}
           />
           <Button
@@ -589,7 +614,7 @@ export function AppShell() {
 
       <div
         className={cn(
-          "relative z-10 flex min-w-0 flex-1 flex-col overflow-hidden",
+          "relative z-10 @container/workspace flex min-w-0 flex-1 flex-col overflow-hidden",
           isFloatingChrome && "gap-2",
         )}
       >
@@ -601,16 +626,16 @@ export function AppShell() {
             isFloatingChrome
               ? "ks-glass-chrome rounded-2xl border"
               : "ks-glass-topbar",
-            isReader ? "h-10 px-4" : "h-12 px-6",
+            isReader ? "h-10 px-3" : "h-12 px-3 @min-[720px]/workspace:px-6",
           )}
         >
           <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-            <span className="ks-glass-surface inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium text-foreground">
-              <ActiveSectionIcon className="size-3.5 text-primary" />
-              <span className="truncate">{activeNav.label}</span>
+            <span className="ks-glass-surface inline-flex min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium text-foreground">
+              <ActiveSectionIcon className="size-3.5 shrink-0 text-primary" />
+              <span className={cn("truncate", activeNav.subLabel && "hidden @min-[620px]/workspace:inline")}>{activeNav.label}</span>
               {activeNav.subLabel && (
                 <>
-                  <span aria-hidden="true" className="text-muted-foreground/60">/</span>
+                  <span aria-hidden="true" className="hidden text-muted-foreground/60 @min-[620px]/workspace:inline">/</span>
                   <span className="truncate text-muted-foreground">{activeNav.subLabel}</span>
                 </>
               )}
@@ -621,12 +646,14 @@ export function AppShell() {
             <button
               type="button"
               data-testid="topbar-spotlight-trigger"
+              aria-label={t("spotlight.triggerLabel")}
+              title={t("spotlight.triggerLabel")}
               onClick={() => setSpotlightOpen(true)}
               className="ks-glass-surface inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/65 hover:text-foreground"
             >
               <Search className="size-3.5 text-primary" />
-              <span className="hidden sm:inline">{t("spotlight.triggerLabel")}</span>
-              <kbd className="rounded border border-border/70 bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+              <span className="hidden @min-[860px]/workspace:inline">{t("spotlight.triggerLabel")}</span>
+              <kbd className="hidden rounded border border-border/70 @min-[680px]/workspace:inline bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                 Ctrl+K
               </kbd>
             </button>
@@ -650,11 +677,12 @@ export function AppShell() {
               <button
                 type="button"
                 data-testid="topbar-tasks-trigger"
+                title={t("tasks.sidebarButton")}
                 onClick={() => openDrawer()}
                 className="ks-glass-surface inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium text-primary transition-colors hover:bg-accent/65"
               >
                 <Loader2 className="size-3.5 animate-spin" />
-                <span>{t("tasks.sidebarButton")}</span>
+                <span className="sr-only @min-[940px]/workspace:not-sr-only">{t("tasks.sidebarButton")}</span>
                 <span className="inline-flex min-w-4 items-center justify-center rounded-full bg-primary px-1.5 py-0.2 text-[10px] font-semibold text-primary-foreground">
                   {activeTaskCount}
                 </span>
@@ -680,7 +708,29 @@ export function AppShell() {
               )}
             >
               <Eye className="size-3.5 text-primary" />
-              <span className="hidden md:inline">{t("quickAppearance.zenPeekBtn")}</span>
+              <span className="hidden @min-[940px]/workspace:inline">{t("quickAppearance.zenPeekBtn")}</span>
+            </button>
+
+            <button
+              type="button"
+              data-testid="topbar-tutor-toggle"
+              aria-pressed={tutorDrawerOpen}
+              aria-label={tutorDrawerOpen ? t("tutor.collapsePanel") : t("tutor.expandPanel")}
+              title={tutorDrawerOpen ? t("tutor.collapsePanel") : t("tutor.expandPanel")}
+              onClick={() => toggleTutor()}
+              className={cn(
+                "inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors",
+                tutorDrawerOpen
+                  ? "ks-glass-pill border-primary text-primary"
+                  : "ks-glass-surface text-foreground hover:bg-accent/65",
+              )}
+            >
+              {tutorDrawerOpen ? (
+                <PanelRightClose className="size-3.5 text-primary" />
+              ) : (
+                <PanelRightOpen className="size-3.5 text-primary" />
+              )}
+              <span className="hidden @min-[760px]/workspace:inline">{t("tutor.drawerTitle")}</span>
             </button>
 
             <QuickAppearancePopover />
@@ -707,6 +757,8 @@ export function AppShell() {
         </main>
       </div>
 
+      <TutorDrawer maxWidth={tutorMaxWidth} />
+
       {zenPeek && (
         <div className="pointer-events-none fixed inset-x-0 bottom-6 z-40 flex justify-center px-4">
           <button
@@ -726,7 +778,6 @@ export function AppShell() {
         onOpenChange={setSpotlightOpen}
       />
       <TaskDrawer />
-      <TutorDrawer />
       <OnboardingModal
         isOpen={onboardingOpen}
         onClose={() => {

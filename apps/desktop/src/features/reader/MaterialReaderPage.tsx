@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -142,25 +142,79 @@ function buildReaderSelectionPrompt(
   }
 }
 
+type ReaderPanel = "outline" | "search";
+type ReaderLayout = "wide" | "split" | "overlay";
+
+// Reserve room for the document after navigation and the docked tutor take their share.
+function readerLayout(width: number): ReaderLayout {
+  if (width >= 1024) return "wide";
+  return width >= 768 ? "split" : "overlay";
+}
+
 export function MaterialReaderPage() {
   const { materialId } = useParams<{ materialId: string }>();
-  const [showOutline, setShowOutline] = useState(true);
-  const [showSearch, setShowSearch] = useState(true);
+  const host = useRef<HTMLDivElement>(null);
+  const [layout, setLayout] = useState<ReaderLayout>("wide");
+  const [widePanels, setWidePanels] = useState({ outline: true, search: true });
+  const [splitPanel, setSplitPanel] = useState<ReaderPanel | null>("outline");
+  const [overlay, setOverlay] = useState<ReaderPanel | null>(null);
+
+  useLayoutEffect(() => {
+    const element = host.current;
+    if (!element) return;
+    const measure = (width: number) => {
+      if (!width) return;
+      const next = readerLayout(width);
+      setLayout(next);
+      if (next !== "overlay") setOverlay(null);
+    };
+    measure(element.clientWidth);
+    const observer = new ResizeObserver(([entry]) => {
+      if (entry) measure(entry.contentRect.width);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    if (!overlay) return;
+    const onEscape = (event: KeyboardEvent) => {
+      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+      event.preventDefault();
+      setOverlay(null);
+    };
+    window.addEventListener("keydown", onEscape, true);
+    return () => window.removeEventListener("keydown", onEscape, true);
+  }, [overlay]);
+
+  const visible = (panel: ReaderPanel) =>
+    layout === "wide" ? widePanels[panel] : (layout === "split" ? splitPanel : overlay) === panel;
+  const setPanel = (panel: ReaderPanel, open: boolean) => {
+    if (layout === "wide") setWidePanels((prev) => ({ ...prev, [panel]: open }));
+    else if (layout === "split") setSplitPanel(open ? panel : null);
+    else setOverlay(open ? panel : null);
+  };
 
   return (
-    <ReaderBody
-      key={materialId ?? ""}
-      materialId={materialId}
-      showOutline={showOutline}
-      onToggleOutline={() => setShowOutline((v) => !v)}
-      showSearch={showSearch}
-      onToggleSearch={() => setShowSearch((v) => !v)}
-      onOpenSidebar={() => setShowSearch(true)}
-    />
+    <div ref={host} className="@container/reader h-full min-w-0">
+      <ReaderBody
+        key={materialId ?? ""}
+        materialId={materialId}
+        layout={layout}
+        showOutline={visible("outline")}
+        onToggleOutline={() => setPanel("outline", !visible("outline"))}
+        showSearch={visible("search")}
+        onToggleSearch={() => setPanel("search", !visible("search"))}
+        onOpenSidebar={() => setPanel("search", true)}
+        onDismissOverlay={() => setOverlay(null)}
+      />
+    </div>
   );
 }
 
 interface ReaderBodyProps {
+  layout: ReaderLayout;
+  onDismissOverlay: () => void;
   materialId: string | undefined;
   showOutline: boolean;
   onToggleOutline: () => void;
@@ -170,6 +224,8 @@ interface ReaderBodyProps {
 }
 
 function ReaderBody({
+  layout,
+  onDismissOverlay,
   materialId,
   showOutline,
   onToggleOutline,
@@ -341,9 +397,10 @@ function ReaderBody({
         ann.noteText.trim() ||
         t("reader.annotations.bookmarkTitle", { page: ann.page });
       const back = ann.quoteText.trim() ? ann.noteText.trim() : "";
+      onDismissOverlay();
       setFlashcardSeed({ front, back });
     },
-    [t],
+    [onDismissOverlay, t],
   );
 
   const handleAnnotationToTutor = useCallback(
@@ -352,6 +409,7 @@ function ReaderBody({
       const secs = detailQuery.data?.sections ?? [];
       if (!mat) return;
       const deepest = findDeepestSection(secs, ann.page);
+      onDismissOverlay();
       const excerpt = ann.quoteText.trim() || ann.noteText.trim();
       const draftPrompt = excerpt
         ? buildReaderSelectionPrompt("explain", excerpt, i18n.language)
@@ -369,7 +427,7 @@ function ReaderBody({
         { draftPrompt },
       );
     },
-    [detailQuery.data?.material, detailQuery.data?.sections, i18n.language, openTutor, researchPaper],
+    [detailQuery.data?.material, detailQuery.data?.sections, i18n.language, onDismissOverlay, openTutor, researchPaper],
   );
 
   const saveQuickNoteMutation = useMutation({
@@ -618,10 +676,12 @@ function ReaderBody({
   };
 
   const handleSelectSection = (section: SectionNode) => {
+    onDismissOverlay();
     jumpToPage(Math.max(1, section.pageStart), { sectionId: section.id, hit: null });
   };
 
   const handleSelectHit = (hit: SearchHit) => {
+    onDismissOverlay();
     if (hit.materialId !== materialId) {
       navigate(
         `/reader/${hit.materialId}?page=${Math.max(1, hit.pageStart)}&chunkId=${encodeURIComponent(hit.chunkId)}`,
@@ -780,8 +840,8 @@ function ReaderBody({
   );
 
   return (
-    <div className="flex h-full flex-col overflow-hidden" data-testid="material-reader-page">
-      <header className="ks-glass-dense flex flex-wrap items-center justify-between gap-3 border-b border-border px-4 py-2.5">
+    <div className="flex h-full flex-col overflow-hidden" data-testid="material-reader-page" data-layout={layout}>
+      <header className="ks-glass-dense flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
         <div className="flex min-w-0 items-center gap-2.5">
           <Button
             type="button"
@@ -791,11 +851,11 @@ function ReaderBody({
             aria-label={t("reader.back")}
           >
             <ArrowLeft className="size-4" />
-            {t("reader.back")}
+            <span className="hidden @min-[800px]/reader:inline">{t("reader.back")}</span>
           </Button>
-          <h1 className="truncate text-base font-semibold">{material.title}</h1>
-          <Badge className="uppercase">{material.kind}</Badge>
-          <Badge className="bg-muted">{t("common.pages", { count: totalPages })}</Badge>
+          <h1 title={material.title} className="truncate text-base font-semibold">{material.title}</h1>
+          <Badge className="hidden uppercase @min-[720px]/reader:inline-flex">{material.kind}</Badge>
+          <Badge className="hidden bg-muted @min-[720px]/reader:inline-flex">{t("common.pages", { count: totalPages })}</Badge>
         </div>
 
         <div className="flex shrink-0 items-center gap-2">
@@ -804,6 +864,8 @@ function ReaderBody({
             variant="outline"
             size="sm"
             data-testid="reader-ask-tutor-btn"
+            aria-label={t("tutor.askAction")}
+            title={t("tutor.askAction")}
             onClick={() => {
               const selectedText =
                 (typeof window !== "undefined"
@@ -822,25 +884,33 @@ function ReaderBody({
             }}
           >
             <Sparkles className="size-4 text-primary" />
-            {t("tutor.askAction")}
+            <span className="hidden @min-[610px]/reader:inline">{t("tutor.askAction")}</span>
           </Button>
           <Button
             type="button"
             variant={showOutline ? "secondary" : "outline"}
             size="sm"
+            data-testid="reader-toggle-outline"
+            aria-label={t("reader.outline")}
+            title={t("reader.outline")}
+            aria-pressed={showOutline}
             onClick={onToggleOutline}
           >
             <PanelLeft className="size-4" />
-            {t("reader.outline")}
+            <span className="hidden @min-[840px]/reader:inline">{t("reader.outline")}</span>
           </Button>
           <Button
             type="button"
             variant={showSearch ? "secondary" : "outline"}
             size="sm"
+            data-testid="reader-toggle-search"
+            aria-label={t("reader.search")}
+            title={t("reader.search")}
+            aria-pressed={showSearch}
             onClick={onToggleSearch}
           >
             <Search className="size-4" />
-            {t("reader.search")}
+            <span className="hidden @min-[840px]/reader:inline">{t("reader.search")}</span>
           </Button>
         </div>
       </header>
@@ -854,7 +924,7 @@ function ReaderBody({
         extraWarnings.length > 0 ||
         activeCitation ||
         showMissingCitationBanner) && (
-        <div className="ks-glass-dense space-y-2 border-b border-border px-4 py-2.5">
+        <div className="ks-glass-dense max-h-[30%] shrink-0 space-y-2 overflow-y-auto border-b border-border px-4 py-2.5 [overflow-wrap:anywhere]">
           {hasVisionWarning && (
             <VisionSkippedBanner reason={visionBannerReason} />
           )}
@@ -978,9 +1048,21 @@ function ReaderBody({
         </div>
       )}
 
-      <div className="flex min-h-0 flex-1 overflow-hidden">
+      <div className="relative flex min-h-0 flex-1 overflow-hidden">
+        {layout === "overlay" && (showOutline || showSearch) && (
+          <button
+            type="button"
+            className="absolute inset-0 z-20 bg-black/15"
+            aria-label={t("common.close")}
+            data-testid="reader-panel-backdrop"
+            onClick={onDismissOverlay}
+          />
+        )}
         {showOutline && (
-          <div className="w-56 shrink-0 overflow-hidden xl:w-64">
+          <div className={cn(
+            "w-56 shrink-0 overflow-hidden @min-[1160px]/reader:w-64",
+            layout === "overlay" && "absolute inset-y-0 left-0 z-30 bg-background shadow-lg",
+          )}>
             <OutlineSidebar
               sections={sections}
               currentPage={currentPage}
@@ -994,7 +1076,12 @@ function ReaderBody({
           </div>
         )}
 
-        <div ref={readerRegionRef} className="relative min-w-0 flex-1 overflow-hidden">
+        <div
+          ref={readerRegionRef}
+          data-testid="reader-region"
+          inert={layout === "overlay" && (showOutline || showSearch)}
+          className="@container/document relative min-w-0 flex-1 overflow-hidden"
+        >
           {material.parseStatus === "failed" ? (
             textContent?.trim() ? (
               <TextReader
@@ -1224,7 +1311,12 @@ function ReaderBody({
         </div>
 
         {showSearch && (
-          <aside className="ks-glass-surface flex w-64 min-w-0 shrink-0 flex-col overflow-hidden border-l p-3 xl:w-80">
+          <aside className={cn(
+            "flex w-72 min-w-0 shrink-0 flex-col overflow-hidden border-l p-3 @min-[1160px]/reader:w-80",
+            layout === "overlay"
+              ? "absolute inset-y-0 right-0 z-30 max-w-[90%] bg-background shadow-lg"
+              : "ks-glass-surface",
+          )}>
             <div
               role="tablist"
               data-testid="reader-right-tabs"
@@ -1291,7 +1383,10 @@ function ReaderBody({
                 <PaperNotesPanel
                   paper={researchPaper}
                   currentPage={currentPage}
-                  onJumpToPage={(page) => jumpToPage(page)}
+                  onJumpToPage={(page) => {
+                    onDismissOverlay();
+                    jumpToPage(page);
+                  }}
                 />
               ) : rightTab === "annotations" ? (
                 <AnnotationsSidebar
@@ -1300,7 +1395,10 @@ function ReaderBody({
                   annotations={annotations}
                   isLoading={annotationsQuery.isLoading}
                   focusedAnnotationId={focusedAnnotationId}
-                  onJumpToPage={(page) => jumpToPage(page)}
+                  onJumpToPage={(page) => {
+                    onDismissOverlay();
+                    jumpToPage(page);
+                  }}
                   onCreateAnnotation={(input) => createAnnotationMutation.mutateAsync(input)}
                   onUpdateAnnotation={(input) => updateAnnotationMutation.mutateAsync(input)}
                   onDeleteAnnotation={(id) => deleteAnnotationMutation.mutateAsync(id)}

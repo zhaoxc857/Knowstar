@@ -151,6 +151,7 @@ export function QuizRunner({
   const rawIndex = activeQuestionId ? questionIds.indexOf(activeQuestionId) : -1;
   const index = rawIndex >= 0 ? rawIndex : 0;
   const currentQuestionId = questionIds[index] ?? "";
+  const questionStart = useRef<HTMLDivElement>(null);
   const currentQuestionIdRef = useRef(currentQuestionId);
   currentQuestionIdRef.current = currentQuestionId;
 
@@ -159,6 +160,13 @@ export function QuizRunner({
     queryFn: () => api.questionGet(currentQuestionId),
     enabled: Boolean(currentQuestionId),
   });
+
+  // When switching from a long bank or attempt history, bring the question and controls into view.
+  useEffect(() => {
+    if (questionQuery.data?.id === currentQuestionId) {
+      questionStart.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [currentQuestionId, questionQuery.data?.id]);
 
   const attemptsQuery = useQuery({
     queryKey: ["attempts", { questionId: currentQuestionId }],
@@ -511,7 +519,7 @@ export function QuizRunner({
   };
 
   return (
-    <div className="space-y-4" data-testid="practice-quiz-runner">
+    <div className="min-w-0 space-y-4 [overflow-wrap:anywhere]" data-testid="practice-quiz-runner">
       <div className="ks-glass-chrome flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-3">
         <Button type="button" variant="ghost" size="sm" onClick={onBackToBank}>
           <ArrowLeft className="size-4" />
@@ -525,7 +533,7 @@ export function QuizRunner({
               total: questionIds.length,
             })}
           </span>
-          <span className="hidden text-[11px] font-normal text-muted-foreground sm:inline">
+          <span className="hidden text-[11px] font-normal text-muted-foreground @min-[820px]/practice:inline">
             {t("practice.shortcuts.barHint")}
           </span>
         </div>
@@ -544,7 +552,7 @@ export function QuizRunner({
             <span>{t("practice.runner.prev")}</span>
             <kbd
               aria-hidden="true"
-              className="rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+              className="hidden rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground @min-[640px]/practice:inline"
             >
               ←
             </kbd>
@@ -564,7 +572,7 @@ export function QuizRunner({
             <ChevronRight className="size-4" />
             <kbd
               aria-hidden="true"
-              className="rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground"
+              className="hidden rounded border border-border/70 bg-muted/60 px-1 py-0.5 font-mono text-[10px] leading-none text-muted-foreground @min-[640px]/practice:inline"
             >
               →
             </kbd>
@@ -580,7 +588,7 @@ export function QuizRunner({
         </div>
       ) : q ? (
         <>
-          <Card data-testid={`quiz-question-${q.id}`}>
+          <Card ref={questionStart} className="scroll-mt-20" data-testid={`quiz-question-${q.id}`}>
             <CardHeader className="pb-3">
               <div className="flex flex-wrap items-center gap-1.5">
                 <Badge>{t(`practice.kinds.${q.kind}`)}</Badge>
@@ -590,7 +598,7 @@ export function QuizRunner({
                 {q.kpIds.map((kid) => {
                   const kp = kpById.get(kid);
                   return kp ? (
-                    <Badge key={kid} className="border-primary/30 bg-primary/10 text-primary">
+                    <Badge key={kid} className="max-w-full whitespace-normal [overflow-wrap:anywhere] border-primary/30 bg-primary/10 text-primary">
                       {kp.title}
                     </Badge>
                   ) : null;
@@ -602,7 +610,21 @@ export function QuizRunner({
               <DocRenderer content={q.stem} autoResolveCitations={false} />
 
               <div className="space-y-2">
-                <Label>{t("practice.runner.answerLabel")}</Label>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <Label htmlFor={isTextEntryKind ? "quiz-answer" : undefined}>{t("practice.runner.answerLabel")}</Label>
+                  {isSubjective && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      aria-pressed={showMathPreview}
+                      onClick={() => setShowMathPreview((p) => !p)}
+                    >
+                      <Eye className="size-3.5" />
+                      {t("practice.runner.mathPreviewToggle")}
+                    </Button>
+                  )}
+                </div>
 
                 {isSingleChoice && (
                   <div className="space-y-2.5">
@@ -690,6 +712,7 @@ export function QuizRunner({
                 {q.kind === "fill_blank" && (
                   <div className="space-y-1.5">
                     <Input
+                      id="quiz-answer"
                       value={textAnswer}
                       onChange={(e) => setTextAnswer(e.target.value)}
                       onKeyDown={handleFillBlankKeyDown}
@@ -704,26 +727,14 @@ export function QuizRunner({
                 {isSubjective && (
                   <div className="space-y-2">
                     <Textarea
+                      id="quiz-answer"
+                      className="max-h-[45vh] @max-[640px]/practice:h-24"
                       rows={5}
                       value={textAnswer}
                       onChange={(e) => setTextAnswer(e.target.value)}
                       onKeyDown={handleSubjectiveKeyDown}
                       placeholder={t("practice.runner.answerPlaceholder")}
                     />
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="sm"
-                        onClick={() => setShowMathPreview((p) => !p)}
-                      >
-                        <Eye className="size-3.5" />
-                        {t("practice.runner.mathPreviewToggle")}
-                      </Button>
-                      <span className="text-[11px] text-muted-foreground">
-                        {t("practice.shortcuts.textSubmitHint")}
-                      </span>
-                    </div>
                     {showMathPreview && textAnswer.trim() && (
                       <div className="rounded-lg border border-border bg-muted/30 p-3">
                         <DocRenderer content={textAnswer} autoResolveCitations={false} />

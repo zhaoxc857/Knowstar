@@ -349,6 +349,7 @@ describe("Tutor context integrations", () => {
     expect(state.isOpen).toBe(true);
     expect(state.context.scopeType).toBe("paper");
     expect(state.context.scopeId).toBe("paper_42");
+    expect(state.context.paperProjectId).toBe("proj_9");
     expect(state.context.artifactId).toBe("art_paper");
     first.unmount();
 

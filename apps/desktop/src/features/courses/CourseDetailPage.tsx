@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowLeft, BookOpen, BookOpenCheck, ExternalLink, FileText, Sparkles, Trash2 } from "lucide-react";
+import { AlertTriangle, ArrowLeft, BookOpen, BookOpenCheck, Ellipsis, ExternalLink, FileText, Search, Sparkles, Trash2 } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { EmptyState, PageHeader } from "@/components/common";
+import { EmptyState } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import {
   buildPracticeTabSearchParams,
@@ -40,6 +40,8 @@ export function CourseDetailPage() {
     ? (rawTab as CourseTab)
     : "materials";
 
+  const [managedId, setManagedId] = useState<string | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [moveTargets, setMoveTargets] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDeleteMaterial, setConfirmDeleteMaterial] = useState<Material | null>(null);
@@ -116,48 +118,56 @@ export function CourseDetailPage() {
   }
 
   return (
-    <div className="space-y-6">
-      <div>
-        <Link to="/courses" className={buttonVariants({ variant: "ghost", size: "sm" })}>
-          <ArrowLeft className="size-4" />
-          {t("courses.backToCourses")}
-        </Link>
-      </div>
-
-      <PageHeader
-        title={course.title}
-        description={course.description ?? undefined}
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <Button
-              type="button"
-              size="sm"
-              data-testid="course-generate-review-doc-btn"
-              disabled={readyMaterials.length === 0}
-              onClick={() => setReviewModalOpen(true)}
-            >
-              <BookOpenCheck className="size-3.5" />
-              {t("review.studyGuide.ctaButton")}
-            </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="course-ask-tutor-btn"
-              onClick={() =>
-                openTutor({
-                  scopeType: "course",
-                  scopeId: course.id,
-                  label: course.title,
-                })
-              }
-            >
-              <Sparkles className="size-3.5 text-primary" />
-              {t("tutor.askAction")}
-            </Button>
+    <div className="@container/course min-w-0 space-y-4">
+      <div className="ks-glass-header-plinth ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3">
+        <div className="flex min-w-0 flex-1 items-center gap-2">
+          <Link
+            to="/courses"
+            aria-label={t("courses.backToCourses")}
+            title={t("courses.backToCourses")}
+            className={buttonVariants({ variant: "outline", size: "icon", className: "shrink-0" })}
+          >
+            <ArrowLeft />
+          </Link>
+          <div className="min-w-0">
+            <h1 className="line-clamp-2 text-xl font-semibold tracking-tight [overflow-wrap:anywhere]" title={course.title}>
+              {course.title}
+            </h1>
+            {activeTab === "materials" && course.description && (
+              <p className="mt-1 line-clamp-2 text-sm text-muted-foreground [overflow-wrap:anywhere]" title={course.description}>
+                {course.description}
+              </p>
+            )}
           </div>
-        }
-      />
+        </div>
+        <div className="flex shrink-0 items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="course-generate-review-doc-btn"
+            title={t("review.studyGuide.ctaButton")}
+            aria-label={t("review.studyGuide.ctaButton")}
+            disabled={readyMaterials.length === 0}
+            onClick={() => setReviewModalOpen(true)}
+          >
+            <BookOpenCheck className="text-primary" />
+            <span className="hidden @min-[720px]/course:inline">{t("review.studyGuide.ctaButton")}</span>
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="course-ask-tutor-btn"
+            title={t("tutor.askAction")}
+            aria-label={t("tutor.askAction")}
+            onClick={() => openTutor({ scopeType: "course", scopeId: course.id, label: course.title })}
+          >
+            <Sparkles className="text-primary" />
+            <span className="hidden @min-[720px]/course:inline">{t("tutor.askAction")}</span>
+          </Button>
+        </div>
+      </div>
 
       <LearningWorkspaceTabs
         tabs={COURSE_TABS}
@@ -169,39 +179,7 @@ export function CourseDetailPage() {
 
       {activeTab === "materials" && (
         <>
-          <MaterialImportPanel
-            courseId={course.id}
-            onGenerateReviewDoc={() => setReviewModalOpen(true)}
-          />
-
-          {readyMaterials.length > 0 && (
-            <div
-              data-testid="course-review-doc-banner"
-              className="ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-primary/25 px-4 py-3"
-            >
-              <div className="min-w-0 space-y-0.5">
-                <div className="flex items-center gap-2 text-sm font-semibold text-foreground">
-                  <BookOpenCheck className="size-4 shrink-0 text-primary" />
-                  <span>
-                    {t("review.studyGuide.courseBannerTitle", { count: readyMaterials.length })}
-                  </span>
-                </div>
-                <p className="text-xs text-muted-foreground">
-                  {t("review.studyGuide.courseBannerDesc")}
-                </p>
-              </div>
-              <Button
-                type="button"
-                size="sm"
-                data-testid="course-banner-generate-review-btn"
-                onClick={() => setReviewModalOpen(true)}
-                className="shrink-0"
-              >
-                <Sparkles className="size-3.5" />
-                {t("review.studyGuide.ctaButton")}
-              </Button>
-            </div>
-          )}
+          <MaterialImportPanel courseId={course.id} compact prominentActions />
 
           {actionError && (
             <div
@@ -213,10 +191,28 @@ export function CourseDetailPage() {
             </div>
           )}
 
-          <div className="grid gap-6 lg:grid-cols-3">
-            <section className="min-w-0 space-y-3 lg:col-span-2">
-              <h2 className="text-base font-semibold">{t("courses.materialsTitle")}</h2>
-
+          <div className="flex items-center justify-between gap-2">
+            <h2 className="flex flex-wrap items-center gap-2 text-base font-semibold">
+              {t("courses.materialsTitle")}
+              <span className="text-sm font-normal text-muted-foreground tabular-nums">
+                {t("courses.materialCount", { count: materials.length })}
+              </span>
+            </h2>
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="@min-[860px]/course:hidden"
+              onClick={() => setSearchOpen(!searchOpen)}
+              aria-controls="course-search-panel"
+              aria-expanded={searchOpen}
+            >
+              <Search />
+              {t("search.title")}
+            </Button>
+          </div>
+          <div className="grid items-start gap-4 @min-[860px]/course:grid-cols-[minmax(0,1fr)_19rem]">
+            <section className="min-w-0">
               {materials.length === 0 ? (
                 <EmptyState
                   icon={FileText}
@@ -229,10 +225,10 @@ export function CourseDetailPage() {
                     const targetId = moveTargets[m.id] ?? otherCourses[0]?.id ?? "";
                     return (
                       <Card key={m.id} data-testid={`material-card-${m.id}`} className="min-w-0">
-                        <CardHeader className="pb-3">
-                          <div className="flex flex-wrap items-start justify-between gap-2">
-                            <div className="min-w-0 space-y-1">
-                              <CardTitle className="truncate text-base">{m.title}</CardTitle>
+                        <CardHeader className="p-4">
+                          <div className="flex flex-wrap items-center justify-between gap-3">
+                            <div className="min-w-0 flex-[1_1_13rem] space-y-1.5">
+                              <CardTitle title={m.title} className="line-clamp-2 text-base [overflow-wrap:anywhere]">{m.title}</CardTitle>
                               <div className="flex flex-wrap items-center gap-1.5">
                                 <Badge className="uppercase">{m.kind}</Badge>
                                 <Badge className="bg-muted">
@@ -253,51 +249,72 @@ export function CourseDetailPage() {
                             <div className="flex items-center gap-1.5">
                               <Link
                                 to={`/reader/${m.id}`}
-                                className={buttonVariants({ size: "sm" })}
+                                aria-label={t("courses.openReader")}
+                                title={t("courses.openReader")}
+                                className={buttonVariants({ variant: "outline", size: "sm" })}
                               >
                                 <ExternalLink className="size-3.5" />
-                                {t("courses.openReader")}
+                                <span className="hidden @min-[600px]/course:inline">{t("courses.openReader")}</span>
                               </Link>
                               <Button
                                 type="button"
                                 variant="ghost"
                                 size="icon"
-                                aria-label={t("common.delete")}
-                                disabled={deleteMutation.isPending}
-                                onClick={() => setConfirmDeleteMaterial(m)}
+                                aria-label={t("courses.manageMaterial")}
+                                title={t("courses.manageMaterial")}
+                                data-testid={`material-manage-${m.id}`}
+                                aria-expanded={managedId === m.id}
+                                aria-controls={managedId === m.id ? `material-actions-${m.id}` : undefined}
+                                onClick={() => setManagedId(managedId === m.id ? null : m.id)}
                               >
-                                <Trash2 className="size-4 text-destructive" />
+                                <Ellipsis />
                               </Button>
                             </div>
                           </div>
                         </CardHeader>
 
-                        {otherCourses.length > 0 && (
-                          <CardContent className="flex flex-wrap items-center gap-2 pt-0">
-                            <Select
-                              value={targetId}
-                              onChange={(e) =>
-                                setMoveTargets((prev) => ({ ...prev, [m.id]: e.target.value }))
-                              }
-                              aria-label={t("courses.moveToCourse")}
-                              className="h-8 max-w-xs text-xs"
-                            >
-                              {otherCourses.map((oc) => (
-                                <option key={oc.id} value={oc.id}>
-                                  {oc.title}
-                                </option>
-                              ))}
-                            </Select>
+                        {managedId === m.id && (
+                          <CardContent id={`material-actions-${m.id}`} className="flex flex-wrap items-center gap-2 border-t p-3">
+                            {otherCourses.length > 0 && (
+                              <>
+                                <Select
+                                  value={targetId}
+                                  onChange={(e) =>
+                                    setMoveTargets((prev) => ({ ...prev, [m.id]: e.target.value }))
+                                  }
+                                  aria-label={t("courses.moveToCourse")}
+                                  className="h-8 min-w-0 flex-[1_1_10rem] text-sm"
+                                >
+                                  {otherCourses.map((oc) => (
+                                    <option key={oc.id} value={oc.id}>
+                                      {oc.title}
+                                    </option>
+                                  ))}
+                                </Select>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  disabled={!targetId || moveMutation.isPending}
+                                  onClick={() =>
+                                    moveMutation.mutate({ materialId: m.id, targetCourseId: targetId })
+                                  }
+                                >
+                                  {t("courses.moveToCourse")}
+                                </Button>
+                              </>
+                            )}
                             <Button
                               type="button"
-                              variant="outline"
+                              variant="ghost"
                               size="sm"
-                              disabled={!targetId || moveMutation.isPending}
-                              onClick={() =>
-                                moveMutation.mutate({ materialId: m.id, targetCourseId: targetId })
-                              }
+                              className="ml-auto text-destructive"
+                              aria-label={t("common.delete")}
+                              disabled={deleteMutation.isPending}
+                              onClick={() => setConfirmDeleteMaterial(m)}
                             >
-                              {t("courses.moveToCourse")}
+                              <Trash2 />
+                              {t("common.delete")}
                             </Button>
                           </CardContent>
                         )}
@@ -308,7 +325,10 @@ export function CourseDetailPage() {
               )}
             </section>
 
-            <aside className="ks-glass-chrome min-w-0 rounded-2xl border p-4">
+            <aside
+              id="course-search-panel"
+              className={`ks-glass-chrome order-first min-w-0 rounded-2xl border p-4 @min-[860px]/course:order-last @min-[860px]/course:block ${searchOpen ? "" : "hidden"}`}
+            >
               <SearchPanel
                 courseId={course.id}
                 onSelectHit={(hit) =>

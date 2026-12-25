@@ -1,6 +1,7 @@
 {
   "app": {
-    "tagline": "AI 学习与科研工作台"
+    "tagline": "AI 学习与科研工作台",
+    "shortTagline": "AI 学习与科研"
   },
   "nav": {
     "home": "首页",
@@ -96,9 +97,9 @@
       "managePlans": "管理计划"
     },
     "hero": {
-      "greetingMorning": "上午好，今天想攻克哪部分知识？",
-      "greetingAfternoon": "下午好，有什么学习或科研任务要交给我？",
-      "greetingEvening": "晚上好，准备好开启高效专注学习了吗？",
+      "greetingMorning": "上午好，今天想学点什么？",
+      "greetingAfternoon": "下午好，接着研究什么？",
+      "greetingEvening": "晚上好，想回顾些什么？",
       "pills": {
         "importCourseware": "导入课件",
         "reviewStudio": "复习工作台",
@@ -106,22 +107,22 @@
         "newPlan": "新建计划",
         "researchLibrary": "文献与 Zotero"
       },
-      "tryLabel": "试试：",
+      "tryLabel": "更多灵感",
       "starters": {
-        "reviewGuide": "一键汇总多份课件复习导学",
-        "clipArticle": "剪藏技术博客或讲义网页",
-        "examSprint": "制定 7 天考前冲刺计划",
-        "paperScout": "检索 arXiv 前沿论文"
+        "reviewGuide": "把课件整理成复习提纲",
+        "clipArticle": "收藏一篇文章",
+        "examSprint": "安排考前一周的复习",
+        "paperScout": "查找 arXiv 论文"
       },
-      "contextCourses": "{{count}} 门活跃课程",
+      "contextCourses": "{{count}} 门课程",
       "contextToday": "今日任务 {{done}}/{{total}}",
       "contextModelReady": "主模型：{{model}}",
-      "contextModelUnset": "未配置大模型 · 点击配置",
-      "composerPlaceholder": "搜索课程、资料与文档，粘贴 https:// 链接一键剪藏，或输入学习指令…",
+      "contextModelUnset": "设置 AI 模型",
+      "composerPlaceholder": "搜索课程、资料或计划，或粘贴网页链接",
       "composerUrlDetected": "已识别网页链接 · 按回车一键剪藏",
       "composerSubmitLabel": "执行或跳转",
-      "composerAllCourses": "全部星域 / 自动归档",
-      "composerNoMatches": "无本地匹配项 · 按回车前往复习工作台",
+      "composerAllCourses": "全部课程",
+      "composerNoMatches": "没有找到匹配项，按回车打开复习工作台",
       "resultKindCourse": "课程",
       "resultKindMaterial": "资料",
       "resultKindPlan": "计划",
@@ -175,9 +176,12 @@
     }
   },
   "courses": {
+    "dropHint": "拖入课件，或选择文件和文件夹批量导入。",
+    "manageMaterial": "管理资料",
+    "importOptions": "更多导入选项",
     "title": "课程",
     "empty": "还没有课程",
-    "emptyDesc": "创建一个课程来整理你的课件、讲义与学习资料。",
+    "emptyDesc": "创建第一门课程，把课件、讲义和练习放在一起。",
     "createTitle": "新建课程",
     "editTitle": "编辑课程",
     "courseTitle": "课程名称",
@@ -200,7 +204,9 @@
       "all": "全部课程",
       "withMaterials": "含资料",
       "emptyOnly": "待导入",
-      "searchPlaceholder": "筛选课程名称或简介…"
+      "searchPlaceholder": "筛选课程名称或简介…",
+      "noMatches": "没找到符合条件的课程",
+      "clear": "清除筛选"
     },
     "kpi": {
       "totalCourses": "课程总数",
@@ -293,7 +299,7 @@
   },
   "import": {
     "title": "导入资料",
-    "dropHint": "点击选择单本课本或批量多选全部课件、将文件拖放到此处，或输入本地文件路径",
+    "dropHint": "拖入文件，或从下方选择文件、文件夹或本地路径。",
     "dropping": "松开鼠标以导入文件",
     "browse": "选择文件",
     "browseFolder": "导入文件夹",
@@ -301,7 +307,7 @@
     "fileFilterName": "学习资料",
     "pathLabel": "文件路径",
     "pathPlaceholder": "例如 C:\\docs\\lecture1.pdf 或 /path/to/slides.pptx",
-    "enableVision": "启用图像理解（可选，调用视觉模型解析公式与图表，会消耗额度且导入更慢）",
+    "enableVision": "启用图像理解（可选）。会将页面或图片发送给所选模型，可能消耗额度并延长导入时间。",
     "start": "导入",
     "importing": "导入中…",
     "progress": "{{stage}} ({{done}}/{{total}})",
@@ -375,11 +381,11 @@
   },
   "search": {
     "title": "检索与引用",
-    "placeholder": "输入关键词或概念问题进行混合检索…",
+    "placeholder": "输入关键词或问题",
     "submit": "检索",
     "searching": "检索中…",
-    "empty": "未找到相关段落。",
-    "idle": "输入检索词，快速定位原文段落并跳转到对应页码。",
+    "empty": "没有找到相关段落，试试更短的关键词。",
+    "idle": "选中搜索结果，就能跳到原文所在页。",
     "notReady": "该资料尚未完成索引，请等待导入完成或点击上方“重新解析索引”后再进行检索。",
     "pageBadge": "第 {{page}} 页",
     "pageRangeBadge": "第 {{start}}-{{end}} 页",
@@ -735,8 +741,8 @@
   "playground": {
     "title": "模型试运行",
     "desc": "验证模型配置、RAG 原文引用与持久化会话。",
-    "placeholder": "输入问题，Enter 发送，Shift+Enter 换行",
-    "noModel": "尚未为该角色配置模型。",
+    "placeholder": "输入问题…",
+    "noModel": "选好模型，就可以开始对话。",
     "goSettings": "前往设置",
     "reasoning": "思考过程",
     "role": "使用角色",
@@ -774,14 +780,18 @@
   "tutor": {
     "askAction": "问 AI 助教",
     "drawerTitle": "AI 助教",
+    "expandPanel": "展开右侧 AI 助教",
+    "collapsePanel": "收起右侧 AI 助教",
+    "resizePanel": "拖拽调整 AI 助教面板宽度（双击重置）",
     "openInPlayground": "在试运行页全屏打开",
     "newSession": "新对话",
     "sessionSelect": "切换会话",
     "deleteSession": "删除会话",
     "deleteSessionConfirm": "确定删除助教会话“{{title}}”？",
-    "placeholder": "结合当前学习内容向助教提问（Enter 发送，Shift+Enter 换行）…",
-    "emptyTitle": "基于当前上下文的专属答疑",
-    "emptyDesc": "回答会自动检索相关原文段落并附上可点击的页码引用。",
+    "placeholder": "结合当前学习内容提问…",
+    "inputHint": "Enter 发送，Shift+Enter 换行",
+    "emptyTitle": "想弄懂哪一点？",
+    "emptyDesc": "从一个概念或一道题开始。有原文引用时，点击页码就能回到资料。",
     "citationsTitle": "参考原文（{{count}}）",
     "selectionLabel": "已引用选中片段",
     "clearSelection": "移除引用片段",
@@ -798,7 +808,9 @@
       "explainSelection": "详细解释我选中的这段内容和公式推导",
       "diagnoseMistake": "帮我分析这道错题为什么会做错，并给出同类题解题思路",
       "explainArtifact": "结合原文帮我梳理这份文档的重难点与易错点"
-    }
+    },
+    "setupTitle": "先选择一个 AI 模型",
+    "globalDesc": "可以试着问「能用一个例子解释这个概念吗？」"
   },
   "settings": {
     "title": "设置",
@@ -897,17 +909,17 @@
       "deleteConfirm": "确定删除服务商“{{name}}”及其 API Key？",
       "failover": {
         "title": "自动故障转移（备用模型）",
-        "desc": "主服务商遭遇 429 限流、5xx 或网络故障时，熔断器将自动切换至该角色对应的备用模型。",
+        "desc": "仅任务型 Agent 在首次输出前遇到限流、服务端错误或网络故障时切换。对话和直接生成仍使用指定模型。",
         "label": "{{role}}备用模型",
         "none": "未配置（仅使用主模型）"
       },
       "budget": {
         "title": "月度费用预算保护",
-        "desc": "按当月估算消耗（人民币）实时防护，达到 80% 发出预警；开启硬性停止后超额将拦截新调用。",
+        "desc": "按本月已记录的估算费用计算，用量达到预算的 80% 时写入预警日志。",
         "limitLabel": "月度预算上限（CNY）",
         "limitPlaceholder": "留空表示不限制（例如：100）",
         "hardStopLabel": "超出预算时硬性停止新的 LLM 请求",
-        "hardStopHint": "关闭时仅记录预警，不中断正在进行的学习与科研任务。",
+        "hardStopHint": "达到预算后停止新请求，已发出的请求仍会完成。通过回环地址访问的本地模型不受此限制。",
         "apply": "保存预算",
         "clear": "取消限制",
         "saved": "预算配置已保存",
@@ -967,15 +979,15 @@
       "installed": "更新已安装完成"
     },
     "updateError": "检查更新失败：{{message}}",
-    "modelsTitle": "本地离线 ONNX 模型（向量检索与 OCR）",
-    "modelsDesc": "一键下载或校验离线 bge-m3 稠密向量模型与 RapidOCR 扫描件识别模型（自动切换多源镜像并校验哈希）。",
+    "modelsTitle": "本地语义检索与扫描识别",
+    "modelsDesc": "下载 bge-m3 可离线检索资料。扫描识别单独使用系统 OCR，或在你允许时调用视觉模型。",
     "modelBgeM3": "bge-m3 INT8 语义向量模型",
-    "modelRapidOcr": "RapidOCR v4 扫描识别模型",
+    "modelRapidOcr": "扫描识别能力（本地或模型）",
     "modelReady": "已就绪",
     "modelMissing": "未安装",
     "downloadModels": "一键下载缺失模型",
     "redownloadModels": "校验 / 重新下载",
-    "modelsDownloadSuccess": "本地离线模型已就绪：{{path}}",
+    "modelsDownloadSuccess": "向量模型已就绪，保存在 {{path}}",
     "appearance": {
       "presetsTitle": "主题预设与液态玻璃风格",
       "presetsDesc": "选择 iOS 26 风格半透明毛玻璃预设，或在下方自由调节壁纸与视觉参数。",
@@ -1168,7 +1180,8 @@
         "backupSchemaIncompatible": "该备份由更高版本的 KnowStar 架构创建，请先升级应用",
         "syncNotConfigured": "尚未配置个人云端同步"
       }
-    }
+    },
+    "ocrUnavailable": "暂不可用"
   },
   "errors": {
     "provider_not_found": "找不到该服务商",
@@ -1207,6 +1220,7 @@
     "review_card_not_found": "找不到该复习卡片",
     "plan_task_not_found": "找不到该每日计划任务",
     "tutor_session_not_found": "找不到该助教会话",
+    "tutor_empty_page": "暂时无法总结此页",
     "stream_not_found": "找不到该流式响应任务",
     "template_not_found": "找不到该交互式模板",
     "sandbox_invalid": "交互式 HTML 包含不安全或不支持的脚本引用",
@@ -1220,7 +1234,8 @@
     "invalid_pdf": "下载内容不是有效的 PDF 文件",
     "bibtex_parse_failed": "参考文献格式解析失败",
     "zotero_import_failed": "Zotero 导入失败",
-    "unknown": "未知错误"
+    "unknown": "未知错误",
+    "tutor_busy": "当前对话正在回复，请稍后再发送。"
   },
   "doc": {
     "callout": {
@@ -1339,8 +1354,10 @@
       "resume": "继续恢复",
       "retryFailed": "重试失败步骤",
       "openArtifact": "打开生成文档",
-      "openApproval": "前往课题审批"
-    }
+      "openApproval": "前往课题审批",
+      "approve": "批准并继续"
+    },
+    "checkpointHint": "请核对以下内容。批准后，任务会继续执行。"
   },
   "kp": {
     "searchPlaceholder": "筛选知识点标题、摘要或标签…",
@@ -1512,6 +1529,17 @@
     }
   },
   "practice": {
+    "tools": {
+      "bank": "练习题库",
+      "generate": "生成练习",
+      "exam": "导入试卷",
+      "transfer": "迁移挑战",
+      "filters": "筛选",
+      "reset": "清除筛选",
+      "noMatches": "没有符合条件的题目",
+      "changeFilters": "请调整或清除筛选条件。",
+      "advanced": "高级设置 · 出题重心、知识点与技能"
+    },
     "tabs": {
       "bank": "题库与出题",
       "quiz": "在线答题"
@@ -1583,7 +1611,7 @@
       "filterKp": "全部知识点",
       "startQuiz": "开始刷题（{{count}}）",
       "empty": "题库暂无题目",
-      "emptyDesc": "可在上方生成分层练习题或导入往年真题卷开始练习。",
+      "emptyDesc": "用「生成练习」根据课件出题，或导入一份试卷。",
       "solve": "作答",
       "deleteConfirm": "确定从题库中删除这道题？",
       "sources": {
@@ -1729,6 +1757,8 @@
     }
   },
   "review": {
+    "cardTools": "设置与导出",
+    "customDocument": "自定义标题与提示词",
     "title": "复习与巩固",
     "desc": "FSRS 间隔重复闪卡复习、知识点掌握度图谱与考前速记一页纸。",
     "tabs": {
@@ -1743,7 +1773,7 @@
       "generating": "生成中…",
       "dueCount": "{{count}} 张待复习",
       "empty": "还没有复习闪卡",
-      "emptyDesc": "点击“生成复习闪卡”，围绕薄弱知识点与错题生成主动回忆卡片。",
+      "emptyDesc": "选择「生成复习闪卡」，把知识点和错题做成闪卡。",
       "allCaughtUp": "今日到期闪卡已全部复习完毕！",
       "showAnswer": "显示答案",
       "state": {
@@ -1761,7 +1791,8 @@
         "2": "困难",
         "3": "良好",
         "4": "简单"
-      }
+      },
+      "caughtUpDesc": "下次有闪卡到期时，会在这里提醒你。"
     },
     "shortcuts": {
       "flipHint": "按 Space 翻转卡片查看答案",
@@ -1812,7 +1843,7 @@
       "generate": "生成考前速记",
       "generating": "生成中…",
       "empty": "还没有生成复习文档或考前速记",
-      "emptyDesc": "点击上方“生成系统复习文档”或“生成考前速记”，立即汇总核心脉络、公式与原文依据。",
+      "emptyDesc": "生成复习文档或考前速记后，就能在这里查看重点和公式。",
       "selectArtifact": "选择复习文档",
       "openFull": "全屏查看"
     },
@@ -1824,7 +1855,7 @@
       "courseBannerTitle": "已就绪 {{count}} 份课本 / 课件",
       "courseBannerDesc": "可直接调用最适合复习的 Skill，将整本课本或全部课件提炼为带知识导图、公式对比表、易错避坑与主动回忆自测的复习文档。",
       "goalLabel": "复习目标 / 侧重点（可选，将动态调整推荐 Skill）",
-      "goalPlaceholder": "例如：期末闭卷系统复习、重点梳理公式推导与易混点、考前速记冲刺…",
+      "goalPlaceholder": "例如，重点复习傅里叶变换的推导和易错点",
       "presets": {
         "comprehensive": "全套系统复习",
         "comprehensiveHint": "全书与全部课件系统复习，构建知识脉络、公式对比与主动回忆自测",
@@ -1927,14 +1958,14 @@
     "skipAll": "跳过引导",
     "models": {
       "title": "离线 AI 模型（可选 · 约 580 MB）",
-      "desc": "当前轻量安装包未预置本地向量与 OCR 权重。一键下载 bge-m3 与 RapidOCR 模型即可启用离线语义检索与扫描件识别，不影响继续配置。",
+      "desc": "下载 bge-m3 后可以离线搜索资料。扫描识别需另有系统 OCR 或视觉模型。",
       "downloadCta": "一键下载离线 AI 模型（约 580 MB）",
       "downloading": "正在下载离线模型… {{percent}}%",
       "progressDetail": "已完成 {{done}} / {{total}}（{{percent}}%）· 支持断点续传与镜像自动切换",
-      "ready": "离线 AI 模型已就绪，可离线使用语义检索与扫描件 OCR。",
+      "ready": "语义检索模型已就绪。",
       "retry": "重试下载",
       "liteBannerTitle": "检测到轻量版安装：离线 AI 模型尚未下载",
-      "liteBannerDesc": "点击下方按钮一键下载 bge-m3 向量模型与 RapidOCR 识别模型（共约 580 MB），支持断点续传与国内镜像自动回退。",
+      "liteBannerDesc": "下载 bge-m3 后可离线检索资料。支持断点续传和自动切换镜像。",
       "laterHint": "也可稍后在「设置 → 通用」中随时下载。"
     }
   },
@@ -2448,7 +2479,9 @@
         "unsupported": "缺乏支持",
         "contradicted": "与证据冲突",
         "unverified": "尚未核验"
-      }
+      },
+      "updatedWhileEditing": "已保存新版本，保留了你的后续编辑。请核对后再保存。",
+      "compareSaved": "查看已保存版本"
     }
   },
   "p2Learning": {
@@ -2815,11 +2848,11 @@
   },
   "reviewStudio": {
     "title": "复习文档工作台",
-    "subtitle": "一键导入课本、多份课件或整个课件文件夹，智能调用最适合复习的 Skill，直接生成带知识导图、公式表与主动回忆自测的系统复习文档。",
+    "subtitle": "把课件整理成复习文档，用导图梳理知识，用自测检查掌握程度。",
     "manageCourses": "管理全部课程",
     "step1Badge": "第 1 步",
     "step1Title": "一键导入课本 / 多份课件",
-    "step1Desc": "支持一次多选全部课件、直接导入整个课件文件夹或拖放文件；未选课程时将自动创建复习专题。",
+    "step1Desc": "导入文件或文件夹，也可以直接选择已有课程。",
     "modeNew": "新建复习专题",
     "modeExisting": "添加到已有课程",
     "newTopicLabel": "复习专题名称（可选）",
@@ -2834,12 +2867,12 @@
     "removeMaterial": "移除",
     "step2Badge": "第 2 步",
     "step2Title": "智能匹配复习 Skill 并生成文档",
-    "step2Desc": "自动识别公式、页数与复习目标，推荐最佳主 Skill 与增强 Skill 组合，也可手动微调。",
-    "waitingForImport": "请先在上方一键导入课本、多份课件或选择已有课程，资料解析就绪后即可在此直接生成复习文档。",
+    "step2Desc": "根据资料内容和复习目标推荐 Skill，你也可以手动调整。",
+    "waitingForImport": "先导入资料或选择课程。解析完成后，就能生成复习文档。",
     "step3Badge": "第 3 步",
     "step3Title": "已生成的复习文档",
-    "step3Desc": "生成完成后自动展示在此，支持点击原文引用跳转、交互自测与一键导出 PDF / Word / Markdown。",
-    "noArtifactsYet": "当前专题还没有生成的复习文档。完成上方第 2 步后，文档会直接出现在这里。",
+    "step3Desc": "点击引用可回到原文。文档可导出为 PDF、Word 或 Markdown。",
+    "noArtifactsYet": "第 2 步生成的复习文档会显示在这里。",
     "exportDoc": "导出文档",
     "capsule": {
       "readySummary": "已就绪 {{ready}} / {{total}} 份复习资料 · 共 {{pages}} 页",

@@ -90,6 +90,8 @@ export function QuickAppearancePopover() {
       <button
         type="button"
         data-testid="quick-appearance-trigger"
+        aria-label={t("quickAppearance.triggerLabel")}
+        title={t("quickAppearance.triggerLabel")}
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => setOpen((prev) => !prev)}
@@ -99,8 +101,8 @@ export function QuickAppearancePopover() {
         )}
       >
         <Sparkles className="size-3.5 text-primary" />
-        <span className="hidden sm:inline">{t("quickAppearance.triggerLabel")}</span>
-        <span className="max-w-28 truncate text-[11px] text-muted-foreground">
+        <span className="hidden @min-[760px]/workspace:inline">{t("quickAppearance.triggerLabel")}</span>
+        <span className="hidden max-w-28 truncate text-[11px] text-muted-foreground @min-[1020px]/workspace:inline">
           · {t(`settings.appearance.presets.${appearance.themePreset}.title`)}
         </span>
       </button>

@@ -250,7 +250,9 @@ describe("Cross-Layer M3 Rust -> Sidecar -> Frontend E2E", () => {
     );
     expect(mockState.reviewCards[0]!.reps).toBeGreaterThanOrEqual(1);
 
+    fireEvent.click(await screen.findByTestId("review-card-tools-toggle"));
     const ankiBtn = screen.getByTestId("review-export-anki-btn");
+    expect(ankiBtn).toBeVisible();
     await waitFor(() => expect(ankiBtn).toBeEnabled());
     fireEvent.click(ankiBtn);
     await waitFor(() =>
@@ -306,7 +308,9 @@ describe("Cross-Layer M3 Rust -> Sidecar -> Frontend E2E", () => {
 
     await renderApp(`/courses/${course.id}?tab=review`);
     expect(await screen.findByText((bridge.reviewCards ?? [])[0]!.front)).toBeInTheDocument();
+    fireEvent.click(await screen.findByTestId("review-card-tools-toggle"));
     const ankiBtn = screen.getByTestId("review-export-anki-btn");
+    expect(ankiBtn).toBeVisible();
     await waitFor(() => expect(ankiBtn).toBeEnabled());
     fireEvent.click(ankiBtn);
 

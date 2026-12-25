@@ -95,11 +95,11 @@ export function LearningSpaceTabs({ activeTab, className }: LearningSpaceTabsPro
     <div
       data-testid="learning-space-tabs"
       className={cn(
-        "flex flex-wrap items-center justify-between gap-2",
+        "@container/learning flex flex-wrap items-center justify-between gap-2",
         className,
       )}
     >
-      <div className="inline-flex items-center gap-1.5 text-xs font-medium text-muted-foreground">
+      <div className="hidden items-center gap-1.5 text-xs font-medium text-muted-foreground @min-[700px]/learning:inline-flex">
         <Layers className="size-3.5 text-primary" />
         <span>{t("learningSpace.label")}</span>
       </div>
@@ -107,7 +107,7 @@ export function LearningSpaceTabs({ activeTab, className }: LearningSpaceTabsPro
       <div
         role="tablist"
         aria-label={t("learningSpace.navAriaLabel")}
-        className="ks-glass-chrome inline-flex max-w-full items-center gap-1 overflow-x-auto rounded-2xl border p-1"
+        className="ks-glass-chrome flex max-w-full flex-wrap items-center gap-1 rounded-2xl border p-1"
       >
         {LEARNING_SPACE_TABS.map((tab, index) => {
           const Icon = tab.icon;
@@ -136,7 +136,7 @@ export function LearningSpaceTabs({ activeTab, className }: LearningSpaceTabsPro
                 }
               }}
               className={cn(
-                "inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-3 py-1.5 text-xs font-medium transition-all",
+                "inline-flex min-w-0 flex-auto items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-all",
                 isActive
                   ? "ks-glass-pill border border-primary/30 bg-primary/12 text-foreground shadow-xs"
                   : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",

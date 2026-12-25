@@ -295,6 +295,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
               openTutor({
                 scopeType,
                 scopeId,
+                paperProjectId: parsedMeta.paperId ? parsedMeta.researchProjectId : null,
                 materialId: summary.materialId,
                 artifactId: summary.id,
                 label: summary.title,

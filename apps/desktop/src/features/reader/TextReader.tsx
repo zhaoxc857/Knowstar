@@ -170,9 +170,9 @@ export function TextReader({
       target = citationHighlightRef.current;
     }
     if (target && typeof target.scrollIntoView === "function") {
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      target.scrollIntoView({ behavior: "smooth", block: kind === "txt" ? "nearest" : "start" });
     }
-  }, [activeCitation, activeSection, currentPage, scrollNonce]);
+  }, [activeCitation, activeSection, currentPage, kind, scrollNonce]);
 
   const sectionByTitle = useMemo(() => {
     const map = new Map<string, SectionNode>();
@@ -220,7 +220,7 @@ export function TextReader({
   return (
     <div
       ref={containerRef}
-      className="ks-scroll-stable h-full overflow-y-auto p-6"
+      className="ks-scroll-stable h-full overflow-y-auto p-3 @min-[620px]/document:p-6"
       data-testid="text-reader"
     >
       <div className="mx-auto w-full min-w-0 max-w-3xl space-y-6">
@@ -243,7 +243,7 @@ export function TextReader({
         )}
 
         {sections.length > 0 && (
-          <div className="ks-glass-dense flex flex-wrap gap-1.5 rounded-lg border border-border p-3">
+          <div className="ks-glass-dense flex max-h-32 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-border p-3">
             {sections.map((sec) => {
               const isSelected = activeSection?.id === sec.id;
               return (
@@ -255,7 +255,7 @@ export function TextReader({
                   data-page-start={kind === "txt" ? sec.pageStart : undefined}
                   onClick={() => onSelectSection?.(sec)}
                   className={cn(
-                    "rounded-md border px-2.5 py-1 text-xs transition-colors",
+                    "max-w-full rounded-md border px-2.5 py-1 text-xs [overflow-wrap:anywhere] transition-colors",
                     isSelected
                       ? "ks-glass-pill border-primary bg-primary/15 font-medium text-primary"
                       : "ks-glass-surface text-muted-foreground hover:text-foreground",
@@ -270,11 +270,11 @@ export function TextReader({
 
         {textContent?.trim() ? (
           kind === "txt" ? (
-            <pre className="ks-glass-dense select-text whitespace-pre-wrap rounded-xl border border-border p-6 font-mono text-sm leading-7">
+            <pre className="ks-glass-dense select-text whitespace-pre-wrap rounded-xl border border-border p-4 [overflow-wrap:anywhere] @min-[620px]/document:p-6 font-mono text-sm leading-7">
               {renderHighlightedPre(textContent, activeCitation?.snippet)}
             </pre>
           ) : (
-            <div className="ks-prose ks-glass-dense select-text rounded-xl border border-border p-6">
+            <div className="ks-prose ks-glass-dense select-text rounded-xl border border-border p-4 [overflow-wrap:anywhere] @min-[620px]/document:p-6">
               <HeadingContext.Provider value={headingContextValue}>
                 <ReactMarkdown
                   remarkPlugins={TEXT_READER_REMARK_PLUGINS}

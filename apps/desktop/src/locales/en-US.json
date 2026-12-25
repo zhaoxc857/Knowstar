@@ -1,6 +1,7 @@
 {
   "app": {
-    "tagline": "AI Learning & Research Studio"
+    "tagline": "AI Learning & Research Studio",
+    "shortTagline": "Study & Research"
   },
   "nav": {
     "home": "Home",
@@ -96,32 +97,32 @@
       "managePlans": "Manage plans"
     },
     "hero": {
-      "greetingMorning": "Good morning, what would you like to master today?",
-      "greetingAfternoon": "Good afternoon, what study or research task can I help with?",
-      "greetingEvening": "Good evening, ready for a focused study session?",
+      "greetingMorning": "Good morning. What would you like to learn?",
+      "greetingAfternoon": "Good afternoon. What shall we explore?",
+      "greetingEvening": "Good evening. What would you like to revisit?",
       "pills": {
-        "importCourseware": "Import courseware",
+        "importCourseware": "Import files",
         "reviewStudio": "Review Studio",
-        "quickClip": "Web Quick Clip",
-        "newPlan": "New study plan",
-        "researchLibrary": "Literature & Zotero"
+        "quickClip": "Web clip",
+        "newPlan": "New plan",
+        "researchLibrary": "Papers & Zotero"
       },
-      "tryLabel": "Try:",
+      "tryLabel": "Ideas",
       "starters": {
-        "reviewGuide": "Synthesize multi-slide review guide",
-        "clipArticle": "Clip a web article into notes",
-        "examSprint": "Create a 7-day exam sprint plan",
-        "paperScout": "Search arXiv research papers"
+        "reviewGuide": "Make a study guide",
+        "clipArticle": "Save a web article",
+        "examSprint": "Plan a week of review",
+        "paperScout": "Find papers on arXiv"
       },
-      "contextCourses": "{{count}} active courses",
+      "contextCourses": "{{count}} courses",
       "contextToday": "Today {{done}}/{{total}}",
       "contextModelReady": "Model: {{model}}",
-      "contextModelUnset": "No model configured · Set up",
-      "composerPlaceholder": "Search courses, files & docs, paste an https:// URL to clip, or type a study intent…",
+      "contextModelUnset": "Set up AI",
+      "composerPlaceholder": "Search courses, files or plans, or paste a link",
       "composerUrlDetected": "Web URL detected · Press Enter to clip",
       "composerSubmitLabel": "Run or jump",
-      "composerAllCourses": "All workspaces / Auto",
-      "composerNoMatches": "No local matches · Press Enter for Review Studio",
+      "composerAllCourses": "All courses",
+      "composerNoMatches": "No matches. Press Enter to open Review Studio.",
       "resultKindCourse": "Course",
       "resultKindMaterial": "Material",
       "resultKindPlan": "Plan",
@@ -175,9 +176,12 @@
     }
   },
   "courses": {
+    "dropHint": "Drop files here or choose files or a folder.",
+    "manageMaterial": "Manage material",
+    "importOptions": "More import options",
     "title": "Courses",
     "empty": "No courses yet",
-    "emptyDesc": "Create a course to organize your study materials, slides, and notes.",
+    "emptyDesc": "Create a course to keep your files, notes and exercises together.",
     "createTitle": "New course",
     "editTitle": "Edit course",
     "courseTitle": "Course title",
@@ -200,7 +204,9 @@
       "all": "All courses",
       "withMaterials": "With files",
       "emptyOnly": "Empty",
-      "searchPlaceholder": "Filter courses…"
+      "searchPlaceholder": "Filter courses…",
+      "noMatches": "No matching courses",
+      "clear": "Clear filters"
     },
     "kpi": {
       "totalCourses": "Total courses",
@@ -293,7 +299,7 @@
   },
   "import": {
     "title": "Import material",
-    "dropHint": "Choose a textbook or multi-select all courseware slides, drag and drop files here, or enter a local path below",
+    "dropHint": "Drop files here, choose files or a folder, or enter a local path.",
     "dropping": "Drop file to import",
     "browse": "Choose file",
     "browseFolder": "Choose folder",
@@ -301,7 +307,7 @@
     "fileFilterName": "Study materials",
     "pathLabel": "File path",
     "pathPlaceholder": "e.g. C:\\docs\\lecture1.pdf or /path/to/slides.pptx",
-    "enableVision": "Enable vision understanding (optional; calls vision LLM for formulas & diagrams, uses quota and imports slower)",
+    "enableVision": "Enable image understanding (optional). Pages or images will be sent to your selected model. This may cost credits and take longer.",
     "start": "Import",
     "importing": "Importing…",
     "progress": "{{stage}} ({{done}}/{{total}})",
@@ -375,11 +381,11 @@
   },
   "search": {
     "title": "Search & citations",
-    "placeholder": "Search keywords or ask a concept question…",
+    "placeholder": "Search keywords",
     "submit": "Search",
     "searching": "Searching…",
-    "empty": "No matching passages found.",
-    "idle": "Enter a query to search indexed chunks and jump directly to the cited page.",
+    "empty": "No results. Try a shorter search.",
+    "idle": "Select a result to jump to its page.",
     "notReady": "This material is not indexed yet. Wait for import to complete or click Re-index above before searching.",
     "pageBadge": "p. {{page}}",
     "pageRangeBadge": "p. {{start}}-{{end}}",
@@ -735,7 +741,7 @@
   "playground": {
     "title": "Model playground",
     "desc": "Verify your model configuration, grounded RAG citations, and persisted sessions.",
-    "placeholder": "Ask something. Enter to send, Shift+Enter for a new line",
+    "placeholder": "Ask something…",
     "noModel": "No model is assigned to this role yet.",
     "goSettings": "Open settings",
     "reasoning": "Reasoning",
@@ -774,14 +780,18 @@
   "tutor": {
     "askAction": "Ask AI Tutor",
     "drawerTitle": "AI Tutor",
+    "expandPanel": "Open AI Tutor sidebar",
+    "collapsePanel": "Close AI Tutor sidebar",
+    "resizePanel": "Drag to resize AI Tutor sidebar (double-click to reset)",
     "openInPlayground": "Open in Playground",
     "newSession": "New chat",
     "sessionSelect": "Switch session",
     "deleteSession": "Delete session",
     "deleteSessionConfirm": "Delete tutor session \"{{title}}\"?",
-    "placeholder": "Ask the AI tutor about this context (Enter to send, Shift+Enter for newline)…",
-    "emptyTitle": "Context-aware AI Tutor",
-    "emptyDesc": "Answers are grounded in your indexed materials with clickable page citations.",
+    "placeholder": "Ask the AI tutor…",
+    "inputHint": "Enter to send, Shift+Enter for a new line",
+    "emptyTitle": "What would you like to understand?",
+    "emptyDesc": "Start with a question. When a source is cited, select the page number to open it.",
     "citationsTitle": "Cited sources ({{count}})",
     "selectionLabel": "Selected excerpt",
     "clearSelection": "Remove excerpt",
@@ -798,7 +808,9 @@
       "explainSelection": "Explain this selected passage and its derivation in detail",
       "diagnoseMistake": "Explain why I missed this problem and how to solve similar ones",
       "explainArtifact": "Walk me through the hardest points and pitfalls in this document"
-    }
+    },
+    "setupTitle": "Choose an AI model",
+    "globalDesc": "Try asking “Can you explain this concept with an example?”"
   },
   "settings": {
     "title": "Settings",
@@ -897,17 +909,17 @@
       "deleteConfirm": "Delete provider \"{{name}}\" and its API key?",
       "failover": {
         "title": "Automatic Failover (Backup Models)",
-        "desc": "When the primary provider encounters 429 rate limits, 5xx errors, or network failures, the circuit breaker automatically routes requests to the role's backup model.",
+        "desc": "Task agents can switch before the first output if a provider is rate limited, unreachable or returns a server error. Chats and direct generation use their selected model.",
         "label": "{{role}} fallback",
         "none": "None (primary only)"
       },
       "budget": {
         "title": "Monthly Budget Guard",
-        "desc": "Tracks estimated monthly LLM spend (CNY). Logs a warning at 80% utilization; enable hard stop to block new requests once exceeded.",
+        "desc": "A warning is logged at 80% of the monthly budget, based on recorded cost estimates.",
         "limitLabel": "Monthly budget cap (CNY)",
         "limitPlaceholder": "Leave blank for unlimited (e.g. 100)",
         "hardStopLabel": "Hard stop new LLM requests when budget is exceeded",
-        "hardStopHint": "When disabled, KnowStar warns without interrupting active study or research tasks.",
+        "hardStopHint": "At the limit, new requests stop. Active calls and local models on loopback addresses are unaffected.",
         "apply": "Save budget",
         "clear": "Remove cap",
         "saved": "Budget settings saved",
@@ -967,15 +979,15 @@
       "installed": "Update installed"
     },
     "updateError": "Update check failed: {{message}}",
-    "modelsTitle": "Local ONNX Models (RAG & OCR)",
-    "modelsDesc": "Download offline bge-m3 dense embedding and RapidOCR models for semantic retrieval and scanned PDF parsing.",
+    "modelsTitle": "Semantic search and scan recognition",
+    "modelsDesc": "Download bge-m3 for offline search. Scans use system OCR or, with your permission, a vision model.",
     "modelBgeM3": "bge-m3 INT8 Vector Model",
-    "modelRapidOcr": "RapidOCR v4 Vision Model",
+    "modelRapidOcr": "Scan recognition (local or model)",
     "modelReady": "Ready",
     "modelMissing": "Not installed",
     "downloadModels": "Download Missing Models",
     "redownloadModels": "Verify / Re-download",
-    "modelsDownloadSuccess": "Offline ONNX models ready in {{path}}",
+    "modelsDownloadSuccess": "Search model ready at {{path}}",
     "appearance": {
       "presetsTitle": "Theme Presets & Liquid Glass",
       "presetsDesc": "Choose an iOS 26 translucent glass preset or tune wallpaper and optical parameters below.",
@@ -1168,7 +1180,8 @@
         "backupSchemaIncompatible": "Backup was created by a newer KnowStar schema version",
         "syncNotConfigured": "Remote sync is not configured yet"
       }
-    }
+    },
+    "ocrUnavailable": "Unavailable"
   },
   "errors": {
     "provider_not_found": "Provider not found",
@@ -1207,6 +1220,7 @@
     "review_card_not_found": "Review card not found",
     "plan_task_not_found": "Daily plan task not found",
     "tutor_session_not_found": "Tutor session not found",
+    "tutor_empty_page": "This page couldn’t be summarized",
     "stream_not_found": "Active stream not found",
     "template_not_found": "Interactive template not found",
     "sandbox_invalid": "Interactive HTML contains unsafe or unsupported script references",
@@ -1220,7 +1234,8 @@
     "invalid_pdf": "Downloaded content is not a valid PDF",
     "bibtex_parse_failed": "Failed to parse bibliography entries",
     "zotero_import_failed": "Zotero import failed",
-    "unknown": "Unknown error"
+    "unknown": "Unknown error",
+    "tutor_busy": "A reply is in progress in this conversation. Wait for it to finish."
   },
   "doc": {
     "callout": {
@@ -1339,8 +1354,10 @@
       "resume": "Resume",
       "retryFailed": "Retry failed",
       "openArtifact": "Open artifact",
-      "openApproval": "Review & approve in project"
-    }
+      "openApproval": "Review & approve in project",
+      "approve": "Approve and continue"
+    },
+    "checkpointHint": "Review the details below before allowing the task to continue."
   },
   "kp": {
     "searchPlaceholder": "Filter knowledge points by title, summary, or tag…",
@@ -1512,6 +1529,17 @@
     }
   },
   "practice": {
+    "tools": {
+      "bank": "Question bank",
+      "generate": "Generate",
+      "exam": "Import exam",
+      "transfer": "Transfer challenge",
+      "filters": "Filters",
+      "reset": "Clear filters",
+      "noMatches": "No matching questions",
+      "changeFilters": "Adjust or clear the filters.",
+      "advanced": "Advanced settings · Focus, topics and skills"
+    },
     "tabs": {
       "bank": "Question Bank & Generate",
       "quiz": "Quiz Runner"
@@ -1583,7 +1611,7 @@
       "filterKp": "All knowledge points",
       "startQuiz": "Start Quiz ({{count}})",
       "empty": "No practice questions yet",
-      "emptyDesc": "Generate tiered questions or import an exam paper above to start practicing.",
+      "emptyDesc": "Generate questions from your course files or import an exam.",
       "solve": "Solve",
       "deleteConfirm": "Delete this question from the bank?",
       "sources": {
@@ -1729,6 +1757,8 @@
     }
   },
   "review": {
+    "cardTools": "Settings & export",
+    "customDocument": "Custom title and prompt",
     "title": "Review & Consolidation",
     "desc": "Review FSRS spaced-repetition flashcards, inspect your mastery knowledge graph, and generate cram sheets.",
     "tabs": {
@@ -1743,7 +1773,7 @@
       "generating": "Generating…",
       "dueCount": "{{count}} due",
       "empty": "No flashcards yet",
-      "emptyDesc": "Generate flashcards from your materials and weak knowledge points to start reviewing.",
+      "emptyDesc": "Generate flashcards from key concepts and past mistakes.",
       "allCaughtUp": "All due flashcards reviewed!",
       "showAnswer": "Show answer",
       "state": {
@@ -1761,7 +1791,8 @@
         "2": "Hard",
         "3": "Good",
         "4": "Easy"
-      }
+      },
+      "caughtUpDesc": "Your next cards will appear here when they’re due."
     },
     "shortcuts": {
       "flipHint": "Press Space to flip and reveal answer",
@@ -1812,7 +1843,7 @@
       "generate": "Generate Cram Sheet",
       "generating": "Generating…",
       "empty": "No review documents or cram sheets generated yet",
-      "emptyDesc": "Click Generate Study Guide or Generate Cram Sheet above to synthesize concept maps, formulas, traps, and citations.",
+      "emptyDesc": "Create a study guide or a cram sheet to see key ideas and formulas here.",
       "selectArtifact": "Select review document",
       "openFull": "Open full view"
     },
@@ -1824,7 +1855,7 @@
       "courseBannerTitle": "{{count}} textbook / slide file(s) ready",
       "courseBannerDesc": "Invoke the best-fit review Skills to synthesize your textbook or all courseware decks into a study guide with concept maps, formula tables, pitfalls, and active-recall checks.",
       "goalLabel": "Review goal / focus (optional; dynamically adapts recommended Skills)",
-      "goalPlaceholder": "e.g., Comprehensive final exam review, formula derivations & traps, last-minute cram sheet…",
+      "goalPlaceholder": "For example, focus on Fourier transform derivations and common mistakes",
       "presets": {
         "comprehensive": "Full Study Guide",
         "comprehensiveHint": "Comprehensive review across textbook and all slides with concept maps, formulas, and recall checks",
@@ -1927,14 +1958,14 @@
     "skipAll": "Skip Setup",
     "models": {
       "title": "Offline AI Models (Optional · ~580 MB)",
-      "desc": "This Lite build omits bundled local weights to keep the installer small. Download bge-m3 and RapidOCR in one click for offline semantic search and scanned PDF OCR without blocking setup.",
+      "desc": "Download bge-m3 for offline search. Scan recognition separately requires system OCR or a vision model.",
       "downloadCta": "Download Offline AI Models (~580 MB)",
       "downloading": "Downloading offline models… {{percent}}%",
       "progressDetail": "Progress {{done}} / {{total}} ({{percent}}%) · Resumable with automatic mirror fallback",
-      "ready": "Offline AI models are ready for local semantic search and scanned PDF OCR.",
+      "ready": "The semantic search model is ready.",
       "retry": "Retry Download",
       "liteBannerTitle": "Lite build detected: offline AI models are not installed yet",
-      "liteBannerDesc": "Click below to download bge-m3 embeddings and RapidOCR models (~580 MB total) with resumable transfers and automatic mirror fallback.",
+      "liteBannerDesc": "Download bge-m3 for offline search. Downloads resume automatically and can switch mirrors.",
       "laterHint": "You can also download them anytime later in Settings → General."
     }
   },
@@ -2448,7 +2479,9 @@
         "unsupported": "Unsupported",
         "contradicted": "Contradicted",
         "unverified": "Unverified"
-      }
+      },
+      "updatedWhileEditing": "A new version was saved. Your later edits are still here. Review them before saving again.",
+      "compareSaved": "View saved version"
     }
   },
   "p2Learning": {
@@ -2815,11 +2848,11 @@
   },
   "reviewStudio": {
     "title": "Review Document Studio",
-    "subtitle": "Import a textbook, multiple slide decks, or an entire courseware folder in one click, match the best review Skills, and generate structured study guides with concept maps, formulas, and recall checks.",
+    "subtitle": "Turn your materials into a study guide with mind maps and self-checks.",
     "manageCourses": "Manage courses",
     "step1Badge": "Step 1",
     "step1Title": "Import Textbook & Courseware",
-    "step1Desc": "Multi-select slides, import an entire folder, or drag and drop files; a new review workspace is created automatically if needed.",
+    "step1Desc": "Import files or a folder, or choose an existing course.",
     "modeNew": "New Review Workspace",
     "modeExisting": "Existing Course",
     "newTopicLabel": "Workspace name (optional)",
@@ -2834,12 +2867,12 @@
     "removeMaterial": "Remove",
     "step2Badge": "Step 2",
     "step2Title": "Match Review Skills & Generate",
-    "step2Desc": "Detects formulas, page count, and your review goal to recommend primary and add-on Skills, with full manual control.",
-    "waitingForImport": "Import a textbook or courseware files above (or select an existing course) to configure Skills and generate your review guide.",
+    "step2Desc": "Adjust the skills suggested for your materials and study goals.",
+    "waitingForImport": "Import your materials or choose a course. Once processing is complete, you can create a guide.",
     "step3Badge": "Step 3",
     "step3Title": "Generated Review Documents",
-    "step3Desc": "Generated study guides appear here with clickable citations, interactive recall checks, and one-click PDF / Word / Markdown export.",
-    "noArtifactsYet": "No review documents generated for this workspace yet. Run Step 2 above to create one.",
+    "step3Desc": "Follow citations to the source or export your guide as PDF, Word or Markdown.",
+    "noArtifactsYet": "Your guides from step 2 will appear here.",
     "exportDoc": "Export",
     "capsule": {
       "readySummary": "{{ready}} / {{total}} review material(s) ready · {{pages}} pages",

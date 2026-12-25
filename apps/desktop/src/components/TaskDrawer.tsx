@@ -450,6 +450,14 @@ function StatusIcon({ status }: { status: TaskStatus | TaskStepStatus }) {
   return <Clock className="size-3.5 text-muted-foreground" />;
 }
 
+function formatCheckpoint(raw: string) {
+  try {
+    return JSON.stringify(JSON.parse(raw), null, 2);
+  } catch {
+    return raw;
+  }
+}
+
 export function TaskDrawer() {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -530,11 +538,18 @@ export function TaskDrawer() {
 
   if (!isOpen) return null;
 
-  const handleResume = async (taskId: string) => {
+  const checkpoint = selectedTask?.status === "awaiting_approval" && selectedTask.kind === "skill"
+    ? selectedDetail?.steps.find((step) =>
+        step.stepKind === "checkpoint" && step.status === "paused" && step.checkpointPayloadJson)
+    : null;
+  const handleResume = async (taskId: string, stepId?: string) => {
     setBusyTaskId(taskId);
     setActionError(null);
     try {
-      const updated = await api.taskResume(taskId, (ev) => applyTaskEventToCache(qc, ev));
+      const onEvent = (ev: TaskEvent) => applyTaskEventToCache(qc, ev);
+      const updated = stepId
+        ? await api.taskApproveCheckpoint(taskId, stepId, onEvent)
+        : await api.taskResume(taskId, onEvent);
       if (updated) {
         qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, updated));
       }
@@ -774,6 +789,16 @@ export function TaskDrawer() {
                   </div>
                 )}
 
+                {checkpoint && (
+                  <section className="space-y-2 rounded-xl border bg-muted/40 p-3">
+                    <h4 className="text-sm font-semibold">{checkpoint.title}</h4>
+                    <p className="ks-hint">{t("tasks.checkpointHint")}</p>
+                    <pre className="max-h-52 select-text overflow-auto whitespace-pre-wrap text-xs leading-relaxed [overflow-wrap:anywhere]">
+                      {formatCheckpoint(checkpoint.checkpointPayloadJson!)}
+                    </pre>
+                  </section>
+                )}
+
                 <div className="flex flex-wrap gap-2">
                   {(selectedTask.status === "running" ||
                     selectedTask.status === "queued" ||
@@ -817,7 +842,19 @@ export function TaskDrawer() {
                     </Button>
                   )}
 
-                  {selectedTask.status === "awaiting_approval" && (
+                  {checkpoint && (
+                    <Button
+                      type="button"
+                      size="sm"
+                      disabled={busyTaskId !== null}
+                      onClick={() => void handleResume(selectedTask.id, checkpoint.id)}
+                    >
+                      <Play className="size-3.5" />
+                      {t("tasks.actions.approve")}
+                    </Button>
+                  )}
+                  {selectedTask.status === "awaiting_approval" && selectedTask.scopeKind === "research_project" &&
+                    (selectedTask.skillId === "literature-scout" || selectedTask.skillId === "ks.research.literature-scout") && (
                     <Button
                       type="button"
                       size="sm"

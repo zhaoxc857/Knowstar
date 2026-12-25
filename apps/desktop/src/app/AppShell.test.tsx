@@ -12,6 +12,11 @@ import type {
 } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import {
+  DEFAULT_TUTOR_PANEL_WIDTH,
+  TUTOR_PANEL_WIDTH_STORAGE_KEY,
+  useTutorDrawerStore,
+} from "@/stores/tutorDrawerStore";
+import {
   setChromeLayout,
   startPausePomodoro,
   UI_STYLE_STORAGE_KEY,
@@ -50,7 +55,9 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     window.localStorage?.removeItem("knowstar.sidebarCollapsed");
     window.localStorage?.removeItem("knowstar.learningSubnavOpen");
     window.localStorage?.removeItem(UI_STYLE_STORAGE_KEY);
+    window.localStorage?.removeItem(TUTOR_PANEL_WIDTH_STORAGE_KEY);
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
+    useTutorDrawerStore.setState({ isOpen: false, panelWidth: DEFAULT_TUTOR_PANEL_WIDTH });
     delete document.documentElement.dataset.wallpaperPaused;
     delete document.documentElement.dataset.widgetStyle;
     delete document.documentElement.dataset.chromeLayout;
@@ -509,5 +516,54 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(screen.getByTestId("nav-learning-sublinks")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
     expect(screen.queryByTestId("nav-learning-sublinks")).not.toBeInTheDocument();
+  });
+
+  it("docks the AI Tutor sidebar to the right of main content via the topbar toggle without an overlay backdrop", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "settings_get") {
+        return {
+          uiLang: "zh-CN",
+          outputLang: null,
+          theme: "light",
+          roles: {},
+          onboardingCompleted: true,
+        };
+      }
+      if (cmd === "appearance_get") return DEFAULT_APPEARANCE;
+      if (cmd === "wallpaper_list") return [];
+      if (cmd === "task_list") return [];
+      if (cmd === "providers_list") return [];
+      if (cmd === "tutor_session_list") return [];
+      return undefined;
+    });
+
+    renderWithProviders(<AppShell />, { route: "/", path: "/" });
+
+    const toggleBtn = screen.getByTestId("topbar-tutor-toggle");
+    expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
+    expect(screen.queryByTestId("tutor-drawer")).not.toBeInTheDocument();
+
+    // Open docked right panel from topbar
+    fireEvent.click(toggleBtn);
+    const panel = await screen.findByTestId("tutor-drawer");
+    expect(toggleBtn).toHaveAttribute("aria-pressed", "true");
+    expect(panel).toHaveAttribute("data-docked", "right");
+    expect(screen.queryByTestId("tutor-drawer-backdrop")).not.toBeInTheDocument();
+    // Docked panel is a sibling of the main column inside the top-level flex layout
+    const mainColumn = screen.getByTestId("app-main").parentElement;
+    expect(panel.parentElement).toBe(mainColumn?.parentElement);
+    expect(panel.className).toContain("ks-glass-sidebar-right");
+
+    // Matches Floating Island chrome when switched to floating layout
+    act(() => {
+      setChromeLayout("floating");
+    });
+    expect(panel).toHaveAttribute("data-chrome-layout", "floating");
+    expect(panel.className).toContain("rounded-2xl");
+
+    // Toggle off collapses right panel cleanly
+    fireEvent.click(toggleBtn);
+    expect(screen.queryByTestId("tutor-drawer")).not.toBeInTheDocument();
+    expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
   });
 });

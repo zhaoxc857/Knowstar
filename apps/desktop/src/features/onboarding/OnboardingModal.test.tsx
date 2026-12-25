@@ -417,7 +417,7 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
           python: "3.12.14",
           modelsDir: "C:\\knowstar\\models",
           bgeM3Ready: modelsReady,
-          rapidocrReady: modelsReady,
+          rapidocrReady: false,
         };
       }
       if (cmd === "sidecar_download_models") {
@@ -434,7 +434,7 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
               modelsDir: "C:\\knowstar\\models",
               only: "all",
               bgeM3Ready: true,
-              rapidocrReady: true,
+              rapidocrReady: false,
               files: ["bge-m3/model_int8.onnx"],
             });
           };
@@ -475,10 +475,11 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
       resolveSecondAttempt?.();
     });
     expect(await screen.findByTestId("onboarding-models-ready")).toBeInTheDocument();
+    expect(screen.getByText("Unavailable")).toBeInTheDocument();
     expect(downloadAttempts).toBe(2);
   });
 
-  it("supports keyless Local (Ollama) preset in Step 2 and auto-binds discovered local model", async () => {
+  it.each(["save", "next"])("binds the keyless local preset on %s", async (action) => {
     let settings: AppSettings = {
       uiLang: "zh-CN",
       outputLang: null,
@@ -531,9 +532,8 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
     expect(screen.getByTestId("onboarding-provider-name")).toHaveValue("Ollama");
     expect(screen.getByTestId("onboarding-base-url")).toHaveValue(OLLAMA_BASE_URL);
 
-    // Save & Test without entering any API key
-    fireEvent.click(screen.getByTestId("onboarding-test-save-btn"));
-    expect(await screen.findByTestId("onboarding-test-success")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId(action === "save" ? "onboarding-test-save-btn" : "onboarding-next-btn"));
+    await screen.findByTestId(action === "save" ? "onboarding-test-success" : "onboarding-step-3");
     expect(upsertedInput).toMatchObject({
       name: "Ollama",
       kind: "local",

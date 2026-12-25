@@ -261,7 +261,15 @@ export function PlaygroundPage() {
     }
   }, [effectiveScopeKey]);
 
+  const pendingCreation = useRef<symbol | null>(null);
+  useEffect(() => {
+    return () => {
+      pendingCreation.current = null;
+    };
+  }, [effectiveScopeKey, sessionIdParam]);
+
   function selectSession(sessionId: string | null) {
+    pendingCreation.current = null;
     stream.resetStream();
     setPageError(null);
     setSearchParams(
@@ -296,7 +304,7 @@ export function PlaygroundPage() {
   }
 
   async function handleSend(text: string) {
-    if (!modelRef) return;
+    if (!modelRef) return false;
     setPageError(null);
 
     let targetSessionId = sessionIdParam;
@@ -305,8 +313,10 @@ export function PlaygroundPage() {
       const scopeId = scopeType === "global" ? null : effectiveTargetId;
       if (scopeType !== "global" && !scopeId) {
         setPageError(t("playground.scopeTargetPlaceholder"));
-        return;
+        return false;
       }
+      const request = Symbol();
+      pendingCreation.current = request;
       try {
         const created = await api.tutorSessionCreate({
           scopeType,
@@ -315,6 +325,8 @@ export function PlaygroundPage() {
           providerId: modelRef.providerId,
           modelId: modelRef.model,
         });
+        void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
+        if (pendingCreation.current !== request) return false;
         targetSessionId = created.id;
         setSearchParams(
           (prev) => {
@@ -324,14 +336,15 @@ export function PlaygroundPage() {
           },
           { replace: true },
         );
-        void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
       } catch (err) {
-        setPageError(errorText(err));
-        return;
+        if (pendingCreation.current === request) setPageError(errorText(err));
+        return false;
+      } finally {
+        if (pendingCreation.current === request) pendingCreation.current = null;
       }
     }
 
-    await stream.sendMessage({
+    const sent = await stream.sendMessage({
       sessionId: targetSessionId,
       content: text,
       role,
@@ -340,6 +353,7 @@ export function PlaygroundPage() {
       smartSkillMode,
       ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
     });
+    return Boolean(sent);
   }
 
   function handleNavigateCitation(resolved: ResolvedChunk) {
@@ -616,6 +630,7 @@ export function PlaygroundPage() {
             hasModel={Boolean(modelRef)}
             modelLabel={modelRef?.model ?? null}
             placeholder={t("playground.placeholder")}
+            emptyDesc={displayedScopeType === "global" ? t("tutor.globalDesc") : undefined}
             smartSkillMode={smartSkillMode}
             onSmartSkillModeChange={setSmartSkillMode}
             onSend={handleSend}

@@ -207,6 +207,8 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     await waitFor(() => expect(screen.getByTestId("socratic-unlock-reveal-btn")).toBeEnabled());
     expect(screen.getByTestId("hint-tier-step-3")).toHaveAttribute("data-active", "true");
 
+    expect(startInputs[0].epistemicMode).toBe("exploration");
+    expect(sendInputs[0].epistemicMode).toBe("exploration");
     // Click explicit "Unlock Final Answer" -> passes requestReveal=true -> completes with tool pills
     fireEvent.click(screen.getByTestId("socratic-unlock-reveal-btn"));
     await waitFor(() => expect(sendInputs).toHaveLength(2));

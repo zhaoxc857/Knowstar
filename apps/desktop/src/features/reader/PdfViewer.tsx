@@ -1342,7 +1342,7 @@ export function PdfViewer({
     <div className="flex h-full flex-col overflow-hidden" data-testid="pdf-viewer">
       <style>{PDF_TEXT_LAYER_CSS}</style>
       <div className="ks-glass-dense flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2">
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 @max-[560px]/document:[&_button]:px-2">
           <Button
             type="button"
             variant="outline"
@@ -1353,7 +1353,7 @@ export function PdfViewer({
           >
             <ChevronLeft className="size-4" />
           </Button>
-          <form onSubmit={handlePageJump} className="flex items-center gap-1.5">
+          <form onSubmit={handlePageJump} className="flex flex-wrap items-center gap-1.5 @max-[560px]/document:[&_button]:px-2">
             <Input
               type="number"
               min={1}
@@ -1410,7 +1410,7 @@ export function PdfViewer({
             ) : (
               <FileText className="size-3.5" />
             )}
-            <span className="hidden text-xs sm:inline">
+            <span className="hidden text-xs @min-[780px]/document:inline">
               {viewMode === "continuous"
                 ? t("reader.pdfControls.continuousMode")
                 : t("reader.pdfControls.singlePageMode")}
@@ -1446,7 +1446,7 @@ export function PdfViewer({
           )}
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 @max-[560px]/document:[&_button]:px-2">
           <Button
             type="button"
             variant={findOpen ? "secondary" : "outline"}

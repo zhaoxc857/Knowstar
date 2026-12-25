@@ -66,6 +66,29 @@ const SECTION_STATUSES: readonly ManuscriptSectionStatus[] = [
   "locked",
 ] as const;
 
+interface EditorRequest {
+  selection: number;
+  edits: number;
+  sectionId: string | null;
+}
+
+function getParentOptions(sections: ManuscriptSection[], id: string | undefined) {
+  if (!id) return sections;
+  const children = new Map<string, string[]>();
+  for (const section of sections) {
+    if (!section.parentId) continue;
+    const list = children.get(section.parentId) ?? [];
+    list.push(section.id);
+    children.set(section.parentId, list);
+  }
+  const blocked = new Set([id]);
+  // Set iteration visits newly added children once, even in an old cyclic tree.
+  for (const parent of blocked) {
+    for (const child of children.get(parent) ?? []) blocked.add(child);
+  }
+  return sections.filter((section) => !blocked.has(section.id));
+}
+
 function verdictBadgeClass(status: ClaimAuditStatus): string {
   switch (status) {
     case "supported":
@@ -247,6 +270,9 @@ function WorkbenchManuscriptPanelInner({
   const [draftMd, setDraftMd] = useState("");
   const [glossaryText, setGlossaryText] = useState("");
   const [baselineSection, setBaselineSection] = useState<ManuscriptSection | null>(null);
+  const [compareSection, setCompareSection] = useState<ManuscriptSection | null>(null);
+  const selectionRevision = useRef(0);
+  const editRevision = useRef(0);
   const [deleteTarget, setDeleteTarget] = useState<ManuscriptSection | null>(null);
   const [pendingSwitch, setPendingSwitch] = useState<
     { kind: "select"; section: ManuscriptSection } | { kind: "new" } | null
@@ -319,12 +345,26 @@ function WorkbenchManuscriptPanelInner({
     [creatingNew, sections, selectedSectionId],
   );
   const selectedSectionIdRef = useRef<string | null>(selectedSectionId);
+  const parentOptions = useMemo(
+    () => getParentOptions(sections, activeSection?.id),
+    [sections, activeSection?.id],
+  );
+  const captureEditor = useCallback((): EditorRequest => ({
+    sectionId: selectedSectionIdRef.current,
+    selection: selectionRevision.current,
+    edits: editRevision.current,
+  }), []);
+  const markEdited = () => { editRevision.current += 1; };
+  const isCurrentEditor = (request: EditorRequest) =>
+    request.selection === selectionRevision.current &&
+    request.sectionId === selectedSectionIdRef.current;
   useEffect(() => {
     selectedSectionIdRef.current = selectedSectionId;
   }, [selectedSectionId]);
   const isLockedSection = activeSection?.status === "locked" || status === "locked";
 
   const applySectionToForm = useCallback((sec: ManuscriptSection) => {
+    setCompareSection(null);
     setBaselineSection(sec);
     setTitle(sec.title);
     setSlug(sec.slug);
@@ -398,6 +438,8 @@ function WorkbenchManuscriptPanelInner({
   }, [activeSection, applySectionToForm, baselineSection, isDirty]);
 
   const performStartNewSection = () => {
+    selectionRevision.current += 1;
+    setCompareSection(null);
     setCreatingNew(true);
     setBaselineSection(null);
     selectedSectionIdRef.current = null;
@@ -427,6 +469,8 @@ function WorkbenchManuscriptPanelInner({
 
   const performSelectExistingSection = useCallback(
     (sec: ManuscriptSection) => {
+      selectionRevision.current += 1;
+      setNotice(null);
       setCreatingNew(false);
       selectedSectionIdRef.current = sec.id;
       setSelectedSectionId(sec.id);
@@ -448,12 +492,36 @@ function WorkbenchManuscriptPanelInner({
     performSelectExistingSection(sec);
   };
 
+  const acceptSavedSection = (saved: ManuscriptSection, request: EditorRequest) => {
+    qc.setQueryData<ManuscriptSection[]>(["researchManuscript", saved.projectId], (old = []) =>
+      old.some((s) => s.id === saved.id)
+        ? old.map((s) => (s.id === saved.id && s.version <= saved.version ? saved : s))
+        : [...old, saved],
+    );
+    if (!isCurrentEditor(request)) return false;
+    if (!request.sectionId) {
+      setCreatingNew(false);
+      selectedSectionIdRef.current = saved.id;
+      setSelectedSectionId(saved.id);
+    }
+    if (request.edits !== editRevision.current) {
+      // Advance the version for the next save without replacing local changes.
+      setBaselineSection(saved);
+      setCompareSection(saved);
+      setNotice(t("researchWorkbench.manuscript.updatedWhileEditing"));
+      return false;
+    }
+    applySectionToForm(saved);
+    return true;
+  };
+
   const saveSectionMutation = useMutation({
-    mutationFn: () => {
+    mutationFn: (request: EditorRequest) => {
       const cleanTitle = title.trim();
       const cleanSlug = slug.trim() || slugifyTitle(cleanTitle);
       return researchWorkbenchApi.manuscriptUpsert({
-        id: creatingNew ? null : activeSection?.id ?? null,
+        id: request.sectionId,
+        expectedVersion: baselineSection?.version,
         projectId,
         parentId: parentId || null,
         ord: Number.isFinite(ord) ? ord : 0,
@@ -468,18 +536,11 @@ function WorkbenchManuscriptPanelInner({
       setActionError(null);
       setNotice(null);
     },
-    onSuccess: async (saved) => {
-      qc.setQueryData<ManuscriptSection[]>(["researchManuscript", projectId], (old) => {
-        if (!old) return [saved];
-        const exists = old.some((s) => s.id === saved.id);
-        return exists ? old.map((s) => (s.id === saved.id ? saved : s)) : [...old, saved];
-      });
-      setCreatingNew(false);
-      selectedSectionIdRef.current = saved.id;
-      setSelectedSectionId(saved.id);
-      applySectionToForm(saved);
-      setNotice(t("researchWorkbench.manuscript.sectionSaved", { version: saved.version }));
-      await invalidateResearchManuscriptSectionMutation(qc, projectId);
+    onSuccess: async (saved, request) => {
+      if (acceptSavedSection(saved, request)) {
+        setNotice(t("researchWorkbench.manuscript.sectionSaved", { version: saved.version }));
+      }
+      await invalidateResearchManuscriptSectionMutation(qc, saved.projectId);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -585,6 +646,7 @@ function WorkbenchManuscriptPanelInner({
 
   const flushDirtyDraftBeforeAction = async (
     sec: ManuscriptSection,
+    request: EditorRequest,
   ): Promise<ManuscriptSection> => {
     const sectionDirty =
       title !== sec.title ||
@@ -599,6 +661,7 @@ function WorkbenchManuscriptPanelInner({
     const cleanSlug = slug.trim() || sec.slug || slugifyTitle(cleanTitle);
     const saved = await researchWorkbenchApi.manuscriptUpsert({
       id: sec.id,
+      expectedVersion: baselineSection?.version ?? sec.version,
       projectId,
       parentId: parentId || null,
       ord: Number.isFinite(ord) ? ord : sec.ord,
@@ -608,23 +671,18 @@ function WorkbenchManuscriptPanelInner({
       glossary: linesToGlossary(glossaryText),
       status,
     });
-    qc.setQueryData<ManuscriptSection[]>(["researchManuscript", projectId], (old) =>
-      old ? old.map((s) => (s.id === saved.id ? saved : s)) : [saved],
-    );
-    if (selectedSectionIdRef.current === saved.id) {
-      applySectionToForm(saved);
-    }
+    acceptSavedSection(saved, request);
     await invalidateResearchManuscriptSectionMutation(qc, projectId);
     return saved;
   };
 
   const runDrafterMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (request: EditorRequest) => {
       if (!activeSection) throw new Error("Select a saved section first");
       if (activeSection.status === "locked" || status === "locked") {
         throw new Error(t("p2Research.drafter.lockedSectionHint"));
       }
-      const current = await flushDirtyDraftBeforeAction(activeSection);
+      const current = await flushDirtyDraftBeforeAction(activeSection, request);
       if (current.status === "locked") {
         throw new Error(t("p2Research.drafter.lockedSectionHint"));
       }
@@ -644,23 +702,19 @@ function WorkbenchManuscriptPanelInner({
       setNotice(null);
       setLastPolishResult(null);
     },
-    onSuccess: async (res) => {
-      setLastDrafterRun(res);
+    onSuccess: async (res, request) => {
+      if (acceptSavedSection(res.section, request)) {
+        setLastDrafterRun(res);
+        setNotice(
+          t("p2Research.drafter.draftSuccessNotice", {
+            version: res.section.version,
+            claims: res.unverifiedClaims.length,
+          }),
+        );
+      }
       if (res.outcome?.epistemicReport) {
         onEpistemicReport?.(res.outcome.epistemicReport);
       }
-      qc.setQueryData<ManuscriptSection[]>(["researchManuscript", projectId], (old) =>
-        old ? old.map((s) => (s.id === res.section.id ? res.section : s)) : [res.section],
-      );
-      if (selectedSectionIdRef.current === res.section.id) {
-        applySectionToForm(res.section);
-      }
-      setNotice(
-        t("p2Research.drafter.draftSuccessNotice", {
-          version: res.section.version,
-          claims: res.unverifiedClaims.length,
-        }),
-      );
       await invalidateResearchTaskOutput(qc, {
         skillId: "manuscript-drafter",
         status: "completed",
@@ -676,12 +730,12 @@ function WorkbenchManuscriptPanelInner({
   });
 
   const runPolishMutation = useMutation({
-    mutationFn: async () => {
+    mutationFn: async (request: EditorRequest) => {
       if (!activeSection) throw new Error("Select a saved section first");
       if (activeSection.status === "locked" || status === "locked") {
         throw new Error(t("p2Research.drafter.lockedSectionHint"));
       }
-      const current = await flushDirtyDraftBeforeAction(activeSection);
+      const current = await flushDirtyDraftBeforeAction(activeSection, request);
       if (current.status === "locked") {
         throw new Error(t("p2Research.drafter.lockedSectionHint"));
       }
@@ -697,21 +751,15 @@ function WorkbenchManuscriptPanelInner({
       setNotice(null);
       setShowRejectedCandidate(false);
     },
-    onSuccess: async (res) => {
-      setLastPolishResult(res);
+    onSuccess: async (res, request) => {
       if (res.applied) {
-        qc.setQueryData<ManuscriptSection[]>(["researchManuscript", projectId], (old) =>
-          old ? old.map((s) => (s.id === res.section.id ? res.section : s)) : [res.section],
-        );
-        if (selectedSectionIdRef.current === res.section.id) {
-          applySectionToForm(res.section);
+        if (acceptSavedSection(res.section, request)) {
+          setLastPolishResult(res);
+          setNotice(t("p2Research.polish.passedNotice", { version: res.section.version }));
         }
-        setNotice(
-          t("p2Research.polish.passedNotice", {
-            version: res.section.version,
-          }),
-        );
         await invalidateResearchManuscriptPolishMutation(qc, projectId);
+      } else if (isCurrentEditor(request)) {
+        setLastPolishResult(res);
       }
     },
     onError: (err) => setActionError(errorText(err)),
@@ -833,12 +881,13 @@ function WorkbenchManuscriptPanelInner({
   ]);
 
   // Conflict-free Manuscript keyboard shortcuts: Ctrl/Cmd+S (Save) & Ctrl/Cmd+Shift+L (Lint)
+  const saving = saveSectionMutation.isPending || runDrafterMutation.isPending || runPolishMutation.isPending;
   const handleSaveSectionShortcut = useCallback(() => {
     if (!(creatingNew || activeSection)) return;
     if (!isDirty) return;
-    if (!title.trim() || saveSectionMutation.isPending) return;
-    saveSectionMutation.mutate();
-  }, [activeSection, creatingNew, isDirty, saveSectionMutation, title]);
+    if (!title.trim() || saving) return;
+    saveSectionMutation.mutate(captureEditor());
+  }, [activeSection, captureEditor, creatingNew, isDirty, saveSectionMutation, saving, title]);
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
@@ -870,6 +919,7 @@ function WorkbenchManuscriptPanelInner({
   }, [handleSaveSectionShortcut, handleTriggerLint]);
 
   const insertFactPlaceholder = (factCode: string) => {
+    markEdited();
     const token = `{{fact:${factCode}}}`;
     const el = draftTextareaRef.current;
     if (!el) {
@@ -1091,8 +1141,8 @@ function WorkbenchManuscriptPanelInner({
                 size="sm"
                 data-testid="save-section-btn"
                 title={t("researchFlow.shortcuts.manuscriptSaveHint")}
-                disabled={!title.trim() || saveSectionMutation.isPending}
-                onClick={() => saveSectionMutation.mutate()}
+                disabled={!title.trim() || saving}
+                onClick={() => saveSectionMutation.mutate(captureEditor())}
               >
                 {saveSectionMutation.isPending ? (
                   <Loader2 className="size-3.5 animate-spin" />
@@ -1118,7 +1168,18 @@ function WorkbenchManuscriptPanelInner({
               </div>
             ) : (
               <>
-                <div className="grid gap-2 sm:grid-cols-4">
+                {compareSection && compareSection.id === activeSection?.id && (
+                  <details className="rounded-lg border p-3" data-testid="section-saved-comparison">
+                    <summary className="cursor-pointer font-medium">
+                      {t("researchWorkbench.manuscript.compareSaved")} · v{compareSection.version}
+                    </summary>
+                    <p className="mt-2 font-medium">{compareSection.title}</p>
+                    <pre className="mt-2 max-h-64 overflow-auto whitespace-pre-wrap break-words">
+                      {compareSection.draftMd}
+                    </pre>
+                  </details>
+                )}
+                <div onChangeCapture={markEdited} className="grid gap-2 sm:grid-cols-4">
                   <div className="space-y-1 sm:col-span-2">
                     <Label className="text-[11px]">
                       {t("researchWorkbench.manuscript.titleLabel")}
@@ -1165,24 +1226,23 @@ function WorkbenchManuscriptPanelInner({
                   </div>
                 </div>
 
-                <div className="grid gap-2 sm:grid-cols-4">
+                <div onChangeCapture={markEdited} className="grid gap-2 sm:grid-cols-4">
                   <div className="space-y-1 sm:col-span-3">
                     <Label className="text-[11px]">
                       {t("researchWorkbench.manuscript.parentLabel")}
                     </Label>
                     <Select
+                      data-testid="section-parent-select"
                       value={parentId}
                       onChange={(e) => setParentId(e.target.value)}
                       className="h-8 text-xs"
                     >
                       <option value="">{t("researchWorkbench.manuscript.topLevel")}</option>
-                      {sections
-                        .filter((s) => s.id !== activeSection?.id)
-                        .map((s) => (
-                          <option key={s.id} value={s.id}>
-                            {s.title}
-                          </option>
-                        ))}
+                      {parentOptions.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {s.title}
+                        </option>
+                      ))}
                     </Select>
                   </div>
                   <div className="space-y-1">
@@ -1240,12 +1300,8 @@ function WorkbenchManuscriptPanelInner({
                         size="sm"
                         variant="outline"
                         data-testid="run-manuscript-drafter-btn"
-                        disabled={
-                          isLockedSection ||
-                          runDrafterMutation.isPending ||
-                          runPolishMutation.isPending
-                        }
-                        onClick={() => runDrafterMutation.mutate()}
+                        disabled={isLockedSection || saving}
+                        onClick={() => runDrafterMutation.mutate(captureEditor())}
                       >
                         {runDrafterMutation.isPending ? (
                           <Loader2 className="size-3.5 animate-spin" />
@@ -1261,13 +1317,8 @@ function WorkbenchManuscriptPanelInner({
                         size="sm"
                         variant="secondary"
                         data-testid="run-guarded-polish-btn"
-                        disabled={
-                          isLockedSection ||
-                          runPolishMutation.isPending ||
-                          runDrafterMutation.isPending ||
-                          !draftMd.trim()
-                        }
-                        onClick={() => runPolishMutation.mutate()}
+                        disabled={isLockedSection || saving || !draftMd.trim()}
+                        onClick={() => runPolishMutation.mutate(captureEditor())}
                       >
                         {runPolishMutation.isPending ? (
                           <Loader2 className="size-3.5 animate-spin" />
@@ -1412,6 +1463,7 @@ function WorkbenchManuscriptPanelInner({
                     data-testid="section-draft-textarea"
                     rows={10}
                     value={draftMd}
+                    onChangeCapture={markEdited}
                     onChange={(e) => setDraftMd(e.target.value)}
                     placeholder={t("researchWorkbench.manuscript.draftPlaceholder")}
                     className="font-mono text-xs leading-5"
@@ -1425,6 +1477,7 @@ function WorkbenchManuscriptPanelInner({
                   <Textarea
                     rows={2}
                     value={glossaryText}
+                    onChangeCapture={markEdited}
                     onChange={(e) => setGlossaryText(e.target.value)}
                     placeholder="SFA: Sparse Flash Attention"
                     className="font-mono text-xs"

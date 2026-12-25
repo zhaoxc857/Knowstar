@@ -501,7 +501,7 @@ export function ReviewDocGeneratorForm({
   const body = (
     <div
       className={cn(
-        "space-y-5",
+        "@container/review-form min-w-0 space-y-5",
         layout === "modal" && "min-h-0 flex-1 overflow-y-auto px-5 py-4",
       )}
     >
@@ -617,7 +617,7 @@ export function ReviewDocGeneratorForm({
             <span>{t("common.loading")}</span>
           </div>
         ) : (
-          <div className="grid gap-2.5 sm:grid-cols-2">
+          <div className="grid gap-2.5 @min-[640px]/review-form:grid-cols-2">
             {primaryCandidates.map((cand) => {
               const isSelected = cand.skillId === selectedSkillId;
               const isTopRec = recommendation?.primarySkillId === cand.skillId;
@@ -679,7 +679,7 @@ export function ReviewDocGeneratorForm({
         </div>
 
         {addonCandidates.length > 0 && (
-          <div className="grid gap-2 sm:grid-cols-2">
+          <div className="grid gap-2 @min-[640px]/review-form:grid-cols-2">
             {addonCandidates.map((addon) => {
               const isSelected = effectiveAddonIds.includes(addon.skillId);
               const disabled = !isSelected && effectiveAddonIds.length >= MAX_ADDON_SKILLS;
@@ -761,7 +761,7 @@ export function ReviewDocGeneratorForm({
       </div>
 
       {/* Detail Tier & Language */}
-      <div className="grid gap-4 sm:grid-cols-2">
+      <div className="grid gap-4 @min-[640px]/review-form:grid-cols-2">
         {detailValues && (
           <div className="space-y-2">
             <Label>{t("generate.detailLabel")}</Label>
@@ -909,30 +909,36 @@ export function ReviewDocGeneratorForm({
         </div>
       )}
 
-      {/* Optional title & custom prompt */}
-      <div className="grid gap-3 sm:grid-cols-2">
-        <div className="space-y-1.5">
-          <Label htmlFor="review-doc-title">{t("review.studyGuide.titleLabel")}</Label>
-          <Input
-            id="review-doc-title"
-            value={customTitle}
-            onChange={(e) => setCustomTitle(e.target.value)}
-            placeholder={t("review.studyGuide.titlePlaceholder")}
-            disabled={starting}
-          />
+      <details className="group/custom rounded-xl border bg-muted/15">
+        <summary className="flex cursor-pointer list-none items-center gap-2 rounded-xl px-3 py-2.5 text-sm font-medium hover:bg-muted/40">
+          {t("review.customDocument")}
+          {(customTitle.trim() || customPrompt.trim()) && <Check className="size-4 text-primary" />}
+          <ChevronDown className="ml-auto size-4 group-open/custom:rotate-180" />
+        </summary>
+        <div className="grid gap-3 p-3 pt-1 @min-[640px]/review-form:grid-cols-2">
+          <div className="space-y-1.5">
+            <Label htmlFor="review-doc-title">{t("review.studyGuide.titleLabel")}</Label>
+            <Input
+              id="review-doc-title"
+              value={customTitle}
+              onChange={(e) => setCustomTitle(e.target.value)}
+              placeholder={t("review.studyGuide.titlePlaceholder")}
+              disabled={starting}
+            />
+          </div>
+          <div className="space-y-1.5">
+            <Label htmlFor="review-doc-extra-prompt">{t("generate.customPromptLabel")}</Label>
+            <Textarea
+              id="review-doc-extra-prompt"
+              rows={2}
+              value={customPrompt}
+              onChange={(e) => setCustomPrompt(e.target.value)}
+              placeholder={t("generate.customPromptPlaceholder")}
+              disabled={starting}
+            />
+          </div>
         </div>
-        <div className="space-y-1.5">
-          <Label htmlFor="review-doc-extra-prompt">{t("generate.customPromptLabel")}</Label>
-          <Textarea
-            id="review-doc-extra-prompt"
-            rows={2}
-            value={customPrompt}
-            onChange={(e) => setCustomPrompt(e.target.value)}
-            placeholder={t("generate.customPromptPlaceholder")}
-            disabled={starting}
-          />
-        </div>
-      </div>
+      </details>
 
       {/* Cost estimate */}
       {estimatePayload && (

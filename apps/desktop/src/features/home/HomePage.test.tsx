@@ -173,7 +173,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     vi.setSystemTime(new Date(2026, 11, 13, 9, 15, 0));
     const first = renderWithProviders(<HomePage />);
     expect(screen.getByTestId("home-hero-greeting")).toHaveTextContent(
-      "上午好，今天想攻克哪部分知识？",
+      "上午好，今天想学点什么？",
     );
     for (const pillId of [
       "home-pill-importCourseware",
@@ -184,6 +184,11 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     ]) {
       expect(screen.getByTestId(pillId).tagName).toBe("BUTTON");
     }
+    const ideas = screen.getByRole("button", { name: "更多灵感" });
+    expect(screen.getByTestId("home-starter-reviewGuide")).not.toBeVisible();
+    fireEvent.click(ideas);
+    expect(ideas).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("home-starter-reviewGuide")).toBeVisible();
     // Singleton exact text invariant required by E2E m0_baseline & m5_views
     expect(screen.getAllByText("今日任务")).toHaveLength(1);
     first.unmount();
@@ -191,14 +196,14 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     vi.setSystemTime(new Date(2026, 11, 13, 14, 30, 0));
     const second = renderWithProviders(<HomePage />);
     expect(screen.getByTestId("home-hero-greeting")).toHaveTextContent(
-      "下午好，有什么学习或科研任务要交给我？",
+      "下午好，接着研究什么？",
     );
     second.unmount();
 
     vi.setSystemTime(new Date(2026, 11, 13, 21, 0, 0));
     renderWithProviders(<HomePage />);
     expect(screen.getByTestId("home-hero-greeting")).toHaveTextContent(
-      "晚上好，准备好开启高效专注学习了吗？",
+      "晚上好，想回顾些什么？",
     );
   });
 

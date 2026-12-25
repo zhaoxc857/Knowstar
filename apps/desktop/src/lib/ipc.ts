@@ -401,6 +401,11 @@ export const api = {
       scopeId: params?.scopeId ?? null,
     }),
   taskGet: (taskId: string) => invoke<TaskDetailView>("task_get", { taskId }),
+  taskApproveCheckpoint: (taskId: string, stepId: string, onEvent: (e: TaskEvent) => void) => {
+    const channel = new Channel<TaskEvent>();
+    channel.onmessage = onEvent;
+    return invoke<TaskView>("task_approve_checkpoint", { taskId, stepId, onEvent: channel });
+  },
   taskResume: (taskId: string, onEvent: (e: TaskEvent) => void) => {
     const channel = new Channel<TaskEvent>();
     channel.onmessage = onEvent;
@@ -1213,6 +1218,8 @@ export interface TaskStepView {
   title: string;
   stepKind: string;
   status: TaskStepStatus;
+  checkpointPayloadJson?: string | null;
+  checkpointDecisionJson?: string | null;
   promptTokens: number;
   completionTokens: number;
   attempts: number;
@@ -1789,6 +1796,7 @@ export interface TutorSession {
   title: string;
   scopeType: TutorScopeType;
   scopeId: string | null;
+  paperProjectId?: string | null;
   materialId: string | null;
   kpId: string | null;
   mistakeId: string | null;
@@ -1817,6 +1825,7 @@ export interface CreateTutorSessionInput {
   title?: string | null;
   scopeType?: TutorScopeType | null;
   scopeId?: string | null;
+  paperProjectId?: string | null;
   materialId?: string | null;
   kpId?: string | null;
   mistakeId?: string | null;
@@ -1833,6 +1842,7 @@ export interface TutorSessionDetail {
 export interface TutorSendInput {
   sessionId: string;
   content: string;
+  targetPage?: number;
   contextSnippet?: string | null;
   outLang?: string | null;
   role?: ModelRole | null;

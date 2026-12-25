@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, FileText, FolderPlus, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
-import { EmptyState, PageHeader, useWidgetStyleMode } from "@/components/common";
+import { EmptyState, useWidgetStyleMode } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
 import { Button, buttonVariants } from "@/components/ui/button";
@@ -127,23 +127,31 @@ export function CoursesPage() {
   }, [courseFilter, courses, searchQuery]);
 
   return (
-    <div className="space-y-6">
+    <div className="@container/courses min-w-0 space-y-5">
       <LearningSpaceTabs activeTab="courses" />
-      <PageHeader
-        title={t("courses.title")}
-        actions={
-          <div className="flex items-center gap-2">
-            <Link to="/files" className={buttonVariants({ variant: "outline", size: "sm" })}>
-              <FileText className="size-4" />
-              {t("courses.goToFiles")}
-            </Link>
-            <Button type="button" size="sm" onClick={startNew}>
-              <Plus className="size-4" />
-              {t("courses.create")}
-            </Button>
-          </div>
-        }
-      />
+      <div className="ks-glass-header-plinth ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3">
+        <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1">
+          <h1 className="text-2xl font-semibold tracking-tight">{t("courses.title")}</h1>
+          {widgetStyle === "bento" && courses.length > 0 && (
+            <div data-testid="courses-bento-kpis" className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">
+              <span data-testid="courses-kpi-total" className="inline-flex items-center gap-1.5">
+                <BookOpen className="size-4 text-primary" />
+                {t("courses.kpi.totalCourses")}
+                <strong className="font-semibold text-foreground tabular-nums">{courses.length}</strong>
+              </span>
+              <span data-testid="courses-kpi-materials" className="inline-flex items-center gap-1.5">
+                <FileText className="size-4 text-primary" />
+                {t("courses.kpi.totalMaterials")}
+                <strong className="font-semibold text-foreground tabular-nums">{totalMaterialsCount}</strong>
+              </span>
+            </div>
+          )}
+        </div>
+        <Button type="button" size="sm" onClick={startNew}>
+          <Plus className="size-4" />
+          {t("courses.create")}
+        </Button>
+      </div>
 
       {actionError && (
         <div
@@ -219,44 +227,6 @@ export function CoursesPage() {
         />
       ) : (
         <div className="space-y-4">
-          {widgetStyle === "bento" && (
-            <div data-testid="courses-bento-kpis" className="grid gap-3 sm:grid-cols-2">
-              <div
-                data-testid="courses-kpi-total"
-                className="ks-glass-surface flex items-center justify-between gap-3 rounded-2xl border p-4"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="text-xs font-medium text-muted-foreground">
-                    {t("courses.kpi.totalCourses", { defaultValue: "课程总数" })}
-                  </div>
-                  <div className="text-2xl font-bold tracking-tight text-foreground tabular-nums">
-                    {courses.length}
-                  </div>
-                </div>
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/14 text-primary">
-                  <BookOpen className="size-4" />
-                </div>
-              </div>
-
-              <div
-                data-testid="courses-kpi-materials"
-                className="ks-glass-surface flex items-center justify-between gap-3 rounded-2xl border p-4"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="text-xs font-medium text-muted-foreground">
-                    {t("courses.kpi.totalMaterials", { defaultValue: "归档资料" })}
-                  </div>
-                  <div className="text-2xl font-bold tracking-tight text-emerald-600 tabular-nums dark:text-emerald-400">
-                    {totalMaterialsCount}
-                  </div>
-                </div>
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/14 text-emerald-600 dark:text-emerald-400">
-                  <FileText className="size-4" />
-                </div>
-              </div>
-            </div>
-          )}
-
           <div
             data-testid="courses-filter-bar"
             className="flex flex-wrap items-center justify-between gap-3"
@@ -296,7 +266,7 @@ export function CoursesPage() {
               ))}
             </div>
 
-            <div className="relative min-w-[220px] flex-1 sm:max-w-xs">
+            <div className="relative min-w-0 flex-[1_1_14rem] @min-[660px]/courses:max-w-xs">
               <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 data-testid="courses-search-input"
@@ -316,7 +286,7 @@ export function CoursesPage() {
           {filteredCourses.length === 0 ? (
             <div className="ks-glass-surface flex flex-col items-center justify-center gap-2 rounded-2xl border py-10 text-center">
               <BookOpen className="size-5 text-primary/70" />
-              <p className="text-sm text-foreground/75">{t("courses.empty")}</p>
+              <p className="ks-prompt-title">{t("courses.filters.noMatches")}</p>
               <Button
                 type="button"
                 variant="outline"
@@ -326,11 +296,11 @@ export function CoursesPage() {
                   setSearchQuery("");
                 }}
               >
-                {t("courses.filters.all", { defaultValue: "全部课程" })}
+                {t("courses.filters.clear")}
               </Button>
             </div>
           ) : (
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid gap-4 @min-[680px]/courses:grid-cols-2">
               {filteredCourses.map((course) => (
                 <Card
                   key={course.id}
@@ -340,7 +310,7 @@ export function CoursesPage() {
                   <CardHeader className="flex-1">
                     <div className="flex items-start justify-between gap-2">
                       <Link to={`/courses/${course.id}`} className="group min-w-0 flex-1">
-                        <CardTitle className="truncate text-base group-hover:text-primary">
+                        <CardTitle title={course.title} className="line-clamp-2 text-base [overflow-wrap:anywhere] group-hover:text-primary">
                           {course.title}
                         </CardTitle>
                       </Link>
@@ -349,7 +319,7 @@ export function CoursesPage() {
                       </Badge>
                     </div>
                     {course.description && (
-                      <CardDescription className="line-clamp-2">{course.description}</CardDescription>
+                      <CardDescription className="line-clamp-2 [overflow-wrap:anywhere]">{course.description}</CardDescription>
                     )}
                   </CardHeader>
                   <CardContent className="flex items-center justify-between gap-2 pt-0">

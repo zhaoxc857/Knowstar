@@ -28,6 +28,7 @@ export interface DisplayTutorTurn {
 export interface QuickPromptItem {
   label: string;
   prompt: string;
+  targetPage?: number;
 }
 
 export interface TutorChatPaneProps {
@@ -47,7 +48,7 @@ export interface TutorChatPaneProps {
   draftPrompt?: string;
   onDraftPromptConsumed?: () => void;
   onBeforeNavigateArtifact?: () => void;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, targetPage?: number) => Promise<boolean | void>;
   onCancel: () => void | Promise<void>;
   onNavigateCitation?: (resolved: ResolvedChunk) => void;
   onBeforeNavigateSettings?: () => void;
@@ -281,6 +282,8 @@ export function TutorChatPane({
   const errorText = useErrorText();
   const qc = useQueryClient();
   const [input, setInput] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  const sendLock = useRef(false);
   const [savedNoteArtifact, setSavedNoteArtifact] = useState<ArtifactDetail | null>(null);
   const [saveNoteError, setSaveNoteError] = useState<string | null>(null);
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
@@ -333,12 +336,20 @@ export function TutorChatPane({
     shouldAutoScrollRef.current = distance < 64;
   }
 
-  async function submitText(raw: string) {
+  async function submitText(raw: string, targetPage?: number) {
     const trimmed = raw.trim();
-    if (!trimmed || isStreaming || !hasModel) return;
+    if (!trimmed || isStreaming || !hasModel || sendLock.current) return;
     shouldAutoScrollRef.current = true;
-    setInput("");
-    await onSend(trimmed);
+    sendLock.current = true;
+    setSubmitting(true);
+    try {
+      const accepted = await onSend(trimmed, targetPage);
+      // A delayed send must not clear newer edits or an unrelated quick-prompt draft.
+      if (accepted !== false) setInput((current) => (current === raw ? "" : current));
+    } finally {
+      sendLock.current = false;
+      setSubmitting(false);
+    }
   }
 
   function handleKeyDown(e: KeyboardEvent<HTMLTextAreaElement>) {
@@ -361,9 +372,12 @@ export function TutorChatPane({
           !hasModel ? (
             <div
               data-testid="tutor-no-model-empty"
-              className="flex h-full flex-col items-center justify-center gap-3 text-center text-sm text-muted-foreground"
+              className="flex min-h-full flex-col items-center justify-center gap-3 px-2 text-center"
             >
-              <p>{t("playground.noModel")}</p>
+              <div className="space-y-1.5">
+                <h3 className="ks-prompt-title">{t("tutor.setupTitle")}</h3>
+                <p className="ks-hint text-balance">{t("playground.noModel")}</p>
+              </div>
               <Link
                 to="/settings?tab=models"
                 onClick={onBeforeNavigateSettings}
@@ -373,15 +387,15 @@ export function TutorChatPane({
               </Link>
             </div>
           ) : (
-            <div className="flex h-full flex-col items-center justify-center gap-4 px-4 text-center">
+            <div className="flex min-h-full flex-col items-center justify-center gap-4 px-2 text-center">
               <div className="rounded-full bg-primary/10 p-3 text-primary">
                 <Bot className="size-6" />
               </div>
-              <div className="max-w-md space-y-1">
-                <h3 className="text-sm font-semibold text-foreground">
+              <div className="max-w-sm space-y-2">
+                <h3 className="ks-prompt-title text-xl">
                   {emptyTitle ?? t("tutor.emptyTitle")}
                 </h3>
-                <p className="text-xs text-muted-foreground">{emptyDesc ?? t("tutor.emptyDesc")}</p>
+                <p className="ks-hint text-balance">{emptyDesc ?? t("tutor.emptyDesc")}</p>
               </div>
               {quickPrompts && quickPrompts.length > 0 && (
                 <div className="flex max-w-lg flex-wrap justify-center gap-2">
@@ -389,7 +403,8 @@ export function TutorChatPane({
                     <button
                       key={qp.label}
                       type="button"
-                      onClick={() => void submitText(qp.prompt)}
+                      disabled={submitting || isStreaming}
+                      onClick={() => void submitText(qp.prompt, qp.targetPage)}
                       className="ks-glass-surface rounded-full border border-[var(--ks-glass-border)] px-3 py-1.5 text-xs text-foreground transition-colors hover:border-primary/50 hover:bg-accent/70"
                     >
                       {qp.label}
@@ -509,6 +524,9 @@ export function TutorChatPane({
         <div className="flex items-end gap-2">
           <Textarea
             rows={2}
+            className="min-w-0 flex-1 leading-relaxed"
+            title={t("tutor.inputHint")}
+            aria-label={placeholder ?? t("tutor.placeholder")}
             value={input}
             disabled={!hasModel}
             placeholder={placeholder ?? t("tutor.placeholder")}
@@ -529,7 +547,7 @@ export function TutorChatPane({
             <Button
               type="button"
               data-testid="tutor-send-btn"
-              disabled={!hasModel || !input.trim()}
+              disabled={!hasModel || !input.trim() || submitting}
               onClick={() => void submitText(input)}
             >
               <Send className="size-4" />
@@ -537,7 +555,7 @@ export function TutorChatPane({
             </Button>
           )}
         </div>
-        <div className="mt-1.5 flex min-h-4 items-center justify-between text-xs text-muted-foreground">
+        <div className="mt-1.5 flex min-h-4 flex-wrap items-center justify-between gap-x-2 text-xs text-muted-foreground">
           <span className="truncate">{modelLabel ?? ""}</span>
           {lastUsage && (
             <span>

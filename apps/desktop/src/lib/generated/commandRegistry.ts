@@ -177,6 +177,7 @@ export const TAURI_COMMANDS = [
   "sync_pull_snapshot",
   "sync_push_snapshot",
   "sync_test_connection",
+  "task_approve_checkpoint",
   "task_cancel",
   "task_get",
   "task_list",

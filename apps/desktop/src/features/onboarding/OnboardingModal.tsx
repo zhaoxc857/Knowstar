@@ -152,7 +152,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
 
   const sidecarInfo = sidecarQuery.data;
   const hasMissingModels = Boolean(
-    sidecarInfo && (sidecarInfo.bgeM3Ready === false || sidecarInfo.rapidocrReady === false),
+    sidecarInfo?.bgeM3Ready === false,
   );
   const showOfflineModelsCard =
     hasMissingModels || downloadingModels || modelDownloadReady || Boolean(modelDownloadError);
@@ -177,7 +177,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
         }
       });
       if (mountedRef.current) {
-        setModelDownloadReady(Boolean(res.bgeM3Ready && res.rapidocrReady));
+        setModelDownloadReady(Boolean(res.bgeM3Ready));
         setModelDownloadProgress({ id: 0, stage: "download_models", done: 100, total: 100 });
       }
       await qc.invalidateQueries({ queryKey: ["sidecarPing"] });
@@ -195,8 +195,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
   const renderOfflineModelsCard = () => {
     if (!showOfflineModelsCard) return null;
     const bgeReady = Boolean(sidecarInfo?.bgeM3Ready || modelDownloadReady);
-    const ocrReady = Boolean(sidecarInfo?.rapidocrReady || modelDownloadReady);
-    const allReady = bgeReady && ocrReady;
+    const ocrReady = Boolean(sidecarInfo?.rapidocrReady);
 
     return (
       <div
@@ -209,7 +208,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
               <Download className="size-3.5 text-primary" />
               {t("onboarding.models.title")}
             </h4>
-            <p className="text-[11px] leading-relaxed text-muted-foreground">
+            <p className="ks-hint text-[13px]">
               {t("onboarding.models.desc")}
             </p>
           </div>
@@ -239,7 +238,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
               }
             >
               {ocrReady ? <CheckCircle2 className="size-3" /> : <XCircle className="size-3" />}
-              {ocrReady ? t("settings.modelReady") : t("settings.modelMissing")}
+              {ocrReady ? t("settings.modelReady") : t("settings.ocrUnavailable")}
             </span>
           </div>
         </div>
@@ -267,7 +266,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
           </div>
         )}
 
-        {allReady && !downloadingModels && (
+        {bgeReady && !downloadingModels && (
           <div
             role="status"
             data-testid="onboarding-models-ready"
@@ -300,7 +299,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
           </div>
         )}
 
-        {!allReady && (
+        {!bgeReady && (
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Button
               type="button"
@@ -363,6 +362,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
 
   const selectPreset = (nextPreset: OnboardingPreset) => {
     setPreset(nextPreset);
+    setModelConfigDirty(true);
     setModelError(null);
     setModelSuccess(null);
     if (nextPreset !== "custom") {

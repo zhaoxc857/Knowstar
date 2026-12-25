@@ -235,6 +235,46 @@ body {
   font-family: var(--font-sans);
 }
 
+/* A book face for invitations, a screen face for instructions. Keep study content
+   and user-entered text in their own fonts. Both stacks work offline. */
+@layer components {
+  .ks-prompt-title {
+    font-family: "Iowan Old Style", Georgia, "Noto Serif SC", "Source Han Serif SC",
+      "Songti SC", "STZhongsong", "Microsoft YaHei UI", serif;
+    font-size: 1.1875rem;
+    font-weight: 600;
+    line-height: 1.45;
+    letter-spacing: 0.02em;
+    text-wrap: balance;
+    overflow-wrap: anywhere;
+    color: var(--foreground);
+  }
+
+  .ks-prompt-title:lang(en) {
+    letter-spacing: -0.015em;
+  }
+
+  .ks-hint, .ks-glass-field::placeholder, .ks-command-input::placeholder {
+    font-family: "Segoe UI Variable Text", "Segoe UI", "PingFang SC",
+      "Noto Sans SC", "Microsoft YaHei UI", system-ui, sans-serif;
+    font-weight: 400;
+    letter-spacing: 0.012em;
+    color: var(--muted-foreground);
+  }
+
+  .ks-hint {
+    font-size: 0.875rem;
+    line-height: 1.65;
+    text-wrap: pretty;
+    overflow-wrap: anywhere;
+  }
+
+  .ks-glass-field::placeholder, .ks-command-input::placeholder {
+    text-overflow: ellipsis;
+    opacity: 1;
+  }
+}
+
 /* R1: Stable Scrollbar Gutter & Sleek 8px Liquid Glass Scrollbars */
 .ks-scroll-stable {
   scrollbar-gutter: stable;
@@ -339,6 +379,14 @@ html.dark[data-reduced-transparency="true"] ::-webkit-scrollbar-thumb {
   backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
   -webkit-backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
   box-shadow: inset -0.5px 0 0 var(--ks-glass-rim-inner);
+}
+
+.ks-glass-sidebar-right {
+  background-color: var(--ks-glass-sidebar-bg);
+  border-color: var(--ks-glass-border);
+  backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
+  -webkit-backdrop-filter: blur(var(--ks-glass-blur)) saturate(var(--ks-glass-saturate));
+  box-shadow: inset 0.5px 0 0 var(--ks-glass-rim-inner);
 }
 
 .ks-glass-field {

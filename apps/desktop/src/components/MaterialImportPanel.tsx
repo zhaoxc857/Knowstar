@@ -6,6 +6,7 @@ import {
   AlertCircle,
   BookOpenCheck,
   CheckCircle2,
+  ChevronDown,
   FileUp,
   FolderInput,
   FolderOpen,
@@ -57,6 +58,8 @@ export function MaterialImportPanel({
   const qc = useQueryClient();
   const errorText = useErrorText();
   const visionCheckboxId = useId();
+  const optionsId = useId();
+  const [optionsOpen, setOptionsOpen] = useState(false);
 
   const [filePath, setFilePath] = useState("");
   const [enableVision, setEnableVision] = useState(false);
@@ -386,37 +389,53 @@ export function MaterialImportPanel({
       )}
     >
       <form onSubmit={handleSubmit} className="space-y-3">
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <FileUp className="size-4 text-primary" />
-          <span>{dragging ? t("import.dropping") : t("import.dropHint")}</span>
+        <div className="ks-hint flex items-center gap-2 text-[13px]">
+          <FileUp aria-hidden="true" className="size-4 shrink-0 text-primary" />
+          <span>{dragging ? t("import.dropping") : compact ? t("courses.dropHint") : t("import.dropHint")}</span>
         </div>
 
-        <div className="flex flex-col gap-2 sm:flex-row sm:flex-wrap">
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant={prominentActions ? "default" : "outline"}
+            size="sm"
+            data-testid="import-browse-files-btn"
+            disabled={importing}
+            onClick={() => void handleBrowse()}
+            className="shrink-0"
+          >
+            <FolderOpen className="size-4" />
+            {t("import.browse")}
+          </Button>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="import-browse-folder-btn"
+            disabled={importing}
+            onClick={() => void handleBrowseFolder()}
+            className="shrink-0"
+          >
+            <FolderInput className="size-4" />
+            {t("import.browseFolder")}
+          </Button>
+          {compact && (
             <Button
               type="button"
-              variant={prominentActions ? "default" : "outline"}
+              variant="ghost"
               size="sm"
-              data-testid="import-browse-files-btn"
-              disabled={importing}
-              onClick={() => void handleBrowse()}
-              className="shrink-0"
+              data-testid="import-options-toggle"
+              aria-expanded={optionsOpen}
+              aria-controls={optionsId}
+              onClick={() => setOptionsOpen(!optionsOpen)}
             >
-              <FolderOpen className="size-4" />
-              {t("import.browse")}
+              {t("courses.importOptions")}
+              <ChevronDown className={cn(optionsOpen && "rotate-180")} />
             </Button>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="import-browse-folder-btn"
-              disabled={importing}
-              onClick={() => void handleBrowseFolder()}
-              className="shrink-0"
-            >
-              <FolderInput className="size-4" />
-              {t("import.browseFolder")}
-            </Button>
+          )}
+        </div>
+        <div id={optionsId} hidden={compact && !optionsOpen} className="space-y-3">
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
             <Button
               type="button"
               variant="outline"
@@ -441,35 +460,34 @@ export function MaterialImportPanel({
               <Scissors className="size-4" />
               {t("import.quickClipBtn")}
             </Button>
+            <Input
+              value={filePath}
+              onChange={(e) => setFilePath(e.target.value)}
+              placeholder={t("import.pathPlaceholder")}
+              aria-label={t("import.pathLabel")}
+              disabled={importing}
+              className="min-w-0 flex-[1_1_14rem]"
+            />
+            <Button type="submit" size="sm" disabled={importing || !filePath.trim()} className="shrink-0">
+              {importing ? t("import.importing") : t("import.start")}
+            </Button>
           </div>
-          <Input
-            value={filePath}
-            onChange={(e) => setFilePath(e.target.value)}
-            placeholder={t("import.pathPlaceholder")}
-            aria-label={t("import.pathLabel")}
-            disabled={importing}
-            className="min-w-0 flex-1"
-          />
-          <Button type="submit" size="sm" disabled={importing || !filePath.trim()} className="shrink-0">
-            {importing ? t("import.importing") : t("import.start")}
-          </Button>
-        </div>
-
-        <div className="flex items-center gap-2 text-xs text-muted-foreground">
-          <input
-            id={visionCheckboxId}
-            type="checkbox"
-            checked={enableVision}
-            onChange={(e) => setEnableVision(e.target.checked)}
-            disabled={importing}
-            className="size-3.5 cursor-pointer rounded border-input accent-primary"
-          />
-          <Label
-            htmlFor={visionCheckboxId}
-            className="cursor-pointer text-xs font-normal text-muted-foreground"
-          >
-            {t("import.enableVision")}
-          </Label>
+          <div className="flex items-center gap-2 text-xs text-muted-foreground">
+            <input
+              id={visionCheckboxId}
+              type="checkbox"
+              checked={enableVision}
+              onChange={(e) => setEnableVision(e.target.checked)}
+              disabled={importing}
+              className="size-3.5 cursor-pointer rounded border-input accent-primary"
+            />
+            <Label
+              htmlFor={visionCheckboxId}
+              className="cursor-pointer text-xs font-normal text-muted-foreground"
+            >
+              {t("import.enableVision")}
+            </Label>
+          </div>
         </div>
       </form>
 

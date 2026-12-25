@@ -196,18 +196,18 @@ export function ReviewStudioPage() {
   const activeArtifactSummary = reviewArtifacts.find((a) => a.id === activeArtifactId) ?? null;
 
   return (
-    <div data-testid="review-studio-page" className="min-w-0 space-y-6">
+    <div data-testid="review-studio-page" className="@container/studio min-w-0 space-y-4">
       <LearningSpaceTabs activeTab="reviewStudio" />
       {/* Header */}
-      <div className="ks-glass-header-plinth ks-glass-chrome flex flex-wrap items-start justify-between gap-4 rounded-2xl border px-5 py-4">
-        <div className="min-w-0 space-y-1">
+      <div className="ks-glass-header-plinth ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3">
+        <div className="min-w-0 flex-[1_1_23rem] space-y-1">
           <div className="flex items-center gap-2">
             <BookOpenCheck className="size-6 shrink-0 text-primary" />
             <h1 className="text-2xl font-semibold tracking-tight text-foreground">
               {t("reviewStudio.title")}
             </h1>
           </div>
-          <p className="max-w-3xl text-sm text-foreground/80">
+          <p className="ks-hint hidden max-w-prose @min-[850px]/studio:block">
             {t("reviewStudio.subtitle")}
           </p>
         </div>
@@ -239,7 +239,7 @@ export function ReviewStudioPage() {
               </Badge>
               <CardTitle className="text-base">{t("reviewStudio.step1Title")}</CardTitle>
             </div>
-            <div className="inline-flex rounded-lg border border-border bg-muted/40 p-1">
+            <div className="inline-flex max-w-full flex-wrap rounded-lg border border-border bg-muted/40 p-1">
               <button
                 type="button"
                 data-testid="review-studio-mode-new"
@@ -283,7 +283,7 @@ export function ReviewStudioPage() {
               </button>
             </div>
           </div>
-          <CardDescription>{t("reviewStudio.step1Desc")}</CardDescription>
+          {!isCollapsed && <CardDescription>{t("reviewStudio.step1Desc")}</CardDescription>}
         </CardHeader>
 
         <CardContent className="space-y-4">
@@ -306,7 +306,7 @@ export function ReviewStudioPage() {
               )}
             </div>
           ) : (
-            <div className="flex flex-col gap-2 sm:flex-row sm:items-end">
+            <div className="flex flex-col gap-2 @min-[640px]/studio:flex-row @min-[640px]/studio:items-end">
               <div className="min-w-0 flex-1 space-y-1.5">
                 <Label htmlFor="review-studio-course-select">
                   {t("reviewStudio.selectCourseLabel")}
@@ -398,6 +398,7 @@ export function ReviewStudioPage() {
             <div
               onDragEnter={() => setUserExpanded(true)}
               onDragOver={() => setUserExpanded(true)}
+              inert={isCollapsed}
               onFocusCapture={() => setUserExpanded(true)}
               onChangeCapture={() => setUserExpanded(true)}
               className={cn(
@@ -435,7 +436,7 @@ export function ReviewStudioPage() {
                         })}
                       </span>
                     </div>
-                    <div className="grid gap-2 sm:grid-cols-2">
+                    <div className="grid gap-2 @min-[780px]/studio:grid-cols-2">
                       {materials.map((m) => (
                         <div
                           key={m.id}
@@ -446,7 +447,7 @@ export function ReviewStudioPage() {
                             <FileText className="size-4 shrink-0 text-primary" />
                             <div className="min-w-0">
                               <div className="truncate font-medium text-foreground">{m.title}</div>
-                              <div className="flex items-center gap-1.5 text-[11px] text-muted-foreground">
+                              <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                                 <span className="uppercase">{m.kind}</span>
                                 {m.pageCount > 0 && (
                                   <span>
@@ -590,7 +591,7 @@ export function ReviewStudioPage() {
                       aria-pressed={selected}
                       onClick={() => setSelectedArtifactId(art.id)}
                       className={cn(
-                        "rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors",
+                        "max-w-full rounded-xl border px-3 py-1.5 text-xs font-medium [overflow-wrap:anywhere] transition-colors",
                         selected
                           ? "ks-glass-pill border-primary bg-primary/10 text-primary"
                           : "ks-glass-surface text-muted-foreground hover:text-foreground",

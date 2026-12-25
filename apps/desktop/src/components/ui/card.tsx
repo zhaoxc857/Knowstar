@@ -1,7 +1,7 @@
-import type { HTMLAttributes } from "react";
+import type { ComponentPropsWithRef, HTMLAttributes } from "react";
 import { cn } from "@/lib/utils";
 
-export function Card({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
+export function Card({ className, ...props }: ComponentPropsWithRef<"div">) {
   return (
     <div
       className={cn("ks-glass-chrome rounded-2xl border text-card-foreground", className)}
@@ -16,7 +16,7 @@ export function CardTitle({ className, ...props }: HTMLAttributes<HTMLHeadingEle
   return <h3 className={cn("font-semibold leading-snug break-words", className)} {...props} />;
 }
 export function CardDescription({ className, ...props }: HTMLAttributes<HTMLParagraphElement>) {
-  return <p className={cn("text-sm leading-relaxed text-muted-foreground", className)} {...props} />;
+  return <p className={cn("ks-hint", className)} {...props} />;
 }
 export function CardContent({ className, ...props }: HTMLAttributes<HTMLDivElement>) {
   return <div className={cn("p-5 pt-0", className)} {...props} />;

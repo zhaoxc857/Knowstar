@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { FileQuestion, Play, Trash2 } from "lucide-react";
+import { FileQuestion, Play, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
 import { ConfirmModal } from "@/components/ConfirmModal";
@@ -60,6 +60,15 @@ export function QuestionBank({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
+  const filterCount = [difficultyFilter, kindFilter, sourceFilter, kpFilter].filter(Boolean).length;
+  const [filtersOpen, setFiltersOpen] = useState(filterCount > 0);
+  const clearFilters = () => {
+    onDifficultyFilterChange("");
+    onKindFilterChange("");
+    onSourceFilterChange("");
+    onKpFilterChange("");
+  };
+
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.questionDelete(id),
     onMutate: () => setDeleteError(null),
@@ -72,13 +81,48 @@ export function QuestionBank({
 
   return (
     <div className="space-y-4" data-testid="practice-question-bank">
-      <div className="ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border p-3">
+      <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            size="sm"
+            variant={filtersOpen || filterCount ? "secondary" : "outline"}
+            data-testid="practice-filters-toggle"
+            aria-expanded={filtersOpen}
+            aria-controls="practice-filters"
+            onClick={() => setFiltersOpen(!filtersOpen)}
+          >
+            <SlidersHorizontal />
+            {t("practice.tools.filters")}
+            {filterCount > 0 && <span className="text-primary">({filterCount})</span>}
+          </Button>
+          {filterCount > 0 && (
+            <Button type="button" size="sm" variant="ghost" onClick={clearFilters}>
+              {t("practice.tools.reset")}
+            </Button>
+          )}
+          <Button
+            type="button"
+            size="sm"
+            className="ml-auto"
+            data-testid="practice-start-quiz-btn"
+            disabled={questions.length === 0}
+            onClick={() => onStartQuiz(questions.map((q) => q.id))}
+          >
+            <Play className="size-3.5" />
+            {t("practice.bank.startQuiz", { count: questions.length })}
+          </Button>
+        </div>
+        <div
+          id="practice-filters"
+          hidden={!filtersOpen}
+          className="ks-glass-chrome grid gap-2 rounded-xl border p-3 @min-[420px]/practice:grid-cols-2 @min-[820px]/practice:grid-cols-4"
+        >
           <Select
             aria-label={t("practice.bank.filterDifficulty")}
             value={difficultyFilter}
             onChange={(e) => onDifficultyFilterChange(e.target.value as QuestionDifficulty | "")}
-            className="h-8 w-36 text-xs"
+            className="h-9 min-w-0 w-full text-sm"
           >
             <option value="">{t("practice.bank.filterDifficulty")}</option>
             <option value="basic">{t("practice.generate.difficulties.basic")}</option>
@@ -90,7 +134,7 @@ export function QuestionBank({
             aria-label={t("practice.bank.filterKind")}
             value={kindFilter}
             onChange={(e) => onKindFilterChange(e.target.value as QuestionKind | "")}
-            className="h-8 w-36 text-xs"
+            className="h-9 min-w-0 w-full text-sm"
           >
             <option value="">{t("practice.bank.filterKind")}</option>
             <option value="single_choice">{t("practice.kinds.single_choice")}</option>
@@ -107,7 +151,7 @@ export function QuestionBank({
             aria-label={t("practice.bank.filterSource")}
             value={sourceFilter}
             onChange={(e) => onSourceFilterChange(e.target.value as QuestionSource | "")}
-            className="h-8 w-36 text-xs"
+            className="h-9 min-w-0 w-full text-sm"
           >
             <option value="">{t("practice.bank.filterSource")}</option>
             <option value="ai">{t("practice.bank.sources.ai")}</option>
@@ -122,7 +166,7 @@ export function QuestionBank({
               aria-label={t("practice.bank.filterKp")}
               value={kpFilter}
               onChange={(e) => onKpFilterChange(e.target.value)}
-              className="h-8 max-w-xs text-xs"
+              className="h-9 min-w-0 w-full text-sm"
             >
               <option value="">{t("practice.bank.filterKp")}</option>
               {knowledgePoints.map((kp) => (
@@ -133,17 +177,6 @@ export function QuestionBank({
             </Select>
           )}
         </div>
-
-        <Button
-          type="button"
-          size="sm"
-          data-testid="practice-start-quiz-btn"
-          disabled={questions.length === 0}
-          onClick={() => onStartQuiz(questions.map((q) => q.id))}
-        >
-          <Play className="size-3.5" />
-          {t("practice.bank.startQuiz", { count: questions.length })}
-        </Button>
       </div>
 
       {deleteError && (
@@ -168,8 +201,8 @@ export function QuestionBank({
       ) : questions.length === 0 ? (
         <EmptyState
           icon={FileQuestion}
-          title={t("practice.bank.empty")}
-          description={t("practice.bank.emptyDesc")}
+          title={filterCount ? t("practice.tools.noMatches") : t("practice.bank.empty")}
+          description={filterCount ? t("practice.tools.changeFilters") : t("practice.bank.emptyDesc")}
         />
       ) : (
         <div className="space-y-3">
@@ -177,7 +210,7 @@ export function QuestionBank({
             <Card key={q.id} data-testid={`question-card-${q.id}`}>
               <CardHeader className="pb-2">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex min-w-0 flex-[1_1_16rem] flex-wrap items-center gap-1.5">
                     <Badge>{t(`practice.kinds.${q.kind}`)}</Badge>
                     <Badge className="bg-muted">
                       {t(`practice.generate.difficulties.${q.difficulty}`)}
@@ -186,7 +219,7 @@ export function QuestionBank({
                     {q.kpIds.map((kid) => {
                       const kp = kpById.get(kid);
                       return kp ? (
-                        <Badge key={kid} className="border-primary/30 bg-primary/10 text-primary">
+                        <Badge key={kid} className="max-w-full whitespace-normal [overflow-wrap:anywhere] border-primary/30 bg-primary/10 text-primary">
                           {kp.title}
                         </Badge>
                       ) : null;

@@ -63,12 +63,14 @@ export function EmptyState({
   extra?: ReactNode;
 }) {
   return (
-    <div className="ks-glass-dense mx-auto flex w-full max-w-xl flex-col items-center justify-center gap-3.5 rounded-3xl border px-8 py-11 text-center">
-      <div className="flex size-13 items-center justify-center rounded-2xl border border-primary/25 bg-primary/12 text-primary ring-4 ring-primary/10">
-        <Icon className="size-6 text-primary" />
+    <div className="ks-glass-surface mx-auto flex w-full max-w-xl flex-col items-center justify-center gap-4 rounded-2xl border px-6 py-8 text-center">
+      <div className="flex size-11 items-center justify-center rounded-2xl border border-primary/15 bg-primary/8 text-primary">
+        <Icon aria-hidden="true" className="size-5" />
       </div>
-      <h3 className="text-base font-semibold text-foreground">{title}</h3>
-      {description && <p className="max-w-md text-sm text-foreground/75">{description}</p>}
+      <div className="min-w-0 max-w-md space-y-1.5">
+        <h3 className="ks-prompt-title">{title}</h3>
+        {description && <p className="ks-hint text-balance">{description}</p>}
+      </div>
       {action}
       {extra}
     </div>
@@ -88,7 +90,7 @@ export function PageHeader({
     <div className="ks-glass-header-plinth ks-glass-chrome mb-5 flex flex-wrap items-center justify-between gap-4 rounded-2xl border px-5 py-4">
       <div className="min-w-0">
         <h1 className="text-2xl font-semibold tracking-tight text-foreground">{title}</h1>
-        {description && <p className="mt-1 text-sm text-foreground/80">{description}</p>}
+        {description && <p className="ks-hint mt-1 max-w-prose">{description}</p>}
       </div>
       {actions}
     </div>

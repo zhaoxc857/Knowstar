@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
@@ -12,10 +12,15 @@ import {
   type TutorSendResult,
   type TutorSession,
 } from "@/lib/ipc";
-import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import {
+  DEFAULT_TUTOR_PANEL_WIDTH,
+  TUTOR_PANEL_WIDTH_STORAGE_KEY,
+  useTutorDrawerStore,
+} from "@/stores/tutorDrawerStore";
 import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 import { TutorDrawer } from "./TutorDrawer";
 import { normalizeTutorCitations } from "./citationNormalize";
+import { useDeleteTutorSessionMutation } from "./tutorSessionHelpers";
 
 const eventHandlers = new Map<string, Set<(event: { payload: unknown }) => void>>();
 
@@ -73,8 +78,10 @@ describe("TutorDrawer", () => {
     vi.restoreAllMocks();
     eventHandlers.clear();
     window.localStorage.removeItem("knowstar.smartSkillMode");
+    window.localStorage.removeItem(TUTOR_PANEL_WIDTH_STORAGE_KEY);
     useTutorDrawerStore.setState({
       isOpen: false,
+      panelWidth: DEFAULT_TUTOR_PANEL_WIDTH,
       selectedSessionId: null,
       draftPrompt: "",
       smartSkillMode: false,
@@ -91,6 +98,134 @@ describe("TutorDrawer", () => {
         label: null,
       },
     });
+  });
+
+  it("clears a deleted conversation in the other pane without resetting a newer selection", async () => {
+    const client = createTestQueryClient();
+    const clearDrawer = vi.fn();
+    const clearPlayground = vi.fn();
+    let completeDelete!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      completeDelete = resolve;
+    });
+    vi.spyOn(api, "tutorSessionDelete").mockReturnValue(pending);
+    const { result, rerender } = renderHook(
+      (activeSessionId: string) => {
+        const drawer = useDeleteTutorSessionMutation({ activeSessionId, onDeletedActive: clearDrawer });
+        useDeleteTutorSessionMutation({ activeSessionId: "old", onDeletedActive: clearPlayground });
+        return drawer;
+      },
+      {
+        initialProps: "old",
+        wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+      },
+    );
+    act(() => result.current.mutate("old"));
+    await waitFor(() => expect(api.tutorSessionDelete).toHaveBeenCalledWith("old"));
+    rerender("new");
+    completeDelete();
+    await waitFor(() => expect(clearPlayground).toHaveBeenCalledWith("old"));
+    expect(clearDrawer).not.toHaveBeenCalled();
+  });
+
+  it("keeps the visible and accessible width in sync without overwriting the saved width", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    useTutorDrawerStore.getState().setPanelWidth(640);
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" });
+    const { rerender } = renderWithProviders(<TutorDrawer maxWidth={356} />);
+    const handle = await screen.findByTestId("tutor-drawer-resize-handle");
+    expect(handle).toHaveAttribute("aria-valuenow", "356");
+    expect(handle).toHaveAttribute("aria-valuemax", "356");
+    expect(screen.getByTestId("tutor-drawer").style.width).toBe("356px");
+    expect(useTutorDrawerStore.getState().panelWidth).toBe(640);
+    rerender(<TutorDrawer maxWidth={640} />);
+    expect(screen.getByTestId("tutor-drawer").style.width).toBe("640px");
+    rerender(<TutorDrawer maxWidth={356} />);
+    fireEvent.pointerDown(handle, { clientX: 604 });
+    fireEvent.pointerMove(window, { clientX: 620 });
+    expect(useTutorDrawerStore.getState().panelWidth).toBe(340);
+    act(() => useTutorDrawerStore.getState().closeTutor());
+    expect(document.body.style.cursor).not.toBe("col-resize");
+    fireEvent.pointerMove(window, { clientX: 650 });
+    expect(useTutorDrawerStore.getState().panelWidth).toBe(340);
+  });
+
+  it("locks the first send, keeps newer edits and ignores stale session creation after a scope change", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    const send = vi.spyOn(api, "tutorSend");
+    let resolve!: (value: TutorSession) => void;
+    const create = vi.spyOn(api, "tutorSessionCreate")
+      .mockImplementationOnce(() => new Promise<TutorSession>((done) => { resolve = done; }))
+      .mockRejectedValueOnce(new Error("Could not create a session"));
+    useTutorDrawerStore.getState().openTutor({ scopeType: "course", scopeId: "a" });
+    renderWithProviders(<TutorDrawer />);
+    await screen.findByText("deepseek-chat");
+    const input = screen.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "first" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(input, { target: { value: "second" } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect(create).toHaveBeenCalledTimes(1);
+    expect(input).toHaveValue("second");
+    act(() => useTutorDrawerStore.getState().openTutor({ scopeType: "course", scopeId: "b" }));
+    await act(async () => resolve({ id: "old" } as TutorSession));
+    expect(send).not.toHaveBeenCalled();
+    expect(useTutorDrawerStore.getState().selectedSessionId).toBeNull();
+    const next = screen.getByRole("textbox");
+    expect(next).toHaveValue("");
+    fireEvent.change(next, { target: { value: "retry me" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(screen.getByTestId("tutor-send-btn")).toBeEnabled());
+    expect(next).toHaveValue("retry me");
+  });
+
+  it("keeps the selected session when a refresh puts a newer session first", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const session = { id: "first", title: "First", scopeType: "global" } as TutorSession;
+    const newer = { ...session, id: "second", title: "Second" };
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session, messages: [] });
+    const qc = createTestQueryClient();
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" });
+    render(<QueryClientProvider client={qc}><MemoryRouter><TutorDrawer /></MemoryRouter></QueryClientProvider>);
+    await screen.findByText("First");
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "for the first session" } });
+    act(() => qc.setQueryData(["tutorSessions", "global", null], [newer, session]));
+    await screen.findByText("Second");
+    expect(screen.getByTestId("tutor-session-select")).toHaveValue("first");
+    expect(screen.getByRole("textbox")).toHaveValue("for the first session");
+  });
+
+  it("limits retrieval to the reader page only for the explicit page summary action", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    const session = { id: "summary", scopeType: "material", scopeId: "m_la", materialId: "m_la" } as TutorSession;
+    vi.spyOn(api, "tutorSessionCreate").mockResolvedValue(session);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session, messages: [] });
+    const send = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "st_summary",
+      userMessageId: "user",
+      assistantMessageId: "assistant",
+    });
+    useTutorDrawerStore.getState().openTutor({
+      scopeType: "material",
+      scopeId: "m_la",
+      materialId: "m_la",
+      page: 12,
+      selectionText: "previous highlight",
+    });
+    renderWithProviders(<TutorDrawer />);
+    await screen.findByText("deepseek-chat");
+    fireEvent.click(await screen.findByRole("button", { name: /Summarize the key ideas on this page|总结这一页/ }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0][0]).toMatchObject({
+      targetPage: 12,
+      materialId: "m_la",
+      contextSnippet: expect.stringContaining("12"),
+    });
+    expect(send.mock.calls[0][0].contextSnippet).not.toContain("previous highlight");
   });
 
   it("opens with material context, auto-creates session, streams normalized citations, and navigates to reader on citation click", async () => {
@@ -165,6 +300,7 @@ describe("TutorDrawer", () => {
     );
 
     await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+    expect(sendSpy.mock.calls[0][0]).not.toHaveProperty("targetPage");
     expect(sendSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: "sess_1",
@@ -799,6 +935,7 @@ describe("TutorDrawer", () => {
       await qc.invalidateQueries({ queryKey: ["tutorSession", "sess_dup"] });
     });
 
+    expect(input).toHaveValue("");
     expect(screen.getAllByText("Inflight question")).toHaveLength(1);
     expect(screen.queryByText("…")).toBeNull();
   });
@@ -1249,5 +1386,37 @@ describe("TutorDrawer", () => {
     expect(invalidatedRoots).toContain("artifacts");
     expect(invalidatedRoots).toContain("researchArtifacts");
     expect(invalidatedRoots).toContain("homeDashboardSummary");
+  });
+
+  it("renders as a docked non-modal right panel without a fixed backdrop and supports resizing with persistence", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" });
+    renderWithProviders(<TutorDrawer />, { route: "/", path: "/" });
+
+    const panel = await screen.findByTestId("tutor-drawer");
+    expect(panel).toHaveAttribute("role", "complementary");
+    expect(panel).not.toHaveAttribute("aria-modal");
+    expect(panel).toHaveAttribute("data-docked", "right");
+    expect(panel.className).not.toContain("fixed");
+    expect(screen.queryByTestId("tutor-drawer-backdrop")).not.toBeInTheDocument();
+    expect(panel.style.width).toBe(`${DEFAULT_TUTOR_PANEL_WIDTH}px`);
+
+    const handle = screen.getByTestId("tutor-drawer-resize-handle");
+    fireEvent.pointerDown(handle, { clientX: 800 });
+    fireEvent.pointerMove(window, { clientX: 720 });
+    fireEvent.pointerUp(window);
+
+    expect(useTutorDrawerStore.getState().panelWidth).toBe(480);
+    expect(panel.style.width).toBe("480px");
+    expect(window.localStorage.getItem(TUTOR_PANEL_WIDTH_STORAGE_KEY)).toBe("480");
+
+    // Keyboard resize + double-click reset back to default width
+    fireEvent.keyDown(handle, { key: "ArrowRight" });
+    expect(useTutorDrawerStore.getState().panelWidth).toBe(456);
+    fireEvent.doubleClick(handle);
+    expect(useTutorDrawerStore.getState().panelWidth).toBe(DEFAULT_TUTOR_PANEL_WIDTH);
+    expect(panel.style.width).toBe(`${DEFAULT_TUTOR_PANEL_WIDTH}px`);
   });
 });

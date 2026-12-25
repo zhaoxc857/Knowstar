@@ -385,8 +385,8 @@ export function KnowledgeGraphView({
           description={t("review.graph.emptyDesc")}
         />
       ) : (
-        <div className="grid gap-4 lg:grid-cols-3">
-          <div className="ks-glass-chrome overflow-auto rounded-2xl border p-3 lg:col-span-2">
+        <div className="grid gap-4 @min-[860px]/review:grid-cols-3">
+          <div className="ks-glass-chrome overflow-auto rounded-2xl border p-3 @min-[860px]/review:col-span-2">
             <svg
               width={Math.round(layout.width * zoom)}
               height={Math.round(layout.height * zoom)}

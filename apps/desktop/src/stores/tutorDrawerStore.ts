@@ -4,6 +4,7 @@ import type { TutorScopeType } from "@/lib/ipc";
 export interface TutorContext {
   scopeType: TutorScopeType;
   scopeId?: string | null;
+  paperProjectId?: string | null;
   materialId?: string | null;
   kpId?: string | null;
   mistakeId?: string | null;
@@ -15,6 +16,40 @@ export interface TutorContext {
 }
 
 export const SMART_SKILL_STORAGE_KEY = "knowstar.smartSkillMode";
+export const TUTOR_PANEL_WIDTH_STORAGE_KEY = "knowstar.tutorPanelWidth";
+export const DEFAULT_TUTOR_PANEL_WIDTH = 400;
+export const MIN_TUTOR_PANEL_WIDTH = 320;
+export const MAX_TUTOR_PANEL_WIDTH = 640;
+
+export function clampTutorPanelWidth(width: number): number {
+  if (!Number.isFinite(width)) return DEFAULT_TUTOR_PANEL_WIDTH;
+  return Math.min(MAX_TUTOR_PANEL_WIDTH, Math.max(MIN_TUTOR_PANEL_WIDTH, Math.round(width)));
+}
+
+function readPersistedPanelWidth(fallback = DEFAULT_TUTOR_PANEL_WIDTH): number {
+  try {
+    if (typeof window === "undefined" || !window.localStorage) {
+      return fallback;
+    }
+    const raw = window.localStorage.getItem(TUTOR_PANEL_WIDTH_STORAGE_KEY);
+    if (!raw) return fallback;
+    const parsed = Number.parseInt(raw, 10);
+    if (!Number.isFinite(parsed)) return fallback;
+    return clampTutorPanelWidth(parsed);
+  } catch {
+    return fallback;
+  }
+}
+
+function writePersistedPanelWidth(width: number): void {
+  try {
+    if (typeof window !== "undefined") {
+      window.localStorage?.setItem(TUTOR_PANEL_WIDTH_STORAGE_KEY, String(clampTutorPanelWidth(width)));
+    }
+  } catch {
+    // Ignore storage access errors
+  }
+}
 
 function readPersistedSmartSkillMode(fallback = false): boolean {
   try {
@@ -42,6 +77,7 @@ function writePersistedSmartSkillMode(enabled: boolean): void {
 
 interface TutorDrawerState {
   isOpen: boolean;
+  panelWidth: number;
   context: TutorContext;
   selectedSessionId: string | null;
   draftPrompt: string;
@@ -51,6 +87,9 @@ interface TutorDrawerState {
     opts?: { sessionId?: string | null; draftPrompt?: string },
   ) => void;
   closeTutor: () => void;
+  toggleTutor: (ctx?: TutorContext) => void;
+  setPanelWidth: (width: number) => void;
+  resetPanelWidth: () => void;
   setContext: (ctx: TutorContext) => void;
   selectSession: (sessionId: string | null) => void;
   setDraftPrompt: (prompt: string) => void;
@@ -75,6 +114,7 @@ function isSameScope(a: TutorContext, b: TutorContext): boolean {
   return (
     a.scopeType === b.scopeType &&
     (a.scopeId ?? null) === (b.scopeId ?? null) &&
+    (a.paperProjectId ?? null) === (b.paperProjectId ?? null) &&
     (a.materialId ?? null) === (b.materialId ?? null) &&
     (a.kpId ?? null) === (b.kpId ?? null) &&
     (a.mistakeId ?? null) === (b.mistakeId ?? null) &&
@@ -84,6 +124,7 @@ function isSameScope(a: TutorContext, b: TutorContext): boolean {
 
 export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
   isOpen: false,
+  panelWidth: readPersistedPanelWidth(),
   context: DEFAULT_CONTEXT,
   selectedSessionId: null,
   draftPrompt: "",
@@ -107,6 +148,29 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
       };
     }),
   closeTutor: () => set({ isOpen: false }),
+  toggleTutor: (ctx) =>
+    set((state) => {
+      if (state.isOpen) {
+        return { isOpen: false };
+      }
+      const nextContext = ctx ?? state.context;
+      const scopeChanged = ctx ? !isSameScope(state.context, ctx) : false;
+      return {
+        isOpen: true,
+        context: nextContext,
+        selectedSessionId: scopeChanged ? null : state.selectedSessionId,
+        smartSkillMode: readPersistedSmartSkillMode(state.smartSkillMode),
+      };
+    }),
+  setPanelWidth: (width) => {
+    const clamped = clampTutorPanelWidth(width);
+    writePersistedPanelWidth(clamped);
+    set({ panelWidth: clamped });
+  },
+  resetPanelWidth: () => {
+    writePersistedPanelWidth(DEFAULT_TUTOR_PANEL_WIDTH);
+    set({ panelWidth: DEFAULT_TUTOR_PANEL_WIDTH });
+  },
   setContext: (context) => set({ context }),
   selectSession: (selectedSessionId) => set({ selectedSessionId }),
   setDraftPrompt: (draftPrompt) => set({ draftPrompt }),

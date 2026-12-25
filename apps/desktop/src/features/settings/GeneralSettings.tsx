@@ -274,9 +274,9 @@ export function GeneralSettings() {
   };
 
   const sidecarInfo = sidecarQuery.data;
-  const allModelsReady = Boolean(sidecarInfo?.bgeM3Ready && sidecarInfo?.rapidocrReady);
+  const allModelsReady = Boolean(sidecarInfo?.bgeM3Ready);
   const hasMissingModels = Boolean(
-    sidecarInfo && (sidecarInfo.bgeM3Ready === false || sidecarInfo.rapidocrReady === false),
+    sidecarInfo?.bgeM3Ready === false,
   );
   const modelDownloadPercent =
     modelProgress && modelProgress.total > 0
@@ -851,7 +851,7 @@ export function GeneralSettings() {
                 ) : (
                   <XCircle className="size-3.5" />
                 )}
-                {sidecarInfo?.rapidocrReady ? t("settings.modelReady") : t("settings.modelMissing")}
+                {sidecarInfo?.rapidocrReady ? t("settings.modelReady") : t("settings.ocrUnavailable")}
               </span>
             </div>
           </div>

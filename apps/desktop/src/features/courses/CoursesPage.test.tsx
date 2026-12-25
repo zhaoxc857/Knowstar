@@ -191,6 +191,7 @@ describe("CoursesPage & CourseDetailPage", () => {
     await screen.findByText("Mechanics.pdf");
     expect(screen.getByText("未启用识图")).toBeInTheDocument();
 
+    fireEvent.click(screen.getByTestId("import-options-toggle"));
     // Legacy .ppt error guidance
     fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "C:\\old\\slides.ppt" } });
     fireEvent.click(screen.getByRole("button", { name: "导入" }));
@@ -287,6 +288,7 @@ describe("CoursesPage & CourseDetailPage", () => {
     });
 
     await screen.findByText("Mechanics.pdf");
+    fireEvent.click(screen.getByLabelText("管理资料"));
     fireEvent.click(screen.getByRole("button", { name: "移入课程" }));
     const moveErr = await screen.findByTestId("course-detail-action-error");
     expect(moveErr).toHaveTextContent("missing target");
@@ -371,6 +373,7 @@ describe("CoursesPage & CourseDetailPage", () => {
       path: "/courses/:courseId",
     });
     await screen.findByText("Mechanics.pdf");
+    fireEvent.click(screen.getByLabelText("管理资料"));
     invalidateSpy.mockClear();
     fireEvent.click(screen.getByLabelText("删除"));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
@@ -444,6 +447,7 @@ describe("CoursesPage & CourseDetailPage", () => {
     await screen.findByText("MovedDoc.pdf");
 
     invalidateSpy.mockClear();
+    fireEvent.click(screen.getByLabelText("管理资料"));
     fireEvent.click(screen.getByRole("button", { name: "移入课程" }));
 
     const expectedKeys = [

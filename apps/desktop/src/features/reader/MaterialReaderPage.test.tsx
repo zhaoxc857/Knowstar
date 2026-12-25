@@ -73,6 +73,50 @@ describe("MaterialReaderPage", () => {
     });
   });
 
+  it("reserves space for text and switches between docked and temporary panels as the reader resizes", async () => {
+    let resize!: (width: number) => void;
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private readonly onResize: ResizeObserverCallback) {}
+      observe(element: HTMLElement) {
+        if (!element.classList.contains("@container/reader")) return;
+        resize = (width) => this.onResize(
+          [{ contentRect: { width } } as ResizeObserverEntry], this as unknown as ResizeObserver,
+        );
+      }
+      disconnect() {}
+    });
+    try {
+      mockIPC((cmd) => cmd === "material_get" ? {
+        material: makeMaterial({ kind: "txt" }), sections: [], slideImages: [], textContent: "Chapter",
+      } : []);
+      renderWithProviders(<MaterialReaderPage />, { route: "/reader/m1", path: "/reader/:materialId" });
+      const reader = await screen.findByTestId("material-reader-page");
+      const outline = screen.getByTestId("reader-toggle-outline");
+      const search = screen.getByTestId("reader-toggle-search");
+      act(() => resize(1100));
+      expect(reader).toHaveAttribute("data-layout", "wide");
+      expect(search).toHaveAttribute("aria-pressed", "true");
+      act(() => resize(800));
+      expect(outline).toHaveAttribute("aria-pressed", "true");
+      expect(search).toHaveAttribute("aria-pressed", "false");
+      fireEvent.click(search);
+      expect(outline).toHaveAttribute("aria-pressed", "false");
+      expect(search).toHaveAttribute("aria-pressed", "true");
+      act(() => resize(540));
+      expect(reader).toHaveAttribute("data-layout", "overlay");
+      expect(screen.queryByTestId("reader-panel-backdrop")).toBeNull();
+      fireEvent.click(outline);
+      expect(screen.getByTestId("reader-region")).toHaveAttribute("inert");
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(screen.getByTestId("reader-region")).not.toHaveAttribute("inert");
+      act(() => resize(1100));
+      expect(search).toHaveAttribute("aria-pressed", "true");
+      expect(outline).toHaveAttribute("aria-pressed", "true");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("renders PDF reader with zoom, page navigation, outline jump, and search citation jump", async () => {
     const detail: MaterialDetail = {
       material: makeMaterial({ kind: "pdf", pageCount: 5 }),

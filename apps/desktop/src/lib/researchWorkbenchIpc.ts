@@ -224,6 +224,7 @@ export interface ManuscriptSection {
 }
 
 export interface ManuscriptSectionUpsertInput {
+  expectedVersion?: number;
   id?: string | null;
   projectId: string;
   parentId?: string | null;

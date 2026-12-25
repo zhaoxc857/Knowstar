@@ -495,7 +495,9 @@ describe("TransferChallengeCard, ArtifactDetailPage Defense & Workspace Cache/Ke
       </QueryClientProvider>,
     );
 
-    expect(await screen.findByTestId("practice-transfer-challenge-card")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("practice-tool-transfer"));
+    expect(await screen.findByTestId("practice-transfer-challenge-card")).toBeVisible();
+    fireEvent.click(screen.getByTestId("practice-tool-exam"));
     expect(await screen.findByTestId("question-card-q-bank-1")).toBeInTheDocument();
 
     // 1. Exam import invalidates questions, materials, tasks, plans, and homeDashboardSummary

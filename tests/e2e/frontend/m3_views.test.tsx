@@ -814,7 +814,9 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
     await initI18n("en-US");
     await renderApp(`/courses/${course.id}?tab=review`);
 
+    fireEvent.click(await screen.findByTestId("review-card-tools-toggle"));
     const ankiBtn = await screen.findByTestId("review-export-anki-btn");
+    expect(ankiBtn).toBeVisible();
     await waitFor(() => expect(ankiBtn).toBeEnabled());
     fireEvent.click(ankiBtn);
     await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("export_anki", expect.anything()));
@@ -830,7 +832,9 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
     await initI18n("en-US");
     await renderApp(`/courses/${course.id}?tab=review`);
 
+    fireEvent.click(await screen.findByTestId("review-card-tools-toggle"));
     const ankiBtn = await screen.findByTestId("review-export-anki-btn");
+    expect(ankiBtn).toBeVisible();
     await waitFor(() => expect(ankiBtn).toBeEnabled());
     const callsBefore = mockInvoke.mock.calls.filter(([c]) => c === "export_anki").length;
     fireEvent.click(ankiBtn);
