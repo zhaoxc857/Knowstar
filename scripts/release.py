@@ -28,6 +28,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 DESKTOP_PKG = REPO_ROOT / "apps" / "desktop" / "package.json"
 TAURI_CONF = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "tauri.conf.json"
 CARGO_TOML = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "Cargo.toml"
+CARGO_LOCK = REPO_ROOT / "Cargo.lock"
+VERSION_FILES = (DESKTOP_PKG, TAURI_CONF, CARGO_TOML, CARGO_LOCK)
 RELEASE_WORKFLOW = "release.yml"
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:[.-][0-9A-Za-z.-]+)?$")
 
@@ -91,7 +93,15 @@ def sync_version_files(new_version: str) -> None:
     )
     if count != 1:
         raise RuntimeError(f"Failed to update version in {CARGO_TOML}")
+    updated_lock, count = re.subn(
+        r'(?m)^(name = "knowstar"\nversion = )"[^"]+"',
+        rf'\1"{new_version}"',
+        CARGO_LOCK.read_text(encoding="utf-8"),
+    )
+    if count != 1:
+        raise RuntimeError(f"Failed to locate knowstar in {CARGO_LOCK}")
     CARGO_TOML.write_text(updated_cargo, encoding="utf-8")
+    CARGO_LOCK.write_text(updated_lock, encoding="utf-8")
 
 
 def run_git(args: list[str], check: bool = True) -> subprocess.CompletedProcess[str]:
@@ -108,9 +118,7 @@ def git_push_ref(refspec: str, *, dry_run: bool = False) -> None:
     if dry_run:
         print(f"[release][dry-run] Would run: git push origin {refspec}")
         return
-    res = run_git(["-c", "http.sslBackend=openssl", "push", "origin", refspec], check=False)
-    if res.returncode != 0:
-        res = run_git(["-c", "http.schannelCheckRevoke=false", "push", "origin", refspec], check=False)
+    res = run_git(["push", "origin", refspec], check=False)
     if res.returncode != 0:
         sys.stderr.write(res.stderr or res.stdout)
         raise RuntimeError(f"git push origin {refspec} failed")
@@ -209,6 +217,13 @@ def main(argv: list[str] | None = None) -> int:
         target_version = current if args.no_bump else bump_semver(current, args.bump)
         tag_name = f"v{target_version}"
 
+    if run_git(["branch", "--show-current"]).stdout.strip() != args.branch:
+        parser.error(f"Check out the release branch {args.branch} before releasing")
+    pending = run_git(["status", "--porcelain"]).stdout
+    if pending:
+        if not args.dry_run:
+            parser.error(f"Commit or set aside pending changes before releasing:\n{pending}")
+        print(f"[release][dry-run] Pending changes would block release:\n{pending}")
     current = read_current_version()
     if target_version != current:
         if args.dry_run:
@@ -217,15 +232,13 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[release] Bumping version: {current} -> {target_version}")
             sync_version_files(target_version)
 
-    status = run_git(["status", "--porcelain"]).stdout.strip()
-    if status:
         msg = args.message or f"chore(release): prepare KnowStar {tag_name}"
         if args.dry_run:
-            print(f"[release][dry-run] Would stage and commit workspace changes: {msg}")
+            print(f"[release][dry-run] Would commit version files: {msg}")
         else:
-            print(f"[release] Staging and committing workspace changes: {msg}")
-            run_git(["add", "-A"])
-            commit_res = run_git(["commit", "-m", msg], check=False)
+            print(f"[release] Committing version files: {msg}")
+            paths = [str(path.relative_to(REPO_ROOT)) for path in VERSION_FILES]
+            commit_res = run_git(["commit", "-m", msg, "--only", "--", *paths], check=False)
             if commit_res.returncode != 0:
                 sys.stderr.write(commit_res.stderr or commit_res.stdout)
                 return commit_res.returncode

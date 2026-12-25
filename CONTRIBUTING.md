@@ -5,10 +5,10 @@
 ```text
 agents/                         9 specialized agent manifests (agent.yaml + zh-CN/en-US prompts)
 apps/desktop/                   React 19 + TS frontend (14 routes)
-apps/desktop/src-tauri/         Rust core (Tauri 2, SQLite v14 migrations)
+apps/desktop/src-tauri/         Rust core (Tauri 2, SQLite v16 migrations)
 packages/interactive-templates/ Sandboxed KP-scoped interactive micro-widget templates
 scripts/                        Export binary fetcher (fetch-export-bins.py) & desktop icon pipeline (generate_icons.py)
-sidecar/                        Python 3.12 worker (parsing, RapidOCR, bge-m3 embeddings, Anki) — JSON-RPC over stdio
+sidecar/                        Python 3.12 worker for PDF parsing and bge-m3 embeddings over JSON-RPC
 skills/builtin/                 14 built-in learning skills (YAML + Jinja2 prompt templates)
 skills/research/                8 built-in empirical research skills (independent from learning skills)
 skills/community/               12 curated opt-in community SKILL.md packs (see skills/community/THIRD_PARTY_NOTICES.md)

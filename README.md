@@ -14,8 +14,8 @@
   <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
   <a href="#9-大专职智能体与双轨防幻觉机制"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
-  <a href="#系统架构"><img src="https://img.shields.io/badge/SQLite_v14-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
-  <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_RapidOCR-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
+  <a href="#系统架构"><img src="https://img.shields.io/badge/SQLite_v16-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
+  <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_PDF-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-34A853" alt="License: AGPL-3.0"></a>
 </p>
 
@@ -115,14 +115,14 @@ pnpm dev
 ## 系统架构
 
 <p align="center">
-  <img src="docs/brand/assets/readme-architecture.svg" alt="智星三层本地优先架构：顶层为 React 19 + TypeScript + Tailwind CSS 4 构建的液态毛玻璃界面、学习舱、五阶段科研台与 ks-sandbox 隔离微组件；中层为 Tauri 2 Rust 核心，包含 9 大专职智能体循环、双轨认识论防幻觉守卫、TaskRunner 断点续跑、混合 RAG 检索引擎与 7 源学术网关；底层为本地 SQLite v14 WAL 数据库、Python 3.12 ONNX Sidecar 与系统原生钥匙串。" width="100%">
+  <img src="docs/brand/assets/readme-architecture.svg" alt="智星三层本地优先架构：顶层为 React 19 + TypeScript + Tailwind CSS 4 构建的液态毛玻璃界面、学习舱、五阶段科研台与 ks-sandbox 隔离微组件；中层为 Tauri 2 Rust 核心，包含 9 大专职智能体循环、双轨认识论防幻觉守卫、TaskRunner 断点续跑、混合 RAG 检索引擎与 7 源学术网关；底层为本地 SQLite v16 WAL 数据库、Python 3.12 ONNX Sidecar 与系统原生钥匙串。" width="100%">
 </p>
 
 智星采用职责清晰的**三进程/三层本地优先桌面架构**：
 
 1. **React 19 表现与交互层（`apps/desktop/src`）**：负责三层动态透明度液态毛玻璃渲染、纯净学习计划首页、双栏 PDF/PPTX 原文阅读器（支持页码定位与划词学术动作）、五阶段课程学习舱、五阶段实证科研工作台，以及运行于零 IPC 权限 `ks-sandbox://` 协议下的知识点交互式微组件。
 2. **Rust 确定性业务内核（`apps/desktop/src-tauri`）**：承载 SQLite 事务与 Schema 迁移、支持断点续跑的多步 `TaskRunner` 与 Skill 模板引擎、`FTS5 + Cosine` 混合 RAG 检索与指纹失效缓存、9 大 RBAC 专职智能体执行循环（`agent_loop`）、双轨认识论校验器（`epistemic.rs`）、7 源学术并发检索 Single-Flight 合并，以及 LaTeX / Typst / Pandoc / XMind 出版级导出器。
-3. **Python 3.12 离线算力 Sidecar（`sidecar/ks_sidecar`）**：通过 `stdio JSON-RPC` 与 Rust 内核通信，专职执行多格式文档结构化解析（`PyMuPDF` / `python-pptx` / `python-docx` / `ebooklib`）、扫描件 `RapidOCR` 识别、`bge-m3` INT8 ONNX 本地向量嵌入（按长度排序动态批处理）、SHA-256 内容哈希多级缓存与 `genanki` `.apkg` 闪卡打包。
+3. **Python 3.12 离线算力 Sidecar（`sidecar/ks_sidecar`）** 通过标准输入输出上的 JSON-RPC 与 Rust 内核通信，负责 PDF 解析和本地向量嵌入。Rust 内核负责其他格式的解析、扫描识别调度及 Anki 闪卡导出。
 
 ## 9 大专职智能体与双轨防幻觉机制
 
@@ -229,11 +229,11 @@ knowstar/
 ├── apps/desktop/
 │   ├── public/                  # 智星 KnowStar 矢量主图标 (logo.svg) 与静态资产
 │   ├── src/                     # React 19 + TypeScript 前端 (14 条路由、液态毛玻璃组件、学习与科研工作台)
-│   └── src-tauri/               # Rust 核心引擎 (SQLite v14 迁移、agent_loop、epistemic 守卫、自定义协议与导出)
+│   └── src-tauri/               # Rust 核心引擎 (SQLite v16 迁移、agent_loop、epistemic 守卫、自定义协议与导出)
 ├── docs/brand/assets/           # 品牌横幅与架构说明矢量图资产
 ├── packages/interactive-templates/ # 知识点级交互式微组件沙箱模板
 ├── scripts/                     # 导出二进制拉取 (fetch-export-bins.py) 与 4x 超采样桌面图标生成校验管线 (generate_icons.py)
-├── sidecar/                     # Python 3.12 JSON-RPC 算力进程 (解析、RapidOCR、bge-m3 ONNX 向量化、Anki)
+├── sidecar/                     # Python 3.12 JSON-RPC 算力进程（PDF 解析和本地向量化）
 ├── skills/                      # 34 个 Skills：builtin/ (14 学习)、research/ (8 科研)、community/ (12 社区精选) 与 _shared/
 └── tests/e2e/                   # 跨栈三方契约审计、8 套前端离线 E2E、Rust E2E 与 Sidecar E2E 测试套件
 ```
@@ -252,7 +252,7 @@ uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contra
 | 新增或调整专职智能体 | 在 `agents/<id>/` 编写 `agent.yaml` 与双语提示词，挂载至 `apps/desktop/src-tauri/src/agents/registry.rs` 并同步 `tests/e2e/contracts/test_contracts.py` |
 | 新增黑板表或 Tauri IPC | SQLite 迁移位于 `apps/desktop/src-tauri/migrations/`；新增命令须保持 Rust `#[tauri::command]`、`lib.rs` 与 `apps/desktop/src/lib/*.ts` 三方一致 |
 | 编写或导入新 Skill | 在 `skills/{builtin,research,community}/` 添加 `skill.yaml` / `SKILL.md`，或直接在应用内「Skills 管理器」创建并导出 `.ksskill` |
-| 重生成桌面应用图标 | 编辑 `apps/desktop/public/logo.svg` 后执行 `uv run --with pillow python scripts/generate_icons.py --verify` |
+| 重新生成桌面应用图标 | 安装前端依赖后，编辑 `apps/desktop/public/logo.svg` 并执行 `uv run --with pillow python scripts/generate_icons.py`，仅校验时加 `--verify` |
 
 开发规范与双语 i18n 键值对齐要求详见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 

@@ -47,6 +47,7 @@ jobs:
         with:
           enable-cache: true
           python-version: "3.12"
+      - run: uv run python tests/e2e/manifest.py
       - run: uv run --with pytest pytest -c tests/e2e/pytest.ini tests/e2e/contracts -v
       - run: uv run --with pillow python scripts/generate_icons.py --verify
 
@@ -77,6 +78,7 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
+            fonts-noto-cjk \
             tesseract-ocr \
             tesseract-ocr-eng \
             tesseract-ocr-chi-sim
@@ -89,9 +91,27 @@ jobs:
       - name: Ensure frontendDist directory exists for Tauri context
         shell: bash
         run: mkdir -p apps/desktop/dist
-      - name: Run Rust unit tests (Linux & Windows)
+      - uses: astral-sh/setup-uv@v7
         if: runner.os != 'macOS'
-        run: cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+        with:
+          python-version: "3.12"
+      - name: Cache embedding model for integration tests
+        uses: actions/cache@v4
+        if: runner.os != 'macOS'
+        with:
+          path: sidecar/models/bge-m3
+          key: bge-m3-${{ runner.os }}-${{ hashFiles('sidecar/scripts/download_models.py') }}
+      - name: Run Rust workspace tests (Linux & Windows)
+        if: runner.os != 'macOS'
+        shell: bash
+        run: |
+          uv sync --project sidecar --frozen
+          uv run python scripts/fetch-export-bins.py --verify-sha256
+          uv run --project sidecar python sidecar/scripts/download_models.py --only bge-m3 --models-dir sidecar/models
+          cargo test --workspace --locked -- --test-threads=2
+      - name: Exercise the Windows cross-layer driver
+        if: runner.os == 'Windows'
+        run: uv run --with pytest python -m pytest -c tests/e2e/pytest.ini tests/e2e/integration/test_m4_workflows.py -k test_t3_m4_02 -v
       - name: Run Rust compile check (macOS)
         if: runner.os == 'macOS'
         run: cargo check --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets

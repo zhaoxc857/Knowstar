@@ -279,4 +279,4 @@ def test_m4b_m5b_m6b_migration_ipc_and_dto_parity() -> None:
         "tauri.conf.json must omit plugins.updater by default so unconfigured local builds never fail"
     )
     ci_yml = (REPO_ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8")
-    assert "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml" in ci_yml
+    assert "cargo test --workspace --locked" in ci_yml

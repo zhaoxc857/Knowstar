@@ -14,8 +14,8 @@
   <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
   <a href="#9-specialized-agents--dual-track-anti-hallucination"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
-  <a href="#system-architecture"><img src="https://img.shields.io/badge/SQLite_v14-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
-  <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_RapidOCR-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
+  <a href="#system-architecture"><img src="https://img.shields.io/badge/SQLite_v16-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
+  <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_PDF-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-34A853" alt="License: AGPL-3.0"></a>
 </p>
 
@@ -117,14 +117,14 @@ Every push to `main` (or `pnpm release`) automatically builds and publishes sync
 ## System Architecture
 
 <p align="center">
-  <img src="docs/brand/assets/readme-architecture.svg" alt="KnowStar 3-Layer Local-First Architecture: Layer 1 React 19 + TypeScript Liquid Glass UI, Learning Studio, 5-Stage Research Workbench, and isolated ks-sandbox micro-widgets; Layer 2 Tauri 2 Rust Core with 9 RBAC specialized agents, dual-track epistemic guard, checkpointed TaskRunner, hybrid RAG engine, and 7-provider academic gateway; Layer 3 local SQLite v14 WAL database, Python 3.12 ONNX Sidecar, and native OS Keychain." width="100%">
+  <img src="docs/brand/assets/readme-architecture.svg" alt="KnowStar 3-Layer Local-First Architecture: Layer 1 React 19 + TypeScript Liquid Glass UI, Learning Studio, 5-Stage Research Workbench, and isolated ks-sandbox micro-widgets; Layer 2 Tauri 2 Rust Core with 9 RBAC specialized agents, dual-track epistemic guard, checkpointed TaskRunner, hybrid RAG engine, and 7-provider academic gateway; Layer 3 local SQLite v16 WAL database, Python 3.12 ONNX Sidecar, and native OS Keychain." width="100%">
 </p>
 
 KnowStar is structured as a three-layer local-first desktop system:
 
 1. **React 19 Presentation & Workspace Layer (`apps/desktop/src`)** — Delivers the 3-tier translucent Liquid Glass UI, distraction-free Study Plans Home, dual-pane PDF/slide reader with clickable page citations, 5-stage Course learning workspace, 5-stage Research Workbench, and zero-IPC `ks-sandbox://` interactive micro-widgets.
-2. **Rust Deterministic Core (`apps/desktop/src-tauri`)** — Manages SQLite `v14` WAL transactions, checkpointed multi-step `TaskRunner` & skill execution, `FTS5 + Cosine` hybrid RAG with material-fingerprint cache invalidation, the 9-agent RBAC `agent_loop`, dual-track epistemic validation (`epistemic.rs`), single-flight 7-provider academic search, and CS top-venue LaTeX / Typst / Pandoc / XMind exporters.
-3. **Python 3.12 Compute Sidecar (`sidecar/ks_sidecar`)** — Communicates over `stdio JSON-RPC` to handle multi-format document parsing (`PyMuPDF`, `python-pptx`, `python-docx`, `ebooklib`), scanned-page `RapidOCR`, length-sorted `bge-m3` INT8 ONNX embeddings, SHA-256 content-hash LRU caches, and `genanki` `.apkg` packaging.
+2. **Rust Deterministic Core (`apps/desktop/src-tauri`)** — Manages SQLite `v16` WAL transactions, checkpointed multi-step `TaskRunner` & skill execution, `FTS5 + Cosine` hybrid RAG with material-fingerprint cache invalidation, the 9-agent RBAC `agent_loop`, dual-track epistemic validation (`epistemic.rs`), single-flight 7-provider academic search, and CS top-venue LaTeX / Typst / Pandoc / XMind exporters.
+3. **Python 3.12 Compute Sidecar (`sidecar/ks_sidecar`)** handles PDF parsing and local embeddings over stdio JSON-RPC. Rust handles other document formats, OCR routing and Anki exports.
 
 <a id="9-specialized-agents--dual-track-anti-hallucination"></a>
 ## 9 Specialized Agents &amp; Dual-Track Anti-Hallucination
@@ -236,11 +236,11 @@ knowstar/
 ├── apps/desktop/
 │   ├── public/                  # Master KnowStar vector emblem (logo.svg) & static assets
 │   ├── src/                     # React 19 + TypeScript UI (14 routes, Liquid Glass, Learning & Research studios)
-│   └── src-tauri/               # Rust core (SQLite v14 migrations, agent_loop, epistemic guard, custom protocols)
+│   └── src-tauri/               # Rust core (SQLite v16 migrations, agent_loop, epistemic guard, custom protocols)
 ├── docs/brand/assets/           # Brand banner & system architecture vector diagrams
 ├── packages/interactive-templates/ # Sandboxed KP-scoped interactive micro-widget templates
 ├── scripts/                     # Export binary fetcher (fetch-export-bins.py) & 4x-supersampled desktop icon generator (generate_icons.py)
-├── sidecar/                     # Python 3.12 JSON-RPC worker (parsing, RapidOCR, bge-m3 ONNX embeddings, Anki)
+├── sidecar/                     # Python 3.12 JSON-RPC worker for PDF parsing and local embeddings
 ├── skills/                      # 34 skills: builtin/ (14 learning), research/ (8), community/ (12), and _shared/
 └── tests/e2e/                   # Cross-stack 3-way contracts, 8 offline frontend E2E suites, Rust & Sidecar E2E
 ```
@@ -259,7 +259,7 @@ uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contra
 | Add or modify a specialized agent | Author `agents/<id>/agent.yaml` + bilingual prompts, register in `apps/desktop/src-tauri/src/agents/registry.rs`, and sync `tests/e2e/contracts/test_contracts.py` |
 | Add a blackboard table or Tauri command | Add SQLite migration in `apps/desktop/src-tauri/migrations/` and maintain 3-way parity across `#[tauri::command]`, `lib.rs`, and `apps/desktop/src/lib/*.ts` |
 | Author or import a skill | Add `skill.yaml` / `SKILL.md` under `skills/{builtin,research,community}/`, or create &amp; export `.ksskill` bundles visually in the Skills Manager |
-| Regenerate desktop app icons | Update `apps/desktop/public/logo.svg` and run `uv run --with pillow python scripts/generate_icons.py --verify` |
+| Regenerate desktop app icons | Install the frontend dependencies, update `apps/desktop/public/logo.svg` and run `uv run --with pillow python scripts/generate_icons.py`. Add `--verify` to check existing files only. |
 
 See [CONTRIBUTING.md](CONTRIBUTING.md) for bilingual i18n parity rules and contribution conventions.
 

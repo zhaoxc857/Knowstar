@@ -438,7 +438,7 @@ def test_m0_13_ci_and_release_workflows() -> None:
     assert re.search(r"^\s*rust:", ci_yml, re.MULTILINE)
     assert re.search(r"^\s*sidecar:", ci_yml, re.MULTILINE)
     assert "pnpm lint" in ci_yml and "pnpm typecheck" in ci_yml and "pnpm test" in ci_yml
-    assert "cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml" in ci_yml
+    assert "cargo test --workspace --locked" in ci_yml
     assert "cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets" in ci_yml
     assert "uv run pytest" in ci_yml and "uv run python build.py" in ci_yml
 
@@ -448,6 +448,11 @@ def test_m0_13_ci_and_release_workflows() -> None:
         assert runner in rel_yml, f"Release matrix missing {runner}"
     assert "--config src-tauri/tauri.release.conf.json" in rel_yml
     assert "uv run python build.py" in rel_yml
+    for workflow in (ci_yml, rel_yml):
+        gate = workflow.index("cargo test --workspace --locked")
+        assert workflow.index("uv sync --project sidecar --frozen") < gate
+        assert workflow.index("uv run python scripts/fetch-export-bins.py") < gate
+        assert "uv run python tests/e2e/manifest.py" in workflow
 
 
 # ---------------------------------------------------------------------------

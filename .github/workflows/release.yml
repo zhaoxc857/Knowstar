@@ -11,7 +11,7 @@ on:
         required: false
         type: string
       bundle_mode:
-        description: "Installer bundle mode (lite = on-demand models ~150MB, full = offline ONNX models bundled ~1GB, both = lite & full)"
+        description: "Installer bundle mode (lite = on-demand models, full = bundled model and export tools, both = lite & full)"
         required: false
         default: "lite"
         type: choice
@@ -24,7 +24,7 @@ permissions:
   contents: write
 
 concurrency:
-  group: release-${{ github.ref }}-${{ github.event.inputs.bundle_mode || 'lite' }}
+  group: release-${{ github.event.inputs.tag || github.ref_name }}
   cancel-in-progress: false
 
 jobs:
@@ -34,6 +34,7 @@ jobs:
     outputs:
       should_release: ${{ steps.resolve.outputs.should_release }}
       tag_name: ${{ steps.resolve.outputs.tag_name }}
+      release_sha: ${{ steps.resolve.outputs.release_sha }}
       app_version: ${{ steps.resolve.outputs.app_version }}
       bundle_mode: ${{ steps.resolve.outputs.bundle_mode }}
       variants_json: ${{ steps.resolve.outputs.variants_json }}
@@ -110,8 +111,13 @@ jobs:
             exit 1
           fi
 
-          # Create and push tag if workflow_dispatch targeted a new tag not on origin yet
-          if ! git rev-parse "$TAG_NAME" >/dev/null 2>&1; then
+          RELEASE_SHA=$(git rev-parse HEAD)
+          if git rev-parse --verify --quiet "refs/tags/$TAG_NAME^{commit}" >/dev/null; then
+            if [[ "$(git rev-parse "refs/tags/$TAG_NAME^{commit}")" != "$RELEASE_SHA" ]]; then
+              echo "Tag $TAG_NAME belongs to a different commit. Run from the tag itself." >&2
+              exit 1
+            fi
+          else
             git config user.name "github-actions[bot]"
             git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
             git tag -a "$TAG_NAME" -m "KnowStar $TAG_NAME"
@@ -120,7 +126,12 @@ jobs:
           fi
 
           # Ensure a Draft GitHub Release exists ahead of parallel matrix uploads to prevent creation race
-          if ! gh release view "$TAG_NAME" >/dev/null 2>&1; then
+          if DRAFT=$(gh release view "$TAG_NAME" --json isDraft --jq .isDraft); then
+            if [[ "$DRAFT" != true ]]; then
+              echo "Release $TAG_NAME is already public. Choose a new version." >&2
+              exit 1
+            fi
+          else
             gh release create "$TAG_NAME" \
               --draft \
               --title "智星 KnowStar $TAG_NAME" \
@@ -128,6 +139,7 @@ jobs:
           fi
 
           echo "should_release=true" >> "$GITHUB_OUTPUT"
+          echo "release_sha=$RELEASE_SHA" >> "$GITHUB_OUTPUT"
           echo "tag_name=$TAG_NAME" >> "$GITHUB_OUTPUT"
           echo "app_version=$RAW_VER" >> "$GITHUB_OUTPUT"
           echo "bundle_mode=$BUNDLE_MODE" >> "$GITHUB_OUTPUT"
@@ -141,6 +153,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
       - name: Install Tauri v2 Linux system dependencies
         run: |
           sudo apt-get update
@@ -155,6 +169,7 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
+            fonts-noto-cjk \
             tesseract-ocr \
             tesseract-ocr-eng \
             tesseract-ocr-chi-sim
@@ -176,13 +191,24 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Frontend lint, typecheck, and unit tests
         run: pnpm lint && pnpm typecheck && pnpm test
+      - name: Offline desktop workflows
+        run: pnpm --dir apps/desktop exec vitest run --config ../../tests/e2e/vitest.config.ts --testTimeout 20000
+      - name: Cache embedding model for integration tests
+        uses: actions/cache@v4
+        with:
+          path: sidecar/models/bge-m3
+          key: bge-m3-${{ runner.os }}-${{ hashFiles('sidecar/scripts/download_models.py') }}
       - name: Rust backend tests and clippy gate
         run: |
           mkdir -p apps/desktop/dist
-          cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
+          uv sync --project sidecar --frozen
+          uv run python scripts/fetch-export-bins.py --verify-sha256
+          uv run --project sidecar python sidecar/scripts/download_models.py --only bge-m3 --models-dir sidecar/models
+          cargo test --workspace --locked -- --test-threads=2
           cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
       - name: Cross-stack contracts and icon verification
         run: |
+          uv run python tests/e2e/manifest.py
           uv run --with pytest pytest -c tests/e2e/pytest.ini tests/e2e/contracts -v
           uv run --with pillow python scripts/generate_icons.py --verify
 
@@ -208,6 +234,8 @@ jobs:
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
 
       - name: Install Tauri v2 Linux system dependencies
         if: matrix.platform == 'ubuntu-22.04'
@@ -534,6 +562,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
+          ref: ${{ needs.prepare.outputs.release_sha }}
           fetch-depth: 0
 
       - name: Generate SHA256SUMS.txt, build release notes, and publish live
@@ -546,6 +575,7 @@ jobs:
           set -euo pipefail
 
           git fetch --tags --force origin
+          test "$(git rev-parse "refs/tags/$TAG_NAME^{commit}")" = "$(git rev-parse HEAD)"
           ASSETS_DIR="$RUNNER_TEMP/release_assets"
           rm -rf "$ASSETS_DIR"
           mkdir -p "$ASSETS_DIR"
@@ -558,6 +588,22 @@ jobs:
             echo "No installer assets were uploaded to $TAG_NAME; keeping draft unpublished." >&2
             exit 1
           fi
+
+          # Require one installer per platform for each requested variant.
+          VERSION="${TAG_NAME#v}"
+          for variant in lite full; do
+            if [[ "$BUNDLE_MODE" != both && "$BUNDLE_MODE" != "$variant" ]]; then
+              continue
+            fi
+            suffix=""
+            if [[ "$variant" == full ]]; then suffix="-full"; fi
+            for file in "x64${suffix}-setup.exe" "aarch64${suffix}.dmg" "x64${suffix}.dmg" "amd64${suffix}.deb"; do
+              if [[ ! -s "$ASSETS_DIR/KnowStar_${VERSION}_$file" ]]; then
+                echo "Missing or empty installer for $variant ($file). Keeping release in draft." >&2
+                exit 1
+              fi
+            done
+          done
 
           # Generate deterministic SHA-256 checksums for every uploaded release artifact
           CHECKSUMS_FILE="$RUNNER_TEMP/SHA256SUMS.txt"
@@ -573,36 +619,34 @@ jobs:
           cat "$CHECKSUMS_FILE"
           gh release upload "$TAG_NAME" "$CHECKSUMS_FILE" --clobber
 
-          PREV_TAG=$(git tag -l 'v*' --sort=-v:refname | grep -Fxv "$TAG_NAME" | head -n 1 || true)
-          if [[ -n "$PREV_TAG" ]]; then
-            CHANGELOG=$(git log "${PREV_TAG}..${TAG_NAME}" --pretty=format:"- %s (\`%h\`)" --no-merges | head -n 40)
+          NOTES="$RUNNER_TEMP/release_notes.md"
+          echo "## 智星 · KnowStar $TAG_NAME" > "$NOTES"
+          echo >> "$NOTES"
+          if [[ -f "docs/releases/$TAG_NAME.md" ]]; then
+            cat "docs/releases/$TAG_NAME.md" >> "$NOTES"
           else
-            CHANGELOG=$(git log -n 20 --pretty=format:"- %s (\`%h\`)" --no-merges)
+            PREV_TAG=$(git describe --tags --abbrev=0 --match 'v*' "${TAG_NAME}^" 2>/dev/null || true)
+            git log -n 40 "${PREV_TAG:+${PREV_TAG}..}${TAG_NAME}" --pretty=format:"- %s (\`%h\`)" --no-merges >> "$NOTES"
           fi
+          echo >> "$NOTES"
+          echo "### 下载安装包" >> "$NOTES"
+          echo >> "$NOTES"
+          if [[ "$BUNDLE_MODE" != full ]]; then
+            echo '- **轻量版 Lite** 按需下载 bge-m3 向量模型与 Pandoc、Typst 导出工具，首次下载需要联网。' >> "$NOTES"
+          fi
+          if [[ "$BUNDLE_MODE" != lite ]]; then
+            echo '- **完整版 Full** 文件名含 `-full`，预置 bge-m3 向量模型与 Pandoc、Typst 导出工具。' >> "$NOTES"
+          fi
+          cat >> "$NOTES" <<'EOF'
 
-          cat > "$RUNNER_TEMP/release_notes.md" <<EOF
-          ## 智星 · KnowStar ${TAG_NAME}
+          | 系统 | 选择的文件 |
+          | --- | --- |
+          | Windows x64 | 以 `-setup.exe` 结尾的安装程序 |
+          | macOS Apple Silicon | 文件名含 `aarch64` 的 `.dmg` |
+          | macOS Intel | 文件名含 `x64` 的 `.dmg` |
+          | Linux x64（Debian / Ubuntu） | `.deb` 软件包 |
 
-          本地优先的 AI 认知学习与全生命周期实证科研桌面工作台（内置 Python ONNX Sidecar 与 \`Typst\` / \`Pandoc\` 出版级导出引擎）。
-
-          ### 🪶 轻量版 (Lite) vs 完整离线版 (Full) / Lite vs Full Installers
-          本次发布构建模式 / Bundle Mode: **\`${BUNDLE_MODE}\`**
-          - **轻量版 Lite（默认推荐，约 40–65 MB）**：文件名 \`KnowStar_*_x64-setup.exe\` / \`KnowStar_*_aarch64.dmg\` / \`KnowStar_*_x64.dmg\` / \`KnowStar_*_amd64.deb\`。安装包轻量极速下载，导出 DOCX/PDF 时可一键按需下载 \`Pandoc\` / \`Typst\` 工具链（强 SHA-256 校验），首次启动引导或「设置 → 通用」中可一键按需下载离线 \`bge-m3\` 向量模型（支持断点续传与镜像自动切换）。
-          - **完整离线版 Full（约 1 GB，当发布包含 \`*-full-*\` 资产时提供）**：文件名含 \`-full\`（如 \`KnowStar_*_x64-full-setup.exe\` / \`KnowStar_*_aarch64-full.dmg\`），已预置 \`Pandoc\` + \`Typst\` 导出工具链与 \`bge-m3\` 离线 ONNX 模型权重，适合完全离线/内网环境开箱即用。
-
-          ### 📦 各平台安装包说明 / Platform Installers
-          - **Windows 10 / 11 (x64)**：下载 \`KnowStar_*_x64-setup.exe\`（或 \`*-full-setup.exe\`）双击安装（内置中英双语向导）
-          - **macOS Apple Silicon (M1–M4)**：下载 \`KnowStar_*_aarch64.dmg\`（或 \`*-aarch64-full.dmg\`）拖入 Applications（首次打开若提示未公证，终端执行一次 \`xattr -cr /Applications/KnowStar.app\`）
-          - **macOS Intel (x64)**：下载 \`KnowStar_*_x64.dmg\`（或 \`*-x64-full.dmg\`）
-          - **Linux (Ubuntu 22.04+ / Debian 12+, x64)**：下载 \`KnowStar_*_amd64.deb\`（\`sudo apt install ./KnowStar_*_amd64.deb\`）
-
-          ### 🔐 完整性校验 / SHA-256 Checksums
-          请下载 \`SHA256SUMS.txt\` 校验安装包完整性：
-          - macOS / Linux: \`sha256sum -c SHA256SUMS.txt --ignore-missing\`
-          - Windows PowerShell: \`Get-FileHash <installer> -Algorithm SHA256\`
-
-          ### ✨ 本次更新记录 / Changelog
-          ${CHANGELOG}
+          下载后可将安装包的 SHA-256 与 `SHA256SUMS.txt` 对照。Windows 可用 `Get-FileHash`，macOS 可用 `shasum -a 256`，Linux 可用 `sha256sum`。
           EOF
 
           gh release edit "$TAG_NAME" \
