@@ -39,7 +39,7 @@ import { AppearanceProvider } from "@/app/AppearanceProvider";
 import { preloadRouteForPathname } from "@/app/router";
 import { reconcileIncompatiblePresetPatch, useAppearance } from "@/app/useAppearance";
 import { useSettings } from "@/app/useSettings";
-import { AppUpdateModal } from "@/components/AppUpdateSection";
+import { AppUpdateModal, sanitizeCachedUpdateResult } from "@/components/AppUpdateSection";
 import { BrandLogo } from "@/components/BrandLogo";
 import { ModelQuotaCard } from "@/components/ModelQuotaCard";
 import { QuickAppearancePopover } from "@/components/QuickAppearancePopover";
@@ -175,7 +175,7 @@ export function AppShell() {
 
   const updateQuery = useQuery({
     queryKey: ["appUpdateCheck"],
-    queryFn: async () => (await api.appCheckUpdate()) ?? null,
+    queryFn: async () => sanitizeCachedUpdateResult(await api.appCheckUpdate()),
     staleTime: 60 * 60 * 1000,
     retry: false,
     refetchOnWindowFocus: false,

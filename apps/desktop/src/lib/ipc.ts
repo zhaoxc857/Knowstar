@@ -2026,7 +2026,6 @@ export interface UpdateCheckResult {
     | "up_to_date"
     | "available"
     | "installed"
-    | "installer_launched"
     | "error"
     | string;
   currentVersion: string;
@@ -2041,7 +2040,7 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateProgressEvent {
-  stage: "checking" | "downloading" | "verifying" | "launching" | "installed" | string;
+  stage: "checking" | "downloading" | "verifying" | "installed" | string;
   downloadedBytes: number;
   totalBytes: number | null;
   percent: number | null;

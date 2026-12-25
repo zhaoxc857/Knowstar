@@ -378,11 +378,10 @@ pub async fn app_check_update(
 #[tauri::command]
 pub async fn app_install_update(
     app: tauri::AppHandle,
-    state: State<'_, Arc<AppState>>,
+    _state: State<'_, Arc<AppState>>,
     on_event: Channel<updater::UpdateProgressEvent>,
 ) -> AppResult<UpdateCheckResult> {
-    let updates_dir = state.data_dir.join("updates");
-    updater::install_update(&app, &updates_dir, move |ev| {
+    updater::install_update(&app, move |ev| {
         let _ = on_event.send(ev);
     })
     .await

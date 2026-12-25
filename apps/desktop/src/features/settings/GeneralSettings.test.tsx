@@ -117,6 +117,8 @@ describe("GeneralSettings", () => {
     const diagCalls: string[] = [];
     vi.mocked(save).mockResolvedValue("C:\\exports\\knowstar-diagnostics.zip");
 
+    const openedUrls: string[] = [];
+    let installCalled = false;
     mockIPC((cmd, args) => {
       if (cmd === "settings_get") return settings;
       if (cmd === "export_check_tools") {
@@ -150,6 +152,14 @@ describe("GeneralSettings", () => {
           message: "Online updates are not enabled in this build",
         };
       }
+      if (cmd === "app_install_update") {
+        installCalled = true;
+        throw new Error("app_install_update must never be called when unconfigured");
+      }
+      if (cmd === "plugin:opener|open_url") {
+        openedUrls.push(String((args as { url: string }).url));
+        return null;
+      }
       return undefined;
     });
 
@@ -172,12 +182,87 @@ describe("GeneralSettings", () => {
     expect(await screen.findByTestId("settings-update-status")).toHaveTextContent(
       "当前构建未启用在线更新",
     );
+    expect(screen.queryByTestId("settings-install-update")).not.toBeInTheDocument();
+    expect(screen.getByTestId("settings-open-release")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("settings-open-release"));
+    await waitFor(() =>
+      expect(openedUrls).toEqual(["https://github.com/zhaoxc857/Knowstar/releases"]),
+    );
+    expect(installCalled).toBe(false);
 
     await act(async () => {
       await i18n.changeLanguage("en-US");
     });
     expect(screen.getByTestId("settings-update-status")).toHaveTextContent(
       "Online updates are not enabled in this build",
+    );
+  });
+
+  it("renders manual GitHub release notice without in-app install button in GeneralSettings (zh-CN & en-US)", async () => {
+    const settings: AppSettings = {
+      uiLang: "zh-CN",
+      outputLang: null,
+      theme: "light",
+      roles: {},
+      onboardingCompleted: true,
+    };
+    const openedUrls: string[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "settings_get") return settings;
+      if (cmd === "export_check_tools") {
+        return {
+          pandocAvailable: true,
+          pandocPath: "pandoc",
+          pandocVersion: "3.1",
+          typstAvailable: true,
+          typstPath: "typst",
+          typstVersion: "0.11",
+          fontsAvailable: true,
+          cjkFonts: ["Noto Sans SC"],
+        };
+      }
+      if (cmd === "app_check_update") {
+        return {
+          status: "available",
+          currentVersion: "0.6.0",
+          latestVersion: "0.6.1",
+          notes: "Manual release notes",
+          message: null,
+          releaseUrl: "https://github.com/other/repo/releases/tag/v0.6.1",
+          assetName: "KnowStar_0.6.1_x64-setup.exe",
+          assetSize: 100 * 1024 * 1024,
+          updateMode: "github_release",
+        };
+      }
+      if (cmd === "plugin:opener|open_url") {
+        openedUrls.push(String((args as { url: string }).url));
+        return null;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<GeneralSettings />);
+
+    fireEvent.click(await screen.findByTestId("settings-check-updates"));
+    const status = await screen.findByTestId("settings-update-status");
+    expect(status).toHaveTextContent("手动下载");
+    expect(status).toHaveTextContent(
+      "当前构建未启用应用内签名安装，请前往 GitHub 发布页手动下载安装包。",
+    );
+    expect(screen.queryByTestId("settings-install-update")).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByTestId("settings-open-release"));
+    await waitFor(() =>
+      expect(openedUrls).toEqual(["https://github.com/zhaoxc857/Knowstar/releases"]),
+    );
+
+    await act(async () => {
+      await i18n.changeLanguage("en-US");
+    });
+    expect(screen.getByTestId("settings-update-status")).toHaveTextContent("Manual Download");
+    expect(screen.getByTestId("settings-update-status")).toHaveTextContent(
+      "In-app installation is disabled without a verified signature channel. Open GitHub Releases to download manually.",
     );
   });
 

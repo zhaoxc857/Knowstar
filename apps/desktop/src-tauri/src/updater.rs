@@ -1,13 +1,10 @@
 use std::cmp::Ordering as CmpOrdering;
-use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest, Sha256};
 use tauri_plugin_updater::UpdaterExt;
-use tokio::io::AsyncWriteExt;
 
 use crate::error::{AppError, AppResult};
 
@@ -16,14 +13,7 @@ static UPDATER_REGISTERED: AtomicBool = AtomicBool::new(false);
 pub const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/zhaoxc857/Knowstar/releases/latest";
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/zhaoxc857/Knowstar/releases";
-const ALLOWED_DOWNLOAD_HOSTS: &[&str] = &[
-    "github.com",
-    "objects.githubusercontent.com",
-    "release-assets.githubusercontent.com",
-    "github-releases.githubusercontent.com",
-];
 const UPDATE_HTTP_TIMEOUT_SECS: u64 = 15;
-const UPDATE_DOWNLOAD_TIMEOUT_SECS: u64 = 1_800;
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -91,18 +81,13 @@ impl UpdateCheckResult {
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubReleaseAsset {
     name: String,
-    browser_download_url: String,
     #[serde(default)]
     size: u64,
-    #[serde(default)]
-    digest: Option<String>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 struct GitHubReleasePayload {
     tag_name: String,
-    #[serde(default)]
-    html_url: Option<String>,
     #[serde(default)]
     body: Option<String>,
     #[serde(default)]
@@ -138,51 +123,6 @@ pub fn compare_semver(a: &str, b: &str) -> CmpOrdering {
         (Some(ka), Some(kb)) => ka.cmp(&kb),
         _ => normalize_version_str(a).cmp(&normalize_version_str(b)),
     }
-}
-
-fn is_allowed_download_url(raw_url: &str) -> bool {
-    let Ok(parsed) = reqwest::Url::parse(raw_url.trim()) else {
-        return false;
-    };
-    let Some(host) = parsed.host_str() else {
-        return false;
-    };
-    let host_lower = host.to_ascii_lowercase();
-    #[cfg(test)]
-    if parsed.scheme() == "http" && matches!(host_lower.as_str(), "127.0.0.1" | "localhost") {
-        return true;
-    }
-    parsed.scheme() == "https" && ALLOWED_DOWNLOAD_HOSTS.contains(&host_lower.as_str())
-}
-
-fn sanitize_asset_filename(name: &str) -> AppResult<String> {
-    let trimmed = name.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('/')
-        || trimmed.contains('\\')
-        || trimmed.contains("..")
-        || trimmed.contains('\0')
-    {
-        return Err(AppError::invalid_input(format!(
-            "Unsafe installer asset filename: '{name}'"
-        )));
-    }
-    let cleaned: String = trimmed
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
-    if cleaned.is_empty() || cleaned.starts_with('.') {
-        return Err(AppError::invalid_input(format!(
-            "Invalid installer asset filename: '{name}'"
-        )));
-    }
-    Ok(cleaned)
 }
 
 fn select_platform_asset<'a>(
@@ -290,9 +230,7 @@ async fn check_github_release_at_url(
             latest_version: Some(current_version.to_string()),
             notes: None,
             message: Some("Application is up to date".to_string()),
-            release_url: release
-                .html_url
-                .or_else(|| Some(GITHUB_RELEASES_PAGE_URL.to_string())),
+            release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
             asset_name: None,
             asset_size: None,
             installer_path: None,
@@ -301,10 +239,7 @@ async fn check_github_release_at_url(
     }
 
     let latest_version = normalize_version_str(&release.tag_name);
-    let release_url = release
-        .html_url
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| Some(GITHUB_RELEASES_PAGE_URL.to_string()));
+    let release_url = Some(GITHUB_RELEASES_PAGE_URL.to_string());
     let matched_asset = select_platform_asset(&release.assets, target_os, target_arch);
 
     if compare_semver(&latest_version, current_version) == CmpOrdering::Greater {
@@ -336,181 +271,6 @@ async fn check_github_release_at_url(
     }
 }
 
-async fn download_github_asset<F>(
-    asset: &GitHubReleaseAsset,
-    updates_dir: &Path,
-    current_version: &str,
-    mut on_progress: F,
-) -> AppResult<PathBuf>
-where
-    F: FnMut(UpdateProgressEvent),
-{
-    if !is_allowed_download_url(&asset.browser_download_url) {
-        return Err(AppError::invalid_input(format!(
-            "Blocked untrusted update download URL: {}",
-            asset.browser_download_url
-        )));
-    }
-
-    let safe_name = sanitize_asset_filename(&asset.name)?;
-    tokio::fs::create_dir_all(updates_dir)
-        .await
-        .map_err(|e| AppError::unknown(format!("Failed to create updates directory: {e}")))?;
-
-    let final_path = updates_dir.join(&safe_name);
-    let part_path = updates_dir.join(format!("{safe_name}.part"));
-
-    let client = build_http_client(UPDATE_DOWNLOAD_TIMEOUT_SECS, current_version)?;
-    let resp = client
-        .get(&asset.browser_download_url)
-        .send()
-        .await
-        .map_err(|e| AppError::unknown(format!("Failed to download update installer: {e}")))?;
-
-    if !resp.status().is_success() {
-        return Err(AppError::unknown(format!(
-            "Installer download returned HTTP {}",
-            resp.status().as_u16()
-        )));
-    }
-    if !is_allowed_download_url(resp.url().as_str()) {
-        return Err(AppError::invalid_input(format!(
-            "Update download redirected to untrusted host: {}",
-            resp.url()
-        )));
-    }
-
-    let total_bytes = resp
-        .content_length()
-        .or_else(|| (asset.size > 0).then_some(asset.size));
-
-    let mut file = tokio::fs::File::create(&part_path)
-        .await
-        .map_err(|e| AppError::unknown(format!("Failed to create installer file: {e}")))?;
-
-    let mut hasher = Sha256::new();
-    let mut downloaded: u64 = 0;
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
-    let mut stream = resp.bytes_stream();
-
-    on_progress(UpdateProgressEvent {
-        stage: "downloading".to_string(),
-        downloaded_bytes: 0,
-        total_bytes,
-        percent: total_bytes.map(|_| 0),
-    });
-
-    while let Some(chunk_res) = stream.next().await {
-        let chunk = match chunk_res {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = tokio::fs::remove_file(&part_path).await;
-                return Err(AppError::unknown(format!(
-                    "Interrupted while downloading update installer: {e}"
-                )));
-            }
-        };
-        if let Err(e) = file.write_all(&chunk).await {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(AppError::unknown(format!(
-                "Failed to write installer chunk: {e}"
-            )));
-        }
-        hasher.update(&chunk);
-        downloaded += chunk.len() as u64;
-
-        if last_emit.elapsed() >= Duration::from_millis(120)
-            || total_bytes.is_some_and(|t| downloaded >= t)
-        {
-            let percent = total_bytes
-                .and_then(|t| downloaded.saturating_mul(100).checked_div(t))
-                .map(|v| v.min(100) as u8);
-            on_progress(UpdateProgressEvent {
-                stage: "downloading".to_string(),
-                downloaded_bytes: downloaded,
-                total_bytes,
-                percent,
-            });
-            last_emit = Instant::now();
-        }
-    }
-
-    file.flush()
-        .await
-        .map_err(|e| AppError::unknown(format!("Failed to flush installer file: {e}")))?;
-    drop(file);
-
-    on_progress(UpdateProgressEvent {
-        stage: "verifying".to_string(),
-        downloaded_bytes: downloaded,
-        total_bytes,
-        percent: Some(100),
-    });
-
-    if downloaded == 0 {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(AppError::unknown("Downloaded update installer is empty"));
-    }
-    if asset.size > 0 && downloaded != asset.size {
-        let _ = tokio::fs::remove_file(&part_path).await;
-        return Err(AppError::unknown(format!(
-            "Installer size mismatch: expected {} bytes, got {} bytes",
-            asset.size, downloaded
-        )));
-    }
-    if let Some(raw_digest) = asset.digest.as_deref()
-        && let Some(expected_hex) = raw_digest
-            .trim()
-            .strip_prefix("sha256:")
-            .or_else(|| raw_digest.trim().strip_prefix("SHA256:"))
-    {
-        let actual_hex = format!("{:x}", hasher.finalize());
-        if !actual_hex.eq_ignore_ascii_case(expected_hex.trim()) {
-            let _ = tokio::fs::remove_file(&part_path).await;
-            return Err(AppError::unknown(format!(
-                "Installer SHA-256 verification failed: expected {}, got {}",
-                expected_hex.trim(),
-                actual_hex
-            )));
-        }
-    }
-
-    if final_path.exists() {
-        let _ = tokio::fs::remove_file(&final_path).await;
-    }
-    tokio::fs::rename(&part_path, &final_path)
-        .await
-        .map_err(|e| AppError::unknown(format!("Failed to finalize downloaded installer: {e}")))?;
-
-    Ok(final_path)
-}
-
-fn launch_downloaded_installer(installer_path: &Path) -> AppResult<()> {
-    #[cfg(target_os = "windows")]
-    {
-        std::process::Command::new(installer_path)
-            .spawn()
-            .map_err(|e| AppError::unknown(format!("Failed to launch Windows installer: {e}")))?;
-        Ok(())
-    }
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg(installer_path)
-            .spawn()
-            .map_err(|e| AppError::unknown(format!("Failed to open macOS installer: {e}")))?;
-        Ok(())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        std::process::Command::new("xdg-open")
-            .arg(installer_path)
-            .spawn()
-            .map_err(|e| AppError::unknown(format!("Failed to open Linux package: {e}")))?;
-        Ok(())
-    }
-}
-
 pub fn has_updater_config(config: &tauri::Config) -> bool {
     let Some(updater_cfg) = config.plugins.0.get("updater") else {
         return false;
@@ -539,7 +299,7 @@ pub fn register_updater_if_configured<R: tauri::Runtime>(
 ) -> AppResult<bool> {
     if !has_updater_config(app.config()) {
         log::info!(
-            "Signed Tauri updater pubkey/endpoints not configured; GitHub Releases in-app updater will be used"
+            "Signed Tauri updater pubkey/endpoints not configured; in-app installation disabled (manual GitHub Release metadata only)"
         );
         return Ok(false);
     }
@@ -550,51 +310,170 @@ pub fn register_updater_if_configured<R: tauri::Runtime>(
     Ok(true)
 }
 
-pub async fn check_for_updates(app: &tauri::AppHandle) -> AppResult<UpdateCheckResult> {
-    let current_version = app.package_info().version.to_string();
-    if is_updater_configured(app)
-        && UPDATER_REGISTERED.load(Ordering::Relaxed)
-        && let Ok(updater) = app.updater()
-    {
+pub(crate) struct SignedUpdateMetadata {
+    pub version: String,
+    pub notes: Option<String>,
+}
+
+pub(crate) type ChunkProgressFn = Box<dyn FnMut(usize, Option<u64>) + Send + 'static>;
+pub(crate) type DownloadFinishFn = Box<dyn FnOnce() + Send + 'static>;
+
+#[async_trait::async_trait]
+pub(crate) trait SignedUpdatePackage: Send {
+    fn metadata(&self) -> SignedUpdateMetadata;
+    async fn download_and_install(
+        self: Box<Self>,
+        on_chunk: ChunkProgressFn,
+        on_download_finish: DownloadFinishFn,
+    ) -> Result<(), String>;
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum SignedUpdaterCheckError {
+    PluginUnavailable(String),
+    CheckFailed(String),
+}
+
+impl std::fmt::Display for SignedUpdaterCheckError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::PluginUnavailable(msg) | Self::CheckFailed(msg) => f.write_str(msg),
+        }
+    }
+}
+
+#[async_trait::async_trait]
+pub(crate) trait SignedUpdaterBackend: Sync {
+    fn current_version(&self) -> String;
+    fn is_configured(&self) -> bool;
+    async fn check_signed_update(
+        &self,
+    ) -> Result<Option<Box<dyn SignedUpdatePackage>>, SignedUpdaterCheckError>;
+}
+
+struct TauriSignedUpdatePackage(tauri_plugin_updater::Update);
+
+#[async_trait::async_trait]
+impl SignedUpdatePackage for TauriSignedUpdatePackage {
+    fn metadata(&self) -> SignedUpdateMetadata {
+        SignedUpdateMetadata {
+            version: self.0.version.clone(),
+            notes: self.0.body.clone(),
+        }
+    }
+
+    async fn download_and_install(
+        self: Box<Self>,
+        on_chunk: ChunkProgressFn,
+        on_download_finish: DownloadFinishFn,
+    ) -> Result<(), String> {
+        self.0
+            .download_and_install(on_chunk, on_download_finish)
+            .await
+            .map_err(|e| e.to_string())
+    }
+}
+
+struct TauriUpdaterBackend<'a> {
+    app: &'a tauri::AppHandle,
+}
+
+#[async_trait::async_trait]
+impl SignedUpdaterBackend for TauriUpdaterBackend<'_> {
+    fn current_version(&self) -> String {
+        self.app.package_info().version.to_string()
+    }
+
+    fn is_configured(&self) -> bool {
+        is_updater_configured(self.app)
+    }
+
+    async fn check_signed_update(
+        &self,
+    ) -> Result<Option<Box<dyn SignedUpdatePackage>>, SignedUpdaterCheckError> {
+        if !UPDATER_REGISTERED.load(Ordering::Relaxed) {
+            return Err(SignedUpdaterCheckError::PluginUnavailable(
+                "Signed Tauri updater plugin is not registered".to_string(),
+            ));
+        }
+        let updater = self
+            .app
+            .updater()
+            .map_err(|e| SignedUpdaterCheckError::PluginUnavailable(e.to_string()))?;
         match updater.check().await {
+            Ok(Some(update)) => Ok(Some(Box::new(TauriSignedUpdatePackage(update)))),
+            Ok(None) => Ok(None),
+            Err(err) => Err(SignedUpdaterCheckError::CheckFailed(err.to_string())),
+        }
+    }
+}
+
+pub async fn check_for_updates(app: &tauri::AppHandle) -> AppResult<UpdateCheckResult> {
+    let backend = TauriUpdaterBackend { app };
+    check_for_updates_with_backend(&backend, GITHUB_LATEST_RELEASE_API).await
+}
+
+pub(crate) async fn check_for_updates_with_backend(
+    backend: &dyn SignedUpdaterBackend,
+    github_api_url: &str,
+) -> AppResult<UpdateCheckResult> {
+    let current_version = backend.current_version();
+    if backend.is_configured() {
+        return match backend.check_signed_update().await {
             Ok(Some(update)) => {
-                return Ok(UpdateCheckResult {
+                let meta = update.metadata();
+                Ok(UpdateCheckResult {
                     status: "available".to_string(),
                     current_version,
-                    latest_version: Some(update.version),
-                    notes: update.body,
+                    latest_version: Some(meta.version),
+                    notes: meta.notes,
                     message: None,
                     release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
                     asset_name: None,
                     asset_size: None,
                     installer_path: None,
                     update_mode: Some("tauri_updater".to_string()),
-                });
+                })
             }
-            Ok(None) => {
-                return Ok(UpdateCheckResult {
-                    status: "up_to_date".to_string(),
+            Ok(None) => Ok(UpdateCheckResult {
+                status: "up_to_date".to_string(),
+                current_version,
+                latest_version: None,
+                notes: None,
+                message: Some("Application is up to date".to_string()),
+                release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                asset_name: None,
+                asset_size: None,
+                installer_path: None,
+                update_mode: Some("tauri_updater".to_string()),
+            }),
+            Err(SignedUpdaterCheckError::PluginUnavailable(err)) => {
+                log::warn!("Signed Tauri updater plugin unavailable during check: {err}");
+                Ok(UpdateCheckResult::error(
                     current_version,
-                    latest_version: None,
-                    notes: None,
-                    message: Some("Application is up to date".to_string()),
-                    release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
-                    asset_name: None,
-                    asset_size: None,
-                    installer_path: None,
-                    update_mode: Some("tauri_updater".to_string()),
-                });
+                    format!("Signed updater plugin unavailable: {err}"),
+                    None,
+                    None,
+                    Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                    Some("tauri_updater".to_string()),
+                ))
             }
-            Err(err) => {
-                log::warn!(
-                    "Signed Tauri updater check failed ({err}); falling back to GitHub Releases API"
-                );
+            Err(SignedUpdaterCheckError::CheckFailed(err)) => {
+                log::warn!("Signed Tauri updater check failed: {err}");
+                Ok(UpdateCheckResult::error(
+                    current_version,
+                    err,
+                    None,
+                    None,
+                    Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                    Some("tauri_updater".to_string()),
+                ))
             }
-        }
+        };
     }
 
     Ok(check_github_release_at_url(
-        GITHUB_LATEST_RELEASE_API,
+        github_api_url,
         &current_version,
         std::env::consts::OS,
         std::env::consts::ARCH,
@@ -604,13 +483,27 @@ pub async fn check_for_updates(app: &tauri::AppHandle) -> AppResult<UpdateCheckR
 
 pub async fn install_update<F>(
     app: &tauri::AppHandle,
-    updates_dir: &Path,
+    on_progress: F,
+) -> AppResult<UpdateCheckResult>
+where
+    F: FnMut(UpdateProgressEvent) + Send + 'static,
+{
+    let backend = TauriUpdaterBackend { app };
+    install_update_with_backend(&backend, on_progress).await
+}
+
+pub(crate) async fn install_update_with_backend<F>(
+    backend: &dyn SignedUpdaterBackend,
     mut on_progress: F,
 ) -> AppResult<UpdateCheckResult>
 where
     F: FnMut(UpdateProgressEvent) + Send + 'static,
 {
-    let current_version = app.package_info().version.to_string();
+    let current_version = backend.current_version();
+    if !backend.is_configured() {
+        return Ok(UpdateCheckResult::unconfigured(current_version));
+    }
+
     on_progress(UpdateProgressEvent {
         stage: "checking".to_string(),
         downloaded_bytes: 0,
@@ -618,204 +511,319 @@ where
         percent: None,
     });
 
-    if is_updater_configured(app)
-        && UPDATER_REGISTERED.load(Ordering::Relaxed)
-        && let Ok(updater) = app.updater()
-    {
-        match updater.check().await {
-            Ok(Some(update)) => {
-                let latest_version = update.version.clone();
-                let notes = update.body.clone();
-                let progress_cb = std::sync::Arc::new(std::sync::Mutex::new(on_progress));
-                let dl_cb = std::sync::Arc::clone(&progress_cb);
-                let fin_cb = std::sync::Arc::clone(&progress_cb);
-                let mut downloaded: u64 = 0;
+    match backend.check_signed_update().await {
+        Ok(Some(update)) => {
+            let meta = update.metadata();
+            let latest_version = meta.version;
+            let notes = meta.notes;
+            let progress_cb = Arc::new(Mutex::new(on_progress));
+            let dl_cb = Arc::clone(&progress_cb);
+            let fin_cb = Arc::clone(&progress_cb);
+            let transfer_state = Arc::new(Mutex::new((0_u64, None::<u64>)));
+            let dl_state = Arc::clone(&transfer_state);
+            let fin_state = Arc::clone(&transfer_state);
 
-                match update
-                    .download_and_install(
-                        move |chunk_len, total_len| {
-                            downloaded = downloaded.saturating_add(chunk_len as u64);
-                            let percent = total_len
-                                .and_then(|t| downloaded.saturating_mul(100).checked_div(t))
-                                .map(|v| v.min(100) as u8);
-                            if let Ok(mut cb) = dl_cb.lock() {
-                                cb(UpdateProgressEvent {
-                                    stage: "downloading".to_string(),
-                                    downloaded_bytes: downloaded,
-                                    total_bytes: total_len,
-                                    percent,
-                                });
+            match update
+                .download_and_install(
+                    Box::new(move |chunk_len, total_len| {
+                        let (downloaded, resolved_total) = {
+                            let mut st = dl_state.lock().unwrap_or_else(|e| e.into_inner());
+                            st.0 = st.0.saturating_add(chunk_len as u64);
+                            if total_len.is_some() {
+                                st.1 = total_len;
                             }
-                        },
-                        move || {
-                            if let Ok(mut cb) = fin_cb.lock() {
-                                cb(UpdateProgressEvent {
-                                    stage: "installed".to_string(),
-                                    downloaded_bytes: 0,
-                                    total_bytes: None,
-                                    percent: Some(100),
-                                });
-                            }
-                        },
-                    )
-                    .await
-                {
-                    Ok(()) => {
-                        return Ok(UpdateCheckResult {
-                            status: "installed".to_string(),
-                            current_version,
-                            latest_version: Some(latest_version),
-                            notes,
-                            message: None,
-                            release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
-                            asset_name: None,
-                            asset_size: None,
-                            installer_path: None,
-                            update_mode: Some("tauri_updater".to_string()),
+                            *st
+                        };
+                        let percent = resolved_total
+                            .and_then(|t| downloaded.saturating_mul(100).checked_div(t))
+                            .map(|v| v.min(100) as u8);
+                        if let Ok(mut cb) = dl_cb.lock() {
+                            cb(UpdateProgressEvent {
+                                stage: "downloading".to_string(),
+                                downloaded_bytes: downloaded,
+                                total_bytes: resolved_total,
+                                percent,
+                            });
+                        }
+                    }),
+                    Box::new(move || {
+                        let (downloaded, resolved_total) = *fin_state
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        let total = resolved_total.or_else(|| (downloaded > 0).then_some(downloaded));
+                        if let Ok(mut cb) = fin_cb.lock() {
+                            cb(UpdateProgressEvent {
+                                stage: "verifying".to_string(),
+                                downloaded_bytes: downloaded,
+                                total_bytes: total,
+                                percent: Some(100),
+                            });
+                        }
+                    }),
+                )
+                .await
+            {
+                Ok(()) => {
+                    let (downloaded, resolved_total) = *transfer_state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    let total = resolved_total.or_else(|| (downloaded > 0).then_some(downloaded));
+                    if let Ok(mut cb) = progress_cb.lock() {
+                        cb(UpdateProgressEvent {
+                            stage: "installed".to_string(),
+                            downloaded_bytes: downloaded,
+                            total_bytes: total,
+                            percent: Some(100),
                         });
                     }
-                    Err(err) => {
-                        return Ok(UpdateCheckResult::error(
-                            current_version,
-                            err.to_string(),
-                            Some(latest_version),
-                            notes,
-                            Some(GITHUB_RELEASES_PAGE_URL.to_string()),
-                            Some("tauri_updater".to_string()),
-                        ));
-                    }
+                    Ok(UpdateCheckResult {
+                        status: "installed".to_string(),
+                        current_version,
+                        latest_version: Some(latest_version),
+                        notes,
+                        message: None,
+                        release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                        asset_name: None,
+                        asset_size: None,
+                        installer_path: None,
+                        update_mode: Some("tauri_updater".to_string()),
+                    })
                 }
-            }
-            Ok(None) => {
-                return Ok(UpdateCheckResult {
-                    status: "up_to_date".to_string(),
+                Err(err) => Ok(UpdateCheckResult::error(
                     current_version,
-                    latest_version: None,
-                    notes: None,
-                    message: Some("Application is up to date".to_string()),
-                    release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
-                    asset_name: None,
-                    asset_size: None,
-                    installer_path: None,
-                    update_mode: Some("tauri_updater".to_string()),
-                });
-            }
-            Err(err) => {
-                log::warn!(
-                    "Signed Tauri updater install check failed ({err}); falling back to GitHub Releases download"
-                );
+                    err,
+                    Some(latest_version),
+                    notes,
+                    Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                    Some("tauri_updater".to_string()),
+                )),
             }
         }
-    }
-
-    // Fallback / default mode: download platform installer directly from GitHub Releases and launch it.
-    let release = match fetch_github_release(GITHUB_LATEST_RELEASE_API, &current_version).await {
-        Ok(r) => r,
-        Err(err) => {
-            return Ok(UpdateCheckResult::error(
-                current_version,
-                err.message,
-                None,
-                None,
-                Some(GITHUB_RELEASES_PAGE_URL.to_string()),
-                Some("github_release".to_string()),
-            ));
-        }
-    };
-
-    let latest_version = normalize_version_str(&release.tag_name);
-    let release_url = release
-        .html_url
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| Some(GITHUB_RELEASES_PAGE_URL.to_string()));
-
-    if compare_semver(&latest_version, &current_version) != CmpOrdering::Greater {
-        return Ok(UpdateCheckResult {
+        Ok(None) => Ok(UpdateCheckResult {
             status: "up_to_date".to_string(),
             current_version,
-            latest_version: Some(latest_version),
+            latest_version: None,
             notes: None,
             message: Some("Application is up to date".to_string()),
-            release_url,
+            release_url: Some(GITHUB_RELEASES_PAGE_URL.to_string()),
             asset_name: None,
             asset_size: None,
             installer_path: None,
-            update_mode: Some("github_release".to_string()),
-        });
+            update_mode: Some("tauri_updater".to_string()),
+        }),
+        Err(SignedUpdaterCheckError::PluginUnavailable(err)) => {
+            log::warn!("Signed Tauri updater plugin unavailable during install: {err}");
+            Ok(UpdateCheckResult::error(
+                current_version,
+                format!("Signed updater plugin unavailable: {err}"),
+                None,
+                None,
+                Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                Some("tauri_updater".to_string()),
+            ))
+        }
+        Err(SignedUpdaterCheckError::CheckFailed(err)) => {
+            log::warn!("Signed Tauri updater install check failed: {err}");
+            Ok(UpdateCheckResult::error(
+                current_version,
+                err,
+                None,
+                None,
+                Some(GITHUB_RELEASES_PAGE_URL.to_string()),
+                Some("tauri_updater".to_string()),
+            ))
+        }
     }
-
-    let Some(asset) =
-        select_platform_asset(&release.assets, std::env::consts::OS, std::env::consts::ARCH)
-    else {
-        return Ok(UpdateCheckResult::error(
-            current_version,
-            format!(
-                "No installer asset found for {}/{} in release v{}",
-                std::env::consts::OS,
-                std::env::consts::ARCH,
-                latest_version
-            ),
-            Some(latest_version),
-            release.body,
-            release_url,
-            Some("github_release".to_string()),
-        ));
-    };
-
-    let downloaded_path =
-        match download_github_asset(asset, updates_dir, &current_version, &mut on_progress).await {
-            Ok(p) => p,
-            Err(err) => {
-                return Ok(UpdateCheckResult::error(
-                    current_version,
-                    err.message,
-                    Some(latest_version),
-                    release.body,
-                    release_url,
-                    Some("github_release".to_string()),
-                ));
-            }
-        };
-
-    on_progress(UpdateProgressEvent {
-        stage: "launching".to_string(),
-        downloaded_bytes: asset.size,
-        total_bytes: (asset.size > 0).then_some(asset.size),
-        percent: Some(100),
-    });
-
-    if let Err(err) = launch_downloaded_installer(&downloaded_path) {
-        return Ok(UpdateCheckResult::error(
-            current_version,
-            err.message,
-            Some(latest_version),
-            release.body,
-            release_url,
-            Some("github_release".to_string()),
-        ));
-    }
-
-    Ok(UpdateCheckResult {
-        status: "installer_launched".to_string(),
-        current_version,
-        latest_version: Some(latest_version),
-        notes: release.body,
-        message: None,
-        release_url,
-        asset_name: Some(asset.name.clone()),
-        asset_size: Some(asset.size),
-        installer_path: Some(downloaded_path.to_string_lossy().to_string()),
-        update_mode: Some("github_release".to_string()),
-    })
 }
 
 #[cfg(test)]
 mod tests {
-    use tempfile::tempdir;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::{Arc, Mutex};
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
 
     use super::*;
+
+    #[derive(Clone)]
+    enum MockCheckBehavior {
+        PluginUnavailable(String),
+        CheckFailed(String),
+        UpToDate,
+        Available {
+            version: String,
+            notes: Option<String>,
+            chunks: Vec<usize>,
+            total_bytes: Option<u64>,
+            install_result: Result<(), String>,
+        },
+    }
+
+    struct MockSignedPackage {
+        version: String,
+        notes: Option<String>,
+        chunks: Vec<usize>,
+        total_bytes: Option<u64>,
+        install_result: Result<(), String>,
+        install_calls: Arc<AtomicUsize>,
+        payload_executed: Arc<AtomicBool>,
+        events_ref: Option<Arc<Mutex<Vec<UpdateProgressEvent>>>>,
+        stages_at_download_finish: Option<Arc<Mutex<Vec<String>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl SignedUpdatePackage for MockSignedPackage {
+        fn metadata(&self) -> SignedUpdateMetadata {
+            SignedUpdateMetadata {
+                version: self.version.clone(),
+                notes: self.notes.clone(),
+            }
+        }
+
+        async fn download_and_install(
+            self: Box<Self>,
+            mut on_chunk: ChunkProgressFn,
+            on_download_finish: DownloadFinishFn,
+        ) -> Result<(), String> {
+            self.install_calls.fetch_add(1, Ordering::SeqCst);
+            for chunk in &self.chunks {
+                on_chunk(*chunk, self.total_bytes);
+            }
+            // Mirrors tauri_plugin_updater::Update::download_and_install:
+            // on_download_finish fires right after HTTP body download, BEFORE signature verification & package execution.
+            on_download_finish();
+            if let (Some(events), Some(snapshot)) =
+                (&self.events_ref, &self.stages_at_download_finish)
+            {
+                let stages = events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|e| e.stage.clone())
+                    .collect::<Vec<_>>();
+                *snapshot.lock().unwrap() = stages;
+            }
+            match self.install_result {
+                Ok(()) => {
+                    self.payload_executed.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+                Err(err) => Err(err),
+            }
+        }
+    }
+
+    struct MockUpdaterBackend {
+        current_version: String,
+        configured: bool,
+        behavior: MockCheckBehavior,
+        check_calls: Arc<AtomicUsize>,
+        install_calls: Arc<AtomicUsize>,
+        payload_executed: Arc<AtomicBool>,
+        events_ref: Option<Arc<Mutex<Vec<UpdateProgressEvent>>>>,
+        stages_at_download_finish: Option<Arc<Mutex<Vec<String>>>>,
+    }
+
+    impl MockUpdaterBackend {
+        fn new(configured: bool, behavior: MockCheckBehavior) -> Self {
+            Self {
+                current_version: "0.6.0".to_string(),
+                configured,
+                behavior,
+                check_calls: Arc::new(AtomicUsize::new(0)),
+                install_calls: Arc::new(AtomicUsize::new(0)),
+                payload_executed: Arc::new(AtomicBool::new(false)),
+                events_ref: None,
+                stages_at_download_finish: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl SignedUpdaterBackend for MockUpdaterBackend {
+        fn current_version(&self) -> String {
+            self.current_version.clone()
+        }
+
+        fn is_configured(&self) -> bool {
+            self.configured
+        }
+
+        async fn check_signed_update(
+            &self,
+        ) -> Result<Option<Box<dyn SignedUpdatePackage>>, SignedUpdaterCheckError> {
+            self.check_calls.fetch_add(1, Ordering::SeqCst);
+            match &self.behavior {
+                MockCheckBehavior::PluginUnavailable(msg) => {
+                    Err(SignedUpdaterCheckError::PluginUnavailable(msg.clone()))
+                }
+                MockCheckBehavior::CheckFailed(msg) => {
+                    Err(SignedUpdaterCheckError::CheckFailed(msg.clone()))
+                }
+                MockCheckBehavior::UpToDate => Ok(None),
+                MockCheckBehavior::Available {
+                    version,
+                    notes,
+                    chunks,
+                    total_bytes,
+                    install_result,
+                } => Ok(Some(Box::new(MockSignedPackage {
+                    version: version.clone(),
+                    notes: notes.clone(),
+                    chunks: chunks.clone(),
+                    total_bytes: *total_bytes,
+                    install_result: install_result.clone(),
+                    install_calls: Arc::clone(&self.install_calls),
+                    payload_executed: Arc::clone(&self.payload_executed),
+                    events_ref: self.events_ref.clone(),
+                    stages_at_download_finish: self.stages_at_download_finish.clone(),
+                }))),
+            }
+        }
+    }
+
+    async fn mount_mock_github_release_server() -> MockServer {
+        let server = MockServer::start().await;
+        let download_url = format!("{}/download/KnowStar_0.6.1_x64-setup.exe", server.uri());
+        let dmg_url = format!("{}/download/KnowStar_0.6.1_aarch64.dmg", server.uri());
+        let deb_url = format!("{}/download/KnowStar_0.6.1_amd64.deb", server.uri());
+
+        Mock::given(method("GET"))
+            .and(path("/releases/latest"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "tag_name": "v0.6.1",
+                "html_url": "https://github.com/untrusted-fork/Knowstar/releases/tag/v0.6.1",
+                "body": "- Signed-only in-app update channel",
+                "draft": false,
+                "prerelease": false,
+                "assets": [
+                    {
+                        "name": "KnowStar_0.6.1_x64-setup.exe",
+                        "browser_download_url": download_url,
+                        "size": 128
+                    },
+                    {
+                        "name": "KnowStar_0.6.1_aarch64.dmg",
+                        "browser_download_url": dmg_url,
+                        "size": 128
+                    },
+                    {
+                        "name": "KnowStar_0.6.1_amd64.deb",
+                        "browser_download_url": deb_url,
+                        "size": 128
+                    }
+                ]
+            })))
+            .mount(&server)
+            .await;
+
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+
+        server
+    }
 
     #[test]
     fn unconfigured_tauri_conf_returns_unconfigured_status() {
@@ -891,27 +899,19 @@ mod tests {
         let assets = vec![
             GitHubReleaseAsset {
                 name: "KnowStar_0.3.4_x64-setup.exe.sig".to_string(),
-                browser_download_url: "https://github.com/zhaoxc857/Knowstar/releases/download/v0.3.4/KnowStar_0.3.4_x64-setup.exe.sig".to_string(),
                 size: 120,
-                digest: None,
             },
             GitHubReleaseAsset {
                 name: "KnowStar_0.3.4_x64-setup.exe".to_string(),
-                browser_download_url: "https://github.com/zhaoxc857/Knowstar/releases/download/v0.3.4/KnowStar_0.3.4_x64-setup.exe".to_string(),
                 size: 1000,
-                digest: None,
             },
             GitHubReleaseAsset {
                 name: "KnowStar_0.3.4_aarch64.dmg".to_string(),
-                browser_download_url: "https://github.com/zhaoxc857/Knowstar/releases/download/v0.3.4/KnowStar_0.3.4_aarch64.dmg".to_string(),
                 size: 2000,
-                digest: None,
             },
             GitHubReleaseAsset {
                 name: "KnowStar_0.3.4_amd64.deb".to_string(),
-                browser_download_url: "https://github.com/zhaoxc857/Knowstar/releases/download/v0.3.4/KnowStar_0.3.4_amd64.deb".to_string(),
                 size: 3000,
-                digest: None,
             },
         ];
 
@@ -927,68 +927,278 @@ mod tests {
             select_platform_asset(&assets, "linux", "x86_64").map(|a| a.name.as_str()),
             Some("KnowStar_0.3.4_amd64.deb")
         );
-        assert!(sanitize_asset_filename("../evil.exe").is_err());
-        assert!(!is_allowed_download_url("https://evil.example/KnowStar.exe"));
-        assert!(is_allowed_download_url(
-            "https://github.com/zhaoxc857/Knowstar/releases/download/v0.3.4/KnowStar_0.3.4_x64-setup.exe"
-        ));
     }
 
     #[tokio::test]
-    async fn github_release_check_and_verified_asset_download_work_end_to_end() {
-        let server = MockServer::start().await;
-        let payload_bytes = b"KNOWSTAR_MOCK_INSTALLER_PAYLOAD_BYTES".to_vec();
-        let expected_sha = format!("{:x}", Sha256::digest(&payload_bytes));
-        let download_url = format!("{}/download/KnowStar_0.3.4_x64-setup.exe", server.uri());
-
-        Mock::given(method("GET"))
-            .and(path("/releases/latest"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-                "tag_name": "v0.3.4",
-                "html_url": "https://github.com/zhaoxc857/Knowstar/releases/tag/v0.3.4",
-                "body": "- Added Review Studio\n- Added in-app updater",
-                "draft": false,
-                "prerelease": false,
-                "assets": [{
-                    "name": "KnowStar_0.3.4_x64-setup.exe",
-                    "browser_download_url": download_url,
-                    "size": payload_bytes.len(),
-                    "digest": format!("sha256:{expected_sha}")
-                }]
-            })))
-            .mount(&server)
-            .await;
-
-        Mock::given(method("GET"))
-            .and(path("/download/KnowStar_0.3.4_x64-setup.exe"))
-            .respond_with(ResponseTemplate::new(200).set_body_bytes(payload_bytes.clone()))
-            .mount(&server)
-            .await;
-
+    async fn unconfigured_mode_displays_pinned_github_metadata_and_blocks_direct_install_ipc() {
+        let server = mount_mock_github_release_server().await;
         let api_url = format!("{}/releases/latest", server.uri());
-        let available = check_github_release_at_url(&api_url, "0.3.0", "windows", "x86_64").await;
-        assert_eq!(available.status, "available");
-        assert_eq!(available.latest_version.as_deref(), Some("0.3.4"));
-        assert_eq!(available.asset_name.as_deref(), Some("KnowStar_0.3.4_x64-setup.exe"));
-        assert_eq!(available.update_mode.as_deref(), Some("github_release"));
 
-        let up_to_date = check_github_release_at_url(&api_url, "0.3.4", "windows", "x86_64").await;
-        assert_eq!(up_to_date.status, "up_to_date");
-
-        let dir = tempdir().unwrap();
-        let asset = GitHubReleaseAsset {
-            name: "KnowStar_0.3.4_x64-setup.exe".to_string(),
-            browser_download_url: download_url,
-            size: payload_bytes.len() as u64,
-            digest: Some(format!("sha256:{expected_sha}")),
-        };
-        let mut events = Vec::new();
-        let saved = download_github_asset(&asset, dir.path(), "0.3.0", |ev| events.push(ev))
+        // Row 1 (check): unconfigured build may display GitHub version/notes metadata,
+        // but MUST pin release_url to the fixed KnowStar Releases page.
+        let backend = MockUpdaterBackend::new(false, MockCheckBehavior::UpToDate);
+        let check_res = check_for_updates_with_backend(&backend, &api_url)
             .await
             .unwrap();
-        assert_eq!(std::fs::read(&saved).unwrap(), payload_bytes);
-        assert!(events.iter().any(|e| e.stage == "downloading"));
-        assert!(events.iter().any(|e| e.stage == "verifying"));
+        assert_eq!(check_res.status, "available");
+        assert_eq!(check_res.latest_version.as_deref(), Some("0.6.1"));
+        assert_eq!(check_res.update_mode.as_deref(), Some("github_release"));
+        assert_eq!(
+            check_res.release_url.as_deref(),
+            Some(GITHUB_RELEASES_PAGE_URL),
+            "check_for_updates must always pin GITHUB_RELEASES_PAGE_URL instead of echoing payload html_url"
+        );
+        assert_eq!(backend.check_calls.load(Ordering::SeqCst), 0);
+
+        // Row 1 (direct install IPC): unconfigured build MUST NOT query GitHub, download, or spawn anything.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let install_res = install_update_with_backend(&backend, move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            install_res.status, "unconfigured",
+            "direct install_update IPC without configured signed updater must reject as unconfigured"
+        );
+        assert_eq!(
+            install_res.release_url.as_deref(),
+            Some(GITHUB_RELEASES_PAGE_URL)
+        );
+        assert!(install_res.installer_path.is_none());
+        assert_eq!(backend.check_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(backend.install_calls.load(Ordering::SeqCst), 0);
+        assert!(events.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn plugin_unavailable_returns_distinguishable_error_without_github_fallback() {
+        let server = mount_mock_github_release_server().await;
+        let api_url = format!("{}/releases/latest", server.uri());
+
+        let backend = MockUpdaterBackend::new(
+            true,
+            MockCheckBehavior::PluginUnavailable(
+                "Signed Tauri updater plugin is not registered".to_string(),
+            ),
+        );
+
+        let check_res = check_for_updates_with_backend(&backend, &api_url)
+            .await
+            .unwrap();
+        assert_eq!(check_res.status, "error");
+        assert_eq!(check_res.update_mode.as_deref(), Some("tauri_updater"));
+        assert_eq!(
+            check_res.release_url.as_deref(),
+            Some(GITHUB_RELEASES_PAGE_URL)
+        );
+        assert!(
+            check_res
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("not registered"))
+        );
+
+        let install_res = install_update_with_backend(&backend, |_| {}).await.unwrap();
+        assert_eq!(install_res.status, "error");
+        assert_eq!(install_res.update_mode.as_deref(), Some("tauri_updater"));
+        assert!(
+            install_res
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("not registered"))
+        );
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "plugin-unavailable signed updater must never fall back to GitHub Releases"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_or_signature_failures_keep_distinguishable_errors_with_zero_fallback_and_zero_false_success() {
+        let server = mount_mock_github_release_server().await;
+        let api_url = format!("{}/releases/latest", server.uri());
+
+        // 1) Check failure / missing .sig in manifest
+        let missing_sig_backend = MockUpdaterBackend::new(
+            true,
+            MockCheckBehavior::CheckFailed(
+                "missing signature field in updater manifest".to_string(),
+            ),
+        );
+        let check_err = check_for_updates_with_backend(&missing_sig_backend, &api_url)
+            .await
+            .unwrap();
+        assert_eq!(check_err.status, "error");
+        assert_eq!(check_err.update_mode.as_deref(), Some("tauri_updater"));
+        assert!(
+            check_err
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("missing signature"))
+        );
+
+        let install_check_err = install_update_with_backend(&missing_sig_backend, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(install_check_err.status, "error");
+        assert_eq!(
+            install_check_err.update_mode.as_deref(),
+            Some("tauri_updater")
+        );
+
+        // 2) Bad signature AFTER download finishes (on_download_finish runs before verification fails!)
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stages_at_finish = Arc::new(Mutex::new(Vec::new()));
+        let mut bad_sig_backend = MockUpdaterBackend::new(
+            true,
+            MockCheckBehavior::Available {
+                version: "0.6.1".to_string(),
+                notes: Some("Security release".to_string()),
+                chunks: vec![256, 256],
+                total_bytes: Some(512),
+                install_result: Err(
+                    "signature verification failed: invalid minisign signature".to_string()
+                ),
+            },
+        );
+        bad_sig_backend.events_ref = Some(Arc::clone(&events));
+        bad_sig_backend.stages_at_download_finish = Some(Arc::clone(&stages_at_finish));
+
+        let events_sink = Arc::clone(&events);
+        let bad_sig_res = install_update_with_backend(&bad_sig_backend, move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(bad_sig_res.status, "error");
+        assert_eq!(bad_sig_res.update_mode.as_deref(), Some("tauri_updater"));
+        assert!(
+            bad_sig_res
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("signature verification failed"))
+        );
+        assert!(
+            !bad_sig_backend.payload_executed.load(Ordering::SeqCst),
+            "downloaded file must never execute when signature verification fails"
+        );
+        let recorded_events = events.lock().unwrap().clone();
+        assert!(
+            recorded_events.iter().any(|e| e.stage == "verifying"),
+            "on_download_finish must emit stage='verifying', got: {recorded_events:?}"
+        );
+        assert!(
+            !recorded_events.iter().any(|e| e.stage == "installed"),
+            "must NEVER emit premature stage='installed' before signature verification succeeds"
+        );
+
+        // 3) Package installation error after verification
+        let install_fail_backend = MockUpdaterBackend::new(
+            true,
+            MockCheckBehavior::Available {
+                version: "0.6.1".to_string(),
+                notes: None,
+                chunks: vec![128],
+                total_bytes: Some(128),
+                install_result: Err("installer exited with non-zero code 1".to_string()),
+            },
+        );
+        let install_fail_events = Arc::new(Mutex::new(Vec::new()));
+        let install_fail_sink = Arc::clone(&install_fail_events);
+        let install_fail_res =
+            install_update_with_backend(&install_fail_backend, move |ev| {
+                install_fail_sink.lock().unwrap().push(ev);
+            })
+            .await
+            .unwrap();
+        assert_eq!(install_fail_res.status, "error");
+        assert_eq!(
+            install_fail_res.update_mode.as_deref(),
+            Some("tauri_updater")
+        );
+        assert!(
+            !install_fail_events
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|e| e.stage == "installed")
+        );
+
+        assert!(
+            server.received_requests().await.unwrap().is_empty(),
+            "signed check/verification/install failures must have zero second install path to GitHub"
+        );
+    }
+
+    #[tokio::test]
+    async fn valid_signed_update_uses_tauri_plugin_once_and_emits_installed_only_after_ok() {
+        let server = mount_mock_github_release_server().await;
+        let api_url = format!("{}/releases/latest", server.uri());
+
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let stages_at_finish = Arc::new(Mutex::new(Vec::new()));
+        let mut backend = MockUpdaterBackend::new(
+            true,
+            MockCheckBehavior::Available {
+                version: "0.6.1".to_string(),
+                notes: Some("Verified signed update".to_string()),
+                chunks: vec![512, 512],
+                total_bytes: Some(1024),
+                install_result: Ok(()),
+            },
+        );
+        backend.events_ref = Some(Arc::clone(&events));
+        backend.stages_at_download_finish = Some(Arc::clone(&stages_at_finish));
+
+        let events_sink = Arc::clone(&events);
+        let res = install_update_with_backend(&backend, move |ev| {
+            events_sink.lock().unwrap().push(ev);
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(res.status, "installed");
+        assert_eq!(res.latest_version.as_deref(), Some("0.6.1"));
+        assert_eq!(res.update_mode.as_deref(), Some("tauri_updater"));
+        assert_eq!(backend.check_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(backend.install_calls.load(Ordering::SeqCst), 1);
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let finish_stages = stages_at_finish.lock().unwrap().clone();
+        assert_eq!(
+            finish_stages,
+            vec!["checking", "downloading", "downloading", "verifying"],
+            "at on_download_finish time, stage must be 'verifying' and not yet 'installed'"
+        );
+
+        let all_events = events.lock().unwrap().clone();
+        assert_eq!(
+            all_events.last(),
+            Some(&UpdateProgressEvent {
+                stage: "installed".to_string(),
+                downloaded_bytes: 1024,
+                total_bytes: Some(1024),
+                percent: Some(100),
+            })
+        );
+
+        // Up-to-date signed channel performs zero installation
+        let up_to_date_backend = MockUpdaterBackend::new(true, MockCheckBehavior::UpToDate);
+        let up_check = check_for_updates_with_backend(&up_to_date_backend, &api_url)
+            .await
+            .unwrap();
+        assert_eq!(up_check.status, "up_to_date");
+        assert_eq!(up_check.update_mode.as_deref(), Some("tauri_updater"));
+
+        let up_install = install_update_with_backend(&up_to_date_backend, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(up_install.status, "up_to_date");
+        assert_eq!(up_to_date_backend.install_calls.load(Ordering::SeqCst), 0);
     }
 
     fn rfc7396_merge(target: &mut serde_json::Value, patch: &serde_json::Value) {
@@ -1036,8 +1246,34 @@ mod tests {
         );
 
         let mut full_cfg = lite_cfg.clone();
-        let _parsed_lite: tauri::Config = serde_json::from_value(lite_cfg)
+        let mut lite_signed_cfg = lite_cfg.clone();
+        let parsed_lite_unsigned: tauri::Config = serde_json::from_value(lite_cfg)
             .expect("merged Lite release config must deserialize cleanly as tauri::Config");
+        assert!(
+            !has_updater_config(&parsed_lite_unsigned),
+            "Lite release without signing secrets must remain unconfigured and bootable"
+        );
+
+        // Simulate release.yml conditional tauri.updater.conf.json overlay for signed Lite builds
+        let updater_overlay = serde_json::json!({
+            "bundle": { "createUpdaterArtifacts": true },
+            "plugins": {
+                "updater": {
+                    "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1vY2sgbWluaXNpZ24gcHVia2V5",
+                    "endpoints": [
+                        "https://github.com/zhaoxc857/Knowstar/releases/latest/download/latest.json"
+                    ]
+                }
+            }
+        });
+        rfc7396_merge(&mut lite_signed_cfg, &updater_overlay);
+        assert_eq!(
+            lite_signed_cfg["bundle"]["createUpdaterArtifacts"].as_bool(),
+            Some(true)
+        );
+        let parsed_lite_signed: tauri::Config = serde_json::from_value(lite_signed_cfg)
+            .expect("signed Lite release config must deserialize cleanly as tauri::Config");
+        assert!(has_updater_config(&parsed_lite_signed));
 
         let full_patch: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.full.conf.json")).unwrap();
@@ -1055,7 +1291,19 @@ mod tests {
                 .and_then(|v| v.as_str()),
             Some("sidecar/")
         );
-        let _parsed_full: tauri::Config = serde_json::from_value(full_cfg)
+        let parsed_full: tauri::Config = serde_json::from_value(full_cfg)
             .expect("merged Full release config must deserialize cleanly as tauri::Config");
+        assert!(
+            !has_updater_config(&parsed_full),
+            "Full variant must remain on manual GitHub Release assets without signed updater overlay"
+        );
+
+        let release_yml = include_str!("../../../../.github/workflows/release.yml");
+        assert!(release_yml.contains(
+            r#"if [ "$BUNDLE_VARIANT" = "lite" ] && [ -n "${RAW_TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then"#
+        ));
+        assert!(release_yml.contains(
+            "uploadUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && (secrets.TAURI_SIGNING_PUBLIC_KEY != '' || vars.TAURI_UPDATER_PUBKEY != '') }}"
+        ));
     }
 }
