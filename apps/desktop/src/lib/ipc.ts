@@ -332,6 +332,8 @@ export const api = {
       onlyImplicit: params?.onlyImplicit,
     }),
   materialGet: (id: string) => invoke<MaterialDetail>("material_get", { id }),
+  materialRename: (materialId: string, title: string) =>
+    invoke<Material>("material_rename", { materialId, title }),
   materialDelete: (id: string) => invoke<void>("material_delete", { id }),
   materialMoveToCourse: (materialId: string, targetCourseId: string) =>
     invoke<Material>("material_move_to_course", { materialId, targetCourseId }),

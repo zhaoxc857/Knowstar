@@ -1799,7 +1799,7 @@ describe("M2-C Generation Workspace, TaskDrawer, KPs & Artifacts (M2-11)", () =>
     useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: "task-i18n-1" });
     const { rerender } = render(wrapQuery(<TaskDrawer />));
 
-    expect(await screen.findByRole("heading", { name: "后台生成任务" })).toBeInTheDocument();
+    expect(await screen.findByRole("heading", { name: "后台任务" })).toBeInTheDocument();
     expect(await screen.findByRole("button", { name: "继续恢复" })).toBeInTheDocument();
     expect(screen.getByText(/任务在上次应用关闭时被中断/)).toBeInTheDocument();
     expect(document.body.textContent ?? "").not.toMatch(/tasks\.|errors\./);

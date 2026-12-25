@@ -50,6 +50,8 @@ import {
 } from "@/lib/researchCacheSync";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import { useStore } from "zustand";
+import { importFileName, materialImportQueue } from "@/lib/materialImportQueue";
 
 const MAX_TRACKED_TASK_STREAMS = 32;
 const taskAgentStreams = new Map<string, LiveAgentStreamState>();
@@ -458,6 +460,88 @@ function formatCheckpoint(raw: string) {
   }
 }
 
+function ImportTaskList({ standalone }: { standalone: boolean }) {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+  const queue = materialImportQueue(useQueryClient());
+  const batches = useStore(queue.batches);
+  const courses = useQuery({
+    queryKey: ["courses", { includeImplicit: false }],
+    queryFn: () => api.courseList(false),
+    enabled: batches.some((batch) => batch.courseId !== null),
+  });
+  const ordered = [...batches].sort((a, b) => {
+    if (a.state === "completed" && b.state === "completed") return b.id - a.id;
+    if (a.state === "completed") return 1;
+    if (b.state === "completed") return -1;
+    return a.id - b.id;
+  });
+  return (
+    <section
+      data-testid="import-task-list"
+      className={cn("ks-scroll-stable overflow-y-auto border-b px-5 py-3", !standalone && "max-h-[34vh]")}
+    >
+      <h3 className="text-sm font-semibold">{t("import.queueTitle")}</h3>
+      <ul className="divide-y">
+        {ordered.map((batch) => {
+          const finished = batch.state === "completed";
+          const failed = batch.failures.length;
+          const stage = batch.progress;
+          const course = courses.data?.find((item) => item.id === batch.courseId);
+          const Icon = finished ? (failed ? AlertTriangle : CheckCircle2) : batch.state === "queued" ? Clock : Loader2;
+          return (
+            <li key={batch.id} className="space-y-2 py-2 text-xs">
+              <div className="flex min-w-0 items-center gap-2">
+                <Icon className={cn("size-4 shrink-0", batch.state === "running" && "animate-spin",
+                  failed ? "text-destructive" : "text-primary")} />
+                <span className="min-w-0 flex-1 truncate font-medium" title={batch.fileName}>
+                  {course && <span className="text-muted-foreground">{course.title} · </span>}
+                  {batch.fileName}
+                </span>
+                <span className="shrink-0 tabular-nums text-muted-foreground">
+                  {finished ? t("import.queueResult", { success: batch.total - failed, failed }) :
+                    t("tasks.status." + batch.state) + " " + batch.current + "/" + batch.total}
+                </span>
+                {finished && (
+                  <Button type="button" size="icon" variant="ghost" className="size-6"
+                    aria-label={t("import.dismiss")} title={t("import.dismiss")} onClick={() => queue.dismiss(batch.id)}>
+                    <X />
+                  </Button>
+                )}
+              </div>
+              {!finished && (
+                <div className="space-y-1 pl-6 text-muted-foreground">
+                  {stage && <div>{t("import.progress", {
+                    stage: t("import.stages." + stage.stage, { defaultValue: stage.stage }),
+                    done: stage.done, total: stage.total,
+                  })}</div>}
+                  <progress className="block h-1.5 w-full accent-primary" aria-label={batch.fileName}
+                    max={batch.total} value={Math.max(0, batch.current - 1) +
+                      (stage && stage.total > 0 ? Math.min(1, stage.done / stage.total) : 0)} />
+                </div>
+              )}
+              {failed > 0 && (
+                <div className="space-y-1 pl-6">
+                  {batch.failures.map(({ path, error }, index) => (
+                    <div key={index} className="text-destructive [overflow-wrap:anywhere]">
+                      {importFileName(path)} · {errorText(error)}
+                    </div>
+                  ))}
+                  {finished && (
+                    <Button type="button" size="sm" variant="outline" onClick={() => queue.retry(batch.id)}>
+                      <RotateCcw />{t("import.retryFailed")}
+                    </Button>
+                  )}
+                </div>
+              )}
+            </li>
+          );
+        })}
+      </ul>
+    </section>
+  );
+}
+
 export function TaskDrawer() {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -465,6 +549,8 @@ export function TaskDrawer() {
   const qc = useQueryClient();
 
   const { isOpen, selectedTaskId, closeDrawer, selectTask } = useTaskDrawerStore();
+  const imports = materialImportQueue(qc);
+  const importCount = useStore(imports.batches, (items) => items.length);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
@@ -640,7 +726,7 @@ export function TaskDrawer() {
           <div className="flex items-center gap-2">
             <ListChecks className="size-5 text-primary" />
             <h2 className="text-base font-semibold">{t("tasks.drawerTitle")}</h2>
-            <Badge className="bg-muted">{tasks.length}</Badge>
+            <Badge className="bg-muted">{tasks.length + importCount}</Badge>
           </div>
           <Button
             type="button"
@@ -653,6 +739,8 @@ export function TaskDrawer() {
           </Button>
         </header>
 
+        {importCount > 0 && <ImportTaskList standalone={tasks.length === 0} />}
+
         {actionError && (
           <div
             role="alert"
@@ -662,13 +750,13 @@ export function TaskDrawer() {
           </div>
         )}
 
-        <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+        <div className={cn("flex min-h-0 flex-1 flex-col md:flex-row", importCount > 0 && tasks.length === 0 && "hidden")}>
           <div className="ks-scroll-stable max-h-64 overflow-y-auto border-b border-border p-3 md:max-h-none md:w-64 md:shrink-0 md:border-r md:border-b-0">
             {tasksQuery.isLoading ? (
               <div className="py-8 text-center text-xs text-muted-foreground">
                 {t("common.loading")}
               </div>
-            ) : tasks.length === 0 ? (
+            ) : tasks.length === 0 && !importCount ? (
               <div
                 data-testid="tasks-empty"
                 className="py-8 text-center text-xs text-muted-foreground"

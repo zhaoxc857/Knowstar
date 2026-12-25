@@ -215,6 +215,7 @@ pub fn run() {
             commands::material_scan_paths,
             commands::material_list,
             commands::material_get,
+            commands::material_rename,
             commands::material_delete,
             commands::material_move_to_course,
             commands::material_read_bytes,

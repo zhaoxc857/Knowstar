@@ -64,6 +64,7 @@ export const TAURI_COMMANDS = [
   "material_read_bytes",
   "material_read_slide_image",
   "material_reindex",
+  "material_rename",
   "material_scan_paths",
   "mistake_classify",
   "mistake_create_from_image",

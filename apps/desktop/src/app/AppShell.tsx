@@ -32,7 +32,9 @@ import {
 import { showPomodoroWindow } from "@/features/pomodoro/pomodoroWindow";
 import { NavLink, Outlet, useLocation, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useStore } from "zustand";
+import { materialImportQueue } from "@/lib/materialImportQueue";
 import { AppearanceProvider } from "@/app/AppearanceProvider";
 import { preloadRouteForPathname } from "@/app/router";
 import { reconcileIncompatiblePresetPatch, useAppearance } from "@/app/useAppearance";
@@ -237,7 +239,10 @@ export function AppShell() {
     queryKey: ["tasks"],
     queryFn: async () => (await api.taskList()) ?? [],
   });
-  const activeTaskCount = (tasksQuery.data ?? []).filter(
+  const pendingImports = useStore(materialImportQueue(useQueryClient()).batches, (batches) =>
+    batches.filter((batch) => batch.state !== "completed").length,
+  );
+  const activeTaskCount = pendingImports + (tasksQuery.data ?? []).filter(
     (task) =>
       task.status === "running" ||
       task.status === "paused" ||

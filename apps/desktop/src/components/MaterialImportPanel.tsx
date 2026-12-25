@@ -1,4 +1,7 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
+import { useStore } from "zustand";
+import { materialImportQueue } from "@/lib/materialImportQueue";
+import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -21,8 +24,8 @@ import { ObsidianVaultSyncModal } from "@/components/ObsidianVaultSyncModal";
 import { QuickClipModal } from "@/components/QuickClipModal";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Input, Label } from "@/components/ui/form";
-import { isLegacyFormatError, LEGACY_FORMAT_ERROR_CODE, useErrorText } from "@/lib/errors";
-import { api, type ImportEvent, type Material } from "@/lib/ipc";
+import { isLegacyFormatError, useErrorText } from "@/lib/errors";
+import { api, type Material } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
 interface MaterialImportPanelProps {
@@ -37,11 +40,6 @@ interface MaterialImportPanelProps {
   onBatchComplete?: (materials: Material[]) => void;
   onGenerateReviewDoc?: (materials: Material[]) => void;
   generateReviewLabel?: string;
-}
-
-function basenameFromPath(rawPath: string): string {
-  const parts = rawPath.split(/[/\\]/).filter(Boolean);
-  return parts[parts.length - 1] ?? rawPath;
 }
 
 export function MaterialImportPanel({
@@ -64,13 +62,14 @@ export function MaterialImportPanel({
   const [filePath, setFilePath] = useState("");
   const [enableVision, setEnableVision] = useState(false);
   const [dragging, setDragging] = useState(false);
-  const [importing, setImporting] = useState(false);
-  const [progress, setProgress] = useState<{ stage: string; done: number; total: number } | null>(null);
-  const [batchProgress, setBatchProgress] = useState<{
-    current: number;
-    total: number;
-    fileName: string;
-  } | null>(null);
+  const queue = materialImportQueue(qc);
+  const openTasks = useTaskDrawerStore((state) => state.openDrawer);
+  const active = useStore(queue.batches, (batches) =>
+    batches.find((b) => b.courseId === courseId && b.state === "running")
+      ?? batches.find((b) => b.courseId === courseId && b.state === "queued"),
+  );
+  const importing = Boolean(active);
+  const progress = active?.progress;
   const [importedBatch, setImportedBatch] = useState<Material[]>([]);
   const [warnings, setWarnings] = useState<{ code: string; message: string }[]>([]);
   const [dedupId, setDedupId] = useState<string | null>(null);
@@ -80,40 +79,15 @@ export function MaterialImportPanel({
   const [obsidianSyncOpen, setObsidianSyncOpen] = useState(false);
   const [quickClipOpen, setQuickClipOpen] = useState(false);
 
-  const importQueueRef = useRef<string[]>([]);
-  const processingQueueRef = useRef(false);
-  const batchTotalRef = useRef(0);
-  const batchDoneRef = useRef(0);
-  const batchMaterialsRef = useRef<Material[]>([]);
   const mountedRef = useRef(true);
-  const latestContextRef = useRef({
-    courseId,
-    enableVision,
-    onBeforeBatchImport,
-    onImported,
-    onBatchComplete,
-    errorText,
-    qc,
-  });
-
+  const latestContextRef = useRef({ courseId, enableVision, onBeforeBatchImport, onImported, onBatchComplete });
   useEffect(() => {
-    latestContextRef.current = {
-      courseId,
-      enableVision,
-      onBeforeBatchImport,
-      onImported,
-      onBatchComplete,
-      errorText,
-      qc,
-    };
-  }, [courseId, enableVision, errorText, onBatchComplete, onBeforeBatchImport, onImported, qc]);
+    latestContextRef.current = { courseId, enableVision, onBeforeBatchImport, onImported, onBatchComplete };
+  }, [courseId, enableVision, onBeforeBatchImport, onImported, onBatchComplete]);
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => {
-      mountedRef.current = false;
-      importQueueRef.current = [];
-    };
+    return () => { mountedRef.current = false; };
   }, []);
 
   const enqueueImports = useCallback(
@@ -121,6 +95,7 @@ export function MaterialImportPanel({
       rawPaths: string[],
       options?: { expandDirectories?: boolean; sourceDir?: string | null },
     ) => {
+      const request = latestContextRef.current;
       const normalizedPaths = rawPaths.map((p) => p.trim()).filter(Boolean);
       if (normalizedPaths.length === 0) return;
 
@@ -143,135 +118,62 @@ export function MaterialImportPanel({
         return;
       }
 
-      let overrideCourseId: string | null | undefined;
-      if (!processingQueueRef.current && latestContextRef.current.onBeforeBatchImport) {
+      let destination = request.courseId;
+      if (request.onBeforeBatchImport) {
         try {
-          overrideCourseId = await latestContextRef.current.onBeforeBatchImport(
-            resolvedPaths,
-            options?.sourceDir ?? null,
-          );
+          const override = await request.onBeforeBatchImport(resolvedPaths, options?.sourceDir ?? null);
+          if (override !== undefined) destination = override;
         } catch (err) {
-          if (mountedRef.current) {
-            setErrorMsg(latestContextRef.current.errorText(err));
-          }
+          if (mountedRef.current) setErrorMsg(errorText(err));
           return;
         }
       }
 
-      importQueueRef.current.push(...resolvedPaths);
-      if (processingQueueRef.current) {
-        batchTotalRef.current += resolvedPaths.length;
-        if (mountedRef.current) {
-          setBatchProgress((prev) =>
-            prev ? { ...prev, total: batchTotalRef.current } : prev,
-          );
+      const visible = () => mountedRef.current && latestContextRef.current.courseId === destination;
+      const showFailure = (err: unknown) => {
+        if (!visible()) return;
+        if (isLegacyFormatError(err)) {
+          setLegacyErrorDetail((err as { message: string }).message || "");
+        } else {
+          setErrorMsg(errorText(err));
         }
-        return;
-      }
-
-      processingQueueRef.current = true;
-      batchTotalRef.current = resolvedPaths.length;
-      batchDoneRef.current = 0;
-      batchMaterialsRef.current = [];
-      if (mountedRef.current) {
-        setImporting(true);
-        setImportedBatch([]);
-      }
-
-      try {
-        while (importQueueRef.current.length > 0 && mountedRef.current) {
-          const nextPath = importQueueRef.current.shift()!;
-          batchDoneRef.current += 1;
-          const {
-            courseId: ctxCourseId,
-            enableVision: activeVision,
-            onImported: activeOnImported,
-            errorText: activeErrorText,
-            qc: activeQc,
-          } = latestContextRef.current;
-          const activeCourseId =
-            overrideCourseId !== undefined ? overrideCourseId : ctxCourseId;
-
-          setFilePath(nextPath);
-          setProgress(null);
-          setBatchProgress(
-            batchTotalRef.current > 1
-              ? {
-                  current: batchDoneRef.current,
-                  total: batchTotalRef.current,
-                  fileName: basenameFromPath(nextPath),
-                }
-              : null,
-          );
+      };
+      if (mountedRef.current) setImportedBatch([]);
+      queue.submit({
+        paths: resolvedPaths,
+        courseId: destination,
+        enableVision: request.enableVision,
+        onStart(path) {
+          if (!visible()) return;
+          setFilePath(path);
           setWarnings([]);
           setDedupId(null);
           setReadyMaterial(null);
           setErrorMsg(null);
           setLegacyErrorDetail(null);
-
-          try {
-            const mat = await api.materialImport(
-              { path: nextPath, courseId: activeCourseId, enableVision: activeVision },
-              (ev: ImportEvent) => {
-                if (!mountedRef.current) return;
-                if (ev.type === "progress") {
-                  setProgress({ stage: ev.stage, done: ev.done, total: ev.total });
-                } else if (ev.type === "deduplicated") {
-                  setDedupId(ev.materialId);
-                } else if (ev.type === "warning") {
-                  setWarnings((prev) => [...prev, { code: ev.code, message: ev.message }]);
-                } else if (ev.type === "ready") {
-                  setReadyMaterial(ev.material);
-                } else if (ev.type === "error") {
-                  if (ev.code === LEGACY_FORMAT_ERROR_CODE) {
-                    setLegacyErrorDetail(ev.message);
-                  } else {
-                    setErrorMsg(
-                      latestContextRef.current.errorText({ code: ev.code, message: ev.message }),
-                    );
-                  }
-                }
-              },
-            );
-            if (
-              mat.parseStatus === "ready" &&
-              !batchMaterialsRef.current.some((item) => item.id === mat.id)
-            ) {
-              batchMaterialsRef.current = [...batchMaterialsRef.current, mat];
-            }
-            if (mountedRef.current) {
-              setReadyMaterial((prev) => prev ?? mat);
-              setImportedBatch([...batchMaterialsRef.current]);
-              setFilePath("");
-            }
-            await Promise.all([
-              activeQc.invalidateQueries({ queryKey: ["materials"] }),
-              activeQc.invalidateQueries({ queryKey: ["courses"] }),
-              activeQc.invalidateQueries({ queryKey: ["usageSummary"] }),
-              activeQc.invalidateQueries({ queryKey: ["providerBalance"] }),
-            ]);
-            activeOnImported?.(mat);
-          } catch (err) {
-            if (!mountedRef.current) break;
-            if (isLegacyFormatError(err)) {
-              setLegacyErrorDetail((err as { message: string }).message || "");
-            } else {
-              setErrorMsg(activeErrorText(err));
-            }
-          }
-        }
-        if (mountedRef.current && batchMaterialsRef.current.length > 0) {
-          latestContextRef.current.onBatchComplete?.([...batchMaterialsRef.current]);
-        }
-      } finally {
-        processingQueueRef.current = false;
-        if (mountedRef.current) {
-          setImporting(false);
-          setBatchProgress(null);
-        }
-      }
+        },
+        onEvent(ev) {
+          if (!visible()) return;
+          if (ev.type === "deduplicated") setDedupId(ev.materialId);
+          if (ev.type === "warning") setWarnings((prev) => [...prev, { code: ev.code, message: ev.message }]);
+          if (ev.type === "ready") setReadyMaterial(ev.material);
+          if (ev.type === "error") showFailure(ev);
+        },
+        onFailure: showFailure,
+        onImported(material) {
+          if (!visible()) return;
+          setReadyMaterial(material);
+          setFilePath("");
+          latestContextRef.current.onImported?.(material);
+        },
+        onComplete(materials) {
+          if (!visible()) return;
+          setImportedBatch(materials);
+          latestContextRef.current.onBatchComplete?.(materials);
+        },
+      });
     },
-    [t],
+    [queue, t, errorText],
   );
 
   useEffect(() => {
@@ -491,16 +393,22 @@ export function MaterialImportPanel({
         </div>
       </form>
 
-      {importing && batchProgress && (
+      {active && (
         <div
           data-testid="import-batch-progress"
-          className="mt-3 text-xs font-medium text-primary"
+          className="mt-3 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs font-medium text-primary"
         >
-          {t("import.batchProgress", {
-            current: batchProgress.current,
-            total: batchProgress.total,
-            fileName: batchProgress.fileName,
-          })}
+          <span className="truncate">
+            {active.state === "queued" ? t("import.queued", { count: active.total }) :
+              active.total > 1 ? t("import.batchProgress", {
+                current: active.current,
+                total: active.total,
+                fileName: active.fileName,
+              }) : active.fileName}
+          </span>
+          <button type="button" className="underline underline-offset-4" onClick={() => openTasks(null)}>
+            {t("import.openQueue")}
+          </button>
         </div>
       )}
 

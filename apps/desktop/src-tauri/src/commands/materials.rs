@@ -105,6 +105,19 @@ pub fn material_get(state: State<'_, Arc<AppState>>, id: String) -> AppResult<Ma
 }
 
 #[tauri::command]
+pub fn material_rename(
+    state: State<'_, Arc<AppState>>,
+    material_id: String,
+    title: String,
+) -> AppResult<Material> {
+    let mut conn = state
+        .db
+        .lock()
+        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    materials::material_rename(&mut conn, &material_id, &title)
+}
+
+#[tauri::command]
 pub fn material_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
     let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     materials::material_delete(&mut conn, &id)
