@@ -145,29 +145,7 @@ pub fn validate_json_against_schema(
             Ok(val)
         }
         Some("grade_result_v1") => {
-            let obj = val
-                .as_object()
-                .ok_or_else(|| "Schema 'grade_result_v1' expects a JSON object".to_string())?;
-            let has_correct = obj
-                .get("is_correct")
-                .or_else(|| obj.get("isCorrect"))
-                .is_some_and(|v| v.is_boolean());
-            if !has_correct {
-                return Err("Schema 'grade_result_v1' requires boolean 'is_correct'".to_string());
-            }
-            let score = obj
-                .get("score")
-                .and_then(|v| v.as_f64())
-                .ok_or_else(|| "Schema 'grade_result_v1' requires numeric 'score'".to_string())?;
-            if !(0.0..=1.0).contains(&score) {
-                return Err("Schema 'grade_result_v1' requires score between 0.0 and 1.0".to_string());
-            }
-            let has_feedback = obj
-                .get("feedback")
-                .is_some_and(|v| v.as_str().is_some());
-            if !has_feedback {
-                return Err("Schema 'grade_result_v1' requires string 'feedback'".to_string());
-            }
+            crate::learning::grading::parse_grade_result(candidate)?;
             Ok(val)
         }
         Some("mistake_classification_v1") => {

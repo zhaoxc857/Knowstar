@@ -26,7 +26,7 @@
 {% if masterySummary and masterySummary | length > 0 %}
 学习者知识点掌握度摘要（按薄弱程度从低到高排序，请优先用于第一部分跨知识点融合与第二部分埋雷）：
 {% for kp in masterySummary %}
-- id={{ kp.kpId | default(kp.id) }} | {{ kp.title }} | mastery={{ kp.masteryPct }}% | tier={{ kp.tier }} | openMistakes={{ kp.openMistakeCount }} | summary={{ kp.summary }}
+- id={{ kp.kpId | default(kp.id) }} | {{ kp.title }} | mastery={% if kp.tier == "untested" %}未测{% else %}{{ kp.masteryPct }}%{% endif %} | tier={{ kp.tier }} | openMistakes={{ kp.openMistakeCount }} | summary={{ kp.summary }}
 {% endfor %}
 {% endif %}
 

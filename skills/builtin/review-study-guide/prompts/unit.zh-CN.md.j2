@@ -41,7 +41,7 @@
 {% if masterySummary and masterySummary | length > 0 %}
 学习者薄弱与掌握度摘要（命中薄弱项请提权至 [S]/[A]）：
 {% for kp in masterySummary %}
-- {{ kp.title }} | 掌握度={{ kp.masteryPct }}% | 等级={{ kp.tier }} | 未解决错题={{ kp.openMistakeCount }}
+- {{ kp.title }} | 掌握度={% if kp.tier == "untested" %}未测{% else %}{{ kp.masteryPct }}%{% endif %} | 等级={{ kp.tier }} | 未解决错题={{ kp.openMistakeCount }}
 {% endfor %}
 {% endif %}
 

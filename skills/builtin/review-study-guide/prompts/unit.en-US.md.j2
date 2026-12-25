@@ -41,7 +41,7 @@ Current Review Unit: {{ item.materialTitle }} — {{ item.title }}{% if item.pag
 {% if masterySummary and masterySummary | length > 0 %}
 Learner mastery summary (elevate weak topics to [S]/[A]):
 {% for kp in masterySummary %}
-- {{ kp.title }} | mastery={{ kp.masteryPct }}% | tier={{ kp.tier }} | openMistakes={{ kp.openMistakeCount }}
+- {{ kp.title }} | mastery={% if kp.tier == "untested" %}untested{% else %}{{ kp.masteryPct }}%{% endif %} | tier={{ kp.tier }} | openMistakes={{ kp.openMistakeCount }}
 {% endfor %}
 {% endif %}
 

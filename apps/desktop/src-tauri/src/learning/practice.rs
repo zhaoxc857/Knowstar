@@ -6,11 +6,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
+use crate::learning::adaptive::PracticeRecommendation;
 use crate::learning::grading::{AttemptView, RubricCriterionItem};
 use crate::learning::subject_matrix::{SubjectWeightMatrixInput, resolve_subject_matrix};
 use crate::materials::{Material, import::import_material, material_get};
-use crate::settings;
-use crate::skills::template::resolve_out_lang;
 use crate::state::AppState;
 use crate::tasks::runner::{run_skill_task_to_completion, start_skill_task_bg_with_params};
 use crate::tasks::types::{RunSkillRequest, TaskEmitter, TaskView};
@@ -59,7 +58,7 @@ pub struct PracticeGenerateRequest {
     pub section_ids: Option<Vec<String>>,
     #[serde(default)]
     pub difficulty: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "optional_count")]
     pub count: Option<u32>,
     #[serde(default)]
     pub question_types: Option<Vec<String>>,
@@ -656,62 +655,133 @@ pub fn attempts_list(
     rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
 }
 
+fn optional_count<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    match Option::<serde_json::Value>::deserialize(d)? {
+        None => Ok(None),
+        Some(serde_json::Value::String(s)) if s.trim().eq_ignore_ascii_case("auto") => Ok(None),
+        Some(value) => serde_json::from_value(value)
+            .map(Some)
+            .map_err(serde::de::Error::custom),
+    }
+}
+
+fn explicit_tier(raw: Option<&str>) -> AppResult<Option<&'static str>> {
+    match raw.map(str::trim).unwrap_or_default() {
+        "" | "auto" => Ok(None),
+        "basic" | "brief" => Ok(Some("basic")),
+        "intermediate" | "standard" => Ok(Some("intermediate")),
+        "challenge" | "deep" => Ok(Some("challenge")),
+        bad => Err(AppError::invalid_input(format!(
+            "Unsupported difficulty tier: {bad}"
+        ))),
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PracticeMatrix {
+    profile: Option<String>,
+    weights: Option<SubjectWeightMatrixInput>,
+    types: Vec<String>,
+}
+
+/// Resolve after the runner has filtered history by course, section and topics.
+/// Numeric controls are independent, including an explicit basic or five items.
+pub(crate) fn apply_practice_plan(
+    conn: &Connection,
+    req: &RunSkillRequest,
+    extra: &serde_json::Value,
+    out_lang: &str,
+    recommendation: Option<PracticeRecommendation>,
+    ctx: &mut serde_json::Map<String, serde_json::Value>,
+) -> AppResult<()> {
+    let matrix = extra.get("practiceMatrix");
+    let fallback = if matrix.is_some() {
+        "basic"
+    } else {
+        "intermediate"
+    };
+    let requested_tier = explicit_tier(extra.get("difficulty").and_then(|v| v.as_str()))?
+        .or(explicit_tier(req.detail.as_deref())?);
+    let difficulty = requested_tier
+        .or_else(|| recommendation.map(|plan| plan.difficulty))
+        .unwrap_or(fallback);
+    let requested_count = extra
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .map(|n| n.clamp(1, 20) as u32);
+    let count = requested_count
+        .or_else(|| recommendation.map(|plan| plan.count))
+        .unwrap_or(5);
+    let is_zh = out_lang.starts_with("zh");
+    ctx.insert("difficulty".into(), difficulty.into());
+    ctx.insert("count".into(), count.into());
+    if let Some(plan) = recommendation {
+        ctx.insert("practiceGuidance".into(), plan.guidance(is_zh).into());
+        // Only adaptive fields participate in JSON repair. Explicit
+        // preferences keep the same schema checks as before.
+        let mut targets = serde_json::Map::new();
+        if requested_tier.is_none() {
+            targets.insert("difficulty".into(), difficulty.into());
+        }
+        if requested_count.is_none() {
+            targets.insert("count".into(), count.into());
+        }
+        if !targets.is_empty() {
+            ctx.insert("adaptivePracticeTargets".into(), targets.into());
+        }
+    }
+
+    // The ordinary generator carries raw preferences. Only allocate after the
+    // final count is known, so custom weights and the prompt total agree.
+    if let Some(matrix) = matrix {
+        let matrix: PracticeMatrix = serde_json::from_value(matrix.clone())?;
+        let resolved = resolve_subject_matrix(
+            conn,
+            &req.scope_kind,
+            &req.scope_id,
+            req.section_ids.as_deref(),
+            matrix.profile.as_deref(),
+            matrix.weights.as_ref(),
+            &matrix.types,
+            count,
+            is_zh,
+        )?;
+        let types = if matrix.types.is_empty() {
+            resolved.effective_question_types
+        } else {
+            matrix.types
+        };
+        ctx.insert("questionTypes".into(), serde_json::to_value(types)?);
+        ctx.insert("subjectProfile".into(), resolved.profile_id.into());
+        ctx.insert("subjectProfileLabel".into(), resolved.profile_label.into());
+        ctx.insert("subjectAutoDetected".into(), resolved.auto_detected.into());
+        ctx.insert("subjectGuidance".into(), resolved.guidance.into());
+        ctx.insert(
+            "typeAllocation".into(),
+            serde_json::to_value(resolved.type_allocation)?,
+        );
+        ctx.insert(
+            "focusWeights".into(),
+            serde_json::to_value(resolved.focus_weights)?,
+        );
+    }
+    Ok(())
+}
+
 pub async fn practice_generate(
     state: Arc<AppState>,
     req: PracticeGenerateRequest,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let difficulty = req
-        .difficulty
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("basic")
-        .to_string();
-    if !matches!(difficulty.as_str(), "basic" | "intermediate" | "challenge") {
-        return Err(AppError::invalid_input(format!(
-            "Unsupported difficulty tier: {difficulty}"
-        )));
-    }
-    let count = req.count.unwrap_or(5).clamp(1, 20);
-    let question_types = req.question_types.unwrap_or_default();
-    let kp_ids = req.kp_ids.unwrap_or_default();
-
-    let resolved_matrix = {
-        let conn = state.db_read()?;
-        let app_settings = settings::get_settings(&conn)?;
-        let out_lang = resolve_out_lang(req.out_lang.as_deref(), &app_settings)?;
-        let is_zh = out_lang.to_ascii_lowercase().starts_with("zh");
-        resolve_subject_matrix(
-            &conn,
-            &req.scope_kind,
-            &req.scope_id,
-            req.section_ids.as_deref(),
-            req.subject_profile.as_deref(),
-            req.weight_matrix.as_ref(),
-            &question_types,
-            count,
-            is_zh,
-        )?
-    };
-
-    let effective_types = if !question_types.is_empty() {
-        question_types
-    } else {
-        resolved_matrix.effective_question_types.clone()
-    };
-
+    let difficulty = explicit_tier(req.difficulty.as_deref())?.unwrap_or("auto");
     let mut extra_params = serde_json::json!({
-        "difficulty": difficulty,
-        "count": count,
-        "questionTypes": effective_types,
-        "kpIds": kp_ids,
-        "subjectProfile": resolved_matrix.profile_id,
-        "subjectProfileLabel": resolved_matrix.profile_label,
-        "subjectAutoDetected": resolved_matrix.auto_detected,
-        "subjectGuidance": resolved_matrix.guidance,
-        "typeAllocation": resolved_matrix.type_allocation,
-        "focusWeights": resolved_matrix.focus_weights,
+        "count": req.count.map(|n| n.clamp(1, 20)),
+        "kpIds": req.kp_ids.unwrap_or_default(),
+        "practiceMatrix": PracticeMatrix {
+            profile: req.subject_profile,
+            weights: req.weight_matrix,
+            types: req.question_types.unwrap_or_default(),
+        },
     });
     let normalized_addons = crate::skills::normalize_addon_skill_ids(
         req.addon_skill_ids.as_deref(),
@@ -731,7 +801,7 @@ pub async fn practice_generate(
         scope_kind: req.scope_kind,
         scope_id: req.scope_id,
         section_ids: req.section_ids,
-        detail: Some(difficulty),
+        detail: Some(difficulty.to_owned()),
         out_lang: req.out_lang,
         custom_prompt: req.custom_prompt,
         title: req.title,

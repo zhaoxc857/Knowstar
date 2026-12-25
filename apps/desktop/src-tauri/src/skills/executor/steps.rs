@@ -123,6 +123,43 @@ pub(super) async fn complete_text_with_garble_guard(
     }
 }
 
+// Apply only the controls chosen by the scoped practice policy. Keep the shared
+// questions_v1 schema unchanged for imports, other skills and manual settings.
+fn validate_practice_targets(
+    parsed: &serde_json::Value,
+    targets: &serde_json::Value,
+) -> Result<(), String> {
+    let questions = parsed["questions"]
+        .as_array()
+        .ok_or_else(|| "Missing questions array".to_owned())?;
+    let mut corrections = Vec::new();
+    if let Some(n) = targets["count"].as_u64()
+        && questions.len() as u64 != n
+    {
+        corrections.push(format!(
+            "Return exactly {n} questions (received {})",
+            questions.len()
+        ));
+    }
+    if let Some(tier) = targets["difficulty"].as_str()
+        && questions.iter().any(|q| {
+            q["difficulty"]
+                .as_str()
+                .and_then(super::types::normalize_question_difficulty)
+                != Some(tier)
+        })
+    {
+        corrections.push(format!(
+            "Rewrite mismatched items to fit difficulty '{tier}' and set every difficulty field to '{tier}'"
+        ));
+    }
+    if corrections.is_empty() {
+        Ok(())
+    } else {
+        Err(corrections.join(". "))
+    }
+}
+
 pub async fn execute_llm_step(
     state: &Arc<AppState>,
     task_id: &str,
@@ -198,13 +235,27 @@ pub async fn execute_llm_step(
 
     let (output_val, usage) = if out_fmt == "json" {
         let schema_owned = schema.map(ToOwned::to_owned);
+        let practice_targets = if step.id == "generate"
+            && schema == Some("questions_v1")
+            && ctx_val.get("skillId").and_then(|v| v.as_str()) == Some("ks.practice.generate")
+        {
+            ctx_val.get("adaptivePracticeTargets")
+        } else {
+            None
+        };
         let (parsed_val, u) = complete_json_with_repair(
             provider.as_ref(),
             &target.model,
             &messages,
             caps.json,
             cancel,
-            move |raw| validate_json_against_schema(schema_owned.as_deref(), raw),
+            move |raw| {
+                let parsed = validate_json_against_schema(schema_owned.as_deref(), raw)?;
+                if let Some(targets) = practice_targets {
+                    validate_practice_targets(&parsed, targets)?;
+                }
+                Ok(parsed)
+            },
         )
         .await?;
         (parsed_val, u)

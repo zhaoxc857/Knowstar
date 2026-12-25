@@ -612,9 +612,25 @@ fn hydrate_kp_mastery_block(conn: &Connection, kp_id: &str) -> AppResult<Option<
     };
 
     let mut lines = vec![format!(
-        "Knowledge Point: {} (kp_id={}) — Mastery: {}% ({}), Attempts: {}, Open Mistakes: {}",
-        m.title, m.kp_id, m.mastery_pct, m.tier, m.attempt_count, m.open_mistake_count
+        "Knowledge Point: {} (kp_id={}) — Mastery: {}, Attempts: {}, Open Mistakes: {}",
+        m.title,
+        m.kp_id,
+        m.mastery_label(),
+        m.attempt_count,
+        m.open_mistake_count
     )];
+    lines.push(format!(
+        "Optional teaching approach within the current phase: {} {}",
+        m.guidance.advice(false),
+        m.profile.summary(false)
+    ));
+    let causes = m.root_cause_summary(false);
+    if !causes.is_empty() {
+        lines.push(causes);
+    }
+    if let Some(rec) = crate::learning::adaptive::recommend(std::slice::from_ref(m)) {
+        lines.push(format!("For the next practice set only, if requested without constraints, suggest {} {} questions. {}", rec.count, rec.difficulty, rec.guidance(false)));
+    }
     if !m.summary.trim().is_empty() {
         lines.push(format!("KP Summary: {}", m.summary.trim()));
     }
@@ -623,7 +639,7 @@ fn hydrate_kp_mastery_block(conn: &Connection, kp_id: &str) -> AppResult<Option<
             .iter()
             .map(|(pid, title)| {
                 if let Some(pm) = prereq_metrics.get(pid) {
-                    format!("{title} ({}%, {})", pm.mastery_pct, pm.tier)
+                    format!("{title} ({})", pm.mastery_label())
                 } else {
                     title.clone()
                 }
@@ -752,8 +768,8 @@ fn hydrate_candidate_kps_block(
     for (id, title, difficulty) in rows {
         if let Some(m) = metrics.get(&id) {
             lines.push(format!(
-                "- {title} (kp_id={id}, difficulty={difficulty}, mastery_score={:.2} [{}% / {}])",
-                m.mastery_score, m.mastery_pct, m.tier
+                "- {title} (kp_id={id}, difficulty={difficulty}, mastery={})",
+                m.mastery_label()
             ));
         } else {
             lines.push(format!("- {title} (kp_id={id}, difficulty={difficulty})"));
@@ -887,8 +903,12 @@ fn hydrate_prereq_chain_block(conn: &Connection, kp_id: &str) -> AppResult<Optio
     for (pid, strength) in &hop1 {
         if let Some(m) = metrics.get(pid) {
             lines.push(format!(
-                "- [Direct] {} (kp_id={}): mastery={}%, tier={}, openMistakes={}, strength={:.2}",
-                m.title, m.kp_id, m.mastery_pct, m.tier, m.open_mistake_count, strength
+                "- [Direct] {} (kp_id={}): mastery={}, openMistakes={}, strength={:.2}",
+                m.title,
+                m.kp_id,
+                m.mastery_label(),
+                m.open_mistake_count,
+                strength
             ));
         }
     }
@@ -899,8 +919,8 @@ fn hydrate_prereq_chain_block(conn: &Connection, kp_id: &str) -> AppResult<Optio
                 .map(|p| p.title.as_str())
                 .unwrap_or(parent_id.as_str());
             lines.push(format!(
-                "  - [Upstream of {parent_title}] {} (kp_id={}): mastery={}%, tier={}, openMistakes={}, strength={:.2}",
-                m.title, m.kp_id, m.mastery_pct, m.tier, m.open_mistake_count, strength
+                "  - [Upstream of {parent_title}] {} (kp_id={}): mastery={}, openMistakes={}, strength={:.2}",
+                m.title, m.kp_id, m.mastery_label(), m.open_mistake_count, strength
             ));
         }
     }

@@ -12,7 +12,8 @@ use crate::interactive::types::{
     CreateInteractiveArtifactInput, InteractiveTemplateDetail, InteractiveTemplateView,
     SaveInteractiveTemplateInput,
 };
-use crate::learning::mastery::compute_kp_mastery_for_ids;
+use crate::learning::adaptive::{PracticeRecommendation, recommend};
+use crate::learning::mastery::{KpMasteryMetric, compute_kp_mastery_for_ids};
 use crate::llm::repair::complete_json_with_repair;
 use crate::llm::{ChatMessage, ChatRole};
 use crate::materials;
@@ -383,13 +384,29 @@ fn select_evenly_spaced<T>(items: Vec<T>, max_items: usize) -> Vec<T> {
         .collect()
 }
 
+fn quiz_coaching(metrics: &[KpMasteryMetric], zh: bool) -> String {
+    metrics.iter().filter_map(|m| {
+        let check = m.root_cause_summary(zh);
+        let strategy = m.profile.strategy_advice(zh).unwrap_or_default();
+        if check.is_empty() && strategy.is_empty() {
+            return None;
+        }
+        let title = m.title.split_whitespace().collect::<Vec<_>>().join(" ");
+        let title: String = title.chars().take(60).collect();
+        Some(format!("- {title} — {check} {strategy}"))
+    }).take(2).collect::<Vec<_>>().join("\n")
+}
+
 fn load_scope_context_excerpt(
     conn: &Connection,
     course_id: Option<&str>,
     material_id: Option<&str>,
     plan_id: Option<&str>,
     kp_id: Option<&str>,
-) -> String {
+    zh: bool,
+) -> (String, Option<PracticeRecommendation>, String) {
+    let mut practice = None;
+    let mut coaching = String::new();
     let mut target_kp_ids: Vec<String> = Vec::new();
     let mut kp_titles: HashMap<String, String> = HashMap::new();
 
@@ -409,6 +426,13 @@ fn load_scope_context_excerpt(
             )
             .optional()
         {
+            if let Ok(metrics) =
+                compute_kp_mastery_for_ids(conn, &[explicit_kp.to_string()], now_millis())
+                && let Some(metric) = metrics.get(explicit_kp)
+            {
+                practice = recommend(std::slice::from_ref(metric));
+                coaching = quiz_coaching(std::slice::from_ref(metric), zh);
+            }
             target_kp_ids.push(explicit_kp.to_string());
             kp_titles.insert(explicit_kp.to_string(), title);
 
@@ -503,7 +527,8 @@ fn load_scope_context_excerpt(
 
         if !candidate_kps.is_empty() {
             let ids: Vec<String> = candidate_kps.iter().map(|(id, _, _)| id.clone()).collect();
-            let metrics = compute_kp_mastery_for_ids(conn, &ids, now_millis()).unwrap_or_default();
+            let mut metrics =
+                compute_kp_mastery_for_ids(conn, &ids, now_millis()).unwrap_or_default();
             candidate_kps.sort_by(|a, b| {
                 let ma = metrics.get(&a.0);
                 let mb = metrics.get(&b.0);
@@ -511,8 +536,9 @@ fn load_scope_context_excerpt(
                 let open_b = mb.map(|m| m.open_mistake_count).unwrap_or(0);
                 let score_a = ma.map(|m| m.mastery_score).unwrap_or(0.0);
                 let score_b = mb.map(|m| m.mastery_score).unwrap_or(0.0);
-                score_a
-                    .total_cmp(&score_b)
+                ma.map_or(u8::MAX, |m| m.study_priority())
+                    .cmp(&mb.map_or(u8::MAX, |m| m.study_priority()))
+                    .then_with(|| score_a.total_cmp(&score_b))
                     .then_with(|| open_b.cmp(&open_a))
                     .then_with(|| b.2.cmp(&a.2))
                     .then_with(|| a.1.cmp(&b.1))
@@ -521,6 +547,12 @@ fn load_scope_context_excerpt(
                 target_kp_ids.push(kid.clone());
                 kp_titles.insert(kid, title);
             }
+            let selected = target_kp_ids
+                .iter()
+                .filter_map(|id| metrics.remove(id))
+                .collect::<Vec<_>>();
+            practice = recommend(&selected);
+            coaching = quiz_coaching(&selected, zh);
         }
     }
 
@@ -725,7 +757,7 @@ fn load_scope_context_excerpt(
         }
     }
 
-    sections.join("\n---\n")
+    (sections.join("\n---\n"), practice, coaching)
 }
 
 pub async fn create_interactive_artifact(
@@ -780,7 +812,7 @@ pub async fn create_interactive_artifact(
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let (course_id, material_id, plan_id, kp_id, out_lang, template_opt, context_excerpt) = {
+    let (course_id, material_id, plan_id, kp_id, out_lang, template_opt, (context_excerpt, practice, coaching)) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let mut resolved_course_id = raw_course_id.clone();
         let mut resolved_material_id = raw_material_id.clone();
@@ -874,9 +906,10 @@ pub async fn create_interactive_artifact(
                 resolved_material_id.as_deref(),
                 raw_plan_id.as_deref(),
                 raw_kp_id.as_deref(),
+                out_lang == "zh-CN",
             )
         } else {
-            String::new()
+            (String::new(), None, String::new())
         };
 
         (
@@ -922,6 +955,19 @@ pub async fn create_interactive_artifact(
                 "Generate valid JSON data for the interactive template '{}' ({}).\nTitle: {}\nRequest/Topic: {}\n{}\n\nJSON Schema:\n{}",
                 tpl.slug, tpl.category, title, topic, lang_instruction, tpl.json_schema
             );
+            if tpl.slug == "quiz"
+                && let Some(rec) = practice
+            {
+                user_prompt.push_str(&format!(
+                    "\n\nUnless the user's request specifies otherwise, generate {} {} questions. {}",
+                    rec.count, rec.difficulty, rec.guidance(out_lang == "zh-CN")
+                ));
+            }
+            if tpl.slug == "quiz" && !coaching.is_empty() {
+                user_prompt.push_str(&format!(
+                    "\n\nTeaching suggestions only. Stay on the requested topic and within its item count. Do not disclose learning history in quiz text.\n{coaching}"
+                ));
+            }
             if !context_excerpt.is_empty() {
                 user_prompt.push_str("\n\nReference Study Material Excerpt:\n");
                 user_prompt.push_str(&context_excerpt);
@@ -1371,12 +1417,35 @@ mod tests {
         .unwrap();
 
         // 1. Explicit kp_id selects KP-linked chunks (9 & 11) + related open mistake, NOT preface filler chunks 1..=6!
-        let explicit_excerpt = load_scope_context_excerpt(
+        let (explicit_excerpt, recommendation, _) = load_scope_context_excerpt(
             &conn,
             Some(&course.id),
             Some("mat_kp_scope"),
             None,
             Some("kp_weak"),
+            false,
+        );
+        assert!(
+            recommendation.is_none(),
+            "a single missed item is not a pattern"
+        );
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, kp_id, status, error_type, stem, created_at, updated_at)
+             VALUES ('second', ?1, 'kp_weak', 'open', 'concept_unclear', 'A second problem', ?2, ?2)",
+            params![course.id, now],
+        ).unwrap();
+        let (_, recommendation, _) = load_scope_context_excerpt(
+            &conn,
+            Some(&course.id),
+            Some("mat_kp_scope"),
+            None,
+            Some("kp_weak"),
+            false,
+        );
+        let recommendation = recommendation.expect("two distinct mistakes need targeted practice");
+        assert_eq!(
+            (recommendation.difficulty, recommendation.count),
+            ("basic", 3)
         );
         assert!(explicit_excerpt.contains("TARGET_SPECTRAL_THEOREM"));
         assert!(explicit_excerpt.contains("TARGET_SVD_PROOF"));
@@ -1385,12 +1454,13 @@ mod tests {
         assert!(explicit_excerpt.chars().count() <= INTERACTIVE_CONTEXT_CHAR_BUDGET);
 
         // 2. Auto weak-KP retrieval (kp_id = None) prioritizes kp_weak BEFORE kp_strong and skips first-6 filler!
-        let auto_excerpt = load_scope_context_excerpt(
+        let (auto_excerpt, _, _) = load_scope_context_excerpt(
             &conn,
             Some(&course.id),
             Some("mat_kp_scope"),
             None,
             None,
+            false,
         );
         let weak_pos = auto_excerpt
             .find("TARGET_SPECTRAL_THEOREM")
@@ -1426,13 +1496,15 @@ mod tests {
             )
             .unwrap();
         }
-        let fallback_excerpt = load_scope_context_excerpt(
+        let (fallback_excerpt, rec, _) = load_scope_context_excerpt(
             &conn,
             Some(&course_nokp.id),
             Some("mat_nokp"),
             None,
             None,
+            false,
         );
+        assert!(rec.is_none());
         assert!(fallback_excerpt.contains("RAW_CHUNK_MARKER_1"));
         assert!(fallback_excerpt.contains("RAW_CHUNK_MARKER_14"));
         assert!(fallback_excerpt.chars().count() <= INTERACTIVE_CONTEXT_CHAR_BUDGET);

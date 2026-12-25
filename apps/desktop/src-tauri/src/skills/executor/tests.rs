@@ -218,6 +218,44 @@ async fn execute_retrieve_step_prioritizes_kp_ids_honors_sections_and_caps_conte
     let returned = out_kp["chunks"].as_array().unwrap();
     assert!(!returned.is_empty() && returned.len() < 8, "len={}", returned.len());
     assert!(returned.iter().any(|c| c["id"] == "chk_7"));
+
+    // A selected chapter excludes both a stale direct link and an adjacent
+    // chunk across its boundary. A focused practice set cannot pad to top_k.
+    {
+        let conn = state.db.lock().unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance)
+             VALUES ('kp_sec2','chk_3',1.0), ('kp_sec2','chk_4',0.99)",
+            [],
+        )
+        .unwrap();
+    }
+    let mut expanded = step.clone();
+    expanded.with =
+        serde_yaml_ng::from_str("top_k: 8\ninclude_neighbors: true\nmax_context_tokens: 32000\n")
+            .unwrap();
+    let practice = serde_json::json!({"skillId":"ks.practice.generate","kpIds":["kp_sec2"]});
+    let output = execute_retrieve_step(&state, &scope_sec2, &expanded, None, &env, &practice)
+        .await
+        .unwrap();
+    let items = output["chunks"].as_array().unwrap();
+    assert!(items.iter().any(|c| c["id"] == "chk_4"));
+    assert!(items.iter().all(|c| c["sectionId"] == "sec2"));
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "DELETE FROM knowledge_point_chunk WHERE chunk_id = 'chk_3'",
+            [],
+        )
+        .unwrap();
+    let output = execute_retrieve_step(&state, &scope_mat, &expanded, None, &env, &practice)
+        .await
+        .unwrap();
+    let items = output["chunks"].as_array().unwrap();
+    assert!(items.iter().any(|c| c["id"] == "chk_5"));
+    assert!(items.iter().all(|c| c["sectionId"] == "sec2"));
 }
 
 #[tokio::test]

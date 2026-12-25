@@ -1,3 +1,5 @@
+mod study_history;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -8,9 +10,9 @@ use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
-use crate::learning::mastery::build_mastery_summary_sorted;
-use crate::learning::mistakes::{MistakeListFilter, mistake_get, mistakes_list};
-use crate::learning::preview::build_prereq_context;
+use crate::learning::mistakes::mistake_get_scoped;
+use crate::learning::preview::{PrereqContextSummary, build_prereq_context};
+use study_history::StudyHistory;
 use crate::research::{
     PaperNoteView, PaperTldrCard, PaperView, ReproChecklistItem,
     research_note_list, research_paper_get, research_paper_get_by_material,
@@ -56,6 +58,9 @@ struct PersistedTaskParams {
     pub detail: String,
     pub custom_prompt: Option<String>,
     pub title: String,
+    // Older resumable tasks retain the original prompt and validation rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    practice_policy: Option<u8>,
     #[serde(default)]
     pub extra_params: serde_json::Value,
 }
@@ -702,6 +707,7 @@ fn create_and_prepare_task(
 
         let persisted_params = PersistedTaskParams {
             request: req.clone(),
+            practice_policy: (skill.definition.id == "ks.practice.generate").then_some(1),
             out_lang,
             detail: detail.clone(),
             custom_prompt,
@@ -1351,6 +1357,7 @@ async fn execute_task_loop(
             persisted,
             scope,
             prereq_ctx,
+            map_history,
             extra_ctx,
             resolved_addon_ids,
         ) = {
@@ -1377,13 +1384,6 @@ async fn execute_task_loop(
                 allow_empty_materials,
                 paper_ids_param.as_deref(),
             )?;
-            let prereq_ctx = build_prereq_context(&conn, &scope).unwrap_or_else(|_| {
-                crate::learning::preview::PrereqContextSummary {
-                    knowledge_points: Vec::new(),
-                    prereq_summary: String::new(),
-                }
-            });
-
             let mut extra_map = serde_json::Map::new();
             extra_map.insert(
                 "skillId".to_string(),
@@ -1438,7 +1438,7 @@ async fn execute_task_loop(
             };
 
             if let Some(ref mid) = mistake_id_opt
-                && let Ok(mv) = mistake_get(&conn, mid)
+                && let Ok(mv) = mistake_get_scoped(&conn, mid, scope.material_id.as_deref())
             {
                 let user_answer: Option<String> = mv.attempt_id.as_deref().and_then(|aid| {
                     conn.query_row(
@@ -1462,43 +1462,36 @@ async fn execute_task_loop(
                 );
             }
 
+            let mut map_history = None;
+            let mut prereq_ctx = PrereqContextSummary {
+                knowledge_points: Vec::new(),
+                prereq_summary: String::new(),
+            };
             if matches!(
                 skill_bundle.definition.stage.as_str(),
                 "learn" | "practice" | "review" | "mistakes"
             ) {
-                if let Ok(summary) = build_mastery_summary_sorted(
-                    &conn,
-                    scope.course_id.as_deref(),
-                    scope.material_id.as_deref(),
-                    scope.plan_id.as_deref(),
-                ) {
-                    extra_map.insert(
-                        "masterySummary".to_string(),
-                        serde_json::to_value(summary).unwrap_or_default(),
-                    );
+                let history = StudyHistory::load(&conn, &scope, &persisted)?;
+                prereq_ctx = history.attach(&conn, &mut extra_map, None)?;
+                if skill_bundle.definition.id == "ks.practice.generate"
+                    && persisted.practice_policy == Some(1)
+                {
+                    crate::learning::practice::apply_practice_plan(
+                        &conn,
+                        &persisted.request,
+                        &persisted.extra_params,
+                        &persisted.out_lang,
+                        history.practice_recommendation(),
+                        &mut extra_map,
+                    )?;
                 }
-                let mistake_course_id = if persisted.request.scope_kind == "plan" {
-                    None
-                } else {
-                    scope.course_id.clone()
-                };
-                if let Ok(open_list) = mistakes_list(
-                    &conn,
-                    &MistakeListFilter {
-                        course_id: mistake_course_id,
-                        material_id: scope.material_id.clone(),
-                        plan_id: scope.plan_id.clone(),
-                        kp_id: None,
-                        status: Some("open".to_string()),
-                        error_type: None,
-                    },
-                ) {
-                    let capped: Vec<_> = open_list.into_iter().take(20).collect();
-                    extra_map.insert(
-                        "openMistakes".to_string(),
-                        serde_json::to_value(capped).unwrap_or_default(),
-                    );
+                if history.needs_unit_filter(&scope)
+                    && skill_bundle.definition.steps.iter().any(|s| s.step_use == StepKind::Map)
+                {
+                    map_history = Some(history);
                 }
+            } else if let Ok(ctx) = build_prereq_context(&conn, &scope) {
+                prereq_ctx = ctx;
             }
 
             if skill_bundle.definition.stage == "research"
@@ -1572,6 +1565,7 @@ async fn execute_task_loop(
                 persisted,
                 scope,
                 prereq_ctx,
+                map_history,
                 extra_map,
                 resolved_addon_ids,
             )
@@ -1611,7 +1605,10 @@ async fn execute_task_loop(
             && let Some(root_obj) = root_ctx.as_object_mut()
         {
             for (k, v) in extra_obj {
-                root_obj.insert(k.clone(), v.clone());
+                // Only the scoped practice policy may opt in to stricter repair.
+                if k != "adaptivePracticeTargets" {
+                    root_obj.insert(k.clone(), v.clone());
+                }
             }
         }
         if let Some(root_obj) = root_ctx.as_object_mut() {
@@ -1715,7 +1712,17 @@ async fn execute_task_loop(
                             .collect();
                     sorted_items.sort_by_key(|(idx, _, _)| *idx);
 
-                    let base_ctx_arc = Arc::new(root_ctx.clone());
+                    let history = map_history.as_ref().filter(|_| step_def.over.as_deref() != Some("papers"));
+                    let mut base_ctx = root_ctx.clone();
+                    if history.is_some()
+                        && let Some(obj) = base_ctx.as_object_mut()
+                    {
+                        // Do not clone the entire course history for each concurrent batch.
+                        for key in ["masterySummary", "openMistakes", "knowledgePoints", "prereqSummary"] {
+                            obj.remove(key);
+                        }
+                    }
+                    let base_ctx_arc = Arc::new(base_ctx);
                     let scope_arc = Arc::new(scope.clone());
                     let sub_defs = Arc::new(step_def.steps.clone());
                     let map_cancel = cancel.child_token();
@@ -1738,6 +1745,17 @@ async fn execute_task_loop(
                                     }
                                     let mut item_ctx = (*base_ctx).clone();
                                     if let Some(obj) = item_ctx.as_object_mut() {
+                                        if let Some(history) = history {
+                                            let local = state.db_read().and_then(|conn| {
+                                                history.attach(&conn, obj, Some(&item))
+                                            });
+                                            let prereqs = match local {
+                                                Ok(ctx) => ctx,
+                                                Err(e) => return (idx, Err(e)),
+                                            };
+                                            obj.insert("knowledgePoints".into(), serde_json::json!(prereqs.knowledge_points));
+                                            obj.insert("prereqSummary".into(), serde_json::Value::String(prereqs.prereq_summary));
+                                        }
                                         obj.insert(
                                             "item".to_string(),
                                             serde_json::to_value(&item).unwrap_or_default(),

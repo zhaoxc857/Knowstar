@@ -546,6 +546,18 @@ fn mistake_scope_sql(filter: &MistakeListFilter) -> AppResult<(String, Vec<SqlVa
     Ok((scope, bind))
 }
 
+/// Count each mistake once, including reviewed items awaiting verification
+/// unless the caller asks for open items only. No answer or variant loads.
+pub(crate) fn unresolved_mistake_count(
+    conn: &Connection,
+    filter: &MistakeListFilter,
+) -> AppResult<usize> {
+    let (scope, bind) = mistake_scope_sql(filter)?;
+    let sql = format!("SELECT COUNT(*) {scope} AND m.status <> 'resolved'");
+    let count: i64 = conn.query_row(&sql, params_from_iter(bind), |row| row.get(0))?;
+    Ok(usize::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?)
+}
+
 pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult<Vec<MistakeView>> {
     load_mistakes(conn, filter, None)
 }
@@ -1766,6 +1778,29 @@ mod tests {
     use crate::secrets::MemoryStore;
     use crate::sidecar::SidecarManager;
 
+    #[test]
+    fn unresolved_count_excludes_resolved_and_deleted_and_respects_status() {
+        let conn = crate::db::open_memory().unwrap();
+        let course = course_create(&conn, "Limits", None).unwrap();
+        let other = course_create(&conn, "Other", None).unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, status, error_type, stem, created_at, updated_at, deleted_at)
+             VALUES ('a', ?1, 'open', 'knowledge_gap', 'A', 1, 1, NULL),
+                    ('b', ?1, 'reviewed', 'knowledge_gap', 'B', 1, 1, NULL),
+                    ('c', ?1, 'resolved', 'knowledge_gap', 'C', 1, 1, NULL),
+                    ('d', ?1, 'open', 'knowledge_gap', 'D', 1, 1, 1),
+                    ('e', ?2, 'open', 'knowledge_gap', 'E', 1, 1, NULL)",
+            params![course.id, other.id],
+        ).unwrap();
+        let mut filter = MistakeListFilter {
+            course_id: Some(course.id),
+            ..Default::default()
+        };
+        assert_eq!(unresolved_mistake_count(&conn, &filter).unwrap(), 2);
+        filter.status = Some("open".into());
+        assert_eq!(unresolved_mistake_count(&conn, &filter).unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn mistake_export_rejects_empty_selection_and_trims_ids() {
         let dir = tempdir().unwrap();
@@ -2058,6 +2093,14 @@ mod tests {
         assert!(!plan_stems.contains(&"Mistake Q M1"));
         assert!(!plan_stems.contains(&"Mistake QK M1"));
         assert!(plan_stems.contains(&"Mistake Standalone"));
+        let plan_filter = MistakeListFilter {
+            plan_id: Some(plan.id.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            unresolved_mistake_count(&conn, &plan_filter).unwrap(),
+            by_plan.len()
+        );
 
         let http = crate::http_client();
         let state = AppState {

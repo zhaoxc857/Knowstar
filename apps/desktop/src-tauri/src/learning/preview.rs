@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
-use crate::learning::mastery::{KpMasteryMetric, compute_kp_mastery_for_ids};
+use crate::learning::mastery::{KpMasteryMetric, MATERIAL_KP_IDS_SQL, compute_kp_mastery_for_ids};
 use crate::skills::executor::ScopeContext;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -53,64 +53,12 @@ pub struct PrereqCheckReport {
 
 const PREVIEW_BATCH_SIZE: usize = 200;
 
-fn load_tested_signal_kp_ids(
-    conn: &Connection,
-    kp_ids: &[String],
-) -> AppResult<HashSet<String>> {
-    let mut tested = HashSet::new();
-    if kp_ids.is_empty() {
-        return Ok(tested);
-    }
-    for batch in kp_ids.chunks(PREVIEW_BATCH_SIZE) {
-        let ph = vec!["?"; batch.len()].join(", ");
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
-
-        let ev_sql = format!(
-            "SELECT DISTINCT le.kp_id
-             FROM learning_evidence le
-             WHERE le.kp_id IN ({ph})"
-        );
-        let mut ev_stmt = conn.prepare(&ev_sql)?;
-        for r in ev_stmt.query_map(params_from_iter(bind.clone()), |r| r.get::<_, String>(0))? {
-            tested.insert(r?);
-        }
-
-        let rc_sql = format!(
-            "SELECT DISTINCT COALESCE(rc.kp_id, fc.kp_id)
-             FROM review_card rc
-             JOIN course c ON c.id = rc.course_id
-             LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
-             WHERE COALESCE(rc.kp_id, fc.kp_id) IN ({ph})
-               AND rc.reps > 0
-               AND rc.deleted_at IS NULL
-               AND c.deleted_at IS NULL
-               AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)"
-        );
-        let mut rc_stmt = conn.prepare(&rc_sql)?;
-        for r in rc_stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))? {
-            tested.insert(r?);
-        }
-    }
-    Ok(tested)
-}
-
-fn status_from_mastery_metric(
-    metric: Option<&KpMasteryMetric>,
-    has_extra_signal: bool,
-) -> &'static str {
-    let Some(m) = metric else {
-        return "untested";
-    };
-    if m.tier == "mastered" {
-        "mastered"
-    } else if m.attempt_count > 0
-        || m.open_mistake_count > 0
-        || m.mastery_score > 0.0
-        || has_extra_signal
-    {
-        "needs_review"
-    } else {
-        "untested"
+fn status_from_mastery_metric(metric: Option<&KpMasteryMetric>) -> &'static str {
+    match metric {
+        None => "untested",
+        Some(m) if m.untested() => "untested",
+        Some(m) if m.schedule_tier() == "mastered" => "mastered",
+        Some(_) => "needs_review",
     }
 }
 
@@ -126,11 +74,16 @@ pub fn build_prereq_context(
         });
     }
 
-    let mut raw_kps: Vec<(String, String, String)> = Vec::new();
-    if !material_ids.is_empty() {
+    let mut kp_id_list: Vec<String> = Vec::new();
+    if let Some(mid) = &scope.material_id {
+        let mut stmt = conn.prepare(&format!(
+            "{MATERIAL_KP_IDS_SQL} ORDER BY kp.importance DESC, kp.created_at ASC, kp.id ASC LIMIT 60"
+        ))?;
+        kp_id_list = stmt.query_map([mid], |r| r.get(0))?.collect::<Result<_, _>>()?;
+    } else if !material_ids.is_empty() {
         let placeholders = vec!["?"; material_ids.len()].join(", ");
         let sql = format!(
-            "SELECT kp.id, kp.title, kp.summary
+            "SELECT kp.id
              FROM knowledge_point kp
              JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
@@ -147,15 +100,13 @@ pub fn build_prereq_context(
             scope.course_id.clone().unwrap_or_default(),
         ));
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind), |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
-        })?;
+        let rows = stmt.query_map(params_from_iter(bind), |r| r.get(0))?;
         for r in rows {
-            raw_kps.push(r?);
+            kp_id_list.push(r?);
         }
     } else if let Some(ref cid) = scope.course_id {
         let mut stmt = conn.prepare(
-            "SELECT kp.id, kp.title, kp.summary
+            "SELECT kp.id
              FROM knowledge_point kp
              JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
@@ -166,20 +117,43 @@ pub fn build_prereq_context(
              ORDER BY kp.importance DESC, kp.created_at ASC
              LIMIT 60",
         )?;
-        let rows = stmt.query_map([cid], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let rows = stmt.query_map([cid], |r| r.get(0))?;
         for r in rows {
-            raw_kps.push(r?);
+            kp_id_list.push(r?);
         }
     }
 
-    let kp_id_list: Vec<String> = raw_kps.iter().map(|(id, _, _)| id.clone()).collect();
-    let now = now_millis();
-    let metrics = compute_kp_mastery_for_ids(conn, &kp_id_list, now)?;
-    let extra_signals = load_tested_signal_kp_ids(conn, &kp_id_list)?;
+    let mut metrics = compute_kp_mastery_for_ids(conn, &kp_id_list, now_millis())?;
+    let ordered: Vec<_> = kp_id_list
+        .iter()
+        .filter_map(|id| metrics.remove(id))
+        .collect();
+    prereq_context_from_metrics(conn, &ordered, scope.material_id.as_deref())
+}
 
+fn restrict_prereqs(material_id: Option<&str>, bind: &mut Vec<SqlValue>) -> String {
+    if let Some(mid) = material_id {
+        bind.push(SqlValue::Text(mid.to_string()));
+        format!("AND p.id IN ({MATERIAL_KP_IDS_SQL})")
+    } else {
+        String::new()
+    }
+}
+
+/// Share the same filtered and ranked topics across prompt sections. Applying
+/// the budget last keeps a selected topic even when its course has over 60 KPs.
+pub(crate) fn prereq_context_from_metrics(
+    conn: &Connection,
+    metrics: &[KpMasteryMetric],
+    material_id: Option<&str>,
+) -> AppResult<PrereqContextSummary> {
+    let metrics = &metrics[..metrics.len().min(60)];
+    let kp_id_list: Vec<_> = metrics.iter().map(|m| m.kp_id.clone()).collect();
     let mut prereq_titles_map: HashMap<String, Vec<String>> = HashMap::new();
     for batch in kp_id_list.chunks(PREVIEW_BATCH_SIZE) {
         let placeholders = vec!["?"; batch.len()].join(", ");
+        let mut bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let prereq_filter = restrict_prereqs(material_id, &mut bind);
         let sql = format!(
             "SELECT kpp.kp_id, p.title
              FROM knowledge_point_prereq kpp
@@ -190,9 +164,9 @@ pub fn build_prereq_context(
                AND p.deleted_at IS NULL
                AND pc.deleted_at IS NULL
                AND (p.material_id IS NULL OR pm.deleted_at IS NULL)
+               {prereq_filter}
              ORDER BY kpp.strength DESC, p.title ASC"
         );
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut p_stmt = conn.prepare(&sql)?;
         let rows = p_stmt.query_map(params_from_iter(bind), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -203,23 +177,20 @@ pub fn build_prereq_context(
         }
     }
 
-    let mut out = Vec::with_capacity(raw_kps.len());
+    let mut out = Vec::with_capacity(metrics.len());
     let mut summary_lines = Vec::new();
-
-    for (kp_id, title, summary) in raw_kps {
-        let prereq_titles = prereq_titles_map.remove(&kp_id).unwrap_or_default();
-
-        let metric = metrics.get(&kp_id);
-        let past_attempts = metric.map(|m| m.attempt_count).unwrap_or(0);
-        let past_accuracy = metric.and_then(|m| m.accuracy);
-        let status = status_from_mastery_metric(metric, extra_signals.contains(&kp_id));
+    for metric in metrics {
+        let prereq_titles = prereq_titles_map.remove(&metric.kp_id).unwrap_or_default();
+        let past_attempts = metric.attempt_count;
+        let past_accuracy = metric.accuracy;
+        let status = status_from_mastery_metric(Some(metric));
         if !prereq_titles.is_empty() || status != "untested" {
             let acc_str = past_accuracy
                 .map(|a| format!("{:.0}%", a * 100.0))
                 .unwrap_or_else(|| "N/A".to_string());
             summary_lines.push(format!(
                 "- {} [status={}, attempts={}, accuracy={}, prereqs={}]",
-                title,
+                metric.title,
                 status,
                 past_attempts,
                 acc_str,
@@ -232,9 +203,9 @@ pub fn build_prereq_context(
         }
 
         out.push(ScopedKpContext {
-            id: kp_id,
-            title,
-            summary,
+            id: metric.kp_id.clone(),
+            title: metric.title.clone(),
+            summary: metric.summary.clone(),
             prereq_titles,
             past_attempts,
             past_accuracy,
@@ -295,6 +266,9 @@ pub fn preview_prereq_check(
             )
             .optional()?;
         let cid = cid.ok_or_else(|| AppError::material_not_found(mid))?;
+        if resolved_course_id.as_ref().is_some_and(|expected| *expected != cid) {
+            return Err(AppError::material_not_found(mid));
+        }
         if resolved_course_id.is_none() {
             resolved_course_id = Some(cid);
         }
@@ -353,7 +327,7 @@ pub fn preview_prereq_check(
             SqlValue::Text(pid.clone()),
         ];
         if let Some(ref mid) = mat_filter {
-            conds.push("kp.material_id = ?".to_string());
+            conds.push(format!("kp.id IN ({MATERIAL_KP_IDS_SQL})"));
             bind.push(SqlValue::Text(mid.clone()));
         }
         if !sec_filter.is_empty() {
@@ -389,7 +363,7 @@ pub fn preview_prereq_check(
             bind.push(SqlValue::Text(cid.clone()));
         }
         if let Some(ref mid) = mat_filter {
-            conds.push("kp.material_id = ?".to_string());
+            conds.push(format!("kp.id IN ({MATERIAL_KP_IDS_SQL})"));
             bind.push(SqlValue::Text(mid.clone()));
         }
         if !sec_filter.is_empty() {
@@ -441,6 +415,8 @@ pub fn preview_prereq_check(
     let mut prereqs_by_target: HashMap<String, Vec<(String, String)>> = HashMap::new();
     for batch in unique_target_ids.chunks(PREVIEW_BATCH_SIZE) {
         let placeholders = vec!["?"; batch.len()].join(", ");
+        let mut bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let prereq_filter = restrict_prereqs(mat_filter.as_deref(), &mut bind);
         let sql = format!(
             "SELECT kpp.kp_id, p.id, p.title
              FROM knowledge_point_prereq kpp
@@ -451,9 +427,9 @@ pub fn preview_prereq_check(
                AND p.deleted_at IS NULL
                AND pc.deleted_at IS NULL
                AND (p.material_id IS NULL OR pm.deleted_at IS NULL)
+               {prereq_filter}
              ORDER BY kpp.strength DESC, p.title ASC, p.created_at ASC, p.id ASC"
         );
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| {
             Ok((
@@ -515,7 +491,6 @@ pub fn preview_prereq_check(
     let eval_kp_ids: Vec<String> = eval_ids.iter().map(|(id, _, _, _)| id.clone()).collect();
     let now = now_millis();
     let mastery_map = compute_kp_mastery_for_ids(conn, &eval_kp_ids, now)?;
-    let extra_signals = load_tested_signal_kp_ids(conn, &eval_kp_ids)?;
 
     let mut chunks_by_kp: HashMap<String, Vec<String>> = HashMap::new();
     let mut unique_eval_ids: Vec<String> = Vec::with_capacity(eval_kp_ids.len());
@@ -527,6 +502,13 @@ pub fn preview_prereq_check(
     }
     for batch in unique_eval_ids.chunks(PREVIEW_BATCH_SIZE) {
         let placeholders = vec!["?"; batch.len()].join(", ");
+        let mut bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let file_filter = if let Some(mid) = &mat_filter {
+            bind.push(SqlValue::Text(mid.clone()));
+            "AND c.material_id = ?"
+        } else {
+            ""
+        };
         let sql = format!(
             "SELECT kpc.kp_id, kpc.chunk_id
              FROM knowledge_point_chunk kpc
@@ -536,9 +518,9 @@ pub fn preview_prereq_check(
              WHERE kpc.kp_id IN ({placeholders})
                AND cm.deleted_at IS NULL
                AND cmc.deleted_at IS NULL
+               {file_filter}
              ORDER BY kpc.relevance DESC, c.ord ASC, kpc.chunk_id ASC"
         );
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut c_stmt = conn.prepare(&sql)?;
         let rows = c_stmt.query_map(params_from_iter(bind), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
@@ -558,8 +540,7 @@ pub fn preview_prereq_check(
         let metric = mastery_map.get(&kp_id);
         let past_attempts = metric.map(|m| m.attempt_count).unwrap_or(0);
         let past_accuracy = metric.and_then(|m| m.accuracy);
-        let status =
-            status_from_mastery_metric(metric, extra_signals.contains(&kp_id)).to_string();
+        let status = status_from_mastery_metric(metric).to_string();
         match status.as_str() {
             "mastered" => mastered_count += 1,
             "needs_review" => needs_review_count += 1,
@@ -610,6 +591,58 @@ mod tests {
     use super::*;
     use crate::db::{now_millis, open_db};
     use crate::materials::{StudyPlanInput, course_create, plan_upsert};
+
+    #[test]
+    fn single_file_preview_links_only_local_chunks_and_prerequisites() {
+        let conn = crate::db::open_memory().unwrap();
+        let course = course_create(&conn, "Physics", None).unwrap();
+        for mid in ["a", "b"] {
+            conn.execute(
+                "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+                 VALUES (?1, ?2, 'pdf', 'Notes', ?1, ?1, 1, 'ready', 1, 1)",
+                params![mid, course.id],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO section (id, material_id, ord, level, title, page_start, page_end)
+                 VALUES ('sec_' || ?1, ?1, 0, 1, 'Intro', 1, 1)",
+                [mid],
+            ).unwrap();
+            conn.execute(
+                "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
+                 VALUES ('ch_' || ?1, ?1, 'sec_' || ?1, 0, 1, 1, 'Intro', 1)",
+                [mid],
+            ).unwrap();
+        }
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, material_id, title, summary, created_at, updated_at)
+             VALUES ('shared', ?1, NULL, 'F', 'F', 1, 1),
+                    ('foreign', ?1, NULL, 'G', 'G', 1, 1),
+                    ('other', ?1, 'a', 'Other', 'Other', 1, 1)",
+            [&course.id],
+        ).unwrap();
+        conn.execute_batch(
+            "INSERT INTO knowledge_point_chunk (kp_id, chunk_id, relevance)
+               VALUES ('shared', 'ch_a', 1), ('shared', 'ch_b', 1), ('foreign', 'ch_a', 1);
+             INSERT INTO knowledge_point_prereq (kp_id, prereq_kp_id, strength)
+               VALUES ('shared', 'other', 1);",
+        ).unwrap();
+        let scope = crate::skills::executor::resolve_scope_context(&conn, "material", "b", None).unwrap();
+        let ctx = build_prereq_context(&conn, &scope).unwrap();
+        assert_eq!(ctx.knowledge_points.len(), 1);
+        assert_eq!(ctx.knowledge_points[0].id, "shared");
+        assert!(ctx.knowledge_points[0].prereq_titles.is_empty());
+        let report = preview_prereq_check(&conn, Some(&course.id), Some("b"), None, None).unwrap();
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].kp_id, "shared");
+        assert_eq!(report.items[0].chunk_ids, ["ch_b"]);
+        let points = crate::tasks::repo::knowledge_points_list(&conn, None, Some("b")).unwrap();
+        assert_eq!(points.len(), 1);
+        assert!(points[0].prereq_ids.is_empty());
+        assert_eq!(points[0].chunk_ids, ["ch_b"]);
+        let graph = crate::learning::mastery::knowledge_graph_get_scoped(&conn, None, Some("b"), None).unwrap();
+        assert_eq!(graph.nodes.len(), 1);
+        assert_eq!(graph.nodes[0].chunk_ids, ["ch_b"]);
+    }
 
     #[test]
     fn preview_prereq_check_filters_sections_in_plan_scope_and_validates_all_ids() {
