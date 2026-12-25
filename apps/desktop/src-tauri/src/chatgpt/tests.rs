@@ -141,3 +141,153 @@ fn vault_failure_during_rotation_preserves_the_previous_set() {
         grant(true).access_token
     );
 }
+
+#[test]
+fn synthetic_credential_marker_never_leaks_across_backup_diagnostics_errors_or_provider_views() {
+    use std::io::{Cursor, Read};
+    use tempfile::tempdir;
+    use zip::ZipArchive;
+
+    const SYNTH_MARKER: &str = "ks_synth_cred_marker_01928374";
+
+    let workspace = tempdir().unwrap();
+    let db_path = workspace.path().join("knowstar.db");
+    let mut db = crate::db::open_db(&db_path).unwrap();
+    let store = MemoryStore::new();
+
+    let provider_id = "2f8a4c91-0000-4000-8000-000000000001";
+    let opaque_label = format!("ChatGPT · {}", &provider_id[..8]);
+    let now = now_millis();
+    db.execute(
+        "INSERT INTO provider (id, name, kind, base_url, created_at, updated_at)
+         VALUES (?1, ?2, 'chatgpt', ?3, ?4, ?4)",
+        rusqlite::params![provider_id, opaque_label, BASE_URL, now],
+    )
+    .unwrap();
+
+    let synth_grant = oidc::Grant {
+        client_id: format!("oaiapp_{SYNTH_MARKER}"),
+        subject: format!("sub_{SYNTH_MARKER}"),
+        email: Some("learner@example.invalid".into()),
+        access_token: format!("at_{SYNTH_MARKER}_jwt_payload"),
+        refresh_token: Some(format!("rt_{SYNTH_MARKER}_rotating")),
+        expires_at_ms: now + 3_600_000,
+        plan_enabled: true,
+    };
+    storage::save(&store, provider_id, None, synth_grant).unwrap();
+
+    let model = ModelInfo {
+        id: "gpt-5".into(),
+        display_name: Some("GPT-5".into()),
+        caps: ModelCaps {
+            vision: true,
+            tools: true,
+            ..providers::guess_model_caps("gpt-5")
+        },
+    };
+    providers::save_chatgpt_catalog(&mut db, provider_id, std::slice::from_ref(&model)).unwrap();
+
+    // (iv) providers::list_providers ProviderView JSON must never contain SYNTH_MARKER
+    let provider_views = providers::list_providers(&db, &store).unwrap();
+    assert_eq!(provider_views.len(), 1);
+    let provider_views_json = serde_json::to_string(&provider_views).unwrap();
+    assert!(
+        !provider_views_json.contains(SYNTH_MARKER),
+        "ProviderView JSON leaked synthetic credential marker: {provider_views_json}"
+    );
+
+    // (i) Workspace .ksbackup encrypted & decrypted ZIP (manifest.json + raw knowstar.db bytes)
+    let passphrase = "unit-test-backup-passphrase";
+    let (plain_zip, manifest) =
+        crate::backup::snapshot::build_workspace_snapshot_zip(&db, workspace.path(), "0.6.1", false)
+            .unwrap();
+    assert!(
+        !serde_json::to_string(&manifest).unwrap().contains(SYNTH_MARKER),
+        "BackupManifest leaked synthetic credential marker"
+    );
+    let encrypted_ksbackup = crate::backup::crypto::encrypt_bytes(&plain_zip, passphrase).unwrap();
+    let (_, decrypted_zip) =
+        crate::backup::crypto::decrypt_bytes(&encrypted_ksbackup, passphrase).unwrap();
+
+    let mut archive = ZipArchive::new(Cursor::new(decrypted_zip)).unwrap();
+    let mut saw_manifest = false;
+    let mut saw_db = false;
+    for idx in 0..archive.len() {
+        let mut entry = archive.by_index(idx).unwrap();
+        let name = entry.name().unwrap().into_owned();
+        let mut raw = Vec::new();
+        entry.read_to_end(&mut raw).unwrap();
+        if name == "manifest.json" {
+            saw_manifest = true;
+        } else if name == "knowstar.db" {
+            saw_db = true;
+        }
+        assert!(
+            !raw.windows(SYNTH_MARKER.len())
+                .any(|w| w == SYNTH_MARKER.as_bytes()),
+            "Decrypted .ksbackup entry '{name}' leaked raw synthetic credential marker bytes"
+        );
+    }
+    assert!(saw_manifest && saw_db, ".ksbackup must contain manifest.json and knowstar.db");
+
+    // (iii) OIDC & Responses API AppError messages must strip server bodies/credentials
+    let oidc_err_body = serde_json::json!({
+        "error": "invalid_grant",
+        "error_description": format!("refresh token {SYNTH_MARKER} was revoked"),
+        "access_token": SYNTH_MARKER,
+        "refresh_token": SYNTH_MARKER,
+        "id_token": SYNTH_MARKER,
+        "client_secret": SYNTH_MARKER,
+        "code_verifier": SYNTH_MARKER,
+    });
+    let oidc_err = oidc::token_error(&oidc_err_body);
+    assert_eq!(oidc_err.code, "chatgpt_reconnect");
+    assert!(
+        !oidc_err.message.contains(SYNTH_MARKER) && !oidc_err.to_string().contains(SYNTH_MARKER),
+        "OIDC token_error leaked synthetic credential marker: {oidc_err}"
+    );
+
+    let responses_err_body = serde_json::json!({
+        "error": {
+            "code": "invalid_token",
+            "message": format!("Bearer {SYNTH_MARKER} rejected by gateway"),
+            "param": format!("Header_{SYNTH_MARKER}"),
+        },
+        "detail": format!("upstream secret {SYNTH_MARKER}"),
+    });
+    let responses_err = crate::llm::chatgpt::api_error(
+        reqwest::StatusCode::UNAUTHORIZED,
+        &responses_err_body,
+        Some("req_clean_001"),
+    );
+    assert_eq!(responses_err.code, "chatgpt_reconnect");
+    assert!(
+        !responses_err.message.contains(SYNTH_MARKER)
+            && !responses_err.to_string().contains(SYNTH_MARKER),
+        "Responses api_error leaked synthetic credential marker: {responses_err}"
+    );
+
+    // (ii) diagnostics::redact_sensitive_text & DiagnosticsProviderSummary JSON
+    let diag_summaries = crate::diagnostics::summarize_providers_for_diagnostics(provider_views);
+    let diag_summaries_json = serde_json::to_string(&diag_summaries).unwrap();
+    assert!(
+        !diag_summaries_json.contains(SYNTH_MARKER),
+        "DiagnosticsProviderSummary JSON leaked synthetic credential marker: {diag_summaries_json}"
+    );
+
+    let simulated_diag_log = format!(
+        concat!(
+            "oauth exchange access_token={m} access-token={m} ",
+            "refresh_token=\"{m}\" \"refresh-token\":\"{m}\" ",
+            "\"id_token\":\"{m}\" id-token={m} ",
+            "client_secret={m} \"client-secret\":\"{m}\" ",
+            "code_verifier={m} Authorization: Bearer {m}"
+        ),
+        m = SYNTH_MARKER
+    );
+    let redacted_log = crate::diagnostics::redact_sensitive_text(&simulated_diag_log);
+    assert!(
+        !redacted_log.contains(SYNTH_MARKER),
+        "diagnostics::redact_sensitive_text leaked synthetic credential marker: {redacted_log}"
+    );
+}

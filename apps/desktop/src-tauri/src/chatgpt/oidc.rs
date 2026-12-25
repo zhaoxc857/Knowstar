@@ -424,7 +424,7 @@ fn grant(
     })
 }
 
-fn token_error(body: &serde_json::Value) -> AppError {
+pub(super) fn token_error(body: &serde_json::Value) -> AppError {
     let error = &body["error"];
     match error
         .as_str()

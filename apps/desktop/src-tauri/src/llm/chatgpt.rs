@@ -240,7 +240,7 @@ fn request_id(response: &Response) -> Option<String> {
 
 // Never propagate arbitrary server messages, admission detail, HTTP bodies or
 // reqwest Debug output. Keep bounded diagnostic identifiers for support.
-fn api_error(status: StatusCode, data: &Value, request_id: Option<&str>) -> AppError {
+pub(crate) fn api_error(status: StatusCode, data: &Value, request_id: Option<&str>) -> AppError {
     let (shape, error) =
         if let Some(err) = data.pointer("/response/error").filter(|v| v.is_object()) {
             ("response.error", err)

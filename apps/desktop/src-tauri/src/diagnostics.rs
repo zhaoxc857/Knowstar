@@ -35,7 +35,7 @@ pub struct DiagnosticsExportResult {
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct DiagnosticsProviderSummary {
+pub(crate) struct DiagnosticsProviderSummary {
     id: String,
     name: String,
     kind: ProviderKind,
@@ -106,9 +106,29 @@ fn is_sensitive_kv_key(key: &str) -> Option<bool> {
     if key.eq_ignore_ascii_case("authorization") {
         return Some(true);
     }
-    if ends_with_ignore_ascii_case(key, "api_key")
-        || ends_with_ignore_ascii_case(key, "api-key")
-        || ends_with_ignore_ascii_case(key, "apikey")
+    const SENSITIVE_KEY_SUFFIXES: &[&str] = &[
+        "api_key",
+        "api-key",
+        "apikey",
+        "access_token",
+        "access-token",
+        "accesstoken",
+        "refresh_token",
+        "refresh-token",
+        "refreshtoken",
+        "id_token",
+        "id-token",
+        "idtoken",
+        "client_secret",
+        "client-secret",
+        "clientsecret",
+        "code_verifier",
+        "code-verifier",
+        "codeverifier",
+    ];
+    if SENSITIVE_KEY_SUFFIXES
+        .iter()
+        .any(|suffix| ends_with_ignore_ascii_case(key, suffix))
     {
         return Some(false);
     }
@@ -486,6 +506,26 @@ pub fn redact_secrets(input: &str) -> String {
     out
 }
 
+pub fn redact_sensitive_text(input: &str) -> String {
+    redact_secrets(input)
+}
+
+pub(crate) fn summarize_providers_for_diagnostics(
+    provider_views: Vec<providers::ProviderView>,
+) -> Vec<DiagnosticsProviderSummary> {
+    provider_views
+        .into_iter()
+        .map(|p| DiagnosticsProviderSummary {
+            id: p.id,
+            name: redact_secrets(&p.name),
+            kind: p.kind,
+            base_url: redact_secrets(&p.base_url),
+            has_key: p.has_key,
+            model_count: p.models.len(),
+        })
+        .collect()
+}
+
 pub fn format_crash_log(
     timestamp_iso: &str,
     payload: &str,
@@ -842,17 +882,7 @@ pub async fn export_diagnostics_bundle(
 
     let export_tools = export_check_tools(state).await.ok();
 
-    let providers_summary = provider_views
-        .into_iter()
-        .map(|p| DiagnosticsProviderSummary {
-            id: p.id,
-            name: redact_secrets(&p.name),
-            kind: p.kind,
-            base_url: redact_secrets(&p.base_url),
-            has_key: p.has_key,
-            model_count: p.models.len(),
-        })
-        .collect();
+    let providers_summary = summarize_providers_for_diagnostics(provider_views);
 
     let system_info = DiagnosticsSystemInfo {
         generated_at: Utc::now().to_rfc3339(),
@@ -1243,5 +1273,56 @@ mod tests {
         assert!(!archived_log.contains('\u{FFFD}'));
         assert!(!archived_log.contains("tail_secret_777"));
         assert!(archived_log.contains(REDACTED_MARKER));
+    }
+
+    #[test]
+    fn redact_secrets_masks_oauth_tokens_and_pkce_keys() {
+        const SYNTH_MARKER: &str = "ks_synth_cred_marker_01928374";
+        let oauth_keys = [
+            "access_token",
+            "access-token",
+            "refresh_token",
+            "refresh-token",
+            "id_token",
+            "id-token",
+            "client_secret",
+            "client-secret",
+            "code_verifier",
+        ];
+
+        for key in oauth_keys {
+            let bare_eq = format!("INFO oauth {key}={SYNTH_MARKER}_{key} status=401");
+            let bare_colon = format!("WARN {key}: \"{SYNTH_MARKER}_{key}\" retry=false");
+            let json_kv = format!(r#"{{"{key}": "{SYNTH_MARKER}_{key}", "promptTokens": "128", "errorCode": "chatgpt_login"}}"#);
+            let escaped_json = format!(
+                r#"{{"body":"{{\"{key}\":\"{SYNTH_MARKER}_{key}\",\"safe\":\"keep_me\"}}"}}"#
+            );
+            let query_kv = format!(
+                "https://auth.openai.com/oauth/token?{key}={SYNTH_MARKER}_{key}&grant_type=refresh_token"
+            );
+            let truncated = format!(r#"{key}="{SYNTH_MARKER}_truncated"#);
+
+            for (label, sample) in [
+                ("bare_eq", &bare_eq),
+                ("bare_colon", &bare_colon),
+                ("json_kv", &json_kv),
+                ("escaped_json", &escaped_json),
+                ("query_kv", &query_kv),
+                ("truncated", &truncated),
+            ] {
+                let redacted = redact_sensitive_text(sample);
+                assert!(
+                    !redacted.contains(SYNTH_MARKER),
+                    "OAuth key '{key}' ({label}) leaked synthetic marker in redacted output: {redacted}"
+                );
+                assert!(
+                    redacted.contains(REDACTED_MARKER),
+                    "OAuth key '{key}' ({label}) did not emit REDACTED_MARKER: {redacted}"
+                );
+            }
+        }
+
+        let safe_sample = r#"{"promptTokens":"128","completion_tokens":"64","errorCode":"chatgpt_login","client_id":"app_public_id"}"#;
+        assert_eq!(redact_sensitive_text(safe_sample), safe_sample);
     }
 }
