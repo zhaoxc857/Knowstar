@@ -57,6 +57,23 @@ afterEach(async () => {
 });
 
 describe("Pomodoro window", () => {
+  it("receives a language change in the mini window without a mounted main settings hook", async () => {
+    vi.stubGlobal("isTauri", true);
+    mockWindows("pomodoro");
+    localStorage.setItem(APPEARANCE_KEY, JSON.stringify({ lang: "zh-CN" }));
+    await act(initPomodoroAppearance);
+    render(<PomodoroMini />);
+    expect(screen.getByTestId("pomodoro-mini-focus")).toHaveTextContent("专注");
+
+    const newValue = JSON.stringify({ lang: "en-US" });
+    await act(async () => {
+      localStorage.setItem(APPEARANCE_KEY, newValue);
+      window.dispatchEvent(new StorageEvent("storage", { key: APPEARANCE_KEY, newValue }));
+    });
+    await waitFor(() => expect(screen.getByTestId("pomodoro-mini-focus")).toHaveTextContent("Focus"));
+    expect(document.documentElement.lang).toBe("en-US");
+  });
+
   it("uses one dismissible floating timer when running in a browser", async () => {
     render(<PomodoroOverlay />);
     expect(isPomodoroWindow()).toBe(false);

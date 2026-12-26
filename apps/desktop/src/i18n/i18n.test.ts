@@ -44,6 +44,18 @@ describe("i18n resources", () => {
     expect(i18n.t("home.welcome")).toBe("欢迎使用 KnowStar");
   });
 
+  it("keeps the last requested language if a lazy locale is still loading", async () => {
+    await initI18n("zh-CN");
+    // Ensure an asynchronous load even if an earlier test warmed the locale.
+    const load = i18n.loadResources.bind(i18n);
+    vi.spyOn(i18n, "loadResources").mockImplementationOnce((...args) => {
+      queueMicrotask(() => load(...args));
+    });
+    await Promise.all([initI18n("en-US"), initI18n("zh-CN")]);
+    expect(i18n.language).toBe("zh-CN");
+    expect(document.documentElement.lang).toBe("zh-CN");
+  });
+
   it("syncs document.documentElement.lang from index.html zh-CN default during initI18n(detectLang()) and changeLanguage", async () => {
     document.documentElement.lang = "zh-CN";
     vi.spyOn(window.navigator, "language", "get").mockReturnValue("en-US");
