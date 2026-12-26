@@ -85,17 +85,17 @@ pnpm dev
 </td>
 <td width="50%" valign="top">
 
-**下载预编译桌面安装包**（v0.6.0 提供 Lite 版，内置 Python Sidecar）
+**下载预编译桌面安装包**（v0.6.1 提供 Lite 版，内置 Python Sidecar）
 
 前往 [**GitHub Releases**](https://github.com/zhaoxc857/Knowstar/releases/latest) 直接下载对应平台安装包：
 
-- Windows 10 / 11：NSIS `KnowStar_x64-setup.exe`（中英双语安装器）
+- Windows 10 / 11：NSIS `KnowStar_0.6.1_x64-setup.exe`（中英双语安装器）
 - macOS 12+：`.dmg`（Apple Silicon `aarch64` & Intel `x64`）
-- Linux x86_64：`knowstar_amd64.deb`
+- Linux x86_64：`KnowStar_0.6.1_amd64.deb`
 
 Lite 安装包不内置 `bge-m3` 模型及 Pandoc / Typst 导出工具，使用相关功能时按需下载，首次下载需要联网。
 
-**升级提示：** v0.6.0 首次启动会迁移本地数据库。升级前请单独备份现有工作区；如需回退旧版，请使用升级前的副本。
+**升级提示：** v0.6.1 首次启动会迁移本地数据库。升级前请单独备份现有工作区。如需回退旧版，请在空工作区恢复升级前的备份。详见[升级与回退步骤](docs/releases/v0.6.1.md)。
 
 多端发布由 `v*` 版本标签或手动触发 Release 工作流启动，也可以通过 `pnpm release` 发起发布。
 
