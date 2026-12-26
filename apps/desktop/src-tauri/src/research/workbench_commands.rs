@@ -39,7 +39,7 @@ use crate::research::workbench::{
     get_charter, import_result_facts_from_csv, import_result_facts_from_file,
     import_result_facts_from_json, list_claim_audits, list_dataset_specs, list_experiment_plans,
     list_manuscript_sections, list_paper_evidence, list_result_facts, list_screening,
-    unfreeze_dataset_spec, upsert_charter, upsert_dataset_spec, upsert_experiment_plan,
+    freeze_dataset_spec, unfreeze_dataset_spec, upsert_charter, upsert_dataset_spec, upsert_experiment_plan,
     upsert_manuscript_section, upsert_paper_evidence, upsert_result_fact,
 };
 use crate::settings;
@@ -764,6 +764,16 @@ pub fn research_dataset_spec_delete(
         .lock()
         .map_err(|_| AppError::db("DB lock poisoned"))?;
     delete_dataset_spec(&conn, &project_id, &id)
+}
+
+#[tauri::command]
+pub fn research_dataset_spec_freeze(
+    state: State<'_, Arc<AppState>>,
+    project_id: String,
+    id: String,
+) -> AppResult<ResearchDatasetSpec> {
+    let conn = state.db_write()?;
+    freeze_dataset_spec(&conn, &project_id, &id)
 }
 
 #[tauri::command]

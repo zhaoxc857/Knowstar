@@ -349,12 +349,12 @@ def test_v061_p0_rejection_codes_and_signed_updater_security_baseline() -> None:
         (SRC_TAURI / "src" / "tools" / "research_tools.rs").read_text(encoding="utf-8")
     ).split("#[cfg(test)]", 1)[0]
 
-    assert "research_dataset_spec_unfreeze" in _extract_rust_registered_commands(lib_rs)
-    assert "pub fn research_dataset_spec_unfreeze" in wb_cmds_rs
-    assert '"research_dataset_spec_unfreeze"' in wb_ipc_ts
-    assert "unfreeze_dataset_spec" not in research_tools_rs, (
-        "research_tools.rs must NEVER invoke unfreeze_dataset_spec"
-    )
+    for action in ("freeze", "unfreeze"):
+        command = f"research_dataset_spec_{action}"
+        assert command in _extract_rust_registered_commands(lib_rs)
+        assert f"pub fn {command}" in wb_cmds_rs
+        assert f'"{command}"' in wb_ipc_ts
+        assert f"{action}_dataset_spec" not in research_tools_rs
     assert not re.search(r'"[a-z0-9_]*unfreeze[a-z0-9_]*"', research_tools_rs, re.IGNORECASE), (
         "research_tools.rs production tool definitions must NEVER register an unfreeze tool"
     )

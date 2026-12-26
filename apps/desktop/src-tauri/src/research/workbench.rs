@@ -2066,6 +2066,15 @@ pub fn upsert_dataset_spec(
         )));
     }
 
+    if let Some(requested) = opt_trimmed(input.id.as_deref())
+        && let Some(ref ex) = existing
+        && ex.id != requested
+    {
+        return Err(AppError::dataset_spec_conflict(format!(
+            "dataset_spec_conflict: Dataset spec '{name}' belongs to another record"
+        )));
+    }
+
     let now = now_millis();
     let role = input
         .role
@@ -2121,16 +2130,16 @@ pub fn upsert_dataset_spec(
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .optional()?
-            && DatasetSpecStatus::from_db(&conflict_status_raw)? == DatasetSpecStatus::Frozen
         {
-            return Err(AppError::dataset_spec_frozen(format!(
-                "dataset_spec_frozen: Dataset spec '{conflict_name}' is frozen and cannot be overwritten until unfrozen"
+            if DatasetSpecStatus::from_db(&conflict_status_raw)? == DatasetSpecStatus::Frozen {
+                return Err(AppError::dataset_spec_frozen(format!(
+                    "dataset_spec_frozen: Dataset spec '{conflict_name}' is frozen and cannot be overwritten until unfrozen"
+                )));
+            }
+            return Err(AppError::dataset_spec_conflict(format!(
+                "dataset_spec_conflict: Dataset spec '{conflict_name}' already exists"
             )));
         }
-        conn.execute(
-            "DELETE FROM research_dataset_spec WHERE project_id = ?1 AND name = ?2 AND id != ?3 AND status != 'frozen'",
-            params![&project_id, &name, &target_id],
-        )?;
         let updated = conn.execute(
             "UPDATE research_dataset_spec
              SET name = ?1,
@@ -2248,10 +2257,27 @@ pub fn delete_dataset_spec(conn: &Connection, project_id: &str, id: &str) -> App
     Ok(deleted > 0)
 }
 
+pub fn freeze_dataset_spec(
+    conn: &Connection,
+    project_id: &str,
+    id: &str,
+) -> AppResult<ResearchDatasetSpec> {
+    set_dataset_spec_frozen(conn, project_id, id, true)
+}
+
 pub fn unfreeze_dataset_spec(
     conn: &Connection,
     project_id: &str,
     id: &str,
+) -> AppResult<ResearchDatasetSpec> {
+    set_dataset_spec_frozen(conn, project_id, id, false)
+}
+
+fn set_dataset_spec_frozen(
+    conn: &Connection,
+    project_id: &str,
+    id: &str,
+    frozen: bool,
 ) -> AppResult<ResearchDatasetSpec> {
     let pid = project_id.trim();
     let sid = id.trim();
@@ -2265,12 +2291,11 @@ pub fn unfreeze_dataset_spec(
     let now = now_millis();
     let affected = conn.execute(
         "UPDATE research_dataset_spec
-         SET status = 'validated',
-             updated_at = ?1
-         WHERE id = ?2
-           AND project_id = ?3
-           AND status = 'frozen'",
-        params![now, sid, pid],
+         SET status = ?4, updated_at = ?1
+         WHERE id = ?2 AND project_id = ?3
+           AND ((?4 = 'frozen' AND status IN ('draft', 'validated'))
+             OR (?4 = 'validated' AND status = 'frozen'))",
+        params![now, sid, pid, if frozen { "frozen" } else { "validated" }],
     )?;
 
     if affected == 0 {
@@ -2294,7 +2319,7 @@ pub fn unfreeze_dataset_spec(
                 )));
             }
             return Err(AppError::dataset_spec_conflict(format!(
-                "dataset_spec_conflict: Dataset spec '{ds_name}' is not frozen (current status: '{status_raw}')"
+                "dataset_spec_conflict: Dataset spec '{ds_name}' cannot change from status '{status_raw}'"
             )));
         }
         return Err(AppError::dataset_spec_conflict(format!(
@@ -4300,6 +4325,33 @@ latency_ms,null,,,Baseline,\n";
     }
 
     #[test]
+    fn dataset_rename_conflict_never_deletes_the_other_record() {
+        let conn = open_memory().unwrap();
+        let (project_id, _) = seed_project_and_paper(&conn);
+        let save = |id: Option<String>, name: &str| {
+            upsert_dataset_spec(
+                &conn,
+                ResearchDatasetSpecUpsertInput {
+                    project_id: project_id.clone(),
+                    id,
+                    name: name.into(),
+                    ..Default::default()
+                },
+            )
+        };
+        let first = save(None, "Original").unwrap();
+        let second = save(None, "Revision").unwrap();
+        let result = save(Some(first.id.clone()), " Revision ");
+        assert_eq!(result.unwrap_err().code, "dataset_spec_conflict");
+        let stale = save(Some("deleted-id".into()), "Revision");
+        assert_eq!(stale.unwrap_err().code, "dataset_spec_conflict");
+        for expected in [first, second] {
+            let current = load_dataset_spec_by_id(&conn, &project_id, &expected.id);
+            assert_dataset_spec_unchanged(&current, &expected, "conflicting edit");
+        }
+    }
+
+    #[test]
     fn dataset_freeze_unfreeze_atomic_transition_and_conflict_errors() {
         let conn = open_memory().unwrap();
         let (project_id, _) = seed_project_and_paper(&conn);
@@ -4348,6 +4400,25 @@ latency_ms,null,,,Baseline,\n";
             "unfreeze on draft spec",
         );
 
+        let (other_project, _) = seed_project_and_paper(&conn);
+        assert_eq!(
+            freeze_dataset_spec(&conn, &other_project, &draft_ds.id).unwrap_err().code,
+            "invalid_input"
+        );
+        assert_eq!(
+            freeze_dataset_spec(&conn, &project_id, "missing").unwrap_err().code,
+            "dataset_spec_conflict"
+        );
+        let locked = freeze_dataset_spec(&conn, &project_id, &draft_ds.id).unwrap();
+        let mut expected = draft_ds.clone();
+        expected.status = DatasetSpecStatus::Frozen;
+        expected.updated_at = locked.updated_at;
+        assert_dataset_spec_unchanged(&locked, &expected, "atomic freeze field preservation");
+        assert_eq!(
+            freeze_dataset_spec(&conn, &project_id, &draft_ds.id).unwrap_err().code,
+            "dataset_spec_conflict"
+        );
+
         // Frozen spec -> atomic transition Frozen -> Validated touching ONLY status & updated_at
         let frozen_ds = upsert_dataset_spec(
             &conn,
@@ -4380,6 +4451,10 @@ latency_ms,null,,,Baseline,\n";
         // Repeat unfreeze on now-validated spec -> 0-row conflict -> dataset_spec_conflict
         let repeat_err = unfreeze_dataset_spec(&conn, &project_id, &frozen_ds.id).unwrap_err();
         assert_eq!(repeat_err.code, "dataset_spec_conflict");
+        let relocked = freeze_dataset_spec(&conn, &project_id, &unfrozen.id).unwrap();
+        expected.status = DatasetSpecStatus::Frozen;
+        expected.updated_at = relocked.updated_at;
+        assert_dataset_spec_unchanged(&relocked, &expected, "refreeze after validation");
     }
 
     #[test]

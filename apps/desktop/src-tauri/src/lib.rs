@@ -370,6 +370,7 @@ pub fn run() {
             research::workbench_commands::research_dataset_specs_list,
             research::workbench_commands::research_dataset_spec_upsert,
             research::workbench_commands::research_dataset_spec_delete,
+            research::workbench_commands::research_dataset_spec_freeze,
             research::workbench_commands::research_dataset_spec_unfreeze,
             research::workbench_commands::research_run_dataset_architect,
             research::workbench_commands::research_experiment_plans_list,

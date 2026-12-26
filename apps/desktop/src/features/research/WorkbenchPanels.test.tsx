@@ -1729,9 +1729,16 @@ describe("Research Workbench Panels", () => {
       updatedAt: 1700000000000,
     };
     let specs: ResearchDatasetSpec[] = [frozenOriginal, editableInitial];
+    const freezeCalls: unknown[] = [];
 
     mockIPC((cmd, args) => {
       if (cmd === "research_dataset_specs_list") return specs;
+      if (cmd === "research_dataset_spec_freeze") {
+        freezeCalls.push(args);
+        const frozen = { ...specs[1], status: "frozen" as const };
+        specs = [specs[0], frozen];
+        return frozen;
+      }
       if (cmd === "research_dataset_spec_upsert") {
         const { input } = args as { input: Record<string, unknown> };
         const trimmedName = String(input.name ?? "").trim();
@@ -1767,10 +1774,14 @@ describe("Research Workbench Panels", () => {
       target: { value: "StaleEditedNameBeforeFreeze" },
     });
 
+    // An agent saved newer content after the card rendered. Freeze must not replay the card.
+    specs = [frozenOriginal, { ...editableInitial, name: "Latest", biasNotes: "New findings" }];
     fireEvent.click(screen.getByTestId("dataset-freeze-btn-ds_editable_1"));
     await waitFor(() => {
       expect(screen.getByTestId("dataset-frozen-guard-ds_editable_1")).toBeInTheDocument();
     });
+    expect(freezeCalls).toEqual([{ projectId: PROJECT_ID, id: "ds_editable_1" }]);
+    expect(specs[1]).toMatchObject({ name: "Latest", biasNotes: "New findings", status: "frozen" });
     expect(screen.queryByTestId("dataset-spec-form")).not.toBeInTheDocument();
 
     // 2. Open New Dataset Spec with same name as frozen GoldHoldout-v1 -> rejected with dataset_spec_frozen banner

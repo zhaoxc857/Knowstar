@@ -221,30 +221,8 @@ export function WorkbenchDatasetPanel({
       setActionError(err instanceof Error && !("code" in err) ? err.message : errorText(err)),
   });
 
-  const quickStatusMutation = useMutation({
-    mutationFn: ({ spec, nextStatus }: { spec: ResearchDatasetSpec; nextStatus: DatasetSpecStatus }) => {
-      const schemaObj = asDisplayRecord(spec.schema, spec.schemaJson);
-      const splitObj = asDisplayRecord(spec.splitStrategy, spec.splitStrategyJson);
-      const leakageArr = asDisplayStringList(spec.leakageChecks, spec.leakageChecksJson);
-      return researchWorkbenchApi.datasetSpecUpsert({
-        id: spec.id,
-        projectId,
-        name: spec.name,
-        role: spec.role,
-        status: nextStatus,
-        sourceProvenance: spec.sourceProvenance,
-        sampleSizeTarget: spec.sampleSizeTarget,
-        license: spec.license,
-        schema: schemaObj,
-        schemaJson: JSON.stringify(schemaObj),
-        splitStrategy: splitObj,
-        splitStrategyJson: JSON.stringify(splitObj),
-        leakageChecks: leakageArr,
-        leakageChecksJson: JSON.stringify(leakageArr),
-        qualityRubric: spec.qualityRubric,
-        biasNotes: spec.biasNotes,
-      });
-    },
+  const freezeMutation = useMutation({
+    mutationFn: (id: string) => researchWorkbenchApi.datasetSpecFreeze(projectId, id),
     onMutate: () => {
       setActionError(null);
       setNotice(null);
@@ -760,7 +738,7 @@ export function WorkbenchDatasetPanel({
                             variant="outline"
                             size="sm"
                             data-testid={`dataset-unfreeze-btn-${spec.id}`}
-                            disabled={unfreezeMutation.isPending || quickStatusMutation.isPending}
+                            disabled={unfreezeMutation.isPending || freezeMutation.isPending}
                             onClick={() => {
                               setActionError(null);
                               setNotice(null);
@@ -777,9 +755,9 @@ export function WorkbenchDatasetPanel({
                               variant="outline"
                               size="sm"
                               data-testid={`dataset-freeze-btn-${spec.id}`}
-                              disabled={quickStatusMutation.isPending}
+                              disabled={freezeMutation.isPending}
                               onClick={() =>
-                                quickStatusMutation.mutate({ spec, nextStatus: "frozen" })
+                                freezeMutation.mutate(spec.id)
                               }
                             >
                               <Lock className="size-3.5" />

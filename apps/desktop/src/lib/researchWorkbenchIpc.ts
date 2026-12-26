@@ -714,6 +714,11 @@ export const researchWorkbenchApi = {
       projectId,
       id,
     }),
+  datasetSpecFreeze: (projectId: string, id: string) =>
+    invoke<ResearchDatasetSpec>("research_dataset_spec_freeze", {
+      projectId,
+      id,
+    }),
   datasetSpecUnfreeze: (projectId: string, id: string) =>
     invoke<ResearchDatasetSpec>("research_dataset_spec_unfreeze", {
       projectId,
