@@ -779,27 +779,21 @@ mod tests {
         let llm_server = MockServer::start().await;
         let llm_entered = Arc::new(tokio::sync::Notify::new());
         let llm_entered_responder = Arc::clone(&llm_entered);
-        let llm_release = Arc::new(tokio::sync::Notify::new());
-        let llm_release_responder = Arc::clone(&llm_release);
+        let (llm_release, llm_release_rx) = std::sync::mpsc::channel();
 
         struct GatedSseResponder {
             entered: Arc<tokio::sync::Notify>,
-            release: Arc<tokio::sync::Notify>,
+            release: Mutex<std::sync::mpsc::Receiver<()>>,
         }
         impl Respond for GatedSseResponder {
             fn respond(&self, _req: &Request) -> ResponseTemplate {
-                self.entered.notify_waiters();
-                let rel = Arc::clone(&self.release);
-                let _ = std::thread::spawn(move || {
-                    let rt = tokio::runtime::Builder::new_current_thread()
-                        .enable_time()
-                        .build()
-                        .unwrap();
-                    rt.block_on(async {
-                        let _ = tokio::time::timeout(Duration::from_millis(250), rel.notified()).await;
-                    });
-                })
-                .join();
+                // Keep the permit if the request beats the test task to the wait.
+                self.entered.notify_one();
+                self.release
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("restore must cancel the stream before the mock responds");
                 let sse = "data: {\"choices\":[{\"delta\":{\"content\":\"STALE_PRE_RESTORE_REPLY\"}}]}\n\ndata: [DONE]\n\n";
                 ResponseTemplate::new(200)
                     .insert_header("content-type", "text/event-stream")
@@ -811,7 +805,7 @@ mod tests {
             .and(path("/v1/chat/completions"))
             .respond_with(GatedSseResponder {
                 entered: llm_entered_responder,
-                release: llm_release_responder,
+                release: Mutex::new(llm_release_rx),
             })
             .mount(&llm_server)
             .await;
@@ -897,7 +891,7 @@ mod tests {
             .id
         };
 
-        let _ack = tutor_send_with_emitter(
+        let ack = tutor_send_with_emitter(
             Arc::clone(&state),
             TutorSendInput {
                 session_id: session_id.clone(),
@@ -922,11 +916,17 @@ mod tests {
         .unwrap();
 
         // Wait until the stream is genuinely mid-flight awaiting LLM I/O (not holding state.db)
-        llm_entered.notified().await;
-        assert!(
-            !state.streams.lock().unwrap().is_empty(),
-            "tutor stream must be active before restore"
-        );
+        tokio::time::timeout(Duration::from_secs(15), llm_entered.notified())
+            .await
+            .expect("tutor stream did not reach the mock LLM");
+        let stream_cancel = state
+            .streams
+            .lock()
+            .unwrap()
+            .get(&ack.stream_id)
+            .expect("tutor stream must be active before restore")
+            .clone();
+        assert!(!stream_cancel.is_cancelled());
 
         // Also capture a pre-restore generation token from an old worker that attempts a late write-back AFTER restore
         let pre_restore_lease = state.begin_workspace_lease().unwrap();
@@ -954,10 +954,12 @@ mod tests {
             )
         });
 
+        tokio::time::timeout(Duration::from_secs(20), stream_cancel.cancelled())
+            .await
+            .expect("restore did not cancel the active tutor stream");
+        llm_release.send(()).unwrap();
         let restore_res = restore_handle.await.unwrap().unwrap();
         assert_eq!(restore_res.restored_files, 2);
-        llm_release.notify_waiters();
-        tokio::time::sleep(Duration::from_millis(60)).await;
 
         assert!(
             streams_drained_before_swap.load(Ordering::SeqCst),
