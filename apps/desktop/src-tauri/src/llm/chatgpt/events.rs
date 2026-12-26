@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use super::{NAMESPACE, api_error, request_id};
 use crate::error::{AppError, AppResult};
@@ -67,9 +67,25 @@ impl Sink<'_> {
 
 struct PendingCall {
     id: String,
+    item_id: Option<String>,
     name: String,
+    finished: bool,
     delta_arguments: String,
     full_arguments: Option<String>,
+}
+
+impl PendingCall {
+    fn bind_item_id(&mut self, item_id: Option<&str>) -> AppResult<()> {
+        if let Some(id) = item_id {
+            if self.item_id.as_deref().is_some_and(|prev| prev != id) {
+                return Err(AppError::json_invalid(
+                    "Conflicting ChatGPT function call item",
+                ));
+            }
+            self.item_id.get_or_insert_with(|| id.to_owned());
+        }
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -99,9 +115,17 @@ impl Output {
         Ok(())
     }
 
-    fn item_at_index(&mut self, index: Option<u64>, item: &Value) -> AppResult<Option<String>> {
+    fn item_at_index(
+        &mut self,
+        index: Option<u64>,
+        item: &Value,
+        finished: bool,
+    ) -> AppResult<Option<String>> {
         if item["type"] != "function_call" {
             return Ok(None);
+        }
+        if finished && item["status"].as_str().is_some_and(|s| s != "completed") {
+            return Err(AppError::json_invalid("Incomplete ChatGPT function call"));
         }
         if let Some(namespace) = item["namespace"].as_str()
             && namespace != NAMESPACE
@@ -139,7 +163,9 @@ impl Output {
                 call_id.clone(),
                 PendingCall {
                     id: call_id.clone(),
+                    item_id: None,
                     name: name.clone(),
+                    finished: false,
                     delta_arguments: String::new(),
                     full_arguments: None,
                 },
@@ -154,8 +180,11 @@ impl Output {
                 "Conflicting ChatGPT function call name",
             ));
         }
+        pending.bind_item_id(item["id"].as_str())?;
+        pending.finished |= finished;
+        // An empty value in 'added' is a placeholder, not a final argument list.
         if let Some(arguments) = item["arguments"].as_str()
-            && !arguments.is_empty()
+            && (finished || !arguments.is_empty())
         {
             Self::record_full_arguments(pending, arguments)?;
         }
@@ -167,7 +196,7 @@ impl Output {
         let mut final_order: Vec<String> = Vec::new();
         if let Some(items) = response["output"].as_array() {
             for item in items {
-                if let Some(call_id) = self.item_at_index(None, item)?
+                if let Some(call_id) = self.item_at_index(None, item, true)?
                     && !final_order.contains(&call_id)
                 {
                     final_order.push(call_id);
@@ -202,8 +231,19 @@ impl Output {
         let mut calls_by_id = std::mem::take(&mut self.calls_by_id);
         self.index_to_call_id.clear();
         let mut calls = Vec::with_capacity(final_order.len());
+        let mut item_ids = HashSet::new();
         for call_id in final_order {
             if let Some(pending) = calls_by_id.remove(&call_id) {
+                if pending.item_id.is_some_and(|id| !item_ids.insert(id)) {
+                    return Err(AppError::json_invalid(
+                        "Conflicting ChatGPT function call item",
+                    ));
+                }
+                // Compact completions can omit output, but a bare 'added' event
+                // never authorizes dispatch, even if it contains no arguments.
+                if !pending.finished {
+                    return Err(AppError::json_invalid("Incomplete ChatGPT function call"));
+                }
                 if let Some(ref full) = pending.full_arguments
                     && !pending.delta_arguments.is_empty()
                     && full != &pending.delta_arguments
@@ -280,31 +320,25 @@ impl Output {
                 sink.delta(delta, true);
             }
             "response.output_item.added" | "response.output_item.done" => {
-                let _ = self.item_at_index(index, &value["item"])?;
+                let _ =
+                    self.item_at_index(index, &value["item"], kind == "response.output_item.done")?;
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
-                let idx = index.unwrap_or_default();
-                let call_id = self
-                    .index_to_call_id
-                    .get(&idx)
-                    .cloned()
-                    .ok_or_else(|| AppError::json_invalid("ChatGPT function call arguments without item"))?;
-                let pending = self
-                    .calls_by_id
-                    .get_mut(&call_id)
-                    .ok_or_else(|| AppError::json_invalid("ChatGPT function call arguments without item"))?;
+                let pending = index
+                    .and_then(|idx| self.index_to_call_id.get(&idx))
+                    .and_then(|id| self.calls_by_id.get_mut(id))
+                    .ok_or_else(|| {
+                        AppError::json_invalid("ChatGPT function call arguments without item")
+                    })?;
+                if value["call_id"].as_str().is_some_and(|id| id != pending.id) {
+                    return Err(AppError::json_invalid(
+                        "Conflicting ChatGPT function call id",
+                    ));
+                }
+                pending.bind_item_id(value["item_id"].as_str())?;
                 if let Some(arguments) = value["arguments"].as_str() {
-                    if arguments.is_empty() {
-                        if !pending.delta_arguments.is_empty()
-                            || pending.full_arguments.as_deref().is_some_and(|f| !f.is_empty())
-                        {
-                            return Err(AppError::json_invalid(
-                                "Conflicting ChatGPT function call arguments",
-                            ));
-                        }
-                    } else {
-                        Self::record_full_arguments(pending, arguments)?;
-                    }
+                    Self::record_full_arguments(pending, arguments)?;
+                    pending.finished |= kind == "response.function_call_arguments.done";
                 } else {
                     pending.delta_arguments.push_str(delta);
                 }

@@ -401,6 +401,107 @@ async fn empty_function_call_arguments_normalize_to_empty_json_object() {
 }
 
 #[tokio::test]
+async fn completed_stream_item_needs_no_terminal_output_or_repeated_arguments() {
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let item = json!({"type":"function_call","call_id":"call_1","name":"read"});
+    let result = events::read(
+        stream(&[
+            json!({"type":"response.output_item.added","output_index":3,"item":item}),
+            json!({"type":"response.function_call_arguments.delta","output_index":3,"delta":"{\"q\":1}"}),
+            json!({"type":"response.output_item.done","output_index":3,"item":item}),
+            json!({"type":"response.completed","response":{"status":"completed"}}),
+        ]),
+        Sink::Tools(&tx),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result.tool_calls.len(), 1);
+    assert_eq!(result.tool_calls[0].arguments_json, "{\"q\":1}");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(ToolStreamEvent::ToolCallDelta { id: Some(id), .. }) if id == "call_1"
+    ));
+    assert!(matches!(rx.try_recv(), Ok(ToolStreamEvent::Done(_))));
+}
+
+#[tokio::test]
+async fn incomplete_or_misrouted_tool_calls_dispatch_zero_tools() {
+    let added = json!({"type":"response.output_item.added","output_index":0,"item":{
+        "type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":""}});
+    let finished = json!({"type":"response.completed","response":{"status":"completed","output":[
+        {"type":"function_call","id":"fc_1","call_id":"call_1","name":"write","arguments":"{}"}
+    ]}});
+    for (label, input) in [
+        (
+            "missing output index",
+            vec![
+                added.clone(),
+                json!({"type":"response.function_call_arguments.delta","delta":"{}"}),
+                finished.clone(),
+            ],
+        ),
+        (
+            "conflicting item id",
+            vec![
+                added.clone(),
+                json!({"type":"response.function_call_arguments.done","item_id":"fc_2","output_index":0,"arguments":"{}"}),
+                finished.clone(),
+            ],
+        ),
+        (
+            "conflicting call id",
+            vec![
+                added.clone(),
+                json!({"type":"response.function_call_arguments.delta","call_id":"call_2","output_index":0,"delta":"{}"}),
+                finished.clone(),
+            ],
+        ),
+        (
+            "one item assigned to two calls",
+            vec![
+                added.clone(),
+                json!({"type":"response.output_item.done","output_index":1,"item":{
+                "type":"function_call","id":"fc_1","call_id":"call_2","name":"write","arguments":"{}"}}),
+                finished.clone(),
+            ],
+        ),
+        (
+            "unfinished call alongside a valid one",
+            vec![
+                added.clone(),
+                json!({"type":"response.output_item.added","output_index":1,"item":{
+                "type":"function_call","call_id":"call_2","name":"write","arguments":""}}),
+                finished,
+            ],
+        ),
+        (
+            "explicitly incomplete terminal item",
+            vec![
+                added.clone(),
+                json!({"type":"response.completed","response":{"status":"completed","output":[{
+                "type":"function_call","status":"incomplete","call_id":"call_1","name":"write","arguments":"{}"}]}}),
+            ],
+        ),
+        (
+            "empty terminal arguments contradict deltas",
+            vec![
+                added,
+                json!({"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"k\":1}"}),
+                json!({"type":"response.completed","response":{"status":"completed","output":[{
+                "type":"function_call","call_id":"call_1","name":"write","arguments":""}]}}),
+            ],
+        ),
+    ] {
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let err = events::read(stream(&input), Sink::Tools(&tx))
+            .await
+            .expect_err(label);
+        assert_eq!(err.code, "json_invalid", "{label}");
+        assert!(rx.try_recv().is_err(), "unexpected dispatch for {label}");
+    }
+}
+
+#[tokio::test]
 async fn contradictory_duplicate_tool_call_records_fail_and_dispatch_zero_tools() {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -437,10 +538,12 @@ async fn contradictory_duplicate_tool_call_records_fail_and_dispatch_zero_tools(
         ),
         (
             "two items in response.completed with same call_id and conflicting arguments",
-            vec![json!({"type":"response.completed","response":{"status":"completed","output":[
-                {"type":"function_call","call_id":"call_c","name":"write","namespace":NAMESPACE,"arguments":"{\"a\":1}"},
-                {"type":"function_call","call_id":"call_c","name":"write","namespace":NAMESPACE,"arguments":"{\"a\":2}"}
-            ]}})],
+            vec![
+                json!({"type":"response.completed","response":{"status":"completed","output":[
+                    {"type":"function_call","call_id":"call_c","name":"write","namespace":NAMESPACE,"arguments":"{\"a\":1}"},
+                    {"type":"function_call","call_id":"call_c","name":"write","namespace":NAMESPACE,"arguments":"{\"a\":2}"}
+                ]}}),
+            ],
         ),
     ];
 
@@ -449,7 +552,10 @@ async fn contradictory_duplicate_tool_call_records_fail_and_dispatch_zero_tools(
         let (tx, mut rx) = mpsc::unbounded_channel();
         let res = events::read(stream(&case_events), Sink::Tools(&tx)).await;
         let err = res.expect_err(&format!("expected error for case: {label}"));
-        assert_eq!(err.code, "json_invalid", "unexpected error code for {label}: {err:?}");
+        assert_eq!(
+            err.code, "json_invalid",
+            "unexpected error code for {label}: {err:?}"
+        );
         while let Ok(ev) = rx.try_recv() {
             if matches!(ev, ToolStreamEvent::ToolCallDelta { .. }) {
                 writes.fetch_add(1, Ordering::SeqCst);
