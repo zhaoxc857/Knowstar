@@ -50,7 +50,37 @@ pub(super) struct Observation {
     recent_only: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct FollowUp {
+    method: Method,
+    level: Level,
+    correct: usize,
+    total: usize,
+    window_days: i64,
+}
+
+impl From<&Observation> for FollowUp {
+    fn from(observation: &Observation) -> Self {
+        Self {
+            method: observation.method,
+            level: observation.level,
+            correct: observation.correct,
+            total: observation.total,
+            window_days: observation.window_days(),
+        }
+    }
+}
+
 impl Observation {
+    fn window_days(&self) -> i64 {
+        if self.recent_only {
+            RECENT / DAY
+        } else {
+            OBSERVATION / DAY
+        }
+    }
+
     /// Input is ordered by the time of the first answer, never by the time
     /// its mark was revised. Each method and difficulty has its own timeline.
     fn current(method: Method, level: Level, samples: &[(i64, bool)], now: i64) -> Option<Self> {
@@ -115,11 +145,7 @@ impl Observation {
             Level::Challenge => ("挑战", "challenge"),
         };
         let (right, total) = (self.correct, self.total);
-        let days = if self.recent_only {
-            RECENT
-        } else {
-            OBSERVATION
-        } / DAY;
+        let days = self.window_days();
         let (action, next) = match (right * 2 > total, self.method) {
             (true, Method::Hints) => (
                 "先独立作答，卡住时再逐级提示，最后撤掉提示换题验证",
@@ -400,7 +426,7 @@ fn event_query(keys: &str) -> String {
         r#"
         WITH topics AS (
             SELECT k.id AS topic, k.course_id FROM knowledge_point k
-            JOIN course c ON c.id=k.course_id AND c.deleted_at IS NULL
+            JOIN course c ON c.id=k.course_id AND c.deleted_at IS NULL AND c.is_implicit <> 2
             LEFT JOIN material m ON m.id=k.material_id
             WHERE k.id IN ({keys}) AND k.deleted_at IS NULL
               AND (k.material_id IS NULL OR (m.course_id=k.course_id AND m.deleted_at IS NULL))

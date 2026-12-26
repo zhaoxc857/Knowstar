@@ -55,7 +55,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   const [isNewDraft, setIsNewDraft] = useState(false);
   const creatingSession = useRef<symbol | null>(null);
   const scopeKey = JSON.stringify([
-    context.scopeType, context.scopeId, context.paperProjectId, context.materialId,
+    context.scopeType, context.scopeId, context.materialId,
     context.kpId, context.mistakeId, context.artifactId,
   ]);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
@@ -87,12 +87,10 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   const matchingSessions = useMemo(() => {
     const list = sessionsQuery.data ?? [];
     return list.filter((s) => {
-      if ((s.paperProjectId ?? null) !== (context.paperProjectId ?? null)) return false;
       if (context.materialId) {
         if (s.materialId !== context.materialId) return false;
       } else if (
         context.scopeType !== "material" &&
-        context.scopeType !== "paper" &&
         s.materialId
       ) {
         return false;
@@ -296,7 +294,6 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         const created = await api.tutorSessionCreate({
           scopeType: context.scopeType,
           scopeId: context.scopeId ?? null,
-          paperProjectId: context.paperProjectId,
           materialId: context.materialId ?? null,
           kpId: context.kpId ?? null,
           mistakeId: context.mistakeId ?? null,
@@ -605,12 +602,8 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         <AgentMemoryModal
           isOpen={memoryModalOpen}
           onClose={() => setMemoryModalOpen(false)}
-          defaultScopeKind={
-            context.paperProjectId || context.scopeType === "research_project"
-              ? "research_project"
-              : context.scopeType === "course" ? "course" : "global"
-          }
-          defaultScopeId={context.paperProjectId ?? context.scopeId ?? null}
+          defaultScopeKind={context.scopeType === "course" ? "course" : "global"}
+          defaultScopeId={context.scopeId ?? null}
           scopeTitle={context.label ?? null}
         />,
         document.body,

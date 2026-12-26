@@ -350,33 +350,11 @@ def test_v061_p0_rejection_codes_and_signed_updater_security_baseline() -> None:
     p0_error_codes = (
         "backup_busy",
         "backup_rollback_incomplete",
-        "dataset_spec_frozen",
-        "dataset_spec_conflict",
     )
     for code in p0_error_codes:
         assert f'"{code}"' in error_rs, f"error.rs missing P0 rejection error code {code}"
         assert f"errors.{code}" in en_flat, f"en-US.json missing errors.{code}"
         assert f"errors.{code}" in zh_flat, f"zh-CN.json missing errors.{code}"
-
-    # Verify research_dataset_spec_unfreeze is human-only IPC (never exposed to Agent ToolRegistry)
-    lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
-    wb_cmds_rs = _strip_rust_comments(
-        (SRC_TAURI / "src" / "research" / "workbench_commands.rs").read_text(encoding="utf-8")
-    )
-    wb_ipc_ts = (DESKTOP_DIR / "src" / "lib" / "researchWorkbenchIpc.ts").read_text(encoding="utf-8")
-    research_tools_rs = _strip_rust_comments(
-        (SRC_TAURI / "src" / "tools" / "research_tools.rs").read_text(encoding="utf-8")
-    ).split("#[cfg(test)]", 1)[0]
-
-    for action in ("freeze", "unfreeze"):
-        command = f"research_dataset_spec_{action}"
-        assert command in _extract_rust_registered_commands(lib_rs)
-        assert f"pub fn {command}" in wb_cmds_rs
-        assert f'"{command}"' in wb_ipc_ts
-        assert f"{action}_dataset_spec" not in research_tools_rs
-    assert not re.search(r'"[a-z0-9_]*unfreeze[a-z0-9_]*"', research_tools_rs, re.IGNORECASE), (
-        "research_tools.rs production tool definitions must NEVER register an unfreeze tool"
-    )
 
     # Verify signed-only in-app updater code & copy (zero unsigned auto-installer promises)
     updater_prod_rs = _strip_rust_comments(

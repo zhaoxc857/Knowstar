@@ -131,7 +131,7 @@ describe("Tutor slash commands", () => {
       ...["two", "three", "four", "five"].map((id) => ({ ...helper, id })),
       { ...helper, id: "excluded.builtin", source: "builtin" },
       { ...helper, id: "excluded.stage", stage: "review" },
-      { ...helper, id: "excluded.scope", scope: ["paper"] },
+      { ...helper, id: "excluded.scope", scope: ["plan"] },
     ];
     const { type, list } = mount(items);
     const enable = vi.spyOn(api, "skillToggle").mockImplementation(async () => {

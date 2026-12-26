@@ -199,14 +199,6 @@ const planDetailRoute = createLazyRoute(
   () => import("@/features/plans/PlanDetailPage"),
   "PlanDetailPage",
 );
-const researchRoute = createLazyRoute(
-  () => import("@/features/research/ResearchPage"),
-  "ResearchPage",
-);
-const researchProjectRoute = createLazyRoute(
-  () => import("@/features/research/ResearchProjectPage"),
-  "ResearchProjectPage",
-);
 const artifactDetailRoute = createLazyRoute(
   () => import("@/features/artifacts/ArtifactDetailPage"),
   "ArtifactDetailPage",
@@ -235,8 +227,6 @@ const PRELOAD_BY_PATH: Record<string, () => Promise<unknown>> = {
   "review-studio": reviewStudioRoute.preload,
   plans: plansRoute.preload,
   "plans/:planId": planDetailRoute.preload,
-  research: researchRoute.preload,
-  "research/:projectId": researchProjectRoute.preload,
   "artifacts/:artifactId": artifactDetailRoute.preload,
   "reader/:materialId": materialReaderRoute.preload,
   skills: skillsRoute.preload,
@@ -257,8 +247,6 @@ const routes: RouteObject[] = [
       { path: "review-studio", element: reviewStudioRoute.element },
       { path: "plans", element: plansRoute.element },
       { path: "plans/:planId", element: planDetailRoute.element },
-      { path: "research", element: researchRoute.element },
-      { path: "research/:projectId", element: researchProjectRoute.element },
       { path: "artifacts/:artifactId", element: artifactDetailRoute.element },
       { path: "reader/:materialId", element: materialReaderRoute.element },
       { path: "skills", element: skillsRoute.element },

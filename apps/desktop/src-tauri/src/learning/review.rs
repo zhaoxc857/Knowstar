@@ -543,7 +543,7 @@ pub(crate) fn review_due_cards_scoped(
 
     let mut clauses = vec![
         "rc.deleted_at IS NULL".to_string(),
-        "c.deleted_at IS NULL".to_string(),
+        "c.deleted_at IS NULL AND c.is_implicit <> 2".to_string(),
         "(rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)".to_string(),
         "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
     ];
@@ -626,7 +626,7 @@ fn load_review_card_raw(conn: &Connection, card_id: &str) -> AppResult<RawReview
              LEFT JOIN material km ON km.id = kp_raw.material_id
              WHERE rc.id = ?1
                AND rc.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
                AND {ACTIVE_CARD_MATERIAL_SQL}
                AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)"),
@@ -796,7 +796,7 @@ pub(crate) fn flashcards_list_scoped(
 ) -> AppResult<Vec<FlashcardView>> {
     let mut clauses = vec![
         "fc.deleted_at IS NULL".to_string(),
-        "c.deleted_at IS NULL".to_string(),
+        "c.deleted_at IS NULL AND c.is_implicit <> 2".to_string(),
         "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
     ];
     let mut bind: Vec<SqlValue> = Vec::new();
@@ -849,7 +849,7 @@ fn resolve_course_id_for_flashcard(
     {
         if cid == RESEARCH_LIBRARY_COURSE_ID {
             return Err(AppError::invalid_input(
-                "Cannot create flashcards in system Research Library container; select a study course",
+                "Select a study course to create flashcards",
             ));
         }
         let implicit_flag: Option<i64> = conn
@@ -863,7 +863,7 @@ fn resolve_course_id_for_flashcard(
             None => return Err(AppError::course_not_found(cid)),
             Some(2) => {
                 return Err(AppError::invalid_input(
-                    "Cannot create flashcards in system Research Library container; select a study course",
+                    "Select a study course to create flashcards",
                 ));
             }
             Some(_) => return Ok(cid.to_string()),
@@ -890,7 +890,7 @@ fn resolve_course_id_for_flashcard(
                 if is_implicit == 2 || cid == RESEARCH_LIBRARY_COURSE_ID =>
             {
                 Err(AppError::invalid_input(
-                    "Cannot create flashcards directly from Research Library PDF without selecting a study course",
+                    "Select a study course to create flashcards from this file",
                 ))
             }
             Some((cid, _)) => Ok(cid),
@@ -916,7 +916,7 @@ fn resolve_course_id_for_flashcard(
         if let Some(cid) = direct_cid {
             if cid == RESEARCH_LIBRARY_COURSE_ID || direct_implicit == Some(2) {
                 return Err(AppError::invalid_input(
-                    "Cannot create flashcards in system Research Library container; select a study course",
+                    "Select a study course to create flashcards",
                 ));
             }
             return Ok(cid);
@@ -937,7 +937,7 @@ fn resolve_course_id_for_flashcard(
         if let Some((cid, is_implicit)) = pm_row {
             if cid == RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 {
                 return Err(AppError::invalid_input(
-                    "Cannot create flashcards in system Research Library container; select a study course",
+                    "Select a study course to create flashcards",
                 ));
             }
             return Ok(cid);
@@ -970,7 +970,7 @@ fn resolve_course_id_for_flashcard(
                 if cid == RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 =>
             {
                 Err(AppError::invalid_input(
-                    "Cannot create flashcards in system Research Library container; select a study course",
+                    "Select a study course to create flashcards",
                 ))
             }
             Some((cid, _)) => Ok(cid),
@@ -1016,7 +1016,7 @@ pub fn create_flashcard(
                        AND kp.course_id = ?2
                         AND (?3 IS NULL OR kp.material_id IS NULL OR kp.material_id = ?3)
                        AND kp.deleted_at IS NULL
-                       AND c.deleted_at IS NULL
+                       AND c.deleted_at IS NULL AND c.is_implicit <> 2
                        AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
                     params![kid, &course_id, material_id],
                     |r| r.get(0),

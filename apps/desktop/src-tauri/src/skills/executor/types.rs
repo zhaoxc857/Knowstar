@@ -22,8 +22,6 @@ pub struct ScopeSectionItem {
     pub is_virtual: bool,
     pub section_ids: Vec<String>,
     pub est_tokens: usize,
-    #[serde(default)]
-    pub paper_id: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -32,9 +30,6 @@ pub struct ScopeContext {
     pub course_id: Option<String>,
     pub material_id: Option<String>,
     pub plan_id: Option<String>,
-    pub research_project_id: Option<String>,
-    pub paper_id: Option<String>,
-    pub paper_ids: Vec<String>,
     pub default_title: String,
     pub materials: Vec<(String, String, String, i32, i64)>, // (id, course_id, title, page_count, ord)
     pub sections: Vec<ScopeSectionItem>,

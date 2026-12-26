@@ -137,16 +137,7 @@ export function PlaygroundPage() {
   const materialsQuery = useQuery({
     queryKey: ["materials", { scope: "playground" }],
     queryFn: async () => (await api.materialList({})) ?? [],
-    enabled:
-      draftScopeType === "material" ||
-      activeSession?.scopeType === "material" ||
-      activeSession?.scopeType === "paper",
-  });
-
-  const researchProjectsQuery = useQuery({
-    queryKey: ["researchProjects"],
-    queryFn: async () => (await api.researchProjectList()) ?? [],
-    enabled: activeSession?.scopeType === "research_project",
+    enabled: draftScopeType === "material" || activeSession?.scopeType === "material",
   });
 
   const deleteMutation = useDeleteTutorSessionMutation({
@@ -225,19 +216,6 @@ export function PlaygroundPage() {
 
   const activeScopeDetailLabel = useMemo(() => {
     if (!activeSession || isDraftableScope(activeSession.scopeType)) return null;
-    if (activeSession.scopeType === "research_project" && activeSession.scopeId) {
-      const proj = (researchProjectsQuery.data ?? []).find(
-        (p) => p.id === activeSession.scopeId,
-      );
-      if (proj) return proj.title;
-    }
-    if (activeSession.scopeType === "paper") {
-      const matId = activeSession.materialId ?? activeSession.scopeId;
-      const mat = matId
-        ? (materialsQuery.data ?? []).find((m) => m.id === matId)
-        : undefined;
-      if (mat) return mat.title;
-    }
     return (
       activeSession.title?.trim() ||
       activeSession.scopeId ||
@@ -247,7 +225,7 @@ export function PlaygroundPage() {
       activeSession.materialId ||
       null
     );
-  }, [activeSession, materialsQuery.data, researchProjectsQuery.data]);
+  }, [activeSession]);
 
   const effectiveScopeKey = activeSession
     ? `${activeSession.scopeType}:${activeSession.scopeId ?? activeSession.materialId ?? activeSession.kpId ?? activeSession.mistakeId ?? activeSession.artifactId ?? ""}`
@@ -389,15 +367,8 @@ export function PlaygroundPage() {
     if (displayedScopeType === "material" && effectiveTargetId) {
       return `/reader/${effectiveTargetId}`;
     }
-    if (displayedScopeType === "research_project" && activeSession?.scopeId) {
-      return `/research/${activeSession.scopeId}`;
-    }
-    if (displayedScopeType === "paper") {
-      const matId = activeSession?.materialId ?? activeSession?.scopeId;
-      if (matId) return `/reader/${matId}`;
-    }
     return "/courses";
-  }, [activeSession?.materialId, activeSession?.scopeId, displayedScopeType, effectiveTargetId]);
+  }, [displayedScopeType, effectiveTargetId]);
 
   const hasSpecificContext = contextJumpPath !== "/courses";
 

@@ -98,69 +98,6 @@ export const TAURI_COMMANDS = [
   "question_submit_attempt",
   "questions_list",
   "rag_search",
-  "research_approve_scout_checkpoint",
-  "research_artifacts_list",
-  "research_charter_get",
-  "research_charter_upsert",
-  "research_citation_graph_fetch",
-  "research_citation_graph_get",
-  "research_citations_export",
-  "research_claim_audits_list",
-  "research_compare_matrix_export_csv",
-  "research_dataset_spec_delete",
-  "research_dataset_spec_freeze",
-  "research_dataset_spec_unfreeze",
-  "research_dataset_spec_upsert",
-  "research_dataset_specs_list",
-  "research_evidence_list",
-  "research_evidence_upsert",
-  "research_experiment_plan_delete",
-  "research_experiment_plan_upsert",
-  "research_experiment_plans_list",
-  "research_manuscript_compile_artifact",
-  "research_manuscript_delete",
-  "research_manuscript_lint",
-  "research_manuscript_list",
-  "research_manuscript_upsert",
-  "research_note_delete",
-  "research_note_export_md",
-  "research_note_list",
-  "research_note_upsert",
-  "research_paper_create",
-  "research_paper_delete",
-  "research_paper_get",
-  "research_paper_get_by_material",
-  "research_paper_import_bib",
-  "research_paper_import_by_identifier",
-  "research_paper_import_local_pdf",
-  "research_paper_ingest_pdf",
-  "research_paper_list",
-  "research_paper_search",
-  "research_paper_update",
-  "research_polish_manuscript_section",
-  "research_project_add_paper",
-  "research_project_delete",
-  "research_project_list",
-  "research_project_remove_paper",
-  "research_project_upsert",
-  "research_result_facts_import_file",
-  "research_result_facts_import_text",
-  "research_result_facts_list",
-  "research_result_facts_upsert",
-  "research_run_claim_auditor",
-  "research_run_dataset_architect",
-  "research_run_design_advisor",
-  "research_run_experiment_analyst",
-  "research_run_literature_scout",
-  "research_run_manuscript_drafter",
-  "research_s2_key_set",
-  "research_s2_key_status",
-  "research_screening_decide",
-  "research_screening_list",
-  "research_validate_epistemic",
-  "research_zotero_inspect",
-  "research_zotero_push_papers",
-  "research_zotero_scan_import",
   "review_due_cards",
   "review_submit_rating",
   "settings_get",
@@ -210,10 +147,6 @@ export const TAURI_COMMANDS = [
 export type TauriCommandName = (typeof TAURI_COMMANDS)[number];
 
 import type { Channel } from "@tauri-apps/api/core";
-
-type AcademicProviderId = "arxiv" | "dblp" | "openalex" | "semantic_scholar" | "crossref" | "pubmed" | "biorxiv";
-
-type AcademicVenue = "generic" | "neurips" | "iclr" | "acl" | "ieee";
 
 type AgentMemoryListFilter = {
   scopeKind?: string | null;
@@ -280,7 +213,6 @@ type AppSettings = {
   onboardingCompleted?: boolean;
   obsidianVaultPath?: string | null;
   obsidianAssetsDir?: string | null;
-  zoteroDataDir?: string | null;
   roleFallbacks?: Record<string, ModelRef>;
   monthlyBudgetCny?: number | null;
   budgetHardStop?: boolean;
@@ -302,50 +234,6 @@ type AppearanceSettings = {
   workshopCustomDir?: string | null;
   wallpaperVideoMuted?: boolean;
   wallpaperPlaybackRate?: number;
-};
-
-type ApproveScoutCheckpointInput = {
-  taskId: string;
-  projectId: string;
-  decisions: Array<ScreeningDecisionItem>;
-  note?: string | null;
-};
-
-type BibImportInput = {
-  content: string;
-  formatHint?: string | null;
-  projectId?: string | null;
-  importAttachedPdfs?: boolean | null;
-  baseDir?: string | null;
-};
-
-type CharterStatus = "draft" | "locked";
-
-type CitationExportFormat = "bibtex" | "ris" | "apa" | "gbt7714";
-
-type CitationExportInput = {
-  paperIds: Array<string>;
-  format: CitationExportFormat;
-  outputPath?: string | null;
-  includeNotes?: boolean | null;
-};
-
-type CitationGraphFetchInput = {
-  paperId?: string | null;
-  projectId?: string | null;
-  forceRefresh?: boolean | null;
-};
-
-type ClaimAuditsListInput = {
-  projectId: string;
-  sectionId?: string | null;
-};
-
-type CompileManuscriptInput = {
-  projectId: string;
-  title?: string | null;
-  resolveFacts?: boolean | null;
-  includeGlossary?: boolean | null;
 };
 
 type CreateFlashcardInput = {
@@ -375,7 +263,6 @@ type CreateTutorSessionInput = {
   title?: string | null;
   scopeType?: string | null;
   scopeId?: string | null;
-  paperProjectId?: string | null;
   materialId?: string | null;
   kpId?: string | null;
   mistakeId?: string | null;
@@ -384,24 +271,7 @@ type CreateTutorSessionInput = {
   modelId?: string | null;
 };
 
-type DatasetRole = "primary" | "benchmark" | "synthetic" | "evaluation";
-
-type DatasetSpecStatus = "draft" | "validated" | "frozen";
-
-type DesignAdvisorMode = "scoping" | "red_team";
-
 type EpistemicMode = "exploration" | "grounded";
-
-type EpistemicValidateInput = {
-  projectId?: string | null;
-  courseId?: string | null;
-  mode?: EpistemicMode;
-  text: string;
-  outLang?: string | null;
-  observedIdentifiers?: Array<string>;
-};
-
-type ExperimentPlanStatus = "planned" | "running" | "analyzed" | "verified";
 
 type ExportAnkiRequest = {
   courseId?: string | null;
@@ -421,11 +291,9 @@ type ExportArtifactRequest = {
   outputPath: string;
   includeCitations?: boolean;
   title?: string | null;
-  venue?: AcademicVenue | null;
-  projectId?: string | null;
 };
 
-type ExportFormat = "markdown" | "markdown_zip" | "docx" | "pdf" | "html" | "latex_zip";
+type ExportFormat = "markdown" | "markdown_zip" | "docx" | "pdf" | "html";
 
 type ExportMindmapRequest = {
   courseId?: string | null;
@@ -434,34 +302,6 @@ type ExportMindmapRequest = {
   format: MindmapFormat;
   outputPath: string;
   title?: string | null;
-};
-
-type ImportResultFactsFileInput = {
-  projectId: string;
-  filePath: string;
-};
-
-type ImportResultFactsTextInput = {
-  projectId: string;
-  format: string;
-  text: string;
-  sourceFile?: string | null;
-};
-
-type ManuscriptSectionStatus = "outline" | "draft" | "audited" | "locked";
-
-type ManuscriptSectionUpsertInput = {
-  id?: string | null;
-  projectId: string;
-  expectedVersion?: number | null;
-  parentId?: string | null;
-  ord?: number | null;
-  slug: string;
-  title: string;
-  outline?: unknown | null;
-  draftMd?: string | null;
-  glossary?: Record<string, string> | null;
-  status?: ManuscriptSectionStatus | null;
 };
 
 type MaterialAnnotationCreateInput = {
@@ -537,7 +377,6 @@ type ObsidianPushRequest = {
   includeCitations?: boolean | null;
   useWikilinkEmbeds?: boolean | null;
   tags?: Array<string> | null;
-  projectId?: string | null;
 };
 
 type ObsidianVaultSyncRequest = {
@@ -545,98 +384,6 @@ type ObsidianVaultSyncRequest = {
   relativePaths: Array<string>;
   courseId?: string | null;
   enableVision?: boolean | null;
-};
-
-type PaperCreateInput = {
-  projectId?: string | null;
-  role?: ProjectPaperRole | null;
-  title: string;
-  authors?: Array<string> | null;
-  abstractText?: string | null;
-  year?: number | null;
-  venue?: string | null;
-  doi?: string | null;
-  arxivId?: string | null;
-  openalexId?: string | null;
-  s2Id?: string | null;
-  url?: string | null;
-  pdfUrl?: string | null;
-  isOpenAccess?: boolean | null;
-  citationCount?: number | null;
-  referenceCount?: number | null;
-  bibtexRaw?: string | null;
-  tags?: Array<string> | null;
-  sourceProvider?: string | null;
-};
-
-type PaperEvidenceUpsertInput = {
-  id?: string | null;
-  projectId: string;
-  paperId: string;
-  problem?: string | null;
-  method?: string | null;
-  assumptions?: string | null;
-  datasets?: string | null;
-  baselines?: string | null;
-  metrics?: unknown | null;
-  limitations?: string | null;
-  riskOfBias?: string | null;
-  verifiedByHuman?: boolean | null;
-};
-
-type PaperListFilter = {
-  projectId?: string | null;
-  readStatus?: PaperReadStatus | null;
-  tag?: string | null;
-  search?: string | null;
-  hasPdf?: boolean | null;
-  limit?: number | null;
-  offset?: number | null;
-};
-
-type PaperNoteKind = "insight" | "method" | "question" | "critique" | "equation" | "todo";
-
-type PaperNoteUpsertInput = {
-  id?: string | null;
-  paperId: string;
-  pageNumber?: number | null;
-  quoteText?: string | null;
-  contentMd: string;
-  noteKind?: PaperNoteKind | null;
-};
-
-type PaperReadStatus = "unread" | "skimming" | "reading" | "finished" | "revisit";
-
-type PaperSearchInput = {
-  query: string;
-  providers?: Array<AcademicProviderId> | null;
-  yearFrom?: number | null;
-  yearTo?: number | null;
-  openAccessOnly?: boolean | null;
-  sortBy?: string | null;
-  limit?: number | null;
-};
-
-type PaperUpdateInput = {
-  id: string;
-  title?: string | null;
-  authors?: Array<string> | null;
-  abstractText?: string | null;
-  year?: number | null;
-  venue?: string | null;
-  readStatus?: PaperReadStatus | null;
-  rating?: number | null;
-  tags?: Array<string> | null;
-  tldrJson?: string | null;
-  reproChecklistJson?: string | null;
-};
-
-type PolishManuscriptSectionInput = {
-  projectId: string;
-  sectionId: string;
-  targetVenue?: string | null;
-  customPrompt?: string | null;
-  outLang?: string | null;
 };
 
 type PracticeGenerateRequest = {
@@ -662,8 +409,6 @@ type PracticeImportExamRequest = {
   planId?: string | null;
   outLang?: string | null;
 };
-
-type ProjectPaperRole = "core" | "baseline" | "survey" | "related";
 
 type ProviderInput = {
   id?: string | null;
@@ -697,87 +442,6 @@ type RemoteSyncConfigInput = {
 
 type RemoteSyncProvider = "disabled" | "webdav" | "s3";
 
-type ResearchCharterUpsertInput = {
-  projectId: string;
-  rq?: string | null;
-  subQuestions?: Array<string> | null;
-  scopeIn?: string | null;
-  scopeOut?: string | null;
-  screeningCriteria?: unknown | null;
-  hypotheses?: unknown | null;
-  protocol?: unknown | null;
-  targetVenue?: string | null;
-  status?: CharterStatus | null;
-  epistemicMode?: EpistemicMode | null;
-};
-
-type ResearchDatasetSpecUpsertInput = {
-  id?: string | null;
-  projectId: string;
-  name: string;
-  role?: DatasetRole | null;
-  sourceProvenance?: string | null;
-  schema?: unknown | null;
-  schemaJson?: string | null;
-  splitStrategy?: unknown | null;
-  splitStrategyJson?: string | null;
-  leakageChecks?: unknown | null;
-  leakageChecksJson?: string | null;
-  biasNotes?: string | null;
-  qualityRubric?: string | null;
-  sampleSizeTarget?: string | null;
-  license?: string | null;
-  status?: DatasetSpecStatus | null;
-};
-
-type ResearchExperimentPlanUpsertInput = {
-  id?: string | null;
-  projectId: string;
-  title: string;
-  hypothesisRef?: string | null;
-  baselines?: unknown | null;
-  baselinesJson?: string | null;
-  ablations?: unknown | null;
-  ablationsJson?: string | null;
-  metrics?: unknown | null;
-  metricsJson?: string | null;
-  statisticalTests?: unknown | null;
-  statisticalTestsJson?: string | null;
-  boundFactCodes?: Array<string> | null;
-  boundFactCodesJson?: string | null;
-  interpretationMd?: string | null;
-  anomalyNotes?: string | null;
-  status?: ExperimentPlanStatus | null;
-};
-
-type ResearchProjectInput = {
-  id?: string | null;
-  title: string;
-  description?: string | null;
-  field?: string | null;
-  tags?: Array<string> | null;
-  status?: ResearchProjectStatus | null;
-};
-
-type ResearchProjectStatus = "active" | "archived" | "completed";
-
-type ResultFactStatus = "observed" | "null" | "pending";
-
-type ResultFactUpsertInput = {
-  id?: string | null;
-  projectId: string;
-  factCode?: string | null;
-  metric: string;
-  value: string;
-  uncertainty?: string | null;
-  unit?: string | null;
-  condition?: string | null;
-  sourceFile?: string | null;
-  locator?: string | null;
-  sha256?: string | null;
-  status?: ResultFactStatus | null;
-};
-
 type ReviewSkillRecommendRequest = {
   scopeKind: string;
   scopeId: string;
@@ -785,78 +449,8 @@ type ReviewSkillRecommendRequest = {
   goalHint?: string | null;
 };
 
-type RunClaimAuditorInput = {
-  projectId: string;
-  sectionIds?: Array<string> | null;
-  forceRecheck?: boolean;
-  customPrompt?: string | null;
-  epistemicMode?: EpistemicMode | null;
-  outLang?: string | null;
-  maxTurns?: number | null;
-  maxToolCalls?: number | null;
-};
-
-type RunDatasetArchitectInput = {
-  projectId: string;
-  focus?: string | null;
-  taskGoal?: string | null;
-  datasetName?: string | null;
-  customPrompt?: string | null;
-  epistemicMode?: EpistemicMode | null;
-  outLang?: string | null;
-  maxTurns?: number | null;
-  maxToolCalls?: number | null;
-};
-
-type RunDesignAdvisorInput = {
-  projectId: string;
-  mode?: DesignAdvisorMode;
-  question?: string | null;
-  customPrompt?: string | null;
-  epistemicMode?: EpistemicMode | null;
-  outLang?: string | null;
-  maxTurns?: number | null;
-  maxToolCalls?: number | null;
-};
-
-type RunExperimentAnalystInput = {
-  projectId: string;
-  planId?: string | null;
-  focus?: string | null;
-  taskGoal?: string | null;
-  customPrompt?: string | null;
-  epistemicMode?: EpistemicMode | null;
-  outLang?: string | null;
-  maxTurns?: number | null;
-  maxToolCalls?: number | null;
-};
-
-type RunLiteratureScoutInput = {
-  projectId: string;
-  taskGoal?: string | null;
-  customPrompt?: string | null;
-  epistemicMode?: EpistemicMode | null;
-  outLang?: string | null;
-  maxTurns?: number | null;
-  maxToolCalls?: number | null;
-};
-
-type RunManuscriptDrafterInput = {
-  projectId: string;
-  sectionId: string;
-  userFocus?: string | null;
-  customPrompt?: string | null;
-  epistemicMode?: EpistemicMode | null;
-  outLang?: string | null;
-  maxTurns?: number | null;
-  maxToolCalls?: number | null;
-};
-
 type RunSkillCommandInput = RunSkillRequest & {
   addonSkillIds?: Array<string> | null;
-  paperIds?: Array<string> | null;
-  paperId?: string | null;
-  citationStyle?: string | null;
 };
 
 type RunSkillRequest = {
@@ -903,25 +497,6 @@ type SaveInteractiveTemplateInput = {
   htmlTemplate: string;
   jsonSchema?: string | null;
 };
-
-type ScreeningDecideInput = {
-  projectId: string;
-  decisions: Array<ScreeningDecisionItem>;
-};
-
-type ScreeningDecisionItem = {
-  screeningId: string;
-  stage: ScreeningStage;
-  reason?: string | null;
-  decidedBy?: string | null;
-};
-
-type ScreeningListInput = {
-  projectId: string;
-  stage?: ScreeningStage | null;
-};
-
-type ScreeningStage = "candidate" | "ta_in" | "ta_out" | "ft_in" | "ft_out";
 
 type SkillImportMdOptions = {
   stageOverride?: string | null;
@@ -976,20 +551,6 @@ type WallpaperFit = "cover" | "contain" | "fill";
 type WallpaperKind = "none" | "builtin" | "local" | "workshop";
 
 type WebDavAuthMode = "basic" | "bearer";
-
-type ZoteroPushInput = {
-  paperIds: Array<string>;
-  includeNotes?: boolean | null;
-};
-
-type ZoteroScanInput = {
-  zoteroDir: string;
-  projectId?: string | null;
-  importPdfs?: boolean | null;
-  collectionName?: string | null;
-  collectionId?: number | null;
-  importNotes?: boolean | null;
-};
 
 export interface TauriCommandArgs {
   agent_memories_clear: { scopeKind: string; scopeId?: string | null; keepPinned?: boolean | null; };
@@ -1088,69 +649,6 @@ export interface TauriCommandArgs {
   question_submit_attempt: { questionId: string; answerJson: string; };
   questions_list: { courseId?: string | null; materialId?: string | null; planId?: string | null; kpId?: string | null; difficulty?: string | null; kind?: string | null; source?: string | null; };
   rag_search: { query: string; courseId?: string | null; materialId?: string | null; planId?: string | null; limit?: number | null; };
-  research_approve_scout_checkpoint: { input: ApproveScoutCheckpointInput; onEvent: Channel<import("../ipc").TaskEvent>; };
-  research_artifacts_list: { projectId?: string | null; paperId?: string | null; };
-  research_charter_get: { projectId: string; };
-  research_charter_upsert: { input: ResearchCharterUpsertInput; };
-  research_citation_graph_fetch: { input: CitationGraphFetchInput; };
-  research_citation_graph_get: { paperId?: string | null; projectId?: string | null; };
-  research_citations_export: { input: CitationExportInput; };
-  research_claim_audits_list: { input: ClaimAuditsListInput; };
-  research_compare_matrix_export_csv: { artifactId: string; outputPath: string; };
-  research_dataset_spec_delete: { projectId: string; id: string; };
-  research_dataset_spec_freeze: { projectId: string; id: string; };
-  research_dataset_spec_unfreeze: { projectId: string; id: string; };
-  research_dataset_spec_upsert: { input: ResearchDatasetSpecUpsertInput; };
-  research_dataset_specs_list: { projectId: string; };
-  research_evidence_list: { projectId: string; };
-  research_evidence_upsert: { input: PaperEvidenceUpsertInput; };
-  research_experiment_plan_delete: { projectId: string; id: string; };
-  research_experiment_plan_upsert: { input: ResearchExperimentPlanUpsertInput; };
-  research_experiment_plans_list: { projectId: string; };
-  research_manuscript_compile_artifact: { input: CompileManuscriptInput; };
-  research_manuscript_delete: { projectId: string; sectionId: string; };
-  research_manuscript_lint: { projectId: string; };
-  research_manuscript_list: { projectId: string; };
-  research_manuscript_upsert: { input: ManuscriptSectionUpsertInput; };
-  research_note_delete: { id: string; };
-  research_note_export_md: { paperId: string; outputPath: string; };
-  research_note_list: { paperId: string; noteKind?: string | null; };
-  research_note_upsert: { input: PaperNoteUpsertInput; };
-  research_paper_create: { input: PaperCreateInput; };
-  research_paper_delete: { id: string; };
-  research_paper_get: { id: string; };
-  research_paper_get_by_material: { materialId: string; };
-  research_paper_import_bib: { input: BibImportInput; };
-  research_paper_import_by_identifier: { identifier: string; projectId?: string | null; downloadPdf?: boolean | null; onEvent: Channel<import("../ipc").PaperIngestEvent>; };
-  research_paper_import_local_pdf: { path: string; projectId?: string | null; paperId?: string | null; enableVision?: boolean | null; onEvent: Channel<import("../ipc").PaperIngestEvent>; };
-  research_paper_ingest_pdf: { paperId: string; pdfUrl?: string | null; enableVision?: boolean | null; onEvent: Channel<import("../ipc").PaperIngestEvent>; };
-  research_paper_list: { filter?: PaperListFilter | null; };
-  research_paper_search: { input: PaperSearchInput; };
-  research_paper_update: { input: PaperUpdateInput; };
-  research_polish_manuscript_section: { input: PolishManuscriptSectionInput; };
-  research_project_add_paper: { projectId: string; paperId: string; role?: string | null; };
-  research_project_delete: { id: string; };
-  research_project_list: never;
-  research_project_remove_paper: { projectId: string; paperId: string; };
-  research_project_upsert: { input: ResearchProjectInput; };
-  research_result_facts_import_file: { input: ImportResultFactsFileInput; };
-  research_result_facts_import_text: { input: ImportResultFactsTextInput; };
-  research_result_facts_list: { projectId: string; };
-  research_result_facts_upsert: { input: ResultFactUpsertInput; };
-  research_run_claim_auditor: { input: RunClaimAuditorInput; onEvent: Channel<import("../ipc").TaskEvent>; };
-  research_run_dataset_architect: { input: RunDatasetArchitectInput; onEvent: Channel<import("../ipc").TaskEvent>; };
-  research_run_design_advisor: { input: RunDesignAdvisorInput; onEvent: Channel<import("../ipc").TaskEvent>; };
-  research_run_experiment_analyst: { input: RunExperimentAnalystInput; onEvent: Channel<import("../ipc").TaskEvent>; };
-  research_run_literature_scout: { input: RunLiteratureScoutInput; onEvent: Channel<import("../ipc").TaskEvent>; };
-  research_run_manuscript_drafter: { input: RunManuscriptDrafterInput; onEvent: Channel<import("../ipc").TaskEvent>; };
-  research_s2_key_set: { apiKey?: string | null; };
-  research_s2_key_status: never;
-  research_screening_decide: { input: ScreeningDecideInput; };
-  research_screening_list: { input: ScreeningListInput; };
-  research_validate_epistemic: { input: EpistemicValidateInput; };
-  research_zotero_inspect: { zoteroDir?: string | null; };
-  research_zotero_push_papers: { input: ZoteroPushInput; };
-  research_zotero_scan_import: { input: ZoteroScanInput; };
   review_due_cards: { courseId?: string | null; planId?: string | null; materialId?: string | null; limit?: number | null; includeUpcoming?: boolean | null; };
   review_submit_rating: { cardId: string; rating: number; };
   settings_get: never;

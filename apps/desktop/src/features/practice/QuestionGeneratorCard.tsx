@@ -15,6 +15,7 @@ import {
   type Material,
   type QuestionDifficulty,
   type QuestionKind,
+  type QuestionView,
   type SubjectProfileId,
 } from "@/lib/ipc";
 import {
@@ -24,6 +25,7 @@ import {
 import { cn } from "@/lib/utils";
 import { duplicateMaterialNumbers, materialLabel } from "@/lib/materialLabels";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import { PracticeInsightCard } from "./PracticeInsightCard";
 
 const DIFFICULTIES: QuestionDifficulty[] = ["basic", "intermediate", "challenge"];
 const GENERATABLE_KINDS: QuestionKind[] = [
@@ -162,14 +164,20 @@ const PRESET_MATRICES: Record<Exclude<SubjectProfileId, "auto">, PresetWeights> 
 };
 
 export interface QuestionGeneratorCardProps {
-  activeTool: "generate" | "exam" | "transfer" | null;
+  activeTool: "generate" | "exam" | "transfer" | "quiz" | null;
   scopeKind: "course" | "plan" | "material";
   scopeId: string;
   courseId?: string | null;
   planId?: string | null;
   materials: Material[];
   knowledgePoints: KnowledgePointView[];
+  questions: QuestionView[];
+  kpFilter: string;
+  onStartQuiz: (ids: string[]) => void;
+  onShowGenerator: () => void;
 }
+
+type PracticeSettings = { difficulty: QuestionDifficulty; count: number; selectedKpIds: string[] };
 
 export function QuestionGeneratorCard({
   activeTool,
@@ -179,6 +187,10 @@ export function QuestionGeneratorCard({
   planId,
   materials,
   knowledgePoints,
+  questions,
+  kpFilter,
+  onStartQuiz,
+  onShowGenerator,
 }: QuestionGeneratorCardProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -188,8 +200,22 @@ export function QuestionGeneratorCard({
   const readyMaterials = materials.filter((m) => m.parseStatus === "ready");
   const numbers = duplicateMaterialNumbers(materials);
 
-  const [difficulty, setDifficulty] = useState<QuestionDifficulty>("basic");
-  const [count, setCount] = useState<number>(5);
+  // The recommendation is a separate editable draft. Refreshing the graph or
+  // trying a bank quiz must never overwrite the learner's manual settings.
+  const [manual, setManual] = useState<PracticeSettings>({
+    difficulty: "basic", count: 5, selectedKpIds: [],
+  });
+  const [draft, setDraft] = useState<PracticeSettings | null>(null);
+  const { difficulty, count, selectedKpIds } = draft ?? manual;
+  const draftTopics = draft ? knowledgePoints.filter((kp) => selectedKpIds.includes(kp.id)) : [];
+  const staleDraft = draft !== null && (
+    draftTopics.length !== selectedKpIds.length ||
+    draftTopics.some((kp) => kp.materialId && !readyMaterials.some((m) => m.id === kp.materialId))
+  );
+  const updateSettings = (change: Partial<PracticeSettings>) => {
+    if (draft) setDraft({ ...draft, ...change });
+    else setManual({ ...manual, ...change });
+  };
   const [subjectProfile, setSubjectProfile] = useState<SubjectProfileId>("auto");
   const [showMatrixEditor, setShowMatrixEditor] = useState(false);
   const [customTypeWeights, setCustomTypeWeights] = useState<Record<string, number>>(() => ({
@@ -204,7 +230,6 @@ export function QuestionGeneratorCard({
     "short_answer",
     "calculation",
   ]);
-  const [selectedKpIds, setSelectedKpIds] = useState<string[]>([]);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [outLang, setOutLang] = useState<string>("@ui");
   const [generating, setGenerating] = useState(false);
@@ -262,9 +287,11 @@ export function QuestionGeneratorCard({
   };
 
   const toggleKp = (kpId: string) => {
-    setSelectedKpIds((prev) =>
-      prev.includes(kpId) ? prev.filter((id) => id !== kpId) : [...prev, kpId],
-    );
+    updateSettings({
+      selectedKpIds: selectedKpIds.includes(kpId)
+        ? selectedKpIds.filter((id) => id !== kpId)
+        : [...selectedKpIds, kpId],
+    });
   };
 
   const handleGenerate = async () => {
@@ -346,8 +373,27 @@ export function QuestionGeneratorCard({
     }
   };
 
+  if (activeTool === "quiz") return null;
+
   return (
     <>
+      {activeTool === null && (
+        <PracticeInsightCard
+          scopeKind={scopeKind}
+          scopeId={scopeId}
+          courseId={courseId}
+          knowledgePoints={knowledgePoints}
+          kpFilter={kpFilter}
+          questions={questions}
+          readyMaterials={readyMaterials}
+          onStartQuiz={onStartQuiz}
+          onApply={(kpId, suggestion) => {
+            setDraft({ ...manual, ...suggestion, selectedKpIds: [kpId] });
+            setGenError(null);
+            onShowGenerator();
+          }}
+        />
+      )}
       <Card id="practice-tool-panel-generate" hidden={activeTool !== "generate"} data-testid="practice-generator-card">
         <CardHeader className="pb-3">
           <CardTitle className="flex items-center gap-2 text-base">
@@ -357,6 +403,21 @@ export function QuestionGeneratorCard({
           <CardDescription>{t("practice.generate.desc")}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
+          {draft && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/25 p-2 text-sm">
+              <span className="min-w-0 [overflow-wrap:anywhere]">
+                {staleDraft
+                  ? t("practice.insight.unavailable")
+                  : t("practice.insight.draft", {
+                      topics: draftTopics.map((kp) => kp.title).join(", ") || t("practice.insight.allTopics"),
+                    })}
+              </span>
+              <Button type="button" variant="outline" size="sm" onClick={() => setDraft(null)}>
+                <RotateCcw />
+                {t("practice.insight.restore")}
+              </Button>
+            </div>
+          )}
           <div className="space-y-1.5">
             <Label>{t("practice.generate.difficultyLabel")}</Label>
             <div className="flex flex-wrap gap-2">
@@ -366,7 +427,7 @@ export function QuestionGeneratorCard({
                   type="button"
                   data-testid={`practice-difficulty-${tier}`}
                   aria-pressed={difficulty === tier}
-                  onClick={() => setDifficulty(tier)}
+                  onClick={() => updateSettings({ difficulty: tier })}
                   className={cn(
                     "rounded-md border px-3 py-1.5 text-xs font-medium transition-colors",
                     difficulty === tier
@@ -389,7 +450,7 @@ export function QuestionGeneratorCard({
                 min={1}
                 max={20}
                 value={count}
-                onChange={(e) => setCount(Number(e.target.value))}
+                onChange={(e) => updateSettings({ count: Number(e.target.value) })}
               />
             </div>
             <div className="space-y-1.5">
@@ -604,7 +665,7 @@ export function QuestionGeneratorCard({
           <Button
             type="button"
             data-testid="practice-generate-btn"
-            disabled={readyMaterials.length === 0 || generating}
+            disabled={readyMaterials.length === 0 || generating || staleDraft}
             onClick={() => void handleGenerate()}
           >
             <Sparkles className="size-4" />

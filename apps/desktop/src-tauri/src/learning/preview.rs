@@ -88,7 +88,7 @@ pub fn build_prereq_context(
              JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
              WHERE kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
                AND (kp.material_id IN ({placeholders})
                     OR (kp.material_id IS NULL AND kp.course_id = ?))
@@ -112,7 +112,7 @@ pub fn build_prereq_context(
              LEFT JOIN material km ON km.id = kp.material_id
              WHERE kp.course_id = ?1
                AND kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
              ORDER BY kp.importance DESC, kp.created_at ASC
              LIMIT 60",
@@ -162,7 +162,7 @@ pub(crate) fn prereq_context_from_metrics(
              LEFT JOIN material pm ON pm.id = p.material_id
              WHERE kpp.kp_id IN ({placeholders})
                AND p.deleted_at IS NULL
-               AND pc.deleted_at IS NULL
+               AND pc.deleted_at IS NULL AND pc.is_implicit <> 2
                AND (p.material_id IS NULL OR pm.deleted_at IS NULL)
                {prereq_filter}
              ORDER BY kpp.strength DESC, p.title ASC"
@@ -246,7 +246,7 @@ pub fn preview_prereq_check(
 
     if let Some(ref cid) = resolved_course_id {
         let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL AND is_implicit <> 2)",
             [cid],
             |r| r.get(0),
         )?;
@@ -260,7 +260,7 @@ pub fn preview_prereq_check(
                 "SELECT m.course_id
                  FROM material m
                  JOIN course c ON c.id = m.course_id
-                 WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                 WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit <> 2",
                 [mid],
                 |r| r.get(0),
             )
@@ -298,7 +298,7 @@ pub fn preview_prereq_check(
     if let Some(ref pid) = plan_filter {
         let mut conds = vec![
             "kp.deleted_at IS NULL".to_string(),
-            "c.deleted_at IS NULL".to_string(),
+            "c.deleted_at IS NULL AND c.is_implicit <> 2".to_string(),
             "(kp.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
             "(kp.material_id IN (
                 SELECT pm0.material_id
@@ -354,7 +354,7 @@ pub fn preview_prereq_check(
     } else {
         let mut conds = vec![
             "kp.deleted_at IS NULL".to_string(),
-            "c.deleted_at IS NULL".to_string(),
+            "c.deleted_at IS NULL AND c.is_implicit <> 2".to_string(),
             "(kp.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
         ];
         let mut bind: Vec<SqlValue> = Vec::new();
@@ -425,7 +425,7 @@ pub fn preview_prereq_check(
              LEFT JOIN material pm ON pm.id = p.material_id
              WHERE kpp.kp_id IN ({placeholders})
                AND p.deleted_at IS NULL
-               AND pc.deleted_at IS NULL
+               AND pc.deleted_at IS NULL AND pc.is_implicit <> 2
                AND (p.material_id IS NULL OR pm.deleted_at IS NULL)
                {prereq_filter}
              ORDER BY kpp.strength DESC, p.title ASC, p.created_at ASC, p.id ASC"
@@ -517,7 +517,7 @@ pub fn preview_prereq_check(
              JOIN course cmc ON cmc.id = cm.course_id
              WHERE kpc.kp_id IN ({placeholders})
                AND cm.deleted_at IS NULL
-               AND cmc.deleted_at IS NULL
+               AND cmc.deleted_at IS NULL AND cmc.is_implicit <> 2
                {file_filter}
              ORDER BY kpc.relevance DESC, c.ord ASC, kpc.chunk_id ASC"
         );

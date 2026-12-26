@@ -21,7 +21,7 @@ pub mod ocr;
 pub mod parsers;
 pub mod providers;
 pub mod rag;
-pub mod research;
+pub mod download;
 pub mod secrets;
 pub mod settings;
 pub mod sidecar;
@@ -128,7 +128,6 @@ pub fn run() {
             skills::seed_builtin_skills(&conn)?;
             interactive::seed_builtin_templates(&conn)?;
             skills::seed_community_skills(&conn)?;
-            skills::seed_research_skills(&conn)?;
 
             let resource_dir = app.path().resource_dir().ok();
             let http = http_client_builder()
@@ -322,36 +321,6 @@ pub fn run() {
             commands::app_install_update,
             commands::app_restart,
             commands::sidecar_download_models,
-            commands::research_project_list,
-            commands::research_project_upsert,
-            commands::research_project_delete,
-            commands::research_project_add_paper,
-            commands::research_project_remove_paper,
-            commands::research_paper_list,
-            commands::research_paper_get,
-            commands::research_paper_get_by_material,
-            commands::research_paper_create,
-            commands::research_paper_update,
-            commands::research_paper_delete,
-            commands::research_paper_search,
-            commands::research_paper_ingest_pdf,
-            commands::research_paper_import_local_pdf,
-            commands::research_paper_import_by_identifier,
-            commands::research_paper_import_bib,
-            commands::research_zotero_inspect,
-            commands::research_zotero_scan_import,
-            commands::research_zotero_push_papers,
-            commands::research_citations_export,
-            commands::research_note_list,
-            commands::research_note_upsert,
-            commands::research_note_delete,
-            commands::research_note_export_md,
-            commands::research_citation_graph_get,
-            commands::research_citation_graph_fetch,
-            commands::research_artifacts_list,
-            commands::research_compare_matrix_export_csv,
-            commands::research_s2_key_status,
-            commands::research_s2_key_set,
             // === P1 Learning Agents & Scoped Agent Memory ===
             tutor::agent_commands::agent_session_start,
             tutor::agent_commands::agent_session_send,
@@ -359,42 +328,6 @@ pub fn run() {
             tutor::agent_commands::agent_memory_upsert,
             tutor::agent_commands::agent_memory_delete,
             tutor::agent_commands::agent_memories_clear,
-            // === P1 Research Workbench & Agents ===
-            research::workbench_commands::research_charter_get,
-            research::workbench_commands::research_charter_upsert,
-            research::workbench_commands::research_screening_list,
-            research::workbench_commands::research_screening_decide,
-            research::workbench_commands::research_run_literature_scout,
-            research::workbench_commands::research_approve_scout_checkpoint,
-            research::workbench_commands::research_evidence_list,
-            research::workbench_commands::research_evidence_upsert,
-            research::workbench_commands::research_result_facts_list,
-            research::workbench_commands::research_result_facts_upsert,
-            research::workbench_commands::research_result_facts_import_file,
-            research::workbench_commands::research_result_facts_import_text,
-            research::workbench_commands::research_manuscript_list,
-            research::workbench_commands::research_manuscript_upsert,
-            research::workbench_commands::research_manuscript_delete,
-            research::workbench_commands::research_manuscript_lint,
-            research::workbench_commands::research_claim_audits_list,
-            research::workbench_commands::research_run_claim_auditor,
-            research::workbench_commands::research_manuscript_compile_artifact,
-            // === P2 Research Writing & Design ===
-            research::workbench_commands::research_run_manuscript_drafter,
-            research::workbench_commands::research_polish_manuscript_section,
-            research::workbench_commands::research_run_design_advisor,
-            // === Stage 3/4 Research Lifecycle & Dual-Track Epistemic Guard ===
-            research::workbench_commands::research_dataset_specs_list,
-            research::workbench_commands::research_dataset_spec_upsert,
-            research::workbench_commands::research_dataset_spec_delete,
-            research::workbench_commands::research_dataset_spec_freeze,
-            research::workbench_commands::research_dataset_spec_unfreeze,
-            research::workbench_commands::research_run_dataset_architect,
-            research::workbench_commands::research_experiment_plans_list,
-            research::workbench_commands::research_experiment_plan_upsert,
-            research::workbench_commands::research_experiment_plan_delete,
-            research::workbench_commands::research_run_experiment_analyst,
-            research::workbench_commands::research_validate_epistemic,
             // === P0-3 Home Summary & Spotlight ===
             commands::home_dashboard_summary,
             // === P0-2 Material Annotations ===

@@ -1,6 +1,6 @@
 /**
- * Typed Tauri IPC wrappers for KnowStar v2 Specialized Agents (9 full-lifecycle agents)
- * and Scoped Cross-Session Agent Memory (`global` | `course` | `research_project`).
+ * Typed Tauri IPC wrappers for the learning coaches
+ * and cross-session agent memory for global and course contexts.
  * Keep in sync with `src-tauri/src/tutor/agent_commands.rs`, `agent_session.rs`, and `memory.rs`.
  */
 import { listen } from "@tauri-apps/api/event";
@@ -229,8 +229,6 @@ export function subscribeAgentStream(handler: AgentStreamHandler): () => void {
   };
 }
 
-export type AgentDomain = "learning" | "research";
-export type AgentMode = "interactive" | "background";
 export type EpistemicMode = "exploration" | "grounded";
 
 export type LearningAgentId =
@@ -238,21 +236,9 @@ export type LearningAgentId =
   | "feynman-examiner"
   | "misconception-diagnostician";
 
-export type ResearchAgentId =
-  | "literature-scout"
-  | "research-design-advisor"
-  | "dataset-architect"
-  | "experiment-analyst"
-  | "manuscript-drafter"
-  | "claim-citation-auditor";
-
-export type SpecializedAgentId = LearningAgentId | ResearchAgentId;
-
-export type AgentMemoryScope = "global" | "course" | "research_project";
+export type AgentMemoryScope = "global" | "course";
 
 export type AgentMemoryCategory =
-  | "hypothesis"
-  | "dataset_spec"
   | "weakness_profile"
   | "finding"
   | "preference"
@@ -327,7 +313,7 @@ export interface AgentSessionSnapshot {
 }
 
 export interface AgentSessionStartInput {
-  agentId: SpecializedAgentId | string;
+  agentId: LearningAgentId;
   sessionId?: string | null;
   scopeKind?: string | null;
   scopeId?: string | null;

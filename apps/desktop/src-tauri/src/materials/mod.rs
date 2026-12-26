@@ -238,7 +238,7 @@ pub(crate) fn get_course(conn: &Connection, id: &str) -> AppResult<Course> {
                     (SELECT COUNT(*) FROM material m WHERE m.course_id = c.id AND m.deleted_at IS NULL) AS material_count,
                     c.created_at, c.updated_at
              FROM course c
-             WHERE c.id = ?1 AND c.deleted_at IS NULL",
+             WHERE c.id = ?1 AND c.deleted_at IS NULL AND c.is_implicit != 2",
             [id],
             map_course_row,
         )
@@ -297,7 +297,7 @@ pub fn course_update(
     title: &str,
     description: Option<&str>,
 ) -> AppResult<Course> {
-    if id.trim() == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+    if id.trim() == crate::db::RESEARCH_LIBRARY_COURSE_ID {
         return Err(AppError::invalid_input(
             "Cannot modify system Research Library container",
         ));
@@ -314,7 +314,7 @@ pub fn course_update(
 
     let changed = conn.execute(
         "UPDATE course SET title = ?1, description = ?2, updated_at = ?3
-         WHERE id = ?4 AND deleted_at IS NULL",
+         WHERE id = ?4 AND deleted_at IS NULL AND is_implicit != 2",
         params![trimmed, desc, now, id],
     )?;
     if changed == 0 {
@@ -325,7 +325,7 @@ pub fn course_update(
 }
 
 pub fn course_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
-    if id.trim() == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+    if id.trim() == crate::db::RESEARCH_LIBRARY_COURSE_ID {
         return Err(AppError::invalid_input(
             "Cannot delete system Research Library container",
         ));
@@ -375,7 +375,7 @@ pub fn course_promote(
     title: &str,
     description: Option<&str>,
 ) -> AppResult<Course> {
-    if course_id.trim() == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+    if course_id.trim() == crate::db::RESEARCH_LIBRARY_COURSE_ID {
         return Err(AppError::invalid_input(
             "Cannot promote system Research Library container",
         ));
@@ -392,7 +392,7 @@ pub fn course_promote(
 
     let changed = conn.execute(
         "UPDATE course SET is_implicit = 0, title = ?1, description = ?2, updated_at = ?3
-         WHERE id = ?4 AND deleted_at IS NULL",
+         WHERE id = ?4 AND deleted_at IS NULL AND is_implicit != 2",
         params![trimmed, desc, now, course_id],
     )?;
     if changed == 0 {
@@ -490,7 +490,7 @@ pub(crate) fn get_material(conn: &Connection, id: &str) -> AppResult<(Material, 
                     m.text_content, m.created_at, m.updated_at
              FROM material m
              JOIN course c ON c.id = m.course_id
-             WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+             WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit != 2",
             [id],
             row_to_material,
         )
@@ -504,7 +504,7 @@ const ACTIVE_MATERIAL_SUMMARY: &str =
             m.created_at, m.updated_at
      FROM material m
      JOIN course c ON c.id = m.course_id
-     WHERE m.deleted_at IS NULL AND c.deleted_at IS NULL";
+     WHERE m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit != 2";
 
 pub fn material_list(
     conn: &Connection,
@@ -516,8 +516,6 @@ pub fn material_list(
     if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
         sql.push_str(" AND m.course_id = ?");
         bind.push(SqlValue::Text(cid.to_string()));
-    } else if !only_implicit {
-        sql.push_str(" AND c.is_implicit != 2");
     }
     if only_implicit {
         sql.push_str(" AND c.is_implicit = 1");
@@ -781,6 +779,7 @@ pub fn recover_interrupted_imports(conn: &Connection) -> AppResult<usize> {
         "SELECT id, warnings_json
          FROM material
          WHERE deleted_at IS NULL
+           AND course_id IN (SELECT id FROM course WHERE is_implicit != 2 AND deleted_at IS NULL)
            AND parse_status IN ('pending', 'parsing', 'ocr', 'embedding')",
     )?;
     let stale: Vec<(String, String)> = stmt
@@ -848,17 +847,7 @@ pub fn material_move_to_course(
     material_id: &str,
     target_course_id: &str,
 ) -> AppResult<Material> {
-    if target_course_id.trim() == crate::research::RESEARCH_LIBRARY_COURSE_ID {
-        return Err(AppError::invalid_input(
-            "Cannot move materials into system Research Library container",
-        ));
-    }
     let (mat, _) = get_material(conn, material_id)?;
-    if mat.course_id == crate::research::RESEARCH_LIBRARY_COURSE_ID {
-        return Err(AppError::invalid_input(
-            "Cannot move Research Library paper materials into courses",
-        ));
-    }
     let _ = get_course(conn, target_course_id)?;
     let source_course_id = mat.course_id.clone();
 
@@ -1304,7 +1293,7 @@ pub fn resolve_material_file_path(
             "SELECT m.file_path
              FROM material m
              JOIN course c ON c.id = m.course_id
-             WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+             WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit != 2",
             [id],
             |r| r.get(0),
         )
@@ -1454,7 +1443,7 @@ fn load_plan_material_ids(conn: &Connection, plan_id: &str) -> AppResult<Vec<Str
          FROM plan_material pm
          JOIN material m ON m.id = pm.material_id
          JOIN course c ON c.id = m.course_id
-         WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+         WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit != 2
          ORDER BY pm.ord ASC",
     )?;
     let rows = stmt.query_map([plan_id], |r| r.get::<_, String>(0))?;
@@ -1480,7 +1469,8 @@ fn get_plan(conn: &Connection, id: &str) -> AppResult<StudyPlan> {
         .query_row(
             "SELECT id, title, goal, deadline, course_id, created_at, updated_at
              FROM study_plan
-             WHERE id = ?1 AND deleted_at IS NULL",
+             WHERE id = ?1 AND deleted_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM course c WHERE c.id = study_plan.course_id AND c.is_implicit = 2)",
             [id],
             |r| {
                 Ok((
@@ -1516,6 +1506,7 @@ pub fn plan_list(conn: &Connection) -> AppResult<Vec<StudyPlan>> {
         "SELECT id, title, goal, deadline, course_id, created_at, updated_at
          FROM study_plan
          WHERE deleted_at IS NULL
+           AND NOT EXISTS (SELECT 1 FROM course c WHERE c.id = study_plan.course_id AND c.is_implicit = 2)
          ORDER BY updated_at DESC, created_at DESC, id DESC",
     )?;
     let rows = stmt.query_map([], |r| {
@@ -1568,7 +1559,7 @@ pub fn plan_upsert(conn: &mut Connection, input: StudyPlanInput) -> AppResult<St
         .map(ToOwned::to_owned);
 
     if let Some(ref cid) = course_id {
-        if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID {
+        if cid == crate::db::RESEARCH_LIBRARY_COURSE_ID {
             return Err(AppError::invalid_input(
                 "Cannot create study plans for system Research Library container",
             ));
@@ -1598,12 +1589,7 @@ pub fn plan_upsert(conn: &mut Connection, input: StudyPlanInput) -> AppResult<St
         if trimmed.is_empty() || !seen.insert(trimmed.clone()) {
             continue;
         }
-        let (mat, _) = get_material(conn, &trimmed)?;
-        if mat.course_id == crate::research::RESEARCH_LIBRARY_COURSE_ID {
-            return Err(AppError::invalid_input(
-                "Cannot attach Research Library paper materials to a study plan",
-            ));
-        }
+        get_material(conn, &trimmed)?;
         deduped_materials.push(trimmed);
     }
 
@@ -2763,7 +2749,7 @@ mod tests {
     #[test]
     fn research_library_container_is_hidden_from_course_list_and_protected() {
         let mut conn = open_memory().unwrap();
-        crate::research::ensure_research_library_course(&conn).unwrap();
+        crate::db::ensure_research_library_course(&conn).unwrap();
         let now = now_millis();
         let real_course = course_create(&conn, "Linear Algebra", None).unwrap();
         conn.execute(
@@ -2771,7 +2757,7 @@ mod tests {
              VALUES ('mat_res_1', ?1, 'pdf', 'Paper.pdf', 'paper.pdf', 'sha_r1', 'ready', ?2, ?2),
                     ('mat_course_1', ?3, 'pdf', 'Notes.pdf', 'notes.pdf', 'sha_c1', 'ready', ?2, ?2)",
             params![
-                crate::research::RESEARCH_LIBRARY_COURSE_ID,
+                crate::db::RESEARCH_LIBRARY_COURSE_ID,
                 now,
                 real_course.id
             ],
@@ -2793,7 +2779,7 @@ mod tests {
 
         let upd_err = course_update(
             &conn,
-            crate::research::RESEARCH_LIBRARY_COURSE_ID,
+            crate::db::RESEARCH_LIBRARY_COURSE_ID,
             "Renamed",
             None,
         )
@@ -2801,12 +2787,12 @@ mod tests {
         assert_eq!(upd_err.code, "invalid_input");
 
         let del_err =
-            course_delete(&mut conn, crate::research::RESEARCH_LIBRARY_COURSE_ID).unwrap_err();
+            course_delete(&mut conn, crate::db::RESEARCH_LIBRARY_COURSE_ID).unwrap_err();
         assert_eq!(del_err.code, "invalid_input");
 
         let prom_err = course_promote(
             &conn,
-            crate::research::RESEARCH_LIBRARY_COURSE_ID,
+            crate::db::RESEARCH_LIBRARY_COURSE_ID,
             "Hijacked",
             None,
         )
@@ -2816,14 +2802,14 @@ mod tests {
         let move_in_err = material_move_to_course(
             &mut conn,
             "mat_course_1",
-            crate::research::RESEARCH_LIBRARY_COURSE_ID,
+            crate::db::RESEARCH_LIBRARY_COURSE_ID,
         )
         .unwrap_err();
-        assert_eq!(move_in_err.code, "invalid_input");
+        assert_eq!(move_in_err.code, "course_not_found");
 
         let move_out_err =
             material_move_to_course(&mut conn, "mat_res_1", &real_course.id).unwrap_err();
-        assert_eq!(move_out_err.code, "invalid_input");
+        assert_eq!(move_out_err.code, "material_not_found");
 
         let plan_course_err = plan_upsert(
             &mut conn,
@@ -2832,7 +2818,7 @@ mod tests {
                 title: "Illegal Research Plan".to_string(),
                 goal: None,
                 deadline: None,
-                course_id: Some(crate::research::RESEARCH_LIBRARY_COURSE_ID.to_string()),
+                course_id: Some(crate::db::RESEARCH_LIBRARY_COURSE_ID.to_string()),
                 material_ids: vec![],
             },
         )
@@ -2851,7 +2837,7 @@ mod tests {
             },
         )
         .unwrap_err();
-        assert_eq!(plan_mat_err.code, "invalid_input");
+        assert_eq!(plan_mat_err.code, "material_not_found");
     }
 
     #[test]

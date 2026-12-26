@@ -9,7 +9,7 @@ use crate::interactive::sandbox::{
     SANDBOX_CSP, SANDBOX_KATEX_CSS, SANDBOX_KATEX_JS, find_html_tag_open, inline_sandbox_libs,
     reescape_ks_data_scripts, sandbox_mermaid_js, validate_and_sanitize_html,
 };
-use crate::research::bibtex::AcademicBibliography;
+use crate::export::bibliography::AcademicBibliography;
 use crate::tasks::ResolvedChunk;
 
 use super::image_util::{prepare_typst_local_image, process_typst_data_uri, read_bounded_local_image};
@@ -1694,8 +1694,6 @@ pub fn export_markdown_html_with_bibliography(
 mod tests {
     use tempfile::tempdir;
 
-    use crate::research::bibtex::build_academic_bibliography;
-    use crate::research::types::PaperCreateInput;
 
     use super::*;
 
@@ -1796,19 +1794,16 @@ mod tests {
         let img_path = dir.path().join("chart.png");
         std::fs::write(&img_path, VALID_1X1_PNG).unwrap();
 
-        let conn = crate::db::open_memory().unwrap();
-        let paper = crate::research::research_paper_create(
-            &conn,
-            PaperCreateInput {
-                title: "Attention Is All You Need".to_string(),
-                authors: Some(vec!["Ashish Vaswani".to_string()]),
-                year: Some(2017),
-                venue: Some("NeurIPS".to_string()),
+        let key = "vaswani2017attention".to_string();
+        let bib = AcademicBibliography {
+            entries: vec![crate::export::bibliography::BibEntryRecord {
+                citekey: key.clone(),
+                bibtex_entry: "@inproceedings{vaswani2017attention,\n  title = {Attention Is All You Need},\n}".into(),
                 ..Default::default()
-            },
-        )
-        .unwrap();
-        let bib = build_academic_bibliography(&[paper]);
+            }],
+            citekeys: [key].into(),
+            ..Default::default()
+        };
 
         let md = format!(
             concat!(

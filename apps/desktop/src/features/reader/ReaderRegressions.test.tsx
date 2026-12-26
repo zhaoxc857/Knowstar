@@ -3,11 +3,10 @@ import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
-import type { PaperNoteView, PaperView, SectionNode, SlideImage } from "@/lib/ipc";
+import type { SectionNode, SlideImage } from "@/lib/ipc";
 import type { MaterialAnnotation } from "@/lib/materialAnnotationsIpc";
 import { loadPdfDocument } from "@/lib/pdf";
 import { renderWithProviders } from "@/test/testUtils";
-import { PaperNotesPanel } from "./PaperNotesPanel";
 import {
   PdfViewer,
   type PdfCitationHighlight,
@@ -67,7 +66,7 @@ vi.mock("@/lib/pdf", () => ({
   loadPdfDocument: vi.fn(),
 }));
 
-describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
+describe("Reader viewer regressions", () => {
   const originalIntersectionObserver = globalThis.IntersectionObserver;
 
   afterEach(async () => {
@@ -311,100 +310,6 @@ describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
 
     await waitFor(() => expect(textLayer.childNodes.length).toBe(0));
     expect(await screen.findByText(/Corrupted page stream/)).toBeInTheDocument();
-  });
-
-  it("PaperNotesPanel renders KaTeX formulas via DocRenderer, shows all 8 TL;DR fields, and keeps Export enabled when total notes > 0", async () => {
-    await i18n.changeLanguage("en-US");
-
-    const paper: PaperView = {
-      id: "paper_notes_reg",
-      title: "Attention Notes Test",
-      authors: ["Alice"],
-      abstractText: null,
-      year: 2025,
-      venue: "ICLR",
-      doi: null,
-      arxivId: null,
-      openalexId: null,
-      s2Id: null,
-      url: null,
-      pdfUrl: null,
-      isOpenAccess: true,
-      citationCount: 10,
-      referenceCount: 5,
-      bibtexRaw: null,
-      materialId: "mat_notes_1",
-      materialParseStatus: "ready",
-      readStatus: "reading",
-      rating: 4,
-      tags: [],
-      tldrJson: JSON.stringify({
-        researchQuestion: "RQ-Text",
-        coreHypothesis: "Hypothesis-Text",
-        methodology: "Method-Text",
-        datasetsAndBaselines: ["LongBench-v2"],
-        keyFindings: ["F1", "F2", "F3", "F4-Unclipped"],
-        novelty: ["Novel-Kernel"],
-        limitations: ["Hopper-Only"],
-        codeAndDataLinks: ["https://example.org/repo"],
-        generatedAt: 1700000000000,
-      }),
-      reproChecklistJson: null,
-      sourceProvider: "arxiv",
-      projectIds: [],
-      noteCount: 1,
-      createdAt: 1700000000000,
-      updatedAt: 1700000000000,
-    };
-
-    const notes: PaperNoteView[] = [
-      {
-        id: "n_eq_1",
-        paperId: paper.id,
-        pageNumber: 4,
-        quoteText: null,
-        contentMd: "Energy formula $E = mc^2$ verified.",
-        noteKind: "equation",
-        createdAt: 1700000000000,
-        updatedAt: 1700000000000,
-      },
-    ];
-
-    mockIPC((cmd) => {
-      if (cmd === "research_note_list") return notes;
-      return undefined;
-    });
-
-    renderWithProviders(
-      <PaperNotesPanel paper={paper} currentPage={1} onJumpToPage={vi.fn()} />,
-    );
-
-    // All 8 TL;DR fields (including 4th finding, coreHypothesis, novelty, limitations, links) are displayed
-    const tldrCard = await screen.findByTestId("paper-notes-tldr-card");
-    expect(tldrCard).toHaveTextContent("RQ-Text");
-    expect(tldrCard).toHaveTextContent("Hypothesis-Text");
-    expect(tldrCard).toHaveTextContent("Method-Text");
-    expect(tldrCard).toHaveTextContent("LongBench-v2");
-    expect(tldrCard).toHaveTextContent("F4-Unclipped");
-    expect(tldrCard).toHaveTextContent("Novel-Kernel");
-    expect(tldrCard).toHaveTextContent("Hopper-Only");
-    expect(tldrCard).toHaveTextContent("https://example.org/repo");
-
-    // Note body renders KaTeX via DocRenderer
-    const noteBody = await screen.findByTestId("paper-note-body-n_eq_1");
-    expect(noteBody.querySelector(".katex")).not.toBeNull();
-
-    // Filtering to an empty kind ("todo") or non-matching search query keeps Export enabled because totalNotesCount === 1
-    fireEvent.click(screen.getByTestId("paper-notes-filter-todo"));
-    expect(await screen.findByTestId("paper-notes-empty")).toBeInTheDocument();
-    expect(screen.getByTestId("paper-notes-export-btn")).not.toBeDisabled();
-
-    fireEvent.click(screen.getByTestId("paper-notes-filter-all"));
-    fireEvent.change(screen.getByTestId("paper-notes-search-input"), {
-      target: { value: "no-match-keyword" },
-    });
-    expect(await screen.findByTestId("paper-notes-empty")).toBeInTheDocument();
-    expect(screen.getByTestId("paper-notes-export-btn")).not.toBeDisabled();
   });
 
   it("PdfViewer virtualizes continuous scroll pages (±2 buffer via IntersectionObserver) and toggles Single Page mode", async () => {

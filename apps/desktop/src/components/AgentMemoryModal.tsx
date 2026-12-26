@@ -37,11 +37,9 @@ export interface AgentMemoryModalProps {
   scopeTitle?: string | null;
 }
 
-const SCOPES: readonly AgentMemoryScope[] = ["global", "course", "research_project"] as const;
+const SCOPES: readonly AgentMemoryScope[] = ["global", "course"] as const;
 
 const CATEGORIES: readonly AgentMemoryCategory[] = [
-  "hypothesis",
-  "dataset_spec",
   "weakness_profile",
   "finding",
   "preference",
@@ -50,10 +48,6 @@ const CATEGORIES: readonly AgentMemoryCategory[] = [
 
 function categoryBadgeClass(category: AgentMemoryCategory): string {
   switch (category) {
-    case "hypothesis":
-      return "border-indigo-500/40 bg-indigo-500/12 text-indigo-700 dark:text-indigo-300";
-    case "dataset_spec":
-      return "border-cyan-500/40 bg-cyan-500/12 text-cyan-700 dark:text-cyan-300";
     case "weakness_profile":
       return "border-rose-500/40 bg-rose-500/12 text-rose-700 dark:text-rose-300";
     case "finding":
@@ -105,9 +99,8 @@ function AgentMemoryModalBody({
   const errorText = useErrorText();
   const qc = useQueryClient();
 
-  const normalizedDefaultId = (defaultScopeId ?? "").trim();
-  const initialScope: AgentMemoryScope =
-    defaultScopeKind !== "global" && normalizedDefaultId ? defaultScopeKind : "global";
+  const normalizedDefaultId = defaultScopeKind === "course" ? defaultScopeId?.trim() ?? "" : "";
+  const initialScope: AgentMemoryScope = normalizedDefaultId ? "course" : "global";
 
   const [activeScope, setActiveScope] = useState<AgentMemoryScope>(initialScope);
   const [scopeIdFilter, setScopeIdFilter] = useState<string>(
@@ -134,19 +127,9 @@ function AgentMemoryModalBody({
     enabled: activeScope === "course" || draft?.scopeKind === "course",
   });
 
-  const projectsQuery = useQuery({
-    queryKey: ["researchProjects"],
-    queryFn: async () => (await api.researchProjectList()) ?? [],
-    enabled:
-      activeScope === "research_project" || draft?.scopeKind === "research_project",
-  });
-
   const getScopeOptions = (scope: AgentMemoryScope) => {
     if (scope === "course") {
       return (coursesQuery.data ?? []).map((c) => ({ id: c.id, title: c.title }));
-    }
-    if (scope === "research_project") {
-      return (projectsQuery.data ?? []).map((p) => ({ id: p.id, title: p.title }));
     }
     return [];
   };
@@ -279,11 +262,7 @@ function AgentMemoryModalBody({
     setActionError(null);
     setNotice(null);
     const defaultCat: AgentMemoryCategory =
-      activeScope === "research_project"
-        ? "hypothesis"
-        : activeScope === "course"
-          ? "weakness_profile"
-          : "preference";
+      activeScope === "course" ? "weakness_profile" : "preference";
     setDraft({
       id: null,
       scopeKind: activeScope,
@@ -330,10 +309,6 @@ function AgentMemoryModalBody({
     switch (cat) {
       case "all":
         return t("agentMemory.categories.all");
-      case "hypothesis":
-        return t("agentMemory.categories.hypothesis");
-      case "dataset_spec":
-        return t("agentMemory.categories.dataset_spec");
       case "weakness_profile":
         return t("agentMemory.categories.weakness_profile");
       case "finding":
@@ -351,8 +326,6 @@ function AgentMemoryModalBody({
         return t("agentMemory.scopes.global");
       case "course":
         return t("agentMemory.scopes.course");
-      case "research_project":
-        return t("agentMemory.scopes.research_project");
     }
   };
 

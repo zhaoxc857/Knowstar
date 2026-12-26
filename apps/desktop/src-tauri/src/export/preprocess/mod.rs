@@ -10,17 +10,14 @@ mod tests;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
-use crate::research::bibtex::AcademicBibliography;
+use crate::export::bibliography::AcademicBibliography;
 use crate::tasks::ResolvedChunk;
 
-pub use sanitizers::{normalize_knowstar_markdown, repair_json_latex_control_chars};
 pub(crate) use citations::strip_knowstar_cite_tokens_plain;
-pub(crate) use images::{
-    ParsedHtmlImg, has_unclosed_html_img, materialize_data_uri_images_for_pandoc,
-    parse_html_img_tag, resolve_local_image_candidate, strip_windows_verbatim_prefix,
-};
+pub(crate) use images::{materialize_data_uri_images_for_pandoc, strip_windows_verbatim_prefix};
 #[allow(unused_imports)]
 pub(crate) use math::sanitize_latex_math_for_pandoc_typst;
+pub use sanitizers::{normalize_knowstar_markdown, repair_json_latex_control_chars};
 
 use scanner::Scanner;
 

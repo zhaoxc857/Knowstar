@@ -531,8 +531,6 @@ async fn t3_m3_06_mistake_notebook_export_md_and_docx() {
             output_path: md_out.to_string_lossy().to_string(),
             include_citations: true,
             title: None,
-            venue: None,
-            project_id: None,
         },
     )
     .await
@@ -551,8 +549,6 @@ async fn t3_m3_06_mistake_notebook_export_md_and_docx() {
                 output_path: docx_out.to_string_lossy().to_string(),
                 include_citations: true,
                 title: None,
-                venue: None,
-                project_id: None,
             },
         )
         .await
@@ -807,8 +803,6 @@ async fn t3_m2_cross_gateway_extract_kp_and_lecture_export_md() {
             output_path: md_out.to_string_lossy().to_string(),
             include_citations: true,
             title: None,
-            venue: None,
-            project_id: None,
         },
     )
     .await
@@ -829,8 +823,6 @@ async fn t3_m2_cross_gateway_extract_kp_and_lecture_export_md() {
                 output_path: docx_out.to_string_lossy().to_string(),
                 include_citations: true,
                 title: None,
-                venue: None,
-                project_id: None,
             },
         )
         .await
@@ -850,8 +842,6 @@ async fn t3_m2_cross_gateway_extract_kp_and_lecture_export_md() {
                 output_path: pdf_out.to_string_lossy().to_string(),
                 include_citations: true,
                 title: None,
-                venue: None,
-                project_id: None,
             },
         )
         .await

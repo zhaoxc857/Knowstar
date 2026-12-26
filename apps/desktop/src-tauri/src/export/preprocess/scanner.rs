@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
 
-use crate::research::bibtex::AcademicBibliography;
+use crate::export::bibliography::AcademicBibliography;
 use crate::tasks::ResolvedChunk;
 
 use super::citations::{format_academic_bib_markdown_item, scan_pandoc_citekey, select_academic_bib_entries};

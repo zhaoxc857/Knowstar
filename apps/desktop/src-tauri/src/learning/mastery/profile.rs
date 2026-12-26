@@ -8,10 +8,40 @@ use std::collections::{HashMap, HashSet};
 
 use super::{AttemptAccumulator, LearningEvidenceSource, SQLITE_IN_BATCH_SIZE};
 use crate::error::AppResult;
+use crate::learning::adaptive::{PracticeRecommendation, recommend};
 
 const DAY: i64 = 86_400_000;
 const OBSERVATION: i64 = 90 * DAY;
 const RECOVERY_WINDOW: i64 = 14 * DAY;
+
+/// Limit the graph response to the evidence shown in practice. All inputs are
+/// already scoped and aggregated by the same batched reads as the graph.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct PracticeInsight {
+    priority: u8,
+    guidance: super::Guidance,
+    distinct_questions: usize,
+    first_try_correct: usize,
+    latest_correct: usize,
+    recommendation: Option<PracticeRecommendation>,
+    strategy: Option<strategy::FollowUp>,
+}
+
+impl From<&super::KpMasteryMetric> for PracticeInsight {
+    fn from(metric: &super::KpMasteryMetric) -> Self {
+        let profile = &metric.profile;
+        Self {
+            priority: metric.study_priority(),
+            guidance: metric.guidance,
+            distinct_questions: profile.distinct_questions,
+            first_try_correct: profile.first_try_correct,
+            latest_correct: profile.latest_correct,
+            recommendation: recommend(std::slice::from_ref(metric)),
+            strategy: profile.strategy.as_ref().map(Into::into),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -302,7 +332,7 @@ pub(super) fn add_retention(
                     sum(l.elapsed_days>=7), sum(l.elapsed_days>=7 AND l.rating=1),
                     max(CASE WHEN l.rating=1 THEN l.reviewed_at END)
              FROM review_card rc
-             JOIN course c ON c.id=rc.course_id AND c.deleted_at IS NULL
+             JOIN course c ON c.id=rc.course_id AND c.deleted_at IS NULL AND c.is_implicit <> 2
              JOIN review_log l ON l.card_id=rc.id
              LEFT JOIN flashcard fc ON fc.id=rc.flashcard_id
              LEFT JOIN knowledge_point kp ON kp.id=fc.kp_id

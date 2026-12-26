@@ -277,7 +277,7 @@ pub fn questions_list_filtered(
 ) -> AppResult<Vec<QuestionView>> {
     let mut conds = vec![
         "q.deleted_at IS NULL".to_string(),
-        "c.deleted_at IS NULL".to_string(),
+        "c.deleted_at IS NULL AND c.is_implicit <> 2".to_string(),
         "(q.material_id IS NULL OR qm.deleted_at IS NULL)".to_string(),
         ACTIVE_QUESTION_KP_VISIBILITY_SQL.to_string(),
     ];
@@ -495,7 +495,7 @@ pub fn question_get(conn: &Connection, question_id: &str) -> AppResult<QuestionV
          LEFT JOIN material qm ON qm.id = q.material_id
          WHERE q.id = ?1
            AND q.deleted_at IS NULL
-           AND c.deleted_at IS NULL
+           AND c.deleted_at IS NULL AND c.is_implicit <> 2
            AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
            AND {ACTIVE_QUESTION_KP_VISIBILITY_SQL}"
     );
@@ -617,7 +617,7 @@ pub fn attempts_list(
     let mut conds = vec![
         "a.deleted_at IS NULL".to_string(),
         "q.deleted_at IS NULL".to_string(),
-        "c.deleted_at IS NULL".to_string(),
+        "c.deleted_at IS NULL AND c.is_implicit <> 2".to_string(),
         "(q.material_id IS NULL OR qm.deleted_at IS NULL)".to_string(),
         ACTIVE_QUESTION_KP_VISIBILITY_SQL.to_string(),
     ];
@@ -850,7 +850,7 @@ pub async fn practice_import_exam(
     if let Some(ref cid) = target_course_id {
         let conn = state.db_read()?;
         let exists: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
+            "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL AND is_implicit <> 2)",
             [cid],
             |r| r.get(0),
         )?;

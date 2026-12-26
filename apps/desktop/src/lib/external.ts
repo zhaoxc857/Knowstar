@@ -22,28 +22,13 @@ export function isSafeGitHubUrl(url: string | null | undefined): url is string {
  */
 export async function openExternalGitHubUrl(url: string): Promise<boolean> {
   if (!isSafeGitHubUrl(url)) return false;
-  try {
-    await invoke("plugin:opener|open_url", { url });
-    return true;
-  } catch {
-    if (typeof document !== "undefined") {
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.target = "_blank";
-      anchor.rel = "noopener noreferrer";
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      return true;
-    }
-    return false;
-  }
+  return openExternalWebUrl(url);
 }
 
 /**
- * Validates that an academic paper / DOI / PDF external link uses only http: or https:.
+ * Allow only http: and https: links in rendered documents.
  */
-export function isSafePaperUrl(url: string | null | undefined): url is string {
+export function isSafeWebUrl(url: string | null | undefined): url is string {
   if (!url || !url.trim()) return false;
   try {
     const parsed = new URL(url.trim());
@@ -54,11 +39,11 @@ export function isSafePaperUrl(url: string | null | undefined): url is string {
 }
 
 /**
- * Opens a validated academic paper URL via Tauri's opener plugin with a safe anchor fallback
+ * Opens a validated web URL via Tauri with a safe anchor fallback
  * for non-Tauri browser environments. Kept outside `ipc.ts`.
  */
-export async function openExternalPaperUrl(url: string): Promise<boolean> {
-  if (!isSafePaperUrl(url)) return false;
+export async function openExternalWebUrl(url: string): Promise<boolean> {
+  if (!isSafeWebUrl(url)) return false;
   const normalized = url.trim();
   try {
     await invoke("plugin:opener|open_url", { url: normalized });

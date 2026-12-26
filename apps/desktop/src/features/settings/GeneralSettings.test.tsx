@@ -266,7 +266,7 @@ describe("GeneralSettings", () => {
     );
   });
 
-  it("persists Obsidian Vault, assets folder, and Zotero data directory overrides", async () => {
+  it("persists Obsidian Vault and assets folder overrides", async () => {
     let settings: AppSettings = {
       uiLang: "zh-CN",
       outputLang: null,
@@ -276,10 +276,7 @@ describe("GeneralSettings", () => {
       typstPath: null,
       obsidianVaultPath: null,
       obsidianAssetsDir: null,
-      zoteroDataDir: null,
     };
-
-    vi.mocked(open).mockResolvedValue("C:\\Users\\alice\\Zotero");
 
     mockIPC((cmd, args) => {
       if (cmd === "settings_get") return settings;
@@ -313,9 +310,6 @@ describe("GeneralSettings", () => {
     fireEvent.change(assetsInput, { target: { value: "attachments/knowstar" } });
     fireEvent.blur(assetsInput);
     await waitFor(() => expect(settings.obsidianAssetsDir).toBe("attachments/knowstar"));
-
-    fireEvent.click(screen.getByTestId("settings-zotero-dir-browse"));
-    await waitFor(() => expect(settings.zoteroDataDir).toBe("C:\\Users\\alice\\Zotero"));
 
     fireEvent.click(await screen.findByTestId("settings-obsidian-vault-clear"));
     await waitFor(() => expect(settings.obsidianVaultPath).toBeNull());

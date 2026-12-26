@@ -313,13 +313,10 @@ describe("M1 IPC contract & PDF/error helpers", () => {
           materialsCount: 12,
           plansCount: 2,
           artifactsCount: 5,
-          papersCount: 7,
-          researchProjectsCount: 1,
           activeTasksCount: 2,
           dueReviewCardsCount: 4,
           recentMaterials: [],
           recentArtifacts: [],
-          recentPapers: [],
         };
       }
       throw new Error(`Unexpected command: ${cmd}`);

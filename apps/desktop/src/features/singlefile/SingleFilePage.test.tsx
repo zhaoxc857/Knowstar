@@ -487,8 +487,8 @@ describe("SingleFilePage & HomePage Quick Import", () => {
         id: "m_pdf",
         courseId: "c_imp_pdf",
         kind: "pdf",
-        title: "Paper.pdf",
-        filePath: "/docs/Paper.pdf",
+        title: "Notes.pdf",
+        filePath: "/docs/Notes.pdf",
         sha256: "k1",
         pageCount: 10,
         parseStatus: "ready",
@@ -540,7 +540,7 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     });
 
     renderWithProviders(<SingleFilePage />, { route: "/files", path: "/files" });
-    await screen.findByText("Paper.pdf");
+    await screen.findByText("Notes.pdf");
 
     const capsule = screen.getByTestId("single-file-import-capsule");
     const toggle = screen.getByTestId("single-file-import-toggle");

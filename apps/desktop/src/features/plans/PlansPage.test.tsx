@@ -779,17 +779,8 @@ describe("PlansPage & PlanDetailPage", () => {
       expectedOffsetYmd(14),
     );
 
-    fireEvent.click(screen.getByRole("button", { name: "取消" }));
-    fireEvent.click(screen.getByTestId("plan-template-literature14d"));
-    expect((screen.getByLabelText("计划名称") as HTMLInputElement).value).toBe(
-      "14天文献与专题深度精读计划",
-    );
-    expect((screen.getByLabelText("截止日期（可选）") as HTMLInputElement).value).toBe(
-      expectedOffsetYmd(14),
-    );
-
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
-    await screen.findByText("14天文献与专题深度精读计划");
+    await screen.findByText("14天章节循序精学计划");
     expect(lastSavedInput).not.toBeNull();
     expect(lastSavedInput!.deadline).toBe(Date.parse(`${expectedOffsetYmd(14)}T00:00:00Z`));
   });

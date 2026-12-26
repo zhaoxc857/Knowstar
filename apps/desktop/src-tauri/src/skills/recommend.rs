@@ -458,10 +458,6 @@ pub fn recommend_review_skills(
         &goal_lower,
         &["头脑风暴", "苏格拉底", "brainstorm", "socratic"],
     );
-    let wants_research_style = contains_any(
-        &goal_lower,
-        &["综述", "论文写作", "literature review", "research paper"],
-    );
     let wants_brief = contains_any(
         &goal_lower,
         &["简版", "速览", "精简", "快速", "brief", "quick", "short", "concise"],
@@ -680,9 +676,6 @@ pub fn recommend_review_skills(
             .map(|a| a.category.as_str())
             .unwrap_or("");
         if category == "tutor-socratic" && !wants_socratic {
-            continue;
-        }
-        if category == "research" && !wants_research_style {
             continue;
         }
         // Keep language-appropriate humanizer only.

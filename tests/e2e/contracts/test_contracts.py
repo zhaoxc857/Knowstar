@@ -1056,7 +1056,7 @@ def test_all_tauri_commands_parity_across_rust_and_ts() -> None:
     rust_registered = _extract_rust_registered_commands(lib_rs)
     rust_declared = _extract_rust_tauri_commands(SRC_TAURI / "src")
 
-    assert len(rust_declared) >= 158, f"Expected at least 158 Tauri commands, found {len(rust_declared)}"
+    assert len(rust_declared) >= 140, f"Expected at least 140 Tauri commands, found {len(rust_declared)}"
     assert rust_declared == rust_registered, (
         f"Rust #[tauri::command] vs lib.rs mismatch: "
         f"only_in_declared={sorted(rust_declared - rust_registered)}, "
@@ -1070,14 +1070,8 @@ def test_all_tauri_commands_parity_across_rust_and_ts() -> None:
 
 
 EXPECTED_AGENT_IDS = {
-    "claim-citation-auditor",
-    "dataset-architect",
-    "experiment-analyst",
     "feynman-examiner",
-    "literature-scout",
-    "manuscript-drafter",
     "misconception-diagnostician",
-    "research-design-advisor",
     "socratic-coach",
 }
 
@@ -1086,7 +1080,7 @@ EXPECTED_AGENT_IDS = {
 @pytest.mark.contracts
 @pytest.mark.tier1
 def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
-    """Verify migrations 0010/0011/0012, 9 agent YAML manifests + registry, and v2 IPC modules."""
+    """Verify migrations 0010/0011/0012, 3 learning agent YAML manifests + registry, and v2 IPC modules."""
     mig_10 = SRC_TAURI / "migrations" / "0010_agent_runtime_and_mastery.sql"
     mig_11 = SRC_TAURI / "migrations" / "0011_research_workbench.sql"
     mig_12 = SRC_TAURI / "migrations" / "0012_agent_memory_and_research_lifecycle.sql"
@@ -1181,27 +1175,11 @@ def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
         assert expected_agent_cmd in agent_ts_cmds, f"agentIpc.ts missing {expected_agent_cmd}"
     assert agent_ts_cmds == agent_rs_cmds
     assert agent_rs_cmds <= rust_registered
+    assert not any(cmd.startswith("research_") for cmd in rust_registered)
+    for removed in ("features/research", "lib/researchIpc.ts", "lib/researchWorkbenchIpc.ts"):
+        path = DESKTOP_DIR / "src" / removed
+        assert not path.is_file() and not any(p.is_file() for p in path.rglob("*"))
 
-    wb_ts = _strip_ts_comments(
-        (DESKTOP_DIR / "src" / "lib" / "researchWorkbenchIpc.ts").read_text(encoding="utf-8")
-    )
-    wb_ts_cmds = _extract_ts_invoked_commands(wb_ts)
-    wb_rs_cmds = _extract_rust_tauri_commands(SRC_TAURI / "src" / "research" / "workbench_commands.rs")
-    assert len(wb_rs_cmds) >= 28
-    for expected_wb_cmd in (
-        "research_dataset_specs_list",
-        "research_dataset_spec_upsert",
-        "research_dataset_spec_delete",
-        "research_run_dataset_architect",
-        "research_experiment_plans_list",
-        "research_experiment_plan_upsert",
-        "research_experiment_plan_delete",
-        "research_run_experiment_analyst",
-        "research_validate_epistemic",
-    ):
-        assert expected_wb_cmd in wb_ts_cmds, f"researchWorkbenchIpc.ts missing {expected_wb_cmd}"
-    assert wb_ts_cmds == wb_rs_cmds
-    assert wb_rs_cmds <= rust_registered
 
 
 @pytest.mark.baseline
@@ -1279,7 +1257,7 @@ def test_p0_3_home_dashboard_summary_ipc_parity() -> None:
     assert "home_dashboard_summary" in rust_registered
     assert "home_dashboard_summary" in rust_declared
 
-    for struct_name in ("HomeRecentPaper", "HomeDashboardSummary"):
+    for struct_name in ("HomeDashboardSummary",):
         ts_fields = _extract_ts_interface_fields(ipc_ts, struct_name)
         rs_fields = _extract_rust_struct_fields(home_summary_rs, struct_name)
         assert ts_fields == rs_fields, (

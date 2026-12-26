@@ -480,29 +480,15 @@ describe("PlaygroundPage", () => {
     );
   });
 
-  it("displays true scope for non-draft sessions (research_project) and clears addonSkillIds on scope switch", async () => {
+  it("displays true scope for non-draft sessions (kp) and clears addonSkillIds on scope switch", async () => {
     vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
-    vi.spyOn(api, "researchProjectList").mockResolvedValue([
-      {
-        id: "rp_42",
-        title: "Quantum Error Correction",
-        description: null,
-        field: "Quantum Computing",
-        tags: ["qec"],
-        status: "active",
-        paperCount: 4,
-        finishedCount: 2,
-        createdAt: 1000,
-        updatedAt: 1000,
-      },
-    ]);
     vi.spyOn(api, "skillList").mockResolvedValue([
       {
         id: "community.obsidian-markdown",
         version: "1.0.0",
         source: "community",
         stage: "any",
-        scope: ["research_project", "course"],
+        scope: ["material", "course"],
         name: { "zh-CN": "Obsidian", "en-US": "Obsidian" },
         description: { "zh-CN": "d", "en-US": "d" },
         params: {},
@@ -510,14 +496,14 @@ describe("PlaygroundPage", () => {
         outputType: "document",
       },
     ]);
-    const rpSession = makeSession(
-      "s_rp",
+    const kpSession = makeSession(
+      "s_kp",
       "QEC Discussion",
-      "research_project",
-      "rp_42",
+      "kp",
+      "kp_42",
     );
-    vi.spyOn(api, "tutorSessionList").mockResolvedValue([rpSession]);
-    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session: rpSession, messages: [] });
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([kpSession]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session: kpSession, messages: [] });
     vi.spyOn(api, "courseList").mockResolvedValue([
       {
         id: "c1",
@@ -538,17 +524,17 @@ describe("PlaygroundPage", () => {
     });
 
     renderWithProviders(<PlaygroundPage />, {
-      route: "/playground?sessionId=s_rp",
+      route: "/playground?sessionId=s_kp",
       path: "/playground",
     });
 
     const scopeSelect = (await screen.findByTestId("playground-scope-type")) as HTMLSelectElement;
-    await waitFor(() => expect(scopeSelect.value).toBe("research_project"));
+    await waitFor(() => expect(scopeSelect.value).toBe("kp"));
     expect(await screen.findByTestId("playground-session-scope-detail")).toHaveTextContent(
-      "Quantum Error Correction",
+      "QEC Discussion",
     );
 
-    // Select an addon skill on research_project session, then switch scope to global
+    // Select an addon skill on kp session, then switch scope to global
     const composer = await screen.findByPlaceholderText(/Ask something|输入问题/);
     fireEvent.change(composer, { target: { value: "/obsidian" } });
     fireEvent.click(await screen.findByTestId("tutor-skill-community.obsidian-markdown"));

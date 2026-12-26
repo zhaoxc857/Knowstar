@@ -787,7 +787,7 @@ fn load_attempt_by_id(conn: &Connection, attempt_id: &str) -> AppResult<AttemptV
          WHERE a.id = ?1
            AND a.deleted_at IS NULL
            AND q.deleted_at IS NULL
-           AND c.deleted_at IS NULL
+           AND c.deleted_at IS NULL AND c.is_implicit <> 2
            AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
            AND {ACTIVE_QUESTION_KP_VISIBILITY_SQL}"
     );

@@ -1,7 +1,6 @@
 mod export;
 mod learning;
 mod materials;
-mod research;
 mod skills_tasks;
 mod system;
 
@@ -17,7 +16,6 @@ use crate::tasks::{self, TaskEmitter, TaskEvent};
 pub use export::*;
 pub use learning::*;
 pub use materials::*;
-pub use research::*;
 pub use skills_tasks::*;
 pub use system::*;
 

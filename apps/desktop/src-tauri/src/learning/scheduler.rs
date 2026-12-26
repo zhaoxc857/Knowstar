@@ -157,7 +157,7 @@ fn query_kp_fsrs_due_info(
              LEFT JOIN material km ON km.id = kp_raw.material_id
              WHERE COALESCE(rc.kp_id, fc.kp_id) IN ({placeholders_shifted})
                AND rc.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
                AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))
              GROUP BY COALESCE(rc.kp_id, fc.kp_id)"
@@ -944,8 +944,8 @@ const PLAN_DAILY_TASK_SELECT_PREFIX: &str =
      LEFT JOIN material km ON km.id = kp_raw.material_id
      WHERE t.deleted_at IS NULL
        AND sp.deleted_at IS NULL
-       AND (sp.course_id IS NULL OR sc.deleted_at IS NULL)
-       AND (t.course_id IS NULL OR c.deleted_at IS NULL)
+       AND (sp.course_id IS NULL OR sc.deleted_at IS NULL AND sc.is_implicit <> 2)
+       AND (t.course_id IS NULL OR c.deleted_at IS NULL AND c.is_implicit <> 2)
        AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))";
 
 fn map_plan_daily_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlanDailyTaskView> {
@@ -993,8 +993,8 @@ pub fn plan_daily_task_update_status(
                WHERE t.id = plan_daily_task.id
                  AND t.deleted_at IS NULL
                  AND sp.deleted_at IS NULL
-                 AND (sp.course_id IS NULL OR sc.deleted_at IS NULL)
-                 AND (t.course_id IS NULL OR c.deleted_at IS NULL)
+                 AND (sp.course_id IS NULL OR sc.deleted_at IS NULL AND sc.is_implicit <> 2)
+                 AND (t.course_id IS NULL OR c.deleted_at IS NULL AND c.is_implicit <> 2)
                  AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))
            )",
         params![i64::from(completed), now, trimmed],

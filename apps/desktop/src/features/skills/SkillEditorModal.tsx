@@ -9,27 +9,10 @@ import {
   type SaveCustomSkillInput,
   type SkillDetail,
   type SkillScope,
-  type SkillStage,
+  SKILL_STAGES,
+  SKILL_SCOPES,
 } from "@/lib/ipc";
 
-const STAGES: SkillStage[] = [
-  "learn",
-  "any",
-  "preview",
-  "practice",
-  "mistakes",
-  "review",
-  "research",
-];
-const SCOPES: SkillScope[] = [
-  "course",
-  "plan",
-  "material",
-  "section",
-  "mistake",
-  "paper",
-  "research_project",
-];
 const OUTPUT_TYPES = [
   "document",
   "knowledge_points",
@@ -581,7 +564,7 @@ export function SkillEditorModal({
                       setStage(e.target.value);
                     }}
                   >
-                    {STAGES.map((st) => (
+                    {SKILL_STAGES.map((st) => (
                       <option key={st} value={st}>
                         {t(`skills.stages.${st}`)}
                       </option>
@@ -618,7 +601,7 @@ export function SkillEditorModal({
               <div className="space-y-1.5">
                 <Label>{t("skills.editor.scopeLabel")}</Label>
                 <div className="flex flex-wrap gap-3 pt-1">
-                  {SCOPES.map((sc) => (
+                  {SKILL_SCOPES.map((sc) => (
                     <label key={sc} className="flex cursor-pointer items-center gap-1.5 text-xs">
                       <input
                         type="checkbox"

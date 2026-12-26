@@ -291,8 +291,6 @@ mod m2_impl {
                 output_path: md_path.to_string_lossy().to_string(),
                 include_citations: true,
                 title: None,
-                venue: None,
-                project_id: None,
             },
         )
         .await
@@ -308,8 +306,6 @@ mod m2_impl {
                 output_path: zip_path.to_string_lossy().to_string(),
                 include_citations: true,
                 title: None,
-                venue: None,
-                project_id: None,
             },
         )
         .await
@@ -332,8 +328,6 @@ mod m2_impl {
                     output_path: docx_path.to_string_lossy().to_string(),
                     include_citations: true,
                     title: None,
-                    venue: None,
-                    project_id: None,
                 },
             )
             .await
@@ -350,8 +344,6 @@ mod m2_impl {
                         output_path: pdf_path.to_string_lossy().to_string(),
                         include_citations: true,
                         title: None,
-                        venue: None,
-                        project_id: None,
                     },
                 )
                 .await
@@ -932,8 +924,6 @@ mod m2_impl {
                             .to_string(),
                         include_citations: true,
                         title: None,
-                        venue: None,
-                        project_id: None,
                     },
                 )
                 .await

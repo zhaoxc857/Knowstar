@@ -6,21 +6,10 @@ use crate::error::AppResult;
 use crate::learning::review::ACTIVE_CARD_MATERIAL_SQL;
 use crate::materials::{Material, MaterialKind, ParseStatus};
 use crate::tasks::ArtifactSummary;
+use crate::tasks::repo::{LEARNING_ARTIFACT, LEARNING_TASK};
 
 pub const DEFAULT_RECENT_LIMIT: usize = 20;
 const MAX_RECENT_LIMIT: usize = 100;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct HomeRecentPaper {
-    pub id: String,
-    pub material_id: Option<String>,
-    pub title: String,
-    pub year: Option<i32>,
-    pub venue: Option<String>,
-    pub read_status: String,
-    pub updated_at: i64,
-}
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,13 +18,10 @@ pub struct HomeDashboardSummary {
     pub materials_count: i64,
     pub plans_count: i64,
     pub artifacts_count: i64,
-    pub papers_count: i64,
-    pub research_projects_count: i64,
     pub active_tasks_count: i64,
     pub due_review_cards_count: i64,
     pub recent_materials: Vec<Material>,
     pub recent_artifacts: Vec<ArtifactSummary>,
-    pub recent_papers: Vec<HomeRecentPaper>,
 }
 
 pub fn home_dashboard_summary(
@@ -59,11 +45,9 @@ pub fn home_dashboard_summary_at(
         materials_count,
         plans_count,
         artifacts_count,
-        papers_count,
-        research_projects_count,
         active_tasks_count,
         due_review_cards_count,
-    ): (i64, i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
+    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
         &format!("SELECT
             (SELECT COUNT(*)
              FROM course c
@@ -76,7 +60,8 @@ pub fn home_dashboard_summary_at(
                AND c.is_implicit != 2),
             (SELECT COUNT(*)
              FROM study_plan sp
-             WHERE sp.deleted_at IS NULL),
+             LEFT JOIN course c ON c.id = sp.course_id
+             WHERE sp.deleted_at IS NULL AND COALESCE(c.is_implicit, 0) != 2),
             (SELECT COUNT(*)
              FROM artifact a
              LEFT JOIN course c ON c.id = a.course_id
@@ -84,19 +69,14 @@ pub fn home_dashboard_summary_at(
              LEFT JOIN course mc ON mc.id = m.course_id
              LEFT JOIN study_plan sp ON sp.id = a.plan_id
              LEFT JOIN course sc ON sc.id = sp.course_id
-             WHERE a.deleted_at IS NULL
+             WHERE a.deleted_at IS NULL AND {LEARNING_ARTIFACT}
                AND (a.course_id IS NULL OR c.deleted_at IS NULL)
                AND (a.material_id IS NULL OR (m.deleted_at IS NULL AND mc.deleted_at IS NULL))
                AND (a.plan_id IS NULL OR (sp.deleted_at IS NULL AND (sp.course_id IS NULL OR sc.deleted_at IS NULL)))),
             (SELECT COUNT(*)
-             FROM paper p
-             WHERE p.deleted_at IS NULL),
-            (SELECT COUNT(*)
-             FROM research_project rp
-             WHERE rp.deleted_at IS NULL),
-            (SELECT COUNT(*)
              FROM task t
              WHERE t.deleted_at IS NULL
+               AND {LEARNING_TASK}
                AND t.status IN ('running', 'paused', 'queued', 'awaiting_approval')),
             (SELECT COUNT(*)
              FROM review_card rc
@@ -106,7 +86,7 @@ pub fn home_dashboard_summary_at(
              LEFT JOIN material km ON km.id = kp_raw.material_id
              WHERE rc.deleted_at IS NULL
                AND c.deleted_at IS NULL
-               AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
+               AND c.is_implicit != 2 AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
                AND {ACTIVE_CARD_MATERIAL_SQL}
                AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
                AND rc.due_at <= ?1)"),
@@ -119,8 +99,6 @@ pub fn home_dashboard_summary_at(
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
             ))
         },
     )?;
@@ -135,24 +113,16 @@ pub fn home_dashboard_summary_at(
     } else {
         Vec::new()
     };
-    let recent_papers = if cap > 0 {
-        load_recent_papers(conn, cap)?
-    } else {
-        Vec::new()
-    };
 
     Ok(HomeDashboardSummary {
         courses_count,
         materials_count,
         plans_count,
         artifacts_count,
-        papers_count,
-        research_projects_count,
         active_tasks_count,
         due_review_cards_count,
         recent_materials,
         recent_artifacts,
-        recent_papers,
     })
 }
 
@@ -233,7 +203,7 @@ fn load_recent_materials(conn: &Connection, limit: i64) -> AppResult<Vec<Materia
 
 fn load_recent_artifacts(conn: &Connection, limit: i64) -> AppResult<Vec<ArtifactSummary>> {
     let mut stmt = conn.prepare(
-        "SELECT a.id, a.course_id, a.material_id, a.plan_id, a.task_id, a.skill_id, a.stage, a.output_type,
+        &format!("SELECT a.id, a.course_id, a.material_id, a.plan_id, a.task_id, a.skill_id, a.stage, a.output_type,
                 a.title, a.out_lang, a.detail_tier, a.created_at, a.updated_at
          FROM artifact a
          LEFT JOIN course c ON c.id = a.course_id
@@ -241,12 +211,12 @@ fn load_recent_artifacts(conn: &Connection, limit: i64) -> AppResult<Vec<Artifac
          LEFT JOIN course mc ON mc.id = m.course_id
          LEFT JOIN study_plan sp ON sp.id = a.plan_id
          LEFT JOIN course sc ON sc.id = sp.course_id
-         WHERE a.deleted_at IS NULL
+         WHERE a.deleted_at IS NULL AND {LEARNING_ARTIFACT}
            AND (a.course_id IS NULL OR c.deleted_at IS NULL)
            AND (a.material_id IS NULL OR (m.deleted_at IS NULL AND mc.deleted_at IS NULL))
            AND (a.plan_id IS NULL OR (sp.deleted_at IS NULL AND (sp.course_id IS NULL OR sc.deleted_at IS NULL)))
          ORDER BY a.updated_at DESC, a.created_at DESC, a.id DESC
-         LIMIT ?1",
+         LIMIT ?1"),
     )?;
     let rows = stmt.query_map([limit], |row| {
         Ok(ArtifactSummary {
@@ -263,32 +233,6 @@ fn load_recent_artifacts(conn: &Connection, limit: i64) -> AppResult<Vec<Artifac
             detail_tier: row.get(10)?,
             created_at: row.get(11)?,
             updated_at: row.get(12)?,
-        })
-    })?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
-    }
-    Ok(out)
-}
-
-fn load_recent_papers(conn: &Connection, limit: i64) -> AppResult<Vec<HomeRecentPaper>> {
-    let mut stmt = conn.prepare(
-        "SELECT p.id, p.material_id, p.title, p.year, p.venue, p.read_status, p.updated_at
-         FROM paper p
-         WHERE p.deleted_at IS NULL
-         ORDER BY p.updated_at DESC, p.created_at DESC, p.id DESC
-         LIMIT ?1",
-    )?;
-    let rows = stmt.query_map([limit], |row| {
-        Ok(HomeRecentPaper {
-            id: row.get(0)?,
-            material_id: row.get(1)?,
-            title: row.get(2)?,
-            year: row.get(3)?,
-            venue: row.get(4)?,
-            read_status: row.get(5)?,
-            updated_at: row.get(6)?,
         })
     })?;
     let mut out = Vec::new();
@@ -322,7 +266,12 @@ mod tests {
                  SELECT id, course_id, id, front, back, 1, 1, 1 FROM flashcard;",
         )
         .unwrap();
-        assert_eq!(home_dashboard_summary_at(&conn, 1, Some(0)).unwrap().due_review_cards_count, 2);
+        assert_eq!(
+            home_dashboard_summary_at(&conn, 1, Some(0))
+                .unwrap()
+                .due_review_cards_count,
+            2
+        );
         material_delete(&mut conn, "a").unwrap();
         let due = review_due_cards(&conn, None, None, None, None).unwrap();
         assert_eq!(due.len(), 1);
@@ -372,8 +321,20 @@ mod tests {
             ("m1", "c_active", "Chapter 1", now + 10, None),
             ("m2", "c_standalone", "Quick Clip", now + 20, None),
             ("m_del", "c_active", "Deleted Material", now + 30, Some(now)),
-            ("m_in_del_course", "c_deleted", "Orphan Material", now + 40, None),
-            ("m_research", "__research_library__", "Paper PDF", now + 50, None),
+            (
+                "m_in_del_course",
+                "c_deleted",
+                "Orphan Material",
+                now + 40,
+                None,
+            ),
+            (
+                "m_research",
+                "__research_library__",
+                "Paper PDF",
+                now + 50,
+                None,
+            ),
         ] {
             conn.execute(
                 "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at, deleted_at)
@@ -403,10 +364,42 @@ mod tests {
         // - a_del_mat (references soft-deleted m_del) -> excluded
         // - a_del_plan (references soft-deleted p_del) -> excluded
         for (id, cid, mid, pid, title, updated_at, deleted_at) in [
-            ("a1", Some("c_active"), Some("m1"), Some("p1"), "Guide 1", now + 10, None),
-            ("a_del", Some("c_active"), None, None, "Deleted Guide", now + 20, Some(now)),
-            ("a_del_mat", Some("c_active"), Some("m_del"), None, "Stale Mat Guide", now + 30, None),
-            ("a_del_plan", Some("c_active"), None, Some("p_del"), "Stale Plan Guide", now + 40, None),
+            (
+                "a1",
+                Some("c_active"),
+                Some("m1"),
+                Some("p1"),
+                "Guide 1",
+                now + 10,
+                None,
+            ),
+            (
+                "a_del",
+                Some("c_active"),
+                None,
+                None,
+                "Deleted Guide",
+                now + 20,
+                Some(now),
+            ),
+            (
+                "a_del_mat",
+                Some("c_active"),
+                Some("m_del"),
+                None,
+                "Stale Mat Guide",
+                now + 30,
+                None,
+            ),
+            (
+                "a_del_plan",
+                Some("c_active"),
+                None,
+                Some("p_del"),
+                "Stale Plan Guide",
+                now + 40,
+                None,
+            ),
         ] {
             conn.execute(
                 "INSERT INTO artifact (id, course_id, material_id, plan_id, skill_id, stage, output_type, title, content_md, out_lang, created_at, updated_at, deleted_at)
@@ -416,33 +409,26 @@ mod tests {
             .unwrap();
         }
 
-        // Papers: 2 active, 1 soft-deleted
-        for (id, title, year, updated_at, deleted_at) in [
-            ("pap1", "Attention Is All You Need", 2017, now + 5, None),
-            ("pap2", "DeepSeek-R1", 2025, now + 15, None),
-            ("pap_del", "Removed Paper", 2020, now + 25, Some(now)),
-        ] {
-            conn.execute(
-                "INSERT INTO paper (id, title, year, read_status, created_at, updated_at, deleted_at)
-                 VALUES (?1, ?2, ?3, 'unread', ?4, ?4, ?5)",
-                params![id, title, year, updated_at, deleted_at],
-            )
-            .unwrap();
-        }
-
-        // Research projects: 1 active, 1 soft-deleted
+        // An upgrade can leave project artifacts without an attached course or file.
         conn.execute(
-            "INSERT INTO research_project (id, title, status, created_at, updated_at, deleted_at)
-             VALUES ('rp1', 'LLM Efficiency', 'active', ?1, ?1, NULL)",
+            "INSERT INTO artifact (id, skill_id, stage, output_type, title, content_md, out_lang, created_at, updated_at)
+             VALUES ('archive', 'ks.research.notes', 'research', 'guide', 'Legacy', 'text', 'en-US', ?1, ?1)",
+            [now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO task (id, kind, scope_kind, scope_id, status, created_at, updated_at)
+             VALUES ('legacy', 'skill', 'paper', 'legacy', 'running', ?1, ?1)",
             [now],
         )
         .unwrap();
-        conn.execute(
-            "INSERT INTO research_project (id, title, status, created_at, updated_at, deleted_at)
-             VALUES ('rp_del', 'Archived Deleted', 'active', ?1, ?1, ?1)",
-            [now],
-        )
-        .unwrap();
+        let legacy = crate::db::RESEARCH_LIBRARY_COURSE_ID;
+        assert!(crate::materials::get_course(&conn, legacy).is_err());
+        assert!(crate::materials::get_material(&conn, "m_research").is_err());
+        assert!(
+            crate::materials::material_list(&conn, Some(legacy), false)
+                .unwrap()
+                .is_empty()
+        );
 
         // Tasks: running, paused, queued, awaiting_approval -> 4 active;
         // completed, failed, cancelled, deleted running -> excluded
@@ -471,6 +457,7 @@ mod tests {
         // - rc_del_course (c_deleted, due <= now) -> excluded
         for (id, cid, due_at, deleted_at) in [
             ("rc_due", "c_active", now - 1000, None),
+            ("rc_archived", "__research_library__", now - 1000, None),
             ("rc_future", "c_active", now + 60_000, None),
             ("rc_deleted", "c_active", now - 1000, Some(now)),
             ("rc_del_course", "c_deleted", now - 1000, None),
@@ -488,8 +475,6 @@ mod tests {
         assert_eq!(summary.materials_count, 2);
         assert_eq!(summary.plans_count, 1);
         assert_eq!(summary.artifacts_count, 1);
-        assert_eq!(summary.papers_count, 2);
-        assert_eq!(summary.research_projects_count, 1);
         assert_eq!(summary.active_tasks_count, 4);
         assert_eq!(summary.due_review_cards_count, 1);
 
@@ -508,19 +493,10 @@ mod tests {
             .collect();
         assert_eq!(art_ids, vec!["a1"]);
 
-        let paper_ids: Vec<&str> = summary
-            .recent_papers
-            .iter()
-            .map(|p| p.id.as_str())
-            .collect();
-        assert_eq!(paper_ids, vec!["pap2", "pap1"]);
-
         // Recent limit = 1 caps recent lists without affecting aggregate counts
         let capped = home_dashboard_summary_at(&conn, now, Some(1)).unwrap();
         assert_eq!(capped.materials_count, 2);
         assert_eq!(capped.recent_materials.len(), 1);
         assert_eq!(capped.recent_materials[0].id, "m2");
-        assert_eq!(capped.recent_papers.len(), 1);
-        assert_eq!(capped.recent_papers[0].id, "pap2");
     }
 }

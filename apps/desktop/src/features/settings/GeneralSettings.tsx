@@ -49,7 +49,6 @@ export function GeneralSettings() {
   const [typstDraft, setTypstDraft] = useState<string | null>(null);
   const [obsidianVaultDraft, setObsidianVaultDraft] = useState<string | null>(null);
   const [obsidianAssetsDraft, setObsidianAssetsDraft] = useState<string | null>(null);
-  const [zoteroDirDraft, setZoteroDirDraft] = useState<string | null>(null);
   const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
   const [diagnosticsSuccess, setDiagnosticsSuccess] = useState<string | null>(null);
   const [diagnosticsError, setDiagnosticsError] = useState<string | null>(null);
@@ -86,7 +85,6 @@ export function GeneralSettings() {
   const typstVal = typstDraft ?? settings.typstPath ?? "";
   const obsidianVaultVal = obsidianVaultDraft ?? settings.obsidianVaultPath ?? "";
   const obsidianAssetsVal = obsidianAssetsDraft ?? settings.obsidianAssetsDir ?? "";
-  const zoteroDirVal = zoteroDirDraft ?? settings.zoteroDataDir ?? "";
 
   const commitPandoc = (raw: string) => {
     const trimmed = raw.trim() || null;
@@ -120,27 +118,14 @@ export function GeneralSettings() {
     }
   };
 
-  const commitZoteroDir = (raw: string) => {
-    const trimmed = raw.trim() || null;
-    setZoteroDirDraft(null);
-    if ((settings.zoteroDataDir ?? null) !== trimmed) {
-      update({ zoteroDataDir: trimmed });
-    }
-  };
-
-  const browseEcosystemDir = async (which: "obsidian" | "zotero") => {
+  const browseObsidianVault = async () => {
     setDiagnosticsError(null);
     try {
       const selected = await open({ multiple: false, directory: true });
       const picked = Array.isArray(selected) ? selected[0] : selected;
       if (typeof picked === "string" && picked.trim()) {
-        if (which === "obsidian") {
-          setObsidianVaultDraft(null);
-          update({ obsidianVaultPath: picked.trim() });
-        } else {
-          setZoteroDirDraft(null);
-          update({ zoteroDataDir: picked.trim() });
-        }
+        setObsidianVaultDraft(null);
+        update({ obsidianVaultPath: picked.trim() });
       }
     } catch (err) {
       setDiagnosticsError(errorText(err));
@@ -625,7 +610,7 @@ export function GeneralSettings() {
               variant="outline"
               size="sm"
               data-testid="settings-obsidian-vault-browse"
-              onClick={() => void browseEcosystemDir("obsidian")}
+              onClick={() => void browseObsidianVault()}
             >
               <FolderOpen className="size-3.5" />
               {t("settings.general.browseBinary")}
@@ -659,46 +644,6 @@ export function GeneralSettings() {
               if (e.key === "Enter") commitObsidianAssets(obsidianAssetsVal);
             }}
           />
-
-          <Label htmlFor="zotero-data-dir">{t("settings.general.zoteroDataDir")}</Label>
-          <div className="flex gap-2">
-            <Input
-              id="zotero-data-dir"
-              data-testid="settings-zotero-data-dir"
-              value={zoteroDirVal}
-              placeholder={t("settings.general.zoteroDataDirPlaceholder")}
-              onChange={(e) => setZoteroDirDraft(e.target.value)}
-              onBlur={() => commitZoteroDir(zoteroDirVal)}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") commitZoteroDir(zoteroDirVal);
-              }}
-            />
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="settings-zotero-dir-browse"
-              onClick={() => void browseEcosystemDir("zotero")}
-            >
-              <FolderOpen className="size-3.5" />
-              {t("settings.general.browseBinary")}
-            </Button>
-            {settings.zoteroDataDir && (
-              <Button
-                type="button"
-                variant="ghost"
-                size="sm"
-                data-testid="settings-zotero-dir-clear"
-                onClick={() => {
-                  setZoteroDirDraft(null);
-                  update({ zoteroDataDir: null });
-                }}
-              >
-                <X className="size-3.5" />
-                {t("settings.general.clearBinary")}
-              </Button>
-            )}
-          </div>
         </CardContent>
       </Card>
 

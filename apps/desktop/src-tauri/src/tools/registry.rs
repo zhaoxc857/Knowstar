@@ -190,7 +190,10 @@ impl ToolRegistry {
         let tool = self.inner.tools.get(requested_name).ok_or_else(|| {
             AppError::new(
                 "tool_not_found",
-                format!("Allowed tool '{}' is not registered in ToolRegistry", requested_name),
+                format!(
+                    "Allowed tool '{}' is not registered in ToolRegistry",
+                    requested_name
+                ),
             )
         })?;
 
@@ -281,10 +284,10 @@ mod tests {
     #[async_trait]
     impl AgentTool for ForbiddenProseWriteTool {
         fn name(&self) -> &'static str {
-            "write_manuscript_section"
+            "write_private_data"
         }
         fn description(&self) -> &'static str {
-            "Mutate manuscript prose section (forbidden for auditors)"
+            "Write private data (forbidden for coaches)"
         }
         fn parameters_schema(&self) -> serde_json::Value {
             json!({
@@ -324,7 +327,12 @@ mod tests {
         })
     }
 
-    fn make_ctx(state: Arc<AppState>, agent_id: &str, scope_kind: &str, scope_id: &str) -> ToolContext {
+    fn make_ctx(
+        state: Arc<AppState>,
+        agent_id: &str,
+        scope_kind: &str,
+        scope_id: &str,
+    ) -> ToolContext {
         ToolContext {
             state,
             scope_kind: scope_kind.to_string(),
@@ -336,7 +344,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn rbac_physically_blocks_forbidden_and_hallucinated_tools_for_auditor() {
+    async fn rbac_physically_blocks_forbidden_and_hallucinated_tools_for_coach() {
         let state = make_test_state();
         let write_hits = Arc::new(AtomicUsize::new(0));
         let mut registry = ToolRegistry::with_core_tools();
@@ -345,35 +353,34 @@ mod tests {
         }));
 
         let agents = AgentRegistry::builtin();
-        let auditor = agents.get("claim-citation-auditor").unwrap();
-        let ctx = make_ctx(state, &auditor.id, "research_project", "proj-1");
+        let coach = agents.get("socratic-coach").unwrap();
+        let ctx = make_ctx(state, &coach.id, "course", "course-1");
 
-        // tool_defs_for_allowlist must never expose write_manuscript_section to the auditor.
-        let defs = registry.tool_defs_for_allowlist(&auditor.allowed_tools);
-        assert!(defs.iter().any(|d| d.name == "fetch_chunks_by_id"));
-        assert!(!defs.iter().any(|d| d.name == "write_manuscript_section"));
-        assert!(!defs.iter().any(|d| d.name == "read_artifact"));
+        // tool_defs_for_allowlist must never expose write_private_data to the coach.
+        let defs = registry.tool_defs_for_allowlist(&coach.allowed_tools);
+        assert!(!defs.is_empty());
+        assert!(!defs.iter().any(|d| d.name == "write_private_data"));
 
         // Even if the LLM hallucinates a registered forbidden tool, hard RBAC blocks execution!
         let err = registry
             .dispatch_allowed(
-                &auditor.allowed_tools,
+                &coach.allowed_tools,
                 &ToolCall {
                     id: "call_1".to_string(),
-                    name: "write_manuscript_section".to_string(),
+                    name: "write_private_data".to_string(),
                     arguments_json: r#"{"content":"rewritten prose"}"#.to_string(),
                 },
                 &ctx,
             )
             .await
-            .expect_err("auditor must be denied write_manuscript_section");
+            .expect_err("coach must be denied write_private_data");
         assert_eq!(err.code, "tool_access_denied");
         assert_eq!(write_hits.load(Ordering::SeqCst), 0);
 
         // Even an unregistered hallucinated tool must return tool_access_denied (not leak registry).
         let err2 = registry
             .dispatch_allowed(
-                &auditor.allowed_tools,
+                &coach.allowed_tools,
                 &ToolCall {
                     id: "call_2".to_string(),
                     name: "delete_everything".to_string(),
@@ -452,8 +459,9 @@ mod tests {
                 &ToolCall {
                     id: "c1".to_string(),
                     name: "rag_search_scope".to_string(),
-                    arguments_json: r#"{"query":"orthogonally diagonalizable eigenvalues","limit":5}"#
-                        .to_string(),
+                    arguments_json:
+                        r#"{"query":"orthogonally diagonalizable eigenvalues","limit":5}"#
+                            .to_string(),
                 },
                 &ctx,
             )
@@ -497,51 +505,11 @@ mod tests {
             .unwrap();
         assert!(!art_out.is_error);
         assert!(art_out.content.contains("Spectral Notes"));
-        assert!(art_out.content.contains("symmetric matrices have real eigenvalues"));
-
-        // 4. rag_search_scope on research_project scope
-        {
-            let conn = state.db.lock().unwrap();
-            conn.execute(
-                "INSERT INTO research_project (id, title, status, created_at, updated_at)
-                 VALUES (?1, ?2, 'active', ?3, ?3)",
-                params!["proj-1", "Spectral Methods Survey", now],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO paper (id, material_id, title, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?4)",
-                params!["paper-1", "mat-1", "Spectral Decomposition Paper", now],
-            )
-            .unwrap();
-            conn.execute(
-                "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
-                 VALUES (?1, ?2, 'core', ?3)",
-                params!["proj-1", "paper-1", now],
-            )
-            .unwrap();
-        }
-
-        let proj_ctx = make_ctx(
-            Arc::clone(&state),
-            "claim-citation-auditor",
-            "research_project",
-            "proj-1",
+        assert!(
+            art_out
+                .content
+                .contains("symmetric matrices have real eigenvalues")
         );
-        let proj_out = registry
-            .dispatch_allowed(
-                &allowed,
-                &ToolCall {
-                    id: "c4".to_string(),
-                    name: "rag_search_scope".to_string(),
-                    arguments_json: r#"{"query":"symmetric matrix eigenvalues"}"#.to_string(),
-                },
-                &proj_ctx,
-            )
-            .await
-            .unwrap();
-        assert!(!proj_out.is_error);
-        assert!(proj_out.content.contains("chunk-eigen-1"));
 
         // 5. P0-12: Cross-scope read_artifact, fetch_chunks_by_id, and save_agent_memory mismatches are denied!
         {
@@ -583,13 +551,23 @@ mod tests {
                 &ToolCall {
                     id: "c6".to_string(),
                     name: "save_agent_memory".to_string(),
-                    arguments_json: r#"{"category":"hypothesis","content":"Should not downgrade to global","scopeKind":"research_project"}"#
+                    arguments_json: r#"{"category":"preference","content":"Should not downgrade to global","scopeKind":"research_project"}"#
                         .to_string(),
                 },
                 &ctx,
             )
             .await
             .expect_err("mismatched scopeKind in save_agent_memory must fail instead of polluting global");
-        assert_eq!(mismatch_mem_err.code, "tool_access_denied");
+        assert_eq!(mismatch_mem_err.code, "invalid_input");
+        let foreign = registry.dispatch_allowed(
+            &mem_allowed,
+            &ToolCall {
+                id: "c7".to_string(),
+                name: "save_agent_memory".to_string(),
+                arguments_json: r#"{"category":"preference","content":"Should not escape this course","scopeKind":"course","scopeId":"course-2"}"#.to_string(),
+            },
+            &ctx,
+        ).await.expect_err("a different course must be rejected");
+        assert_eq!(foreign.code, "tool_access_denied");
     }
 }

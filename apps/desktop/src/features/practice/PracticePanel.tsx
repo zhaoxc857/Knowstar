@@ -36,7 +36,11 @@ export interface PracticePanelProps {
   initialKpId?: string | null;
 }
 
-export function PracticePanel({
+export function PracticePanel(props: PracticePanelProps) {
+  return <ScopedPracticePanel key={`${props.scopeKind}:${props.scopeId}`} {...props} />;
+}
+
+function ScopedPracticePanel({
   scopeKind,
   scopeId,
   courseId,
@@ -200,39 +204,46 @@ export function PracticePanel({
     setActiveQuizIds([]);
   };
 
+  const showBank = mode === "bank" || quizQuestionIds.length === 0;
   return (
     <div className="@container/practice min-w-0 space-y-4" data-testid="practice-panel">
-      {mode === "bank" || quizQuestionIds.length === 0 ? (
-        <>
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h2 className="text-lg font-semibold">{t("practice.tools.bank")}</h2>
-            <div className="flex flex-wrap gap-2">
-              {practiceTools.map(({ id, icon: Icon }) => (
-                <Button
-                  key={id}
-                  type="button"
-                  size="sm"
-                  variant={tool === id ? "secondary" : "outline"}
-                  aria-expanded={tool === id}
-                  aria-controls={`practice-tool-panel-${id}`}
-                  data-testid={`practice-tool-${id}`}
-                  onClick={() => setTool(tool === id ? null : id)}
-                >
-                  <Icon className="text-primary" />
-                  {t(`practice.tools.${id}`)}
-                </Button>
-              ))}
-            </div>
+      {showBank && (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-lg font-semibold">{t("practice.tools.bank")}</h2>
+          <div className="flex flex-wrap gap-2">
+            {practiceTools.map(({ id, icon: Icon }) => (
+              <Button
+                key={id}
+                type="button"
+                size="sm"
+                variant={tool === id ? "secondary" : "outline"}
+                aria-expanded={tool === id}
+                aria-controls={`practice-tool-panel-${id}`}
+                data-testid={`practice-tool-${id}`}
+                onClick={() => setTool(tool === id ? null : id)}
+              >
+                <Icon className="text-primary" />
+                {t(`practice.tools.${id}`)}
+              </Button>
+            ))}
           </div>
-          <QuestionGeneratorCard
-            activeTool={tool}
-            scopeKind={scopeKind}
-            scopeId={scopeId}
-            courseId={courseId}
-            planId={planId}
-            materials={materials}
-            knowledgePoints={knowledgePoints}
-          />
+        </div>
+      )}
+      <QuestionGeneratorCard
+        activeTool={showBank ? tool : "quiz"}
+        scopeKind={scopeKind}
+        scopeId={scopeId}
+        courseId={courseId}
+        planId={planId}
+        materials={materials}
+        knowledgePoints={knowledgePoints}
+        questions={questions}
+        kpFilter={kpFilter}
+        onStartQuiz={handleStartQuiz}
+        onShowGenerator={() => setTool("generate")}
+      />
+      {showBank ? (
+        <>
           <div id="practice-tool-panel-transfer" hidden={tool !== "transfer"}>
             <TransferChallengeCard
               scopeKind={scopeKind}

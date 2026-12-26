@@ -14,7 +14,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
-import { api, type SkillDetail, type SkillImportMdOptions } from "@/lib/ipc";
+import { api, SKILL_STAGES, type SkillDetail, type SkillImportMdOptions } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
 const EXECUTABLE_SCRIPT_EXTENSIONS = new Set([
@@ -572,7 +572,7 @@ export function SkillImportModal({ onClose, onImported }: SkillImportModalProps)
                 className="h-8 text-xs"
               >
                 <option value="">{t("skills.import.stageAutoOption")}</option>
-                {(["any", "learn", "preview", "practice", "mistakes", "review", "research"] as const).map(
+                {SKILL_STAGES.map(
                   (st) => (
                     <option key={st} value={st}>
                       {t(`skills.stages.${st}`)}

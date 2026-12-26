@@ -426,7 +426,6 @@ describe("TransferChallengeCard, ArtifactDetailPage Defense & Workspace Cache/Ke
     await waitFor(() => expect(deletedId).toBe("art-tc-1"));
     const keys = invalidateSpy.mock.calls.map((c) => c[0]?.queryKey);
     expect(keys).toContainEqual(["artifacts"]);
-    expect(keys).toContainEqual(["researchArtifacts"]);
     expect(keys).toContainEqual(["homeDashboardSummary"]);
   });
 

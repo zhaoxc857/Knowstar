@@ -1061,7 +1061,7 @@ describe("TutorDrawer", () => {
           id: "u_hist_1",
           sessionId: session.id,
           role: "user",
-          content: "Help scope my research question",
+          content: "Help plan my study session",
           citations: [],
           citationsJson: null,
           contextSnippet: null,
@@ -1073,7 +1073,7 @@ describe("TutorDrawer", () => {
           id: "a_hist_1",
           sessionId: session.id,
           role: "assistant",
-          content: "Let us narrow down the core hypothesis.",
+          content: "Let us focus on the main concept.",
           citations: [],
           citationsJson: null,
           contextSnippet: null,
@@ -1406,7 +1406,7 @@ describe("TutorDrawer", () => {
     });
     expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
 
-    // Saving Tutor session to note invalidates artifacts, researchArtifacts, AND homeDashboardSummary
+    // Saving a tutor session as a note refreshes artifacts and the home dashboard.
     const saveBtn = await screen.findByTestId("tutor-save-to-note-btn");
     invalidateSpy.mockClear();
     fireEvent.click(saveBtn);
@@ -1418,7 +1418,6 @@ describe("TutorDrawer", () => {
       ([arg]) => (arg as { queryKey?: unknown[] })?.queryKey?.[0],
     );
     expect(invalidatedRoots).toContain("artifacts");
-    expect(invalidatedRoots).toContain("researchArtifacts");
     expect(invalidatedRoots).toContain("homeDashboardSummary");
   });
 
@@ -1452,299 +1451,5 @@ describe("TutorDrawer", () => {
     fireEvent.doubleClick(handle);
     expect(useTutorDrawerStore.getState().panelWidth).toBe(DEFAULT_TUTOR_PANEL_WIDTH);
     expect(panel.style.width).toBe(`${DEFAULT_TUTOR_PANEL_WIDTH}px`);
-  });
-
-  it("isolates shared-paper sessions, new chat paperProjectId, AgentMemoryModal scope, and save-to-note across A -> B -> A project switches", async () => {
-    const { agentApi } = await import("@/lib/agentIpc");
-    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
-    vi.spyOn(api, "skillList").mockResolvedValue([]);
-    vi.spyOn(api, "providersList").mockResolvedValue([]);
-    vi.spyOn(api, "researchProjectList").mockResolvedValue([]);
-    const memoryListSpy = vi.spyOn(agentApi, "agentMemoriesList").mockResolvedValue([]);
-
-    const sessA: TutorSession = {
-      id: "sess_proj_A",
-      title: "Project A Discussion",
-      scopeType: "paper",
-      scopeId: "paper_P",
-      paperProjectId: "proj_A",
-      materialId: "m_paper_P",
-      kpId: null,
-      mistakeId: null,
-      artifactId: null,
-      providerId: null,
-      modelId: null,
-      createdAt: "2026-12-03T10:00:00.000Z",
-      updatedAt: "2026-12-03T10:00:00.000Z",
-    };
-    const sessB: TutorSession = {
-      ...sessA,
-      id: "sess_proj_B",
-      title: "Project B Discussion",
-      paperProjectId: "proj_B",
-    };
-    const sessLib: TutorSession = {
-      ...sessA,
-      id: "sess_lib",
-      title: "Unbound Library Discussion",
-      paperProjectId: null,
-    };
-    const createdSessB2: TutorSession = {
-      ...sessB,
-      id: "sess_proj_B_new",
-      title: "Project B New Chat",
-    };
-
-    const messagesBySession: Record<string, TutorMessage[]> = {
-      sess_proj_A: [
-        {
-          id: "u_a1",
-          sessionId: "sess_proj_A",
-          role: "user",
-          content: "Summarize under Project A",
-          citations: [],
-          citationsJson: null,
-          contextSnippet: null,
-          tokenIn: 0,
-          tokenOut: 0,
-          createdAt: "2026-12-03T10:00:00.000Z",
-        },
-        {
-          id: "a_a1",
-          sessionId: "sess_proj_A",
-          role: "assistant",
-          content: "Project A synthesis using ONLY_A hypothesis and GLOBAL rule.",
-          citations: [],
-          citationsJson: null,
-          contextSnippet: null,
-          tokenIn: 10,
-          tokenOut: 14,
-          createdAt: "2026-12-03T10:00:01.000Z",
-        },
-      ],
-      sess_proj_B: [
-        {
-          id: "u_b1",
-          sessionId: "sess_proj_B",
-          role: "user",
-          content: "Summarize under Project B",
-          citations: [],
-          citationsJson: null,
-          contextSnippet: null,
-          tokenIn: 0,
-          tokenOut: 0,
-          createdAt: "2026-12-03T10:00:00.000Z",
-        },
-        {
-          id: "a_b1",
-          sessionId: "sess_proj_B",
-          role: "assistant",
-          content: "Project B synthesis using ONLY_B hypothesis and GLOBAL rule.",
-          citations: [],
-          citationsJson: null,
-          contextSnippet: null,
-          tokenIn: 10,
-          tokenOut: 14,
-          createdAt: "2026-12-03T10:00:01.000Z",
-        },
-      ],
-      sess_lib: [
-        {
-          id: "a_lib1",
-          sessionId: "sess_lib",
-          role: "assistant",
-          content: "Library synthesis using GLOBAL rule only.",
-          citations: [],
-          citationsJson: null,
-          contextSnippet: null,
-          tokenIn: 10,
-          tokenOut: 10,
-          createdAt: "2026-12-03T10:00:01.000Z",
-        },
-      ],
-      sess_proj_B_new: [],
-    };
-
-    const allSessions: TutorSession[] = [sessA, sessB, sessLib];
-    vi.spyOn(api, "tutorSessionList").mockImplementation(async () => [...allSessions]);
-    vi.spyOn(api, "tutorSessionGet").mockImplementation(async (id: string) => {
-      const found = [...allSessions, createdSessB2].find((s) => s.id === id) ?? sessA;
-      return { session: found, messages: messagesBySession[id] ?? [] };
-    });
-    const createSpy = vi.spyOn(api, "tutorSessionCreate").mockImplementation(async () => {
-      allSessions.unshift(createdSessB2);
-      return createdSessB2;
-    });
-    const sendSpy = vi.spyOn(api, "tutorSend").mockResolvedValue({
-      streamId: "st_b_new",
-      userMessageId: "u_b2",
-      assistantMessageId: "a_b2",
-    } as TutorSendResult);
-    const saveNoteSpy = vi.spyOn(api, "tutorSaveToNote").mockResolvedValue({
-      summary: {
-        id: "art_proj_A_note",
-        courseId: "__research_library__",
-        materialId: "m_paper_P",
-        planId: null,
-        taskId: null,
-        skillId: "tutor.note",
-        stage: "research",
-        outputType: "markdown",
-        title: "Shared Paper P Note (Project A)",
-        outLang: "en-US",
-        detailTier: "standard",
-        createdAt: 1000,
-        updatedAt: 1000,
-      },
-      contentMd: "# Project A Note",
-      sectionIds: [],
-      citations: {},
-      metadataJson: JSON.stringify({ paperId: "paper_P", researchProjectId: "proj_A" }),
-    });
-
-    // 1. Open shared paper P in Project A -> selects sessA, hides sessB & sessLib
-    useTutorDrawerStore.getState().openTutor({
-      scopeType: "paper",
-      scopeId: "paper_P",
-      paperProjectId: "proj_A",
-      materialId: "m_paper_P",
-      label: "Shared Paper P",
-    });
-    renderWithProviders(<TutorDrawer />);
-
-    expect(await screen.findByText(/ONLY_A hypothesis/)).toBeInTheDocument();
-    expect(screen.queryByText(/ONLY_B hypothesis/)).not.toBeInTheDocument();
-    const selectA = screen.getByTestId("tutor-session-select") as HTMLSelectElement;
-    expect(selectA.value).toBe("sess_proj_A");
-    const optionTextsA = Array.from(selectA.options).map((o) => o.textContent);
-    expect(optionTextsA).toContain("Project A Discussion");
-    expect(optionTextsA).not.toContain("Project B Discussion");
-    expect(optionTextsA).not.toContain("Unbound Library Discussion");
-
-    // AgentMemoryModal defaults to research_project = proj_A
-    memoryListSpy.mockClear();
-    fireEvent.click(screen.getByTestId("tutor-memory-trigger-btn"));
-    await waitFor(() =>
-      expect(memoryListSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          scopeKind: "research_project",
-          scopeId: "proj_A",
-          includeGlobal: true,
-        }),
-      ),
-    );
-    fireEvent.keyDown(window, { key: "Escape" });
-
-    // 2. Switch shared paper P to Project B -> selects sessB, hides sessA & sessLib
-    act(() => {
-      useTutorDrawerStore.getState().openTutor({
-        scopeType: "paper",
-        scopeId: "paper_P",
-        paperProjectId: "proj_B",
-        materialId: "m_paper_P",
-        label: "Shared Paper P",
-      });
-    });
-
-    expect(await screen.findByText(/ONLY_B hypothesis/)).toBeInTheDocument();
-    expect(screen.queryByText(/ONLY_A hypothesis/)).not.toBeInTheDocument();
-    const selectB = screen.getByTestId("tutor-session-select") as HTMLSelectElement;
-    expect(selectB.value).toBe("sess_proj_B");
-    const optionTextsB = Array.from(selectB.options).map((o) => o.textContent);
-    expect(optionTextsB).toContain("Project B Discussion");
-    expect(optionTextsB).not.toContain("Project A Discussion");
-    expect(optionTextsB).not.toContain("Unbound Library Discussion");
-
-    // AgentMemoryModal re-keys to research_project = proj_B
-    memoryListSpy.mockClear();
-    fireEvent.click(screen.getByTestId("tutor-memory-trigger-btn"));
-    await waitFor(() =>
-      expect(memoryListSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          scopeKind: "research_project",
-          scopeId: "proj_B",
-          includeGlobal: true,
-        }),
-      ),
-    );
-    fireEvent.keyDown(window, { key: "Escape" });
-
-    // Starting a new session in Project B binds paperProjectId: "proj_B"
-    fireEvent.click(screen.getByTestId("tutor-new-session-btn"));
-    const composerB = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
-    fireEvent.change(composerB, { target: { value: "New question in Project B" } });
-    await waitFor(() => expect(screen.getByTestId("tutor-send-btn")).not.toBeDisabled());
-    fireEvent.click(screen.getByTestId("tutor-send-btn"));
-
-    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
-    expect(createSpy).toHaveBeenCalledWith(
-      expect.objectContaining({
-        scopeType: "paper",
-        scopeId: "paper_P",
-        paperProjectId: "proj_B",
-        materialId: "m_paper_P",
-      }),
-    );
-    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
-
-    // 3. Switch back to Project A (A -> B -> A) -> restores sessA and saves note bound to sessA
-    act(() => {
-      useTutorDrawerStore.getState().openTutor({
-        scopeType: "paper",
-        scopeId: "paper_P",
-        paperProjectId: "proj_A",
-        materialId: "m_paper_P",
-        label: "Shared Paper P",
-      });
-    });
-
-    expect(await screen.findByText(/ONLY_A hypothesis/)).toBeInTheDocument();
-    expect(screen.queryByText(/ONLY_B hypothesis/)).not.toBeInTheDocument();
-    expect((screen.getByTestId("tutor-session-select") as HTMLSelectElement).value).toBe(
-      "sess_proj_A",
-    );
-
-    const saveBtn = await screen.findByTestId("tutor-save-to-note-btn");
-    fireEvent.click(saveBtn);
-    await waitFor(() =>
-      expect(saveNoteSpy).toHaveBeenCalledWith({
-        sessionId: "sess_proj_A",
-        messageIds: null,
-      }),
-    );
-    expect(await screen.findByTestId("tutor-saved-note-banner")).toHaveTextContent(
-      "Shared Paper P Note (Project A)",
-    );
-
-    // 4. Unbound library context (paperProjectId: null) isolates sessLib and defaults memory scope to global
-    act(() => {
-      useTutorDrawerStore.getState().openTutor({
-        scopeType: "paper",
-        scopeId: "paper_P",
-        paperProjectId: null,
-        materialId: "m_paper_P",
-        label: "Shared Paper P",
-      });
-    });
-
-    expect(await screen.findByText(/Library synthesis using GLOBAL rule only/)).toBeInTheDocument();
-    const selectLib = screen.getByTestId("tutor-session-select") as HTMLSelectElement;
-    expect(selectLib.value).toBe("sess_lib");
-    const optionTextsLib = Array.from(selectLib.options).map((o) => o.textContent);
-    expect(optionTextsLib).toContain("Unbound Library Discussion");
-    expect(optionTextsLib).not.toContain("Project A Discussion");
-    expect(optionTextsLib).not.toContain("Project B Discussion");
-
-    memoryListSpy.mockClear();
-    fireEvent.click(screen.getByTestId("tutor-memory-trigger-btn"));
-    await waitFor(() =>
-      expect(memoryListSpy).toHaveBeenCalledWith(
-        expect.objectContaining({
-          scopeKind: "global",
-          scopeId: null,
-          includeGlobal: false,
-        }),
-      ),
-    );
   });
 });

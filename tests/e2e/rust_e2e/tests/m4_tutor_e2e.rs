@@ -1128,8 +1128,6 @@ async fn t1_m4b_01_interactive_templates_sandbox_and_html_export() {
             output_path: html_out.to_string_lossy().into_owned(),
             include_citations: false,
             title: None,
-            venue: None,
-            project_id: None,
         },
     )
     .await

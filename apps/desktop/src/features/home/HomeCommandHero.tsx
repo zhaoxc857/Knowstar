@@ -12,7 +12,6 @@ import {
   FileText,
   FileUp,
   Globe,
-  GraduationCap,
   ListTodo,
   Plus,
   Scissors,
@@ -574,13 +573,12 @@ export function HomeCommandHero({
           )}
         </form>
 
-        <div className="mt-4 grid w-full max-w-2xl grid-cols-3 gap-2 @min-[670px]/hero:flex @min-[670px]/hero:justify-center">
+        <div className="mt-4 grid w-full max-w-2xl grid-cols-2 gap-2 @min-[670px]/hero:flex @min-[670px]/hero:justify-center">
           {[
             { id: "importCourseware", icon: FileUp, run: () => navigate("/files") },
             { id: "reviewStudio", icon: BookOpenCheck, run: () => navigate("/review-studio") },
             { id: "quickClip", icon: Scissors, run: () => onOpenQuickClip({ mode: "markdown", courseId: selectedCourseId || null }) },
             { id: "newPlan", icon: CalendarPlus, run: () => navigate("/plans") },
-            { id: "researchLibrary", icon: GraduationCap, run: () => navigate("/research") },
           ].map(({ id, icon: Icon, run }) => (
             <button
               key={id}
@@ -598,19 +596,18 @@ export function HomeCommandHero({
             aria-expanded={showIdeas}
             aria-controls="home-ideas"
             onClick={() => setShowIdeas((open) => !open)}
-            className="inline-flex items-center justify-center gap-1 rounded-xl px-2 py-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="col-span-full inline-flex items-center justify-center gap-1 rounded-xl px-2 py-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
           >
             {t("home.hero.tryLabel")}
             <ChevronDown aria-hidden="true" className={cn("size-3.5", showIdeas && "rotate-180")} />
           </button>
         </div>
         <div id="home-ideas" hidden={!showIdeas} className="mt-3 w-full max-w-2xl">
-          <div className="grid grid-cols-2 gap-2">
+          <div className="grid grid-cols-1 gap-2 @min-[530px]/hero:grid-cols-3">
             {[
               { id: "reviewGuide", run: () => navigate("/review-studio") },
               { id: "clipArticle", run: () => onOpenQuickClip({ mode: "url", courseId: selectedCourseId || null }) },
               { id: "examSprint", run: () => navigate("/plans") },
-              { id: "paperScout", run: () => navigate("/research") },
             ].map(({ id, run }) => (
               <button
                 key={id}

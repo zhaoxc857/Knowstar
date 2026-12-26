@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 use crate::backup::snapshot::{BackupManifest, get_or_create_device_id};
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
-use crate::research::download::{
+use crate::download::{
     DownloadPolicy, build_pinned_client, is_global_ip, validate_and_resolve_url,
 };
 use crate::secrets::SecretStore;

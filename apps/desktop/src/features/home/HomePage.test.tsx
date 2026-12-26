@@ -136,7 +136,6 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     );
 
     expect(screen.queryByTestId("home-quick-import-card")).not.toBeInTheDocument();
-    expect(screen.queryByTestId("home-research-hub-card")).not.toBeInTheDocument();
     expect(screen.queryByTestId("home-stage-launcher-preview")).not.toBeInTheDocument();
   });
 
@@ -181,7 +180,6 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
       "home-pill-reviewStudio",
       "home-pill-quickClip",
       "home-pill-newPlan",
-      "home-pill-researchLibrary",
     ]) {
       expect(screen.getByTestId(pillId).tagName).toBe("BUTTON");
     }
@@ -197,7 +195,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     vi.setSystemTime(new Date(2026, 11, 13, 14, 30, 0));
     const second = renderWithProviders(<HomePage />);
     expect(screen.getByTestId("home-hero-greeting")).toHaveTextContent(
-      "下午好，接着研究什么？",
+      "下午好，接着学些什么？",
     );
     second.unmount();
 
@@ -328,7 +326,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
 
     const input = await screen.findByTestId("home-command-input");
     fireEvent.change(input, {
-      target: { value: "https://arxiv.org/abs/2305.14314" },
+      target: { value: "https://example.org/course" },
     });
 
     expect(await screen.findByTestId("home-composer-url-badge")).toHaveTextContent(
@@ -343,7 +341,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
       "true",
     );
     expect(screen.getByTestId("quick-clip-url-input")).toHaveValue(
-      "https://arxiv.org/abs/2305.14314",
+      "https://example.org/course",
     );
 
     // Verify window CustomEvent prefill updates QuickClipModal URL seamlessly
@@ -570,13 +568,10 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
           materialsCount: 42,
           plansCount: 3,
           artifactsCount: 19,
-          papersCount: 11,
-          researchProjectsCount: 2,
           activeTasksCount: 2,
           dueReviewCardsCount: 8,
           recentMaterials: [recentMaterial],
           recentArtifacts: [recentArtifact],
-          recentPapers: [],
         };
       }
       if (cmd === "plan_list") return [];
@@ -641,13 +636,10 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
           materialsCount: 2,
           plansCount: activePlans.length,
           artifactsCount: 1,
-          papersCount: 0,
-          researchProjectsCount: 0,
           activeTasksCount: 0,
           dueReviewCardsCount: dueCount,
           recentMaterials: [],
           recentArtifacts: [],
-          recentPapers: [],
         };
       }
       if (cmd === "course_list") return activeCourses;
@@ -813,13 +805,10 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
           materialsCount: 3,
           plansCount: 1,
           artifactsCount: 2,
-          papersCount: 0,
-          researchProjectsCount: 0,
           activeTasksCount: 0,
           dueReviewCardsCount: 0,
           recentMaterials: [],
           recentArtifacts: [],
-          recentPapers: [],
         };
       }
       if (cmd === "course_list") return [course];

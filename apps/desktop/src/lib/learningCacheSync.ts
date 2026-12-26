@@ -14,7 +14,7 @@
  * - `invalidateAfterReviewRating(qc: QueryClient): Promise<void>`
  * - `invalidateAfterFlashcardCreate(qc: QueryClient): Promise<void>`
  * - `invalidateAfterAgentTurn(qc: QueryClient): Promise<void>`
- * - `invalidateAfterArtifactMutation(qc: QueryClient, opts?: { includeResearch?: boolean }): Promise<void>`
+ * - `invalidateAfterArtifactMutation(qc: QueryClient): Promise<void>`
  * - `invalidateAfterMaterialOrCourseMutation(qc: QueryClient): Promise<void>`
  */
 
@@ -78,7 +78,7 @@ const BUILTIN_LEARNING_SKILL_KEYS: Readonly<Record<string, readonly string[]>> =
  * completes, or `null` if `skillId` is not one of the 14 builtin learning skills.
  *
  * Preserves `TaskDrawer.test.tsx` per-skill scoping invariants (e.g., `ks.learn.lecture-notes`
- * never invalidates `researchPapers`, `questions`, `flashcards`, or `knowledgePoints`).
+ * never invalidates `questions`, `flashcards`, or `knowledgePoints`).
  */
 export function getBuiltinLearningSkillInvalidationKeys(
   skillId: string,
@@ -255,12 +255,8 @@ export async function invalidateAfterAgentTurn(qc: QueryClient): Promise<void> {
  */
 export async function invalidateAfterArtifactMutation(
   qc: QueryClient,
-  opts?: { includeResearch?: boolean },
 ): Promise<void> {
   const keys: (readonly unknown[])[] = [["artifacts"], ["homeDashboardSummary"]];
-  if (opts?.includeResearch) {
-    keys.push(["researchArtifacts"]);
-  }
   await invalidateQueryKeys(qc, keys);
 }
 

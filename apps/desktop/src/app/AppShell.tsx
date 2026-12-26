@@ -10,7 +10,6 @@ import {
   Eye,
   EyeOff,
   FileText,
-  GraduationCap,
   Home,
   Languages,
   Layers,
@@ -101,19 +100,18 @@ const LEARNING_SUBLINKS = [
   { to: "/plans", key: "plans", icon: CalendarCheck },
 ] as const;
 
-type TopSpaceId = "home" | "learning" | "research" | "assistant" | "extensions";
+type TopSpaceId = "home" | "learning" | "assistant" | "extensions";
 
 const PRIMARY_SPACES: ReadonlyArray<{
   key: TopSpaceId;
   to: string;
-  labelKey: `nav.spaces.${"home" | "learningHub" | "research" | "aiAssistant" | "extensions"}`;
+  labelKey: `nav.spaces.${"home" | "learningHub" | "aiAssistant" | "extensions"}`;
   ariaLabelKey?: "nav.playground" | "nav.skills";
   icon: typeof Home;
   end?: boolean;
 }> = [
   { key: "home", to: "/", labelKey: "nav.spaces.home", icon: Home, end: true },
   { key: "learning", to: "/courses", labelKey: "nav.spaces.learningHub", icon: Layers },
-  { key: "research", to: "/research", labelKey: "nav.spaces.research", icon: GraduationCap },
   {
     key: "assistant",
     to: "/playground",
@@ -309,9 +307,6 @@ export function AppShell() {
     }
     if (p.startsWith("/plans")) {
       return { label: t("nav.spaces.learningHub"), subLabel: t("nav.plans"), icon: CalendarCheck };
-    }
-    if (p.startsWith("/research")) {
-      return { label: t("nav.spaces.research"), subLabel: null, icon: GraduationCap };
     }
     if (p.startsWith("/skills")) {
       return { label: t("nav.spaces.extensions"), subLabel: null, icon: Puzzle };

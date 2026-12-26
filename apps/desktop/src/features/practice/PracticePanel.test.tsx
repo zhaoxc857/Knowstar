@@ -135,6 +135,168 @@ describe("PracticePanel", () => {
     });
   });
 
+  const cold = {
+    priority: 5, guidance: { action: "diagnose" }, distinctQuestions: 0,
+    firstTryCorrect: 0, latestCorrect: 0, recommendation: null, strategy: null,
+  };
+  const repair = {
+    priority: 0, guidance: { action: "contrast", missed: 2, sampled: 3 },
+    distinctQuestions: 8, firstTryCorrect: 3, latestCorrect: 5,
+    recommendation: { goal: "repair", difficulty: "basic", count: 3 },
+    strategy: { method: "teachback", level: "basic", correct: 4, total: 4, windowDays: 14 },
+  };
+  const graph = {
+    courseId: "c1", edges: [],
+    nodes: [
+      { id: "kp-2", title: "Determinants", importance: 5, masteryScore: 0, practiceInsight: cold },
+      { id: "kp-1", title: "Eigenvalues", importance: 4, masteryScore: 0.5, practiceInsight: repair },
+    ],
+  };
+  const topics = [...KPS, { ...KPS[0], id: "kp-2", title: "Determinants" }];
+  const panel = <PracticePanel scopeKind="course" scopeId="c1" courseId="c1" materials={[MATERIAL]} />;
+
+  it("visualizes strategy evidence and starts only matching bank questions, including secondary topics", async () => {
+    const bank = [
+      { ...Q_OBJ, id: "other", kpId: "kp-2", kpIds: ["kp-2"] },
+      Q_SUBJ,
+      { ...Q_OBJ, kpId: "kp-2", kpIds: ["kp-2", "kp-1"] },
+    ];
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return topics;
+      if (cmd === "knowledge_graph_get") return graph;
+      if (cmd === "questions_list") return bank;
+      if (cmd === "question_get") return bank.find((q) => q.id === (args as { questionId: string }).questionId);
+      if (cmd === "attempts_list") return [];
+    });
+    renderWithProviders(panel);
+    const card = within(await screen.findByRole("region", { name: "学习策略" }));
+    expect(card.getByText("Eigenvalues")).toBeVisible();
+    expect(card.getByText(/最近 3 道不同题目中，有 2 道/)).toBeVisible();
+    const first = card.getByRole("progressbar", { name: "首答正确" });
+    expect(first).toHaveAttribute("aria-valuenow", "3");
+    expect(first).toHaveAttribute("aria-valuemax", "8");
+    expect(first.firstElementChild).toHaveStyle({ width: "37.5%" });
+    expect(card.getByRole("progressbar", { name: "最近一次正确" })).toHaveAttribute("aria-valuenow", "5");
+    expect(card.getByText(/近 14 天.*复述.*4\/4/)).toBeVisible();
+    fireEvent.click(card.getByRole("button", { name: /练习题库中的 1 道题/ }));
+    expect(await screen.findByTestId("quiz-question-q-obj")).toBeVisible();
+    expect(screen.getByTestId("quiz-next-btn")).toBeDisabled();
+  });
+
+  it("applies a strategy only on request and keeps the manual settings available", async () => {
+    const generated: PracticeGenerateRequest[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return topics;
+      if (cmd === "knowledge_graph_get") return graph;
+      if (cmd === "questions_list") return [];
+      if (cmd === "practice_generate") {
+        generated.push((args as { req: PracticeGenerateRequest }).req);
+        return makeTask("strategy");
+      }
+    });
+    renderWithProviders(panel);
+    await screen.findByRole("region", { name: "学习策略" });
+    fireEvent.click(screen.getByTestId("practice-tool-generate"));
+    fireEvent.click(screen.getByTestId("practice-difficulty-challenge"));
+    fireEvent.change(screen.getByLabelText("题目数量"), { target: { value: "9" } });
+    fireEvent.click(screen.getByTestId("practice-tool-generate"));
+    fireEvent.click(await screen.findByRole("button", { name: "填入出题建议" }));
+    expect(screen.getByLabelText("题目数量")).toHaveValue(3);
+    expect(screen.getByTestId("practice-difficulty-basic")).toHaveAttribute("aria-pressed", "true");
+    expect(generated).toHaveLength(0);
+    fireEvent.click(screen.getByTestId("practice-generate-btn"));
+    await waitFor(() => expect(generated).toHaveLength(1));
+    expect(generated[0]).toMatchObject({
+      scopeKind: "course", scopeId: "c1", kpIds: ["kp-1"], difficulty: "basic", count: 3,
+    });
+    fireEvent.click(screen.getByRole("button", { name: "恢复手动设置" }));
+    expect(screen.getByLabelText("题目数量")).toHaveValue(9);
+    expect(screen.getByTestId("practice-difficulty-challenge")).toHaveAttribute("aria-pressed", "true");
+  });
+
+  it("refreshes the strategy after a graded quiz without replacing manual generation settings", async () => {
+    let graded = false;
+    const qc = createTestQueryClient();
+    qc.setDefaultOptions({ queries: { staleTime: Infinity, retry: false } });
+    mockIPC((cmd) => {
+      if (cmd === "knowledge_points_list") return KPS;
+      if (cmd === "questions_list") return [Q_OBJ];
+      if (cmd === "knowledge_graph_get") {
+        const insight = graded
+          ? { ...cold, guidance: { action: "practice" }, distinctQuestions: 1, firstTryCorrect: 1, latestCorrect: 1 }
+          : cold;
+        return { ...graph, nodes: [{ ...graph.nodes[1], practiceInsight: insight }] };
+      }
+      if (cmd === "question_get") return Q_OBJ;
+      if (cmd === "attempts_list") return [];
+      if (cmd === "question_submit_attempt") {
+        graded = true;
+        return {
+          id: "attempt", questionId: Q_OBJ.id, isCorrect: true, score: 1, maxScore: 1,
+          feedback: "OK", gradingMode: "objective", rubricBreakdown: [],
+        };
+      }
+    });
+    render(<QueryClientProvider client={qc}><MemoryRouter>{panel}</MemoryRouter></QueryClientProvider>);
+    await screen.findByRole("region", { name: "学习策略" });
+    fireEvent.click(screen.getByTestId("practice-tool-generate"));
+    fireEvent.change(screen.getByLabelText("题目数量"), { target: { value: "8" } });
+    fireEvent.click(screen.getByTestId("practice-tool-generate"));
+    fireEvent.click(await screen.findByRole("button", { name: "练习题库中的 1 道题" }));
+    fireEvent.click((await screen.findAllByRole("radio"))[0]);
+    fireEvent.click(screen.getByTestId("quiz-submit-btn"));
+    expect(await screen.findByTestId("quiz-latest-result")).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "返回题库" }));
+    expect(await screen.findByRole("progressbar", { name: "首答正确" })).toHaveAttribute("aria-valuenow", "1");
+    fireEvent.click(screen.getByRole("button", { name: "设为出题知识点" }));
+    expect(screen.getByLabelText("题目数量")).toHaveValue(8);
+  });
+
+  it("blocks a stale strategy draft if the selected topic is removed before generation", async () => {
+    const qc = createTestQueryClient();
+    mockIPC((cmd) => {
+      if (cmd === "knowledge_points_list") return topics;
+      if (cmd === "knowledge_graph_get") return graph;
+      if (cmd === "questions_list") return [];
+    });
+    render(<QueryClientProvider client={qc}><MemoryRouter>{panel}</MemoryRouter></QueryClientProvider>);
+    fireEvent.click(await screen.findByRole("button", { name: "填入出题建议" }));
+    await act(async () => {
+      qc.setQueryData(["knowledgePoints", { courseId: "c1", materialId: null }], [topics[1]]);
+    });
+    await waitFor(() => expect(screen.getByTestId("practice-generate-btn")).toBeDisabled());
+    expect(screen.getByText(/所选知识点已不可用/)).toBeVisible();
+    fireEvent.click(screen.getByRole("button", { name: "恢复手动设置" }));
+    expect(screen.getByTestId("practice-generate-btn")).toBeEnabled();
+  });
+
+  it("scopes strategy to the selected topic and clears it on a scope switch without claiming a cold-start score", async () => {
+    await i18n.changeLanguage("en-US");
+    const queries: unknown[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_points_list") return topics;
+      if (cmd === "knowledge_graph_get") {
+        queries.push(args);
+        if ((args as { planId?: string }).planId) return { courseId: "", nodes: [], edges: [] };
+        return graph;
+      }
+      if (cmd === "questions_list") return [];
+    });
+    const { rerender } = renderWithProviders(
+      <PracticePanel scopeKind="material" scopeId="mat-1" materialId="mat-1"
+        courseId="c1" materials={[MATERIAL]} initialKpId="kp-2" />,
+    );
+    const card = within(await screen.findByRole("region", { name: "Study strategy" }));
+    expect(card.getByText("Determinants")).toBeVisible();
+    expect(card.getByText(/Try one short question/)).toBeVisible();
+    expect(card.queryByRole("progressbar")).toBeNull();
+    expect(card.queryByText(/0%|4\/4|weak/i)).toBeNull();
+    expect(queries).toEqual([{ materialId: "mat-1" }]);
+    rerender(<PracticePanel scopeKind="plan" scopeId="p2" planId="p2" materials={[MATERIAL]} />);
+    expect(screen.queryByRole("region", { name: "Study strategy" })).toBeNull();
+    await waitFor(() => expect(queries).toEqual([{ materialId: "mat-1" }, { planId: "p2" }]));
+  });
+
   it("generates tiered questions, imports exams via file/material, filters bank, and deletes questions", async () => {
     let bank = [Q_OBJ, Q_SUBJ];
     const genReqs: PracticeGenerateRequest[] = [];
@@ -794,7 +956,7 @@ describe("PracticePanel", () => {
 
     const bioQ: QuestionView = {
       ...Q_OBJ,
-      id: "q-bio-academic",
+      id: "q-bio-course",
       kind: "single_choice",
       stem: "Which model organism or standard fits?",
       options: academicOptions,
@@ -808,10 +970,10 @@ describe("PracticePanel", () => {
     });
 
     renderWithProviders(
-      <QuizRunner questionIds={["q-bio-academic"]} kpById={new Map()} onBackToBank={() => {}} />,
+      <QuizRunner questionIds={["q-bio-course"]} kpById={new Map()} onBackToBank={() => {}} />,
     );
 
-    const card = await screen.findByTestId("quiz-question-q-bio-academic");
+    const card = await screen.findByTestId("quiz-question-q-bio-course");
     expect(within(card).getByText("E. coli")).toBeInTheDocument();
     expect(within(card).getByText("e.g. bacteriophage lambda")).toBeInTheDocument();
     expect(within(card).getByText("C. elegans")).toBeInTheDocument();

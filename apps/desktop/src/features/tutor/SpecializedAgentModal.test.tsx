@@ -885,9 +885,9 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
         event: { kind: "text_delta", turn: 1, delta: "LEAKED_OTHER_SESSION" },
       });
       dispatchAgentStreamEvent({
-        taskId: "research_task_1",
-        agentId: "literature-scout",
-        event: { kind: "text_delta", turn: 1, delta: "LEAKED_RESEARCH_TASK" },
+        taskId: "other_task_1",
+        agentId: "feynman-examiner",
+        event: { kind: "text_delta", turn: 1, delta: "LEAKED_OTHER_TASK" },
       });
     });
     expect(screen.queryByTestId("agent-live-stream")).not.toBeInTheDocument();

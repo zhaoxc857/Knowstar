@@ -7,8 +7,8 @@ use crate::error::{AppError, AppResult};
 use crate::providers;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::{
-    ResolvedRoleTarget, build_paper_map_items, parse_model_role, plan_section_batches,
-    resolve_role_target, resolve_scope_context_with_options_and_papers,
+    ResolvedRoleTarget, parse_model_role, plan_section_batches,
+    resolve_role_target, resolve_scope_context_with_options,
 };
 use crate::skills::loader::{SkillStepDef, StepKind, get_skill_bundle, resolve_addon_skill_guidance};
 use crate::skills::template::{eval_when, resolve_out_lang};
@@ -56,16 +56,6 @@ pub fn estimate_skill_cost_with_addons(
     req: &RunSkillRequest,
     addon_skill_ids: Option<&[String]>,
 ) -> AppResult<CostEstimate> {
-    estimate_skill_cost_with_addons_and_papers(conn, secrets, req, addon_skill_ids, None)
-}
-
-pub fn estimate_skill_cost_with_addons_and_papers(
-    conn: &Connection,
-    secrets: &dyn crate::secrets::SecretStore,
-    req: &RunSkillRequest,
-    addon_skill_ids: Option<&[String]>,
-    paper_ids: Option<&[String]>,
-) -> AppResult<CostEstimate> {
     let skill = get_skill_bundle(conn, &req.skill_id)?;
     if !skill.definition.scope.iter().any(|s| s == &req.scope_kind) {
         return Err(AppError::invalid_input(format!(
@@ -95,25 +85,15 @@ pub fn estimate_skill_cost_with_addons_and_papers(
     let detail = crate::tasks::runner::resolve_detail_param(&skill.definition, req)?;
 
     let allow_empty_materials =
-        matches!(skill.definition.stage.as_str(), "mistakes" | "review" | "research")
+        matches!(skill.definition.stage.as_str(), "mistakes" | "review")
             && skill.definition.id != "ks.review.study-guide";
-    let scope = resolve_scope_context_with_options_and_papers(
+    let scope = resolve_scope_context_with_options(
         conn,
         &req.scope_kind,
         &req.scope_id,
         req.section_ids.as_deref(),
         allow_empty_materials,
-        paper_ids,
     )?;
-    if skill.definition.id == "ks.research.compare-matrix"
-        && !(2..=50).contains(&scope.paper_ids.len())
-    {
-        return Err(AppError::invalid_input(format!(
-            "ks.research.compare-matrix requires 2 to 50 selected papers (got {})",
-            scope.paper_ids.len()
-        )));
-    }
-
     let main_target = resolve_role_target(conn, secrets, ModelRole::Main)?;
     let reasoner_target = if detail == "deep" {
         resolve_role_target(conn, secrets, ModelRole::Reasoner).ok()
@@ -132,7 +112,7 @@ pub fn estimate_skill_cost_with_addons_and_papers(
         matches!(
             s.step_use,
             StepKind::Parallel | StepKind::Checkpoint | StepKind::AgentLoop
-        ) || (s.step_use == StepKind::Map && s.over.as_deref() == Some("papers"))
+        )
             || (s.step_use == StepKind::Reduce
                 && s.with.get("mode").and_then(|v| v.as_str()) == Some("llm_synthesize"))
     });
@@ -194,9 +174,7 @@ pub fn estimate_skill_cost_with_addons_and_papers(
             match step.step_use {
                 StepKind::Map => {
                     let over = step.over.as_deref().unwrap_or("sections");
-                    let items = if over == "papers" {
-                        build_paper_map_items(conn, &scope)?
-                    } else if over == "batches" {
+                    let items = if over == "batches" {
                         let max_tokens = step
                             .with
                             .get("max_batch_tokens")
@@ -237,11 +215,7 @@ pub fn estimate_skill_cost_with_addons_and_papers(
                             .get(from_id)
                             .copied()
                             .unwrap_or(content_tokens);
-                        let item_count = scope
-                            .paper_ids
-                            .len()
-                            .max(scope.sections.len())
-                            .max(1) as u64;
+                        let item_count = scope.sections.len().max(1) as u64;
                         let p = mapped_in + 600;
                         let c = match detail.as_str() {
                             "brief" => (item_count * 180).max(500),
@@ -604,165 +578,14 @@ mod tests {
     }
 
     #[test]
-    fn estimator_recognizes_check_step_alias_and_estimates_parallel_and_map_papers_dags() {
+    fn estimator_recognizes_check_step_alias() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
-        crate::skills::seed_research_skills(&conn).unwrap();
-        crate::skills::seed_community_skills(&conn).unwrap();
-        let secrets = MemoryStore::new();
-
-        let prov = upsert_provider(
-            &conn,
-            &secrets,
-            ProviderInput {
-                id: None,
-                name: "OpenAI".to_string(),
-                kind: ProviderKind::OpenaiCompatible,
-                base_url: "https://api.openai.com/v1".to_string(),
-                api_key: Some("sk-test".to_string()),
-            },
-        )
-        .unwrap();
-        let mut roles = HashMap::new();
-        roles.insert(
-            ModelRole::Fast,
-            ModelRef {
-                provider_id: prov.id.clone(),
-                model: "gpt-4o-mini".to_string(),
-            },
-        );
-        roles.insert(
-            ModelRole::Main,
-            ModelRef {
-                provider_id: prov.id.clone(),
-                model: "gpt-4o".to_string(),
-            },
-        );
-        roles.insert(
-            ModelRole::Reasoner,
-            ModelRef {
-                provider_id: prov.id,
-                model: "o4-mini".to_string(),
-            },
-        );
-        set_settings(
-            &conn,
-            &AppSettings {
-                roles,
-                ..AppSettings::default()
-            },
-        )
-        .unwrap();
-
         // 1. Verify lecture-notes `id: check` is recognized as a fact-check step
         let ln_bundle = get_skill_bundle(&conn, "ks.learn.lecture-notes").unwrap();
         assert!(
             skill_has_fact_check_step(&ln_bundle.definition.steps),
             "expected lecture-notes 'check' step to be recognized as fact-check"
         );
-
-        // 2. Peer-review standard (single-pass reasoner) vs deep (3-persona parallel + meta-review)
-        let paper = crate::research::research_paper_create(
-            &conn,
-            crate::research::PaperCreateInput {
-                title: "Scaling Laws for Neural Language Models".to_string(),
-                authors: Some(vec!["Jared Kaplan".to_string()]),
-                year: Some(2020),
-                abstract_text: Some("We study empirical scaling laws for language model performance.".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let std_est = estimate_skill_cost(
-            &conn,
-            &secrets,
-            &RunSkillRequest {
-                skill_id: "ks.research.peer-review".to_string(),
-                scope_kind: "paper".to_string(),
-                scope_id: paper.id.clone(),
-                section_ids: None,
-                detail: Some("standard".to_string()),
-                out_lang: Some("en-US".to_string()),
-                custom_prompt: None,
-                title: None,
-            },
-        )
-        .unwrap();
-        let deep_est = estimate_skill_cost(
-            &conn,
-            &secrets,
-            &RunSkillRequest {
-                skill_id: "ks.research.peer-review".to_string(),
-                scope_kind: "paper".to_string(),
-                scope_id: paper.id.clone(),
-                section_ids: None,
-                detail: Some("deep".to_string()),
-                out_lang: Some("en-US".to_string()),
-                custom_prompt: None,
-                title: None,
-            },
-        )
-        .unwrap();
-
-        assert_eq!(std_est.step_count, 2); // ctx + review
-        assert_eq!(std_est.role_used, "reasoner");
-        assert!(std_est.estimated_cost_cny > 0.0, "OpenAI o4-mini cost should be non-zero");
-
-        assert_eq!(deep_est.step_count, 5); // ctx + 3 parallel critics + meta_review
-        assert_eq!(deep_est.role_used, "main+reasoner");
-        assert!(deep_est.prompt_tokens > std_est.prompt_tokens * 2);
-        assert!(deep_est.estimated_cost_cny > std_est.estimated_cost_cny * 2.0);
-
-        // 3. Compare-matrix supports up to 50 papers (lifted from 12) and uses fast+main Map-Reduce
-        let proj = crate::research::research_project_upsert(
-            &conn,
-            crate::research::ResearchProjectInput {
-                id: None,
-                title: "LLM Scaling Survey".to_string(),
-                description: None,
-                field: None,
-                tags: None,
-                status: None,
-            },
-        )
-        .unwrap();
-        let mut paper_ids = Vec::new();
-        for i in 0..15 {
-            let p = crate::research::research_paper_create(
-                &conn,
-                crate::research::PaperCreateInput {
-                    project_id: Some(proj.id.clone()),
-                    title: format!("Paper {i}"),
-                    year: Some(2024),
-                    abstract_text: Some(format!("Abstract for paper {i}.")),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            paper_ids.push(p.id);
-        }
-
-        let cm_est = estimate_skill_cost_with_addons_and_papers(
-            &conn,
-            &secrets,
-            &RunSkillRequest {
-                skill_id: "ks.research.compare-matrix".to_string(),
-                scope_kind: "research_project".to_string(),
-                scope_id: proj.id,
-                section_ids: None,
-                detail: None,
-                out_lang: Some("en-US".to_string()),
-                custom_prompt: None,
-                title: None,
-            },
-            None,
-            Some(&paper_ids),
-        )
-        .unwrap();
-        // 15 papers * (ctx + extract) + 1 reduce = 31 steps
-        assert_eq!(cm_est.step_count, 31);
-        assert_eq!(cm_est.role_used, "fast+main");
-        assert!(cm_est.estimated_cost_cny > 0.0);
     }
 }

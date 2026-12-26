@@ -154,6 +154,67 @@ fn observed_at(conn: &Connection, now: i64) -> Option<Observation> {
 }
 
 #[test]
+fn graph_practice_insight_tracks_distinct_items_and_supported_follow_ups_only() {
+    use crate::learning::mastery::knowledge_graph_get;
+    use serde_json::json;
+
+    let conn = history(true, &[0, 2, 4, 6].map(|days| (days, "teachback", false)));
+    let now = crate::db::now_millis() - 1_000;
+    for table in ["attempt", "learning_evidence"] {
+        conn.execute(
+            &format!("UPDATE {table} SET created_at = created_at + ?1"),
+            [now - NOW],
+        )
+        .unwrap();
+    }
+    let course_id: String = conn
+        .query_row("SELECT course_id FROM knowledge_point", [], |r| r.get(0))
+        .unwrap();
+    conn.execute(
+        "INSERT INTO knowledge_point(id,course_id,title,created_at,updated_at)
+         VALUES ('new',?1,'Untested',1,1)",
+        [&course_id],
+    )
+    .unwrap();
+    let insight = |id: &str| {
+        let graph = knowledge_graph_get(&conn, &course_id).unwrap();
+        let node = graph.nodes.iter().find(|n| n.id == id).unwrap();
+        json!(node)["practiceInsight"].clone()
+    };
+    assert_eq!(
+        insight("new"),
+        json!({
+            "priority": 5, "guidance": {"action": "diagnose"},
+            "distinctQuestions": 0, "firstTryCorrect": 0, "latestCorrect": 0,
+            "strategy": null, "recommendation": null
+        })
+    );
+    assert_eq!(
+        insight("topic"),
+        json!({
+            "priority": 0, "guidance": {"action":"contrast","missed":3,"sampled":3},
+            "distinctQuestions": 20, "firstTryCorrect": 16, "latestCorrect": 16,
+            "strategy": {"method":"teachback","level":"basic","correct":0,"total":4,"windowDays":14},
+            "recommendation": {"goal":"repair","difficulty":"basic","count":3}
+        })
+    );
+    conn.execute("UPDATE attempt SET deleted_at=?1 WHERE id <> 'q0'", [now])
+        .unwrap();
+    conn.execute(
+        "INSERT INTO attempt(id,question_id,answer_json,is_correct,score,created_at,updated_at)
+         VALUES ('retry','q0','private answer',1,1,?1,?1)",
+        [now + 1],
+    )
+    .unwrap();
+    let retry = insight("topic");
+    assert_eq!(retry["distinctQuestions"], 1);
+    assert_eq!(retry["firstTryCorrect"], 0);
+    assert_eq!(retry["latestCorrect"], 1);
+    assert!(retry["strategy"].is_null());
+    assert!(retry["recommendation"].is_null());
+}
+
+#[test]
 fn fresh_evidence_expires_per_method_and_difficulty_even_without_new_writes() {
     let conn = history(true, &[(0, "teachback", true), (6, "teachback", true)]);
     assert!(observed_at(&conn, NOW).is_some());

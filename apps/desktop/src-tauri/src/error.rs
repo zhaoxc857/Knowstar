@@ -202,24 +202,6 @@ impl AppError {
         )
     }
 
-    pub fn research_project_not_found(id: &str) -> Self {
-        Self::new(
-            "research_project_not_found",
-            format!("Research project not found: {id}"),
-        )
-    }
-
-    pub fn paper_not_found(id: &str) -> Self {
-        Self::new("paper_not_found", format!("Paper not found: {id}"))
-    }
-
-    pub fn paper_note_not_found(id: &str) -> Self {
-        Self::new(
-            "paper_note_not_found",
-            format!("Paper note not found: {id}"),
-        )
-    }
-
     pub fn ssrf_blocked(reason: impl std::fmt::Display) -> Self {
         Self::new(
             "ssrf_blocked",
@@ -241,34 +223,12 @@ impl AppError {
         )
     }
 
-    pub fn bibtex_parse_failed(reason: impl std::fmt::Display) -> Self {
-        Self::new(
-            "bibtex_parse_failed",
-            format!("Failed to parse bibliography entries: {reason}"),
-        )
-    }
-
-    pub fn zotero_import_failed(reason: impl std::fmt::Display) -> Self {
-        Self::new(
-            "zotero_import_failed",
-            format!("Zotero import failed: {reason}"),
-        )
-    }
-
     pub fn backup_busy(message: impl Into<String>) -> Self {
         Self::new("backup_busy", message)
     }
 
     pub fn backup_rollback_incomplete(message: impl Into<String>) -> Self {
         Self::new("backup_rollback_incomplete", message)
-    }
-
-    pub fn dataset_spec_frozen(message: impl Into<String>) -> Self {
-        Self::new("dataset_spec_frozen", message)
-    }
-
-    pub fn dataset_spec_conflict(message: impl Into<String>) -> Self {
-        Self::new("dataset_spec_conflict", message)
     }
 }
 

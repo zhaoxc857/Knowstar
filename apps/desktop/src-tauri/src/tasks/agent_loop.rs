@@ -4,7 +4,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use tokio_util::sync::CancellationToken;
 
-use crate::agents::{AgentBudgets, AgentDomain, AgentRegistry, is_auditor_forbidden_tool};
+use crate::agents::{AgentBudgets, AgentRegistry};
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::llm::{
@@ -12,10 +12,6 @@ use crate::llm::{
     ToolCompletionResponse, ToolStreamEvent, Usage,
 };
 use crate::providers;
-use crate::research::epistemic::{
-    EpistemicMode, EpistemicValidationReport, build_epistemic_contract_block,
-    validate_epistemic_output,
-};
 use crate::settings::ModelRole;
 use crate::skills::executor::{ScopeContext, parse_model_role, resolve_role_target};
 use crate::skills::loader::SkillStepDef;
@@ -90,7 +86,6 @@ pub struct AgentLoopRequest {
     pub budgets_override: Option<AgentBudgets>,
     pub temperature: Option<f32>,
     pub max_tokens_per_turn: Option<u32>,
-    pub epistemic_mode: Option<EpistemicMode>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -120,8 +115,6 @@ pub struct AgentLoopOutcome {
     pub total_tokens: u64,
     pub cost_cny: f64,
     pub tool_trace: Vec<AgentToolTraceEntry>,
-    #[serde(default)]
-    pub epistemic_report: Option<EpistemicValidationReport>,
 }
 
 fn build_static_mode_only_context(full_ctx: &serde_json::Value) -> serde_json::Value {
@@ -129,24 +122,18 @@ fn build_static_mode_only_context(full_ctx: &serde_json::Value) -> serde_json::V
         return serde_json::json!({});
     };
     let mut static_map = serde_json::Map::new();
-    for key in ["advisorMode", "defenseMode"] {
-        if let Some(val) = obj.get(key) {
-            static_map.insert(key.to_string(), val.clone());
-        }
+    if let Some(val) = obj.get("defenseMode") {
+        static_map.insert("defenseMode".into(), val.clone());
     }
     serde_json::Value::Object(static_map)
 }
 
-/// Stabilizes `messages[0]` (`ChatRole::System`) so it contains ONLY deterministic static agent
-/// instructions (zero timestamps, zero mutable counters, zero dynamic blackboard blobs) for 100%
-/// LLM server-side KV-cache hits across turns and sessions, while relocating `<epistemic_contract>`,
-/// `<scoped_agent_memories>`, and dynamic pre-hydrated context cleanly into `messages[1]` (`ChatRole::User`).
+/// Keep the system prefix stable across sessions and put dynamic context into the user turn.
 pub fn build_stabilized_initial_messages(
     registry: &AgentRegistry,
     agent_id: &str,
     out_lang: &str,
     prompt_context: &serde_json::Value,
-    epistemic_mode: Option<EpistemicMode>,
     scoped_memories_block: &str,
 ) -> AppResult<Vec<ToolChatMessage>> {
     let full_rendered = registry.render_prompt(agent_id, out_lang, prompt_context)?;
@@ -187,9 +174,6 @@ pub fn build_stabilized_initial_messages(
         };
 
     let mut user_sections: Vec<String> = Vec::new();
-    if let Some(mode) = epistemic_mode {
-        user_sections.push(build_epistemic_contract_block(mode, out_lang));
-    }
     if !scoped_memories_block.trim().is_empty() {
         user_sections.push(format!(
             "<scoped_agent_memories>\n{}\n</scoped_agent_memories>",
@@ -403,7 +387,6 @@ fn extract_memory_query_from_context(ctx: &serde_json::Value) -> String {
         "goal",
         "sectionTitle",
         "focus",
-        "manuscriptSection",
         "title",
         "problem",
         "prompt",
@@ -452,88 +435,7 @@ fn distill_post_run_memories(
     };
 
     for (tool_name, val) in structured_outputs {
-        match (agent_id, tool_name.as_str()) {
-            ("research-design-advisor", "propose_charter_patch") => {
-                if val.get("applied").and_then(|v| v.as_bool()) == Some(true)
-                    && let Some(hyps) = val
-                        .get("proposedPatch")
-                        .and_then(|p| p.get("hypotheses"))
-                    && !hyps.is_null()
-                {
-                    let summary = truncate_chars(
-                        &serde_json::to_string(hyps).unwrap_or_default(),
-                        900,
-                    );
-                    if !summary.is_empty() && summary != "[]"
-                        && let Ok(rec) = upsert_agent_memory(
-                            conn,
-                            AgentMemoryUpsertInput {
-                                id: None,
-                                scope_kind: scope.as_str().to_string(),
-                                scope_id: scope_id_opt.clone(),
-                                category: Some("hypothesis".to_string()),
-                                memory_key: Some("charter_hypotheses".to_string()),
-                                content: format!("Active Charter Hypotheses: {summary}"),
-                                source_agent_id: Some(agent_id.to_string()),
-                                confidence: Some(0.9),
-                                pinned: None,
-                            },
-                        )
-                    {
-                        saved_records.push(rec);
-                    }
-                }
-            }
-            ("dataset-architect", "upsert_dataset_spec") => {
-                if let Some(spec) = val.get("spec") {
-                    let status = spec
-                        .get("status")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("draft");
-                    let name = spec
-                        .get("name")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("dataset");
-                    if matches!(status, "validated" | "frozen")
-                        && let Some(spec_id) = spec
-                            .get("id")
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    {
-                        let role = spec
-                            .get("role")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("primary");
-                        let split = spec
-                            .get("splitStrategy")
-                            .map(|s| serde_json::to_string(s).unwrap_or_default())
-                            .unwrap_or_default();
-                        if let Ok(rec) = upsert_agent_memory(
-                            conn,
-                            AgentMemoryUpsertInput {
-                                id: None,
-                                scope_kind: scope.as_str().to_string(),
-                                scope_id: scope_id_opt.clone(),
-                                category: Some("dataset_spec".to_string()),
-                                memory_key: Some(format!("dataset_{spec_id}")),
-                                content: truncate_chars(
-                                    &format!(
-                                        "Dataset '{name}' (role={role}, status={status}): split={split}"
-                                    ),
-                                    900,
-                                ),
-                                source_agent_id: Some(agent_id.to_string()),
-                                confidence: Some(0.92),
-                                pinned: None,
-                            },
-                        ) {
-                            saved_records.push(rec);
-                        }
-                    }
-                }
-            }
-            (_, "update_mistake_root_cause") => {
+        if tool_name == "update_mistake_root_cause" {
                 let flawed = val
                     .get("flawedRule")
                     .and_then(|v| v.as_str())
@@ -569,8 +471,6 @@ fn distill_post_run_memories(
                         saved_records.push(rec);
                     }
                 }
-            }
-            _ => {}
         }
     }
     saved_records
@@ -692,7 +592,6 @@ fn apply_tool_dispatch_outcome(
     dispatch_res: AppResult<ToolOutput>,
     messages: &mut Vec<ToolChatMessage>,
     tool_trace: &mut Vec<AgentToolTraceEntry>,
-    observed_tool_outputs: &mut Vec<String>,
     structured_mutation_outputs: &mut Vec<(String, serde_json::Value)>,
     denied_tool_calls: &mut u32,
     on_event: &Option<AgentLiveEmitter>,
@@ -700,11 +599,10 @@ fn apply_tool_dispatch_outcome(
     match dispatch_res {
         Ok(output) => {
             let bounded = truncate_chars(&output.content, MAX_TOOL_RESULT_CHARS_FOR_LLM);
-            if !output.is_error {
-                observed_tool_outputs.push(bounded.clone());
-                if let Some(ref st) = output.structured {
-                    structured_mutation_outputs.push((call.name.clone(), st.clone()));
-                }
+            if !output.is_error
+                && let Some(ref st) = output.structured
+            {
+                structured_mutation_outputs.push((call.name.clone(), st.clone()));
             }
             messages.push(ToolChatMessage::tool_result(
                 &call.id,
@@ -781,7 +679,6 @@ fn apply_tool_dispatch_outcome(
 ///
 /// Enforces:
 /// - Hard RBAC via `ToolRegistry::dispatch_allowed(&manifest.allowed_tools, ...)`
-/// - Adversarial isolation for `claim-citation-auditor` (zero prose-write tools)
 /// - `AgentBudgets { max_turns, max_tool_calls, max_total_tokens }`
 /// - `CancellationToken` responsiveness before every LLM and tool call
 /// - Short-lived SQLite locks (never held across `.await`)
@@ -816,27 +713,8 @@ pub async fn run_agent_loop_with_events(
         )
     })?;
 
-    if manifest.id == "claim-citation-auditor"
-        && let Some(forbidden) = manifest
-            .allowed_tools
-            .iter()
-            .find(|tool| is_auditor_forbidden_tool(tool))
-    {
-        return Err(AppError::new(
-            "tool_access_denied",
-            format!(
-                "Isolated auditor '{}' cannot hold prose/memory-write tool '{forbidden}'",
-                manifest.id
-            ),
-        ));
-    }
-
     let budgets = effective_budgets(manifest.budgets, req.budgets_override);
     let requested_role = req.role_override.unwrap_or(manifest.default_role);
-
-    let effective_epistemic_mode = req
-        .epistemic_mode
-        .or_else(|| EpistemicMode::default_for_research_agent(&manifest.id));
 
     let (target, fallback_target) = {
         let conn = state.db_read()?;
@@ -878,7 +756,6 @@ pub async fn run_agent_loop_with_events(
         &manifest.id,
         &req.out_lang,
         &req.prompt_context,
-        effective_epistemic_mode,
         &scoped_memories_block,
     )?;
 
@@ -903,7 +780,6 @@ pub async fn run_agent_loop_with_events(
     let mut last_assistant_text = String::new();
     let mut stop_reason = "max_turns".to_string();
     let mut read_only_memo: HashMap<(String, String), ToolOutput> = HashMap::new();
-    let mut observed_tool_outputs: Vec<String> = Vec::new();
     let mut structured_mutation_outputs: Vec<(String, serde_json::Value)> = Vec::new();
 
     for turn in 1..=budgets.max_turns {
@@ -1233,7 +1109,6 @@ pub async fn run_agent_loop_with_events(
                         dispatch_res,
                         &mut messages,
                         &mut tool_trace,
-                        &mut observed_tool_outputs,
                         &mut structured_mutation_outputs,
                         &mut denied_tool_calls,
                         &on_event,
@@ -1288,7 +1163,6 @@ pub async fn run_agent_loop_with_events(
                 dispatch_res,
                 &mut messages,
                 &mut tool_trace,
-                &mut observed_tool_outputs,
                 &mut structured_mutation_outputs,
                 &mut denied_tool_calls,
                 &on_event,
@@ -1396,44 +1270,17 @@ pub async fn run_agent_loop_with_events(
         final_text = last_assistant_text;
     }
 
-    let (epistemic_report, distilled_memories) = {
+    let distilled_memories = if structured_mutation_outputs.is_empty() {
+        Vec::new()
+    } else {
         let conn = state.db_write()?;
-        let distilled = if !structured_mutation_outputs.is_empty() {
-            distill_post_run_memories(
-                &conn,
-                &manifest.id,
-                &req.scope_kind,
-                &req.scope_id,
-                &structured_mutation_outputs,
-            )
-        } else {
-            Vec::new()
-        };
-        let report = if let Some(mode) = effective_epistemic_mode {
-            let pid_opt = if req.scope_kind.eq_ignore_ascii_case("research_project")
-                && !req.scope_id.trim().is_empty()
-            {
-                Some(req.scope_id.trim())
-            } else {
-                None
-            };
-            let tool_refs: Vec<&str> = observed_tool_outputs.iter().map(String::as_str).collect();
-            let report = validate_epistemic_output(
-                &conn,
-                pid_opt,
-                mode,
-                &final_text,
-                &tool_refs,
-                &req.out_lang,
-            )?;
-            if mode == EpistemicMode::Exploration && report.sanitized_text != final_text {
-                final_text = report.sanitized_text.clone();
-            }
-            Some(report)
-        } else {
-            None
-        };
-        (report, distilled)
+        distill_post_run_memories(
+            &conn,
+            &manifest.id,
+            &req.scope_kind,
+            &req.scope_id,
+            &structured_mutation_outputs,
+        )
     };
 
     for rec in &distilled_memories {
@@ -1454,7 +1301,6 @@ pub async fn run_agent_loop_with_events(
         total_tokens,
         cost_cny,
         tool_trace,
-        epistemic_report,
     })
 }
 
@@ -1468,10 +1314,7 @@ fn resolve_scope_id_from_context(scope: &ScopeContext, ctx_val: &serde_json::Val
         return id.to_string();
     }
     scope
-        .research_project_id
-        .clone()
-        .or_else(|| scope.paper_id.clone())
-        .or_else(|| scope.material_id.clone())
+        .material_id.clone()
         .or_else(|| scope.plan_id.clone())
         .or_else(|| scope.course_id.clone())
         .unwrap_or_default()
@@ -1613,15 +1456,9 @@ pub async fn execute_agent_loop_step(
         budgets_override,
         temperature: None,
         max_tokens_per_turn: None,
-        epistemic_mode: None,
     };
 
-    let tool_registry = match AgentRegistry::shared().get(req.agent_id.trim()) {
-        Some(manifest) if manifest.domain == AgentDomain::Learning => {
-            ToolRegistry::with_learning_tools()
-        }
-        _ => ToolRegistry::with_research_tools(),
-    };
+    let tool_registry = ToolRegistry::with_learning_tools();
     let outcome = run_agent_loop(state, req, &tool_registry, cancel).await?;
     let val = serde_json::to_value(&outcome)?;
     Ok((
@@ -1649,39 +1486,9 @@ mod tests {
     use crate::llm::gateway::{LlmGateway, RetryConfig};
     use crate::llm::transport::DirectHttpTransport;
     use crate::providers::{ProviderInput, ProviderKind, set_model_caps, upsert_provider};
-    use crate::research::library::research_project_upsert;
-    use crate::research::types::ResearchProjectInput;
-    use crate::research::workbench::{
-        ResultFactStatus, ResultFactUpsertInput, upsert_result_fact,
-    };
     use crate::secrets::MemoryStore;
     use crate::settings::{AppSettings, ModelRef, set_settings};
     use crate::sidecar::SidecarManager;
-
-    #[test]
-    fn dataset_memory_tracks_stable_ids_across_chinese_names_and_renames() {
-        let conn = open_memory().unwrap();
-        let save = |id: &str, name: &str| {
-            distill_post_run_memories(
-                &conn,
-                "dataset-architect",
-                "research_project",
-                "p",
-                &[(
-                    "upsert_dataset_spec".to_string(),
-                    json!({"spec": {"id":id, "name":name, "status":"validated"}}),
-                )],
-            )
-            .remove(0)
-        };
-        let train = save("x1", "训练集");
-        let test = save("x2", "测试集");
-        assert_ne!(train.id, test.id);
-        let renamed = save("x1", "新名称");
-        assert_eq!(renamed.id, train.id);
-        assert!(renamed.content.contains("新名称"));
-        assert_eq!(save("x2", "测试集").id, test.id);
-    }
 
     struct SequenceJsonResponder {
         idx: Arc<AtomicUsize>,
@@ -1722,7 +1529,7 @@ mod tests {
             app_version: "0.1.0".to_string(),
         });
 
-        let project_id = {
+        let course_id = {
             let conn = state.db.lock().unwrap();
             let prov = upsert_provider(
                 &conn,
@@ -1775,30 +1582,10 @@ mod tests {
             )
             .unwrap();
 
-            let proj = research_project_upsert(
-                &conn,
-                ResearchProjectInput {
-                    title: "AgentLoop Test Project".to_string(),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            upsert_result_fact(
-                &conn,
-                ResultFactUpsertInput {
-                    project_id: proj.id.clone(),
-                    fact_code: Some("N001".to_string()),
-                    metric: "BLEU".to_string(),
-                    value: "32.4".to_string(),
-                    status: Some(ResultFactStatus::Observed),
-                    ..Default::default()
-                },
-            )
-            .unwrap();
-            proj.id
+            crate::materials::course_create(&conn, "Algebra", None).unwrap().id
         };
 
-        (state, dir, project_id)
+        (state, dir, course_id)
     }
 
     #[tokio::test]
@@ -1810,7 +1597,7 @@ mod tests {
             .respond_with(SequenceJsonResponder {
                 idx: Arc::clone(&idx),
                 bodies: vec![
-                    // Turn 1: Auditor tries BOTH an allowed tool and a forbidden prose-write tool
+                    // Turn 1: Coach tries BOTH an allowed tool and a forbidden write tool
                     json!({
                         "choices": [{
                             "message": {
@@ -1821,15 +1608,15 @@ mod tests {
                                         "id": "call_ok_1",
                                         "type": "function",
                                         "function": {
-                                            "name": "lookup_result_facts",
-                                            "arguments": "{\"factCodes\":[\"N001\"]}"
+                                            "name": "recall_agent_memories",
+                                            "arguments": "{}"
                                         }
                                     },
                                     {
                                         "id": "call_denied_2",
                                         "type": "function",
                                         "function": {
-                                            "name": "write_manuscript_section",
+                                            "name": "create_mistake_record",
                                             "arguments": "{\"draft\":\"hacked\"}"
                                         }
                                     }
@@ -1839,12 +1626,12 @@ mod tests {
                         }],
                         "usage": { "prompt_tokens": 120, "completion_tokens": 35 }
                     }),
-                    // Turn 2: Auditor finishes with structured summary
+                    // Turn 2: Coach finishes with structured summary
                     json!({
                         "choices": [{
                             "message": {
                                 "role": "assistant",
-                                "content": "Verified N001 = 32.4. Prose editing correctly denied."
+                                "content": "Verified N001 = 32.4. Mistake recording correctly denied."
                             },
                             "finish_reason": "stop"
                         }],
@@ -1856,26 +1643,25 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (state, _dir, project_id) = setup_state_with_llm(&server.uri());
-        let reg = ToolRegistry::with_research_tools();
+        let (state, _dir, course_id) = setup_state_with_llm(&server.uri());
+        let reg = ToolRegistry::with_learning_tools();
         let cancel = CancellationToken::new();
 
         let outcome = run_agent_loop(
             &state,
             AgentLoopRequest {
-                agent_id: "claim-citation-auditor".to_string(),
-                scope_kind: "research_project".to_string(),
-                scope_id: project_id,
+                agent_id: "socratic-coach".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: course_id,
                 task_id: None,
                 step_id: None,
                 session_id: None,
                 role_override: Some(ModelRole::Reasoner),
                 out_lang: "en-US".to_string(),
-                prompt_context: json!({ "auditScope": "Check N001" }),
+                prompt_context: json!({ "targetQuestion": "Check N001" }),
                 budgets_override: None,
                 temperature: Some(0.0),
                 max_tokens_per_turn: None,
-                epistemic_mode: None,
             },
             &reg,
             &cancel,
@@ -1910,7 +1696,7 @@ mod tests {
                             "id": "call_a",
                             "type": "function",
                             "function": {
-                                "name": "lookup_result_facts",
+                                "name": "recall_agent_memories",
                                 "arguments": "{}"
                             }
                         },
@@ -1918,7 +1704,7 @@ mod tests {
                             "id": "call_b",
                             "type": "function",
                             "function": {
-                                "name": "lookup_result_facts",
+                                "name": "recall_agent_memories",
                                 "arguments": "{}"
                             }
                         }
@@ -1937,15 +1723,15 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (state, _dir, project_id) = setup_state_with_llm(&server.uri());
-        let reg = ToolRegistry::with_research_tools();
+        let (state, _dir, course_id) = setup_state_with_llm(&server.uri());
+        let reg = ToolRegistry::with_learning_tools();
 
         let cap_tools = run_agent_loop(
             &state,
             AgentLoopRequest {
-                agent_id: "claim-citation-auditor".to_string(),
-                scope_kind: "research_project".to_string(),
-                scope_id: project_id.clone(),
+                agent_id: "socratic-coach".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: course_id.clone(),
                 task_id: None,
                 step_id: None,
                 session_id: None,
@@ -1959,7 +1745,6 @@ mod tests {
                 }),
                 temperature: None,
                 max_tokens_per_turn: None,
-                epistemic_mode: None,
             },
             &reg,
             &CancellationToken::new(),
@@ -1973,9 +1758,9 @@ mod tests {
         let cap_tokens = run_agent_loop(
             &state,
             AgentLoopRequest {
-                agent_id: "claim-citation-auditor".to_string(),
-                scope_kind: "research_project".to_string(),
-                scope_id: project_id.clone(),
+                agent_id: "socratic-coach".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: course_id.clone(),
                 task_id: None,
                 step_id: None,
                 session_id: None,
@@ -1989,7 +1774,6 @@ mod tests {
                 }),
                 temperature: None,
                 max_tokens_per_turn: None,
-                epistemic_mode: None,
             },
             &reg,
             &CancellationToken::new(),
@@ -2006,9 +1790,9 @@ mod tests {
         let cancelled = run_agent_loop(
             &state,
             AgentLoopRequest {
-                agent_id: "claim-citation-auditor".to_string(),
-                scope_kind: "research_project".to_string(),
-                scope_id: project_id,
+                agent_id: "socratic-coach".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: course_id,
                 task_id: None,
                 step_id: None,
                 session_id: None,
@@ -2018,7 +1802,6 @@ mod tests {
                 budgets_override: None,
                 temperature: None,
                 max_tokens_per_turn: None,
-                epistemic_mode: None,
             },
             &reg,
             &cancel,
@@ -2041,7 +1824,7 @@ mod tests {
         #[async_trait::async_trait]
         impl AgentTool for CountingReadTool {
             fn name(&self) -> &'static str {
-                "lookup_result_facts"
+                "recall_agent_memories"
             }
             fn description(&self) -> &'static str {
                 "ReadOnly counting tool"
@@ -2066,7 +1849,7 @@ mod tests {
         #[async_trait::async_trait]
         impl AgentTool for FailingReadTool {
             fn name(&self) -> &'static str {
-                "fetch_chunks_by_id"
+                "get_kp_mastery_and_prereqs"
             }
             fn description(&self) -> &'static str {
                 "ReadOnly failing tool"
@@ -2091,7 +1874,7 @@ mod tests {
         #[async_trait::async_trait]
         impl AgentTool for MutateTool {
             fn name(&self) -> &'static str {
-                "record_claim_audit"
+                "save_agent_memory"
             }
             fn description(&self) -> &'static str {
                 "MutateState tool"
@@ -2116,7 +1899,7 @@ mod tests {
         #[async_trait::async_trait]
         impl AgentTool for ProposeTool {
             fn name(&self) -> &'static str {
-                "run_manuscript_linters"
+                "rag_search_scope"
             }
             fn description(&self) -> &'static str {
                 "ProposeWrite tool for testing invalidation"
@@ -2161,7 +1944,7 @@ mod tests {
                                         "id": "c1",
                                         "type": "function",
                                         "function": {
-                                            "name": "lookup_result_facts",
+                                            "name": "recall_agent_memories",
                                             "arguments": "{\"b\":2,\"nested\":{\"z\":9,\"a\":1},\"a\":1}"
                                         }
                                     },
@@ -2169,7 +1952,7 @@ mod tests {
                                         "id": "c2",
                                         "type": "function",
                                         "function": {
-                                            "name": "lookup_result_facts",
+                                            "name": "recall_agent_memories",
                                             "arguments": "{\"a\":1,\"nested\":{\"a\":1,\"z\":9},\"b\":2}"
                                         }
                                     },
@@ -2177,7 +1960,7 @@ mod tests {
                                         "id": "c3",
                                         "type": "function",
                                         "function": {
-                                            "name": "fetch_chunks_by_id",
+                                            "name": "get_kp_mastery_and_prereqs",
                                             "arguments": "{\"chunkIds\":[\"x\"]}"
                                         }
                                     },
@@ -2185,7 +1968,7 @@ mod tests {
                                         "id": "c4",
                                         "type": "function",
                                         "function": {
-                                            "name": "fetch_chunks_by_id",
+                                            "name": "get_kp_mastery_and_prereqs",
                                             "arguments": "{\"chunkIds\":[\"x\"]}"
                                         }
                                     },
@@ -2193,7 +1976,7 @@ mod tests {
                                         "id": "c5",
                                         "type": "function",
                                         "function": {
-                                            "name": "record_claim_audit",
+                                            "name": "save_agent_memory",
                                             "arguments": "{}"
                                         }
                                     },
@@ -2201,7 +1984,7 @@ mod tests {
                                         "id": "c6",
                                         "type": "function",
                                         "function": {
-                                            "name": "lookup_result_facts",
+                                            "name": "recall_agent_memories",
                                             "arguments": "{\"a\":1,\"nested\":{\"a\":1,\"z\":9},\"b\":2}"
                                         }
                                     },
@@ -2209,7 +1992,7 @@ mod tests {
                                         "id": "c7",
                                         "type": "function",
                                         "function": {
-                                            "name": "run_manuscript_linters",
+                                            "name": "rag_search_scope",
                                             "arguments": "{}"
                                         }
                                     },
@@ -2217,7 +2000,7 @@ mod tests {
                                         "id": "c8",
                                         "type": "function",
                                         "function": {
-                                            "name": "lookup_result_facts",
+                                            "name": "recall_agent_memories",
                                             "arguments": "{\"a\":1,\"nested\":{\"a\":1,\"z\":9},\"b\":2}"
                                         }
                                     }
@@ -2243,19 +2026,19 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (state, _dir, project_id) = setup_state_with_llm(&server.uri());
+        let (state, _dir, course_id) = setup_state_with_llm(&server.uri());
         let outcome = run_agent_loop(
             &state,
             AgentLoopRequest {
-                agent_id: "claim-citation-auditor".to_string(),
-                scope_kind: "research_project".to_string(),
-                scope_id: project_id.clone(),
+                agent_id: "socratic-coach".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: course_id.clone(),
                 task_id: None,
                 step_id: None,
                 session_id: None,
                 role_override: None,
                 out_lang: "en-US".to_string(),
-                prompt_context: json!({ "auditScope": "memo test" }),
+                prompt_context: json!({ "targetQuestion": "memo test" }),
                 budgets_override: Some(AgentBudgets {
                     max_turns: 5,
                     max_tool_calls: 10,
@@ -2263,7 +2046,6 @@ mod tests {
                 }),
                 temperature: Some(0.0),
                 max_tokens_per_turn: None,
-                epistemic_mode: None,
             },
             &reg,
             &CancellationToken::new(),
@@ -2291,47 +2073,38 @@ mod tests {
     fn kv_cache_prefix_stabilization_and_middle_history_compaction_preserve_invariants() {
         let reg = AgentRegistry::shared();
 
-        // Session A and Session B have completely different dynamic blackboard contexts
+        // Each session has a different question and associated memories.
         let msgs_a = build_stabilized_initial_messages(
             reg,
-            "research-design-advisor",
+            "socratic-coach",
             "en-US",
             &json!({
-                "advisorMode": "red_team",
-                "charterContext": "Project Alpha: Quantum Graph Routing",
-                "paperEvidenceContext": "Baseline Alpha-1",
-                "userQuestion": "Audit Alpha"
+                "targetQuestion": "What is a derivative?"
             }),
-            Some(EpistemicMode::Exploration),
             "- [global:preference] (notation) Use Dirac bra-ket notation",
         )
         .unwrap();
 
         let msgs_b = build_stabilized_initial_messages(
             reg,
-            "research-design-advisor",
+            "socratic-coach",
             "en-US",
             &json!({
-                "advisorMode": "red_team",
-                "charterContext": "Project Beta: Sparse MoE Prefill",
-                "paperEvidenceContext": "Baseline Beta-99",
-                "userQuestion": "Audit Beta"
+                "targetQuestion": "How do integrals work?"
             }),
-            Some(EpistemicMode::Grounded),
-            "- [research_project:hypothesis] (h1) MoE load balance",
+            "- [course:finding] (integration) Review integration by parts",
         )
         .unwrap();
 
         // messages[0] MUST be 100% byte-for-byte identical across both sessions for KV-cache hits!
         assert_eq!(msgs_a[0].role, ChatRole::System);
         assert_eq!(msgs_a[0].content, msgs_b[0].content);
-        assert!(!msgs_a[0].content.contains("Project Alpha"));
+        assert!(!msgs_a[0].content.contains("derivative"));
 
-        // Dynamic contracts, memories, and blackboard payloads live in messages[1]
+        // Questions and memories live in messages[1].
         assert_eq!(msgs_a[1].role, ChatRole::User);
-        assert!(msgs_a[1].content.contains("<epistemic_contract mode=\"exploration\">"));
         assert!(msgs_a[1].content.contains("<scoped_agent_memories>"));
-        assert!(msgs_a[1].content.contains("Project Alpha: Quantum Graph Routing"));
+        assert!(msgs_a[1].content.contains("What is a derivative?"));
 
         // Test deterministic middle-turn history compaction (>14 messages, tool-group safe)
         let mut history = msgs_a;
@@ -2341,13 +2114,13 @@ mod tests {
                 "",
                 vec![crate::llm::ToolCall {
                     id: cid.clone(),
-                    name: "lookup_result_facts".to_string(),
+                    name: "recall_agent_memories".to_string(),
                     arguments_json: format!("{{\"turn\":{i}}}"),
                 }],
             ));
             history.push(ToolChatMessage::tool_result(
                 &cid,
-                "lookup_result_facts",
+                "recall_agent_memories",
                 format!("Fact output for turn {i}"),
                 false,
             ));
@@ -2357,7 +2130,7 @@ mod tests {
         assert!(history.len() < 14);
         assert_eq!(history[0].role, ChatRole::System);
         assert_eq!(history[1].role, ChatRole::User);
-        assert!(history[1].content.contains("Project Alpha: Quantum Graph Routing"));
+        assert!(history[1].content.contains("What is a derivative?"));
         assert!(history[1].content.contains("[Compacted Prior Tool Turns"));
         // Tail slice must start cleanly at an Assistant message, never an adjacent User or orphaned Tool!
         assert_eq!(history[2].role, ChatRole::Assistant);
@@ -2434,26 +2207,26 @@ mod tests {
                 vec![
                     crate::llm::ToolCall {
                         id: c_a.clone(),
-                        name: "lookup_result_facts".to_string(),
+                        name: "recall_agent_memories".to_string(),
                         arguments_json: format!("{{\"turn\":{i},\"slot\":\"a\"}}"),
                     },
                     crate::llm::ToolCall {
                         id: c_b.clone(),
-                        name: "list_dataset_specs".to_string(),
+                        name: "get_kp_mastery_and_prereqs".to_string(),
                         arguments_json: format!("{{\"turn\":{i},\"slot\":\"b\"}}"),
                     },
                 ],
             ));
             with_system.push(ToolChatMessage::tool_result(
                 &c_a,
-                "lookup_result_facts",
+                "recall_agent_memories",
                 format!("Fact result {i}a"),
                 false,
             ));
             with_system.push(ToolChatMessage::tool_result(
                 &c_b,
-                "list_dataset_specs",
-                format!("Dataset result {i}b"),
+                "get_kp_mastery_and_prereqs",
+                format!("Mastery result {i}b"),
                 false,
             ));
         }
@@ -2480,13 +2253,13 @@ mod tests {
                 "",
                 vec![crate::llm::ToolCall {
                     id: cid.clone(),
-                    name: "lookup_result_facts".to_string(),
+                    name: "recall_agent_memories".to_string(),
                     arguments_json: format!("{{\"turn\":{i}}}"),
                 }],
             ));
             systemless.push(ToolChatMessage::tool_result(
                 &cid,
-                "lookup_result_facts",
+                "recall_agent_memories",
                 format!("Systemless fact output {i}"),
                 false,
             ));
@@ -2500,7 +2273,7 @@ mod tests {
                 .contains("Initial user request without system prompt")
         );
         assert!(systemless[0].content.contains("[Compacted Prior Tool Turns"));
-        assert!(systemless[0].content.contains("lookup_result_facts"));
+        assert!(systemless[0].content.contains("recall_agent_memories"));
         assert_eq!(systemless[1].role, ChatRole::Assistant);
         assert!(
             systemless
@@ -2518,13 +2291,13 @@ mod tests {
                 "",
                 vec![crate::llm::ToolCall {
                     id: cid.clone(),
-                    name: "lookup_result_facts".to_string(),
+                    name: "recall_agent_memories".to_string(),
                     arguments_json: format!("{{\"turn\":{i}}}"),
                 }],
             ));
             tool_first.push(ToolChatMessage::tool_result(
                 &cid,
-                "lookup_result_facts",
+                "recall_agent_memories",
                 format!("Direct fact output {i}"),
                 false,
             ));
@@ -2581,7 +2354,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (state, _dir, _project_id) = setup_state_with_llm(&server.uri());
+        let (state, _dir, _course_id) = setup_state_with_llm(&server.uri());
         let course_id = {
             let conn = state.db.lock().unwrap();
             let c = crate::materials::course_create(&conn, "Calculus 101", None).unwrap();
@@ -2615,9 +2388,6 @@ mod tests {
             course_id: Some(course_id.clone()),
             material_id: None,
             plan_id: None,
-            research_project_id: None,
-            paper_id: None,
-            paper_ids: Vec::new(),
             default_title: "Calculus 101".to_string(),
             materials: Vec::new(),
             sections: Vec::new(),
@@ -2663,7 +2433,7 @@ mod tests {
         #[async_trait::async_trait]
         impl AgentTool for ConcurrentReadTool {
             fn name(&self) -> &'static str {
-                "search_academic_providers"
+                "rag_search_scope"
             }
             fn description(&self) -> &'static str {
                 "Concurrent read-only test tool"
@@ -2711,7 +2481,7 @@ mod tests {
         #[async_trait::async_trait]
         impl AgentTool for WriteBarrierTool {
             fn name(&self) -> &'static str {
-                "record_screening_candidate"
+                "log_scaffolding_session"
             }
             fn description(&self) -> &'static str {
                 "Sequential write barrier test tool"
@@ -2760,11 +2530,11 @@ mod tests {
         let turn1_sse = concat!(
             "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Plan parallel reads\"}}]}\n\n",
             "data: {\"choices\":[{\"delta\":{\"tool_calls\":[",
-            "{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"search_academic_providers\",\"arguments\":\"{\\\"query\\\":\\\"alpha\\\"}\"}},",
-            "{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"search_academic_providers\",\"arguments\":\"{\\\"query\\\":\\\"beta\\\"}\"}},",
-            "{\"index\":2,\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"search_academic_providers\",\"arguments\":\"{\\\"query\\\":\\\"alpha\\\"}\"}},",
-            "{\"index\":3,\"id\":\"c4\",\"type\":\"function\",\"function\":{\"name\":\"record_screening_candidate\",\"arguments\":\"{}\"}},",
-            "{\"index\":4,\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"search_academic_providers\",\"arguments\":\"{\\\"query\\\":\\\"alpha\\\"}\"}}",
+            "{\"index\":0,\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"rag_search_scope\",\"arguments\":\"{\\\"query\\\":\\\"alpha\\\"}\"}},",
+            "{\"index\":1,\"id\":\"c2\",\"type\":\"function\",\"function\":{\"name\":\"rag_search_scope\",\"arguments\":\"{\\\"query\\\":\\\"beta\\\"}\"}},",
+            "{\"index\":2,\"id\":\"c3\",\"type\":\"function\",\"function\":{\"name\":\"rag_search_scope\",\"arguments\":\"{\\\"query\\\":\\\"alpha\\\"}\"}},",
+            "{\"index\":3,\"id\":\"c4\",\"type\":\"function\",\"function\":{\"name\":\"log_scaffolding_session\",\"arguments\":\"{}\"}},",
+            "{\"index\":4,\"id\":\"c5\",\"type\":\"function\",\"function\":{\"name\":\"rag_search_scope\",\"arguments\":\"{\\\"query\\\":\\\"alpha\\\"}\"}}",
             "]},\"finish_reason\":\"tool_calls\"}]}\n\n",
             "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":30,\"completion_tokens\":20}}\n\n",
             "data: [DONE]\n\n"
@@ -2788,7 +2558,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let (state, _dir, project_id) = setup_state_with_llm(&server.uri());
+        let (state, _dir, course_id) = setup_state_with_llm(&server.uri());
         let in_flight = Arc::new(AtomicUsize::new(0));
         let peak_in_flight = Arc::new(AtomicUsize::new(0));
         let invocations = Arc::new(AtomicUsize::new(0));
@@ -2812,9 +2582,9 @@ mod tests {
         let outcome = run_agent_loop_with_events(
             &state,
             AgentLoopRequest {
-                agent_id: "literature-scout".to_string(),
-                scope_kind: "research_project".to_string(),
-                scope_id: project_id,
+                agent_id: "socratic-coach".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: course_id,
                 out_lang: "en-US".to_string(),
                 prompt_context: json!({ "taskGoal": "parallel test" }),
                 budgets_override: Some(AgentBudgets {
@@ -2920,7 +2690,7 @@ mod tests {
             .mount(&backup_srv)
             .await;
 
-        let (state, _dir, project_id) = setup_state_with_llm(&primary_srv.uri());
+        let (state, _dir, course_id) = setup_state_with_llm(&primary_srv.uri());
 
         // Add backup provider and register it as main role fallback
         let backup_prov = {
@@ -2953,9 +2723,9 @@ mod tests {
         let outcome = run_agent_loop(
             &state,
             AgentLoopRequest {
-                agent_id: "literature-scout".to_string(),
-                scope_kind: "research_project".to_string(),
-                scope_id: project_id.clone(),
+                agent_id: "socratic-coach".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: course_id.clone(),
                 role_override: Some(ModelRole::Main),
                 out_lang: "en-US".to_string(),
                 prompt_context: json!({ "topic": "failover verification" }),
@@ -2990,9 +2760,9 @@ mod tests {
         let err = run_agent_loop(
             &state,
             AgentLoopRequest {
-                agent_id: "literature-scout".to_string(),
-                scope_kind: "research_project".to_string(),
-                scope_id: project_id,
+                agent_id: "socratic-coach".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: course_id,
                 role_override: Some(ModelRole::Main),
                 out_lang: "en-US".to_string(),
                 prompt_context: json!({ "topic": "blocked by budget" }),

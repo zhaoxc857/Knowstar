@@ -388,7 +388,7 @@ fn tools_body(req: ToolCompletionRequest) -> AppResult<Value> {
     );
     if !tools.is_empty() {
         data["tools"] = json!([{"type":"namespace","name":NAMESPACE,
-            "description":"KnowStar study and research tools.", "tools":tools}]);
+            "description":"KnowStar study tools.", "tools":tools}]);
         data["tool_choice"] = json!(if required { "required" } else { "auto" });
     } else if required {
         return Err(AppError::invalid_input("Requested tool is unavailable"));

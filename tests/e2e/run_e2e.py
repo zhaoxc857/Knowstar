@@ -2,7 +2,7 @@
 
 Supports:
   --mode baseline|m1_sidecar|m1_rust|m1_frontend|full
-  --milestone comma-separated {m0,m1,m2a,m2b,m2c,m2d,m2,m3a,m3b,m3,r2,m4,m5,m6,research,all}
+  --milestone comma-separated {m0,m1,m2a,m2b,m2c,m2d,m2,m3a,m3b,m3,r2,m4,m5,m6,all}
   --tier 1|2|3|4|all
   --dry-run
   --desktop-smoke
@@ -233,7 +233,7 @@ def _contracts_marker_expr(eff_mode: str, milestones: Set[str], tier: str = "all
             terms.append(eff_mode)
         else:
             terms.extend(["m1_sidecar", "m1_rust", "m1_frontend", "full", "m1"])
-    for m in ("m2a", "m2b", "m2c", "m2d", "m3a", "m3b", "r2", "m4", "m5", "m6", "research"):
+    for m in ("m2a", "m2b", "m2c", "m2d", "m3a", "m3b", "r2", "m4", "m5", "m6"):
         if m in milestones:
             terms.append(m)
     if not terms:
@@ -254,7 +254,7 @@ def _rust_test_exists(filename: str) -> bool:
 def _validation_milestones(milestones: Set[str]) -> Set[str]:
     selected: Set[str] = set()
     for m in milestones:
-        if m in ("m0", "m1", "r2", "m4", "m5", "m6", "research"):
+        if m in ("m0", "m1", "r2", "m4", "m5", "m6"):
             selected.add(m)
         elif m in M2_MILESTONES and M2_TESTS:
             selected.add(m)
@@ -350,7 +350,7 @@ def main() -> int:
     parser.add_argument(
         "--milestone",
         default=None,
-        help="Comma-separated milestones from {m0,m1,m2a,m2b,m2c,m2d,m2,m3a,m3b,m3,r2,m4,m5,m6,research,all}",
+        help="Comma-separated milestones from {m0,m1,m2a,m2b,m2c,m2d,m2,m3a,m3b,m3,r2,m4,m5,m6,all}",
     )
     parser.add_argument(
         "--tier",
@@ -746,31 +746,6 @@ def main() -> int:
             if not args.include_build:
                 smoke_cmd.append("--skip-build")
             results.append(_run_step("desktop_smoke_harness", smoke_cmd))
-
-        if "research" in milestones and args.tier in ("1", "2", "all"):
-            if _rust_test_exists("research_e2e.rs"):
-                res_filter = "research_e2e::t1_" if args.tier == "1" else ("research_e2e::t2_" if args.tier == "2" else "research_e2e::")
-                cmd = ["cargo", "test", "--manifest-path", str(RUST_E2E_CARGO), "--test", "e2e", res_filter]
-                results.append(_run_step("rust_e2e_research", cmd, extra_env={"RUST_TEST_THREADS": "2"}))
-            if (E2E_ROOT / "frontend" / "research_views.test.tsx").is_file():
-                results.append(
-                    _run_step(
-                        "frontend_e2e_research",
-                        [
-                            "pnpm",
-                            "--dir",
-                            str(DESKTOP_DIR),
-                            "exec",
-                            "vitest",
-                            "run",
-                            "--config",
-                            "../../tests/e2e/vitest.config.ts",
-                            "../../tests/e2e/frontend/research_views.test.tsx",
-                            *vitest_filter,
-                        ],
-                        extra_env={"VITE_CONFIG_NATIVE_IGNORE_WARNING": "true"},
-                    )
-                )
 
     if not results:
         print("ERROR: Zero test steps executed for the requested mode/milestone/tier.", file=sys.stderr)

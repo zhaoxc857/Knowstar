@@ -3,7 +3,6 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ArrowLeft,
-  Loader2,
   PanelLeft,
   RefreshCw,
   Search,
@@ -18,12 +17,10 @@ import { SearchPanel } from "@/components/SearchPanel";
 import { SelectionActionMenu, type SelectionActionType } from "@/components/SelectionActionMenu";
 import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
   type ImportEvent,
-  type PaperNoteKind,
   type SearchHit,
   type SectionNode,
 } from "@/lib/ipc";
@@ -37,7 +34,6 @@ import { cn } from "@/lib/utils";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { AnnotationsSidebar } from "./AnnotationsSidebar";
 import { findDeepestSection, OutlineSidebar } from "./OutlineSidebar";
-import { PaperNotesPanel } from "./PaperNotesPanel";
 import { PdfViewer, type PdfHighlightCreatePayload } from "./PdfViewer";
 import { SlideViewer } from "./SlideViewer";
 import { TextReader } from "./TextReader";
@@ -111,7 +107,7 @@ function parsePageParam(raw: string | null): { hasParam: boolean; valid: boolean
 }
 
 function buildReaderSelectionPrompt(
-  action: Exclude<SelectionActionType, "addFlashcard" | "saveResearchNote">,
+  action: Exclude<SelectionActionType, "addFlashcard">,
   selectedText: string,
   lang: string,
 ): string {
@@ -129,14 +125,6 @@ function buildReaderSelectionPrompt(
       return isZh
         ? `请基于以下内容出一道练习题（包含参考答案与解析）：\n\n"${selectedText}"`
         : `Please create a practice question (with answer and explanation) based on:\n\n"${selectedText}"`;
-    case "translateAcademic":
-      return isZh
-        ? `请将以下学术论文片段精准翻译为中文，保留关键英文专业术语（括注原文）和数学符号/公式：\n\n"${selectedText}"`
-        : `Please provide a precise academic translation of the following passage, preserving technical terms and mathematical symbols:\n\n"${selectedText}"`;
-    case "explainFormula":
-      return isZh
-        ? `请逐符号拆解并解释以下数学公式或核心概念的含义、假设与直观理解：\n\n"${selectedText}"`
-        : `Please break down every symbol, assumption, and intuition in the following equation or concept:\n\n"${selectedText}"`;
     case "followUp":
       return "";
   }
@@ -242,15 +230,8 @@ function ReaderBody({
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
   const readerRegionRef = useRef<HTMLDivElement | null>(null);
   const [flashcardSeed, setFlashcardSeed] = useState<{ front: string; back: string } | null>(null);
-  const [rightTab, setRightTab] = useState<"search" | "annotations" | "notes">("search");
+  const [rightTab, setRightTab] = useState<"search" | "annotations">("search");
   const [focusedAnnotationId, setFocusedAnnotationId] = useState<string | null>(null);
-  const [noteModalDraft, setNoteModalDraft] = useState<{
-    quoteText: string;
-    pageNumber: number;
-    noteKind: PaperNoteKind;
-    contentMd: string;
-  } | null>(null);
-  const [noteModalError, setNoteModalError] = useState<string | null>(null);
 
   const canGoBack =
     location.key !== "default" ||
@@ -260,7 +241,6 @@ function ReaderBody({
 
   const initialParsed = parsePageParam(searchParams.get("page"));
   const chunkIdParam = searchParams.get("chunkId")?.trim() || null;
-  const projectIdParam = searchParams.get("projectId")?.trim() || null;
 
   const [currentPage, setCurrentPage] = useState(initialParsed.page);
   const [activeSectionId, setActiveSectionId] = useState<string | null>(null);
@@ -299,18 +279,6 @@ function ReaderBody({
     queryFn: async () => (await api.courseList(false)) ?? [],
     enabled: Boolean(detailQuery.data?.material.courseId),
   });
-
-  const researchPaperQuery = useQuery({
-    queryKey: ["researchPaperByMaterial", materialId],
-    queryFn: async () => (await api.researchPaperGetByMaterial(materialId!)) ?? null,
-    enabled: Boolean(materialId),
-    retry: false,
-  });
-  const researchPaper = researchPaperQuery.data ?? null;
-  const activePaperProjectId =
-    researchPaper && projectIdParam && researchPaper.projectIds.includes(projectIdParam)
-      ? projectIdParam
-      : undefined;
 
   const annotationsQuery = useQuery({
     queryKey: ["materialAnnotations", materialId],
@@ -421,56 +389,25 @@ function ReaderBody({
         : "";
       openTutor(
         {
-          scopeType: researchPaper ? "paper" : "material",
-          scopeId: researchPaper ? researchPaper.id : mat.id,
-          ...(researchPaper && activePaperProjectId ? { paperProjectId: activePaperProjectId } : {}),
+          scopeType: "material",
+          scopeId: mat.id,
           materialId: mat.id,
           page: ann.page,
           sectionTitle: deepest?.title ?? null,
           selectionText: excerpt || null,
-          label: researchPaper?.title ?? mat.title,
+          label: mat.title,
         },
         { draftPrompt },
       );
     },
     [
-      activePaperProjectId,
       detailQuery.data?.material,
       detailQuery.data?.sections,
       i18n.language,
       onDismissOverlay,
       openTutor,
-      researchPaper,
     ],
   );
-
-  const saveQuickNoteMutation = useMutation({
-    mutationFn: async () => {
-      if (!researchPaper || !noteModalDraft) {
-        throw new Error("Missing paper context");
-      }
-      return api.researchNoteUpsert({
-        paperId: researchPaper.id,
-        pageNumber: Math.max(1, noteModalDraft.pageNumber || 1),
-        quoteText: noteModalDraft.quoteText.trim() || null,
-        contentMd: noteModalDraft.contentMd.trim(),
-        noteKind: noteModalDraft.noteKind,
-      });
-    },
-    onMutate: () => setNoteModalError(null),
-    onSuccess: async () => {
-      setNoteModalDraft(null);
-      setRightTab("notes");
-      if (researchPaper) {
-        await qc.invalidateQueries({ queryKey: ["paperNotes", researchPaper.id] });
-      }
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["researchPaperByMaterial", materialId] }),
-        qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-      ]);
-    },
-    onError: (err) => setNoteModalError(errorText(err)),
-  });
 
   const handleBack = () => {
     if (canGoBack) {
@@ -478,10 +415,6 @@ function ReaderBody({
       return;
     }
     const courseId = detailQuery.data?.material.courseId;
-    if (researchPaper || courseId === "__research_library__") {
-      navigate("/research", { replace: true });
-      return;
-    }
     if (!courseId) {
       navigate("/", { replace: true });
       return;
@@ -755,44 +688,29 @@ function ReaderBody({
         setFlashcardSeed({ front: selectedText, back: "" });
         return;
       }
-      if (action === "saveResearchNote") {
-        if (researchPaper) {
-          setNoteModalError(null);
-          setNoteModalDraft({
-            quoteText: selectedText,
-            pageNumber: currentPage,
-            noteKind: "insight",
-            contentMd: "",
-          });
-        }
-        return;
-      }
       const mat = detailQuery.data?.material;
       const secs = detailQuery.data?.sections ?? [];
       if (!mat) return;
       const deepest = findDeepestSection(secs, currentPage);
       openTutor(
         {
-          scopeType: researchPaper ? "paper" : "material",
-          scopeId: researchPaper ? researchPaper.id : mat.id,
-          ...(researchPaper && activePaperProjectId ? { paperProjectId: activePaperProjectId } : {}),
+          scopeType: "material",
+          scopeId: mat.id,
           materialId: mat.id,
           page: currentPage,
           sectionTitle: deepest?.title ?? null,
           selectionText: selectedText,
-          label: researchPaper?.title ?? mat.title,
+          label: mat.title,
         },
         { draftPrompt: buildReaderSelectionPrompt(action, selectedText, i18n.language) },
       );
     },
     [
-      activePaperProjectId,
       currentPage,
       detailQuery.data?.material,
       detailQuery.data?.sections,
       i18n.language,
       openTutor,
-      researchPaper,
     ],
   );
 
@@ -889,16 +807,13 @@ function ReaderBody({
                   : "") || null;
               const deepest = findDeepestSection(sections, currentPage);
               openTutor({
-                scopeType: researchPaper ? "paper" : "material",
-                scopeId: researchPaper ? researchPaper.id : material.id,
-                ...(researchPaper && activePaperProjectId
-                  ? { paperProjectId: activePaperProjectId }
-                  : {}),
+                scopeType: "material",
+                scopeId: material.id,
                 materialId: material.id,
                 page: currentPage,
                 sectionTitle: deepest?.title ?? null,
                 selectionText: selectedText || activeCitation?.snippet || null,
-                label: researchPaper?.title ?? material.title,
+                label: material.title,
               });
             }}
           >
@@ -1158,21 +1073,8 @@ function ReaderBody({
           )}
           <SelectionActionMenu
             containerRef={readerRegionRef}
-            enableResearchActions={Boolean(researchPaper)}
-            scopeKind={
-              researchPaper
-                ? "paper"
-                : material.courseId === "__research_library__"
-                  ? "global"
-                  : "material"
-            }
-            scopeId={
-              researchPaper
-                ? researchPaper.id
-                : material.courseId === "__research_library__"
-                  ? null
-                  : material.id
-            }
+            scopeKind="material"
+            scopeId={material.id}
             onAction={handleSelectionAction}
           />
           <FlashcardQuickModal
@@ -1180,153 +1082,9 @@ function ReaderBody({
             onClose={() => setFlashcardSeed(null)}
             initialFront={flashcardSeed?.front ?? ""}
             initialBack={flashcardSeed?.back ?? ""}
-            courseId={
-              researchPaper || material.courseId === "__research_library__"
-                ? null
-                : material.courseId
-            }
-            materialId={
-              researchPaper || material.courseId === "__research_library__"
-                ? null
-                : material.id
-            }
+            courseId={material.courseId}
+            materialId={material.id}
           />
-          {noteModalDraft && researchPaper && (
-            <div
-              data-testid="reader-research-note-modal-backdrop"
-              className="ks-glass-backdrop fixed inset-0 z-50 flex items-center justify-center p-4"
-              onClick={(e) => {
-                if (e.target === e.currentTarget && !saveQuickNoteMutation.isPending) {
-                  setNoteModalDraft(null);
-                }
-              }}
-            >
-              <div
-                role="dialog"
-                aria-modal="true"
-                data-testid="reader-research-note-modal"
-                className="ks-glass-dense w-full max-w-md space-y-3 rounded-2xl border p-5"
-              >
-                <div className="flex items-center justify-between">
-                  <h2 className="text-base font-semibold">
-                    {t("reader.selection.noteModalTitle")}
-                  </h2>
-                  <button
-                    type="button"
-                    aria-label={t("common.close")}
-                    disabled={saveQuickNoteMutation.isPending}
-                    onClick={() => setNoteModalDraft(null)}
-                    className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
-                  >
-                    <X className="size-4" />
-                  </button>
-                </div>
-
-                {noteModalError && (
-                  <div
-                    role="alert"
-                    className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
-                  >
-                    {noteModalError}
-                  </div>
-                )}
-
-                <div className="grid grid-cols-2 gap-3">
-                  <div className="space-y-1">
-                    <Label>{t("reader.selection.noteKindLabel")}</Label>
-                    <Select
-                      data-testid="reader-note-kind-select"
-                      value={noteModalDraft.noteKind}
-                      onChange={(e) =>
-                        setNoteModalDraft((prev) =>
-                          prev
-                            ? { ...prev, noteKind: e.target.value as PaperNoteKind }
-                            : prev,
-                        )
-                      }
-                    >
-                      {(["insight", "method", "question", "critique", "equation", "todo"] as const).map(
-                        (k) => (
-                          <option key={k} value={k}>
-                            {t(`research.notes.kinds.${k}`)}
-                          </option>
-                        ),
-                      )}
-                    </Select>
-                  </div>
-                  <div className="space-y-1">
-                    <Label>{t("reader.selection.notePageLabel")}</Label>
-                    <Input
-                      type="number"
-                      min={1}
-                      data-testid="reader-note-page-input"
-                      value={noteModalDraft.pageNumber}
-                      onChange={(e) =>
-                        setNoteModalDraft((prev) =>
-                          prev
-                            ? { ...prev, pageNumber: Math.max(1, Number(e.target.value) || 1) }
-                            : prev,
-                        )
-                      }
-                    />
-                  </div>
-                </div>
-
-                <div className="space-y-1">
-                  <Label>{t("reader.selection.noteQuoteLabel")}</Label>
-                  <Textarea
-                    rows={2}
-                    data-testid="reader-note-quote-input"
-                    value={noteModalDraft.quoteText}
-                    onChange={(e) =>
-                      setNoteModalDraft((prev) =>
-                        prev ? { ...prev, quoteText: e.target.value } : prev,
-                      )
-                    }
-                  />
-                </div>
-
-                <div className="space-y-1">
-                  <Label>{t("reader.selection.noteContentLabel")}</Label>
-                  <Textarea
-                    rows={4}
-                    data-testid="reader-note-content-input"
-                    value={noteModalDraft.contentMd}
-                    placeholder={t("reader.selection.noteContentPlaceholder")}
-                    onChange={(e) =>
-                      setNoteModalDraft((prev) =>
-                        prev ? { ...prev, contentMd: e.target.value } : prev,
-                      )
-                    }
-                  />
-                </div>
-
-                <div className="flex justify-end gap-2 pt-1">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={saveQuickNoteMutation.isPending}
-                    onClick={() => setNoteModalDraft(null)}
-                  >
-                    {t("common.cancel")}
-                  </Button>
-                  <Button
-                    type="button"
-                    size="sm"
-                    data-testid="reader-note-save-btn"
-                    disabled={!noteModalDraft.contentMd.trim() || saveQuickNoteMutation.isPending}
-                    onClick={() => saveQuickNoteMutation.mutate()}
-                  >
-                    {saveQuickNoteMutation.isPending ? (
-                      <Loader2 className="size-3.5 animate-spin" />
-                    ) : null}
-                    {t("reader.selection.saveNoteAction")}
-                  </Button>
-                </div>
-              </div>
-            </div>
-          )}
         </div>
 
         {showSearch && (
@@ -1339,10 +1097,7 @@ function ReaderBody({
             <div
               role="tablist"
               data-testid="reader-right-tabs"
-              className={cn(
-                "mb-3 grid shrink-0 rounded-lg border border-border bg-muted/40 p-0.5 text-xs",
-                researchPaper ? "grid-cols-3" : "grid-cols-2",
-              )}
+              className="mb-3 grid shrink-0 grid-cols-2 rounded-lg border border-border bg-muted/40 p-0.5 text-xs"
             >
               <button
                 type="button"
@@ -1379,35 +1134,9 @@ function ReaderBody({
                   </span>
                 )}
               </button>
-              {researchPaper && (
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={rightTab === "notes"}
-                  data-testid="reader-tab-notes"
-                  onClick={() => setRightTab("notes")}
-                  className={cn(
-                    "truncate rounded-md px-2 py-1 font-medium transition-colors",
-                    rightTab === "notes"
-                      ? "ks-glass-pill border text-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
-                >
-                  {t("reader.tabs.notes")}
-                </button>
-              )}
             </div>
             <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
-              {researchPaper && rightTab === "notes" ? (
-                <PaperNotesPanel
-                  paper={researchPaper}
-                  currentPage={currentPage}
-                  onJumpToPage={(page) => {
-                    onDismissOverlay();
-                    jumpToPage(page);
-                  }}
-                />
-              ) : rightTab === "annotations" ? (
+              {rightTab === "annotations" ? (
                 <AnnotationsSidebar
                   materialId={material.id}
                   currentPage={currentPage}

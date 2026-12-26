@@ -475,6 +475,13 @@ jobs:
           releaseDraft: true
           prerelease: false
 
+      - name: Verify the installed learning edition on Windows
+        if: matrix.platform == 'windows-latest' && matrix.variant == 'lite'
+        timeout-minutes: 6
+        env:
+          KNOWSTAR_RUNNER: ${{ runner.environment }}
+        run: uv run --with playwright==1.66.1 python scripts/check_windows_installer.py
+
       - name: Build Full offline installer
         if: matrix.variant == 'full'
         shell: bash

@@ -11,7 +11,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::error::{AppError, AppResult};
 use crate::export::atomic_write_file;
-use crate::research::download::{DownloadPolicy, build_pinned_client, validate_and_resolve_url};
+use crate::download::{DownloadPolicy, build_pinned_client, validate_and_resolve_url};
 use crate::skills::loader::{
     ProtectedSkillKind, SaveCustomSkillInput, SkillDetail, SkillImportMdOptions, SkillStepDef,
     StepKind, classify_protected_or_reserved_skill_slug, is_protected_or_reserved_skill_slug,
@@ -314,7 +314,7 @@ fn validate_manifest(manifest: &SkillPackageManifest) -> AppResult<()> {
     }
     if !matches!(
         manifest.stage.as_str(),
-        "preview" | "learn" | "practice" | "mistakes" | "review" | "research" | "any"
+        "preview" | "learn" | "practice" | "mistakes" | "review" | "any"
     ) {
         return Err(package_invalid(format!(
             "manifest.json has invalid stage '{}'",
@@ -327,7 +327,7 @@ fn validate_manifest(manifest: &SkillPackageManifest) -> AppResult<()> {
     for sc in &manifest.scope {
         if !matches!(
             sc.as_str(),
-            "section" | "material" | "course" | "plan" | "mistake" | "paper" | "research_project"
+            "section" | "material" | "course" | "plan" | "mistake"
         ) {
             return Err(package_invalid(format!(
                 "manifest.json has invalid scope '{sc}'"
@@ -344,7 +344,6 @@ fn ensure_no_protected_slug_collision(conn: &Connection, slug: &str) -> AppResul
     if let Some(kind) = classify_protected_or_reserved_skill_slug(Some(conn), slug)? {
         let reason = match kind {
             ProtectedSkillKind::Builtin => format!("Cannot overwrite builtin skill '{slug}'"),
-            ProtectedSkillKind::Research => format!("Cannot overwrite research skill '{slug}'"),
             ProtectedSkillKind::Community => format!("Cannot overwrite community skill '{slug}'"),
             ProtectedSkillKind::ReservedKs => {
                 format!("Cannot use reserved builtin skill namespace 'ks.*': '{slug}'")
@@ -716,7 +715,7 @@ pub fn export_ksskill(
 pub fn remap_export_skill_slug(id: &str, source: &str) -> String {
     let trimmed = id.trim();
     let lower = trimmed.to_ascii_lowercase();
-    if matches!(source, "builtin" | "research" | "community")
+    if matches!(source, "builtin" | "community")
         || is_protected_or_reserved_skill_slug(None, trimmed).unwrap_or(false)
     {
         let stripped = if lower.starts_with("ks.") {
@@ -893,7 +892,7 @@ pub fn export_custom_skills_bundle_from_conn(
     let slugs: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT slug FROM skill
-             WHERE source NOT IN ('builtin', 'research', 'community') AND deleted_at IS NULL
+             WHERE source NOT IN ('builtin', 'research', 'community') AND stage != 'research' AND deleted_at IS NULL
              ORDER BY slug ASC",
         )?;
         let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
@@ -1646,7 +1645,7 @@ mod tests {
     use super::*;
     use crate::db::open_memory;
     use crate::skills::loader::{
-        seed_builtin_skills, seed_community_skills, seed_research_skills, skill_delete_custom,
+        seed_builtin_skills, seed_community_skills, skill_delete_custom,
     };
     use tempfile::tempdir;
 
@@ -1924,16 +1923,14 @@ mod tests {
     }
 
     #[test]
-    fn ksskill_rejects_builtin_research_and_community_slug_collisions() {
+    fn ksskill_rejects_builtin_and_community_slug_collisions() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
-        seed_research_skills(&conn).unwrap();
         seed_community_skills(&conn).unwrap();
         let dir = tempdir().unwrap();
 
         for collision_slug in [
             "ks.learn.lecture-notes",
-            "ks.research.quick-card",
             "community.brainstorming",
         ] {
             let pkg_path = dir.path().join(format!("{collision_slug}.ksskill"));
@@ -1954,7 +1951,6 @@ mod tests {
             assert_eq!(err.code, "package_invalid");
             assert!(
                 err.message.contains("builtin")
-                    || err.message.contains("research")
                     || err.message.contains("community"),
                 "unexpected error message: {}",
                 err.message
@@ -2084,13 +2080,12 @@ mod tests {
     fn ksskill_export_remaps_protected_skills_for_clean_roundtrip_and_supports_overwrite() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
-        seed_research_skills(&conn).unwrap();
         seed_community_skills(&conn).unwrap();
         let dir = tempdir().unwrap();
 
         for (src_slug, expected_slug) in [
             ("ks.learn.lecture-notes", "custom.learn.lecture-notes"),
-            ("ks.research.quick-card", "custom.research.quick-card"),
+            ("community.humanizer", "custom.humanizer"),
             ("community.obsidian-markdown", "custom.obsidian-markdown"),
         ] {
             let pkg = dir.path().join(format!("{src_slug}.ksskill"));
@@ -2226,7 +2221,6 @@ mod tests {
     fn r1_package_and_folder_reject_case_insensitive_spoofs_case_collisions_deep_nesting_and_bad_export_paths() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
-        seed_research_skills(&conn).unwrap();
         seed_community_skills(&conn).unwrap();
         let dir = tempdir().unwrap();
 

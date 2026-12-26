@@ -298,41 +298,6 @@ pub fn persist_document_artifact_with_addons(
     scope: &ScopeContext,
     addon_skill_ids: Option<&[String]>,
 ) -> AppResult<String> {
-    persist_document_artifact_with_options(
-        conn,
-        task_id,
-        skill_id,
-        stage,
-        output_type,
-        title,
-        content_md,
-        out_lang,
-        detail_tier,
-        scope,
-        addon_skill_ids,
-        None,
-        None,
-        None,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-pub fn persist_document_artifact_with_options(
-    conn: &mut Connection,
-    task_id: &str,
-    skill_id: &str,
-    stage: &str,
-    output_type: &str,
-    title: &str,
-    content_md: &str,
-    out_lang: &str,
-    detail_tier: Option<&str>,
-    scope: &ScopeContext,
-    addon_skill_ids: Option<&[String]>,
-    research_project_id: Option<&str>,
-    paper_id: Option<&str>,
-    paper_ids: Option<&[String]>,
-) -> AppResult<String> {
     let now = now_millis();
     let artifact_id = Uuid::now_v7().to_string();
     let normalized_md = if output_type == "interactive_html" {
@@ -350,32 +315,6 @@ pub fn persist_document_artifact_with_options(
         && let Some(obj) = meta.as_object_mut()
     {
         obj.insert("addonSkillIds".to_string(), serde_json::json!(addons));
-    }
-    if let Some(obj) = meta.as_object_mut() {
-        if let Some(rpid) = research_project_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(scope.research_project_id.as_deref())
-        {
-            obj.insert(
-                "researchProjectId".to_string(),
-                serde_json::Value::String(rpid.to_string()),
-            );
-        }
-        if let Some(pid) = paper_id
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .or(scope.paper_id.as_deref())
-        {
-            obj.insert("paperId".to_string(), serde_json::Value::String(pid.to_string()));
-        }
-        let effective_pids: Vec<String> = paper_ids
-            .map(|s| s.to_vec())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(|| scope.paper_ids.clone());
-        if !effective_pids.is_empty() {
-            obj.insert("paperIds".to_string(), serde_json::json!(effective_pids));
-        }
     }
     let metadata_json = serde_json::to_string(&meta)?;
 

@@ -159,7 +159,7 @@ async fn t1_m2_12_1_markdown_export_rewrites_inline_citations_and_appends_refere
             artifact_ids: vec![aid],
             output_path: out_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -200,7 +200,7 @@ async fn t1_m2_12_2_markdown_zip_bundles_images_and_validates_archive() {
             artifact_ids: vec![aid],
             output_path: zip_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -261,7 +261,7 @@ async fn t1_m2_12_3_markdown_export_preserves_math_mermaid_and_callouts() {
             artifact_ids: vec![aid],
             output_path: out_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -289,7 +289,7 @@ async fn t1_m2_12_4_markdown_multi_artifact_bundle_export() {
             artifact_ids: vec![aid1, aid2],
             output_path: out_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -319,7 +319,7 @@ async fn t1_m2_12_5_markdown_export_exclude_citations_strips_ref_table() {
             artifact_ids: vec![aid],
             output_path: out_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -352,7 +352,7 @@ async fn t2_m2_12_1_markdown_export_missing_bundled_image_handled_cleanly() {
             artifact_ids: vec![aid],
             output_path: zip_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -382,7 +382,7 @@ async fn t2_m2_12_2_markdown_export_unlinked_or_deleted_citation_fallback() {
             artifact_ids: vec![aid],
             output_path: out_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -407,7 +407,7 @@ async fn t2_m2_12_3_markdown_export_empty_artifact_content_and_unicode_filename(
             artifact_ids: vec![aid],
             output_path: out_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -447,7 +447,7 @@ async fn t2_m2_12_4_markdown_export_zip_path_traversal_sanitized() {
             artifact_ids: vec![aid],
             output_path: zip_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -489,7 +489,7 @@ async fn t2_m2_12_5_markdown_export_soft_deleted_artifact_rejected() {
             artifact_ids: vec![aid],
             output_path: out_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -534,7 +534,7 @@ async fn t1_m2_13_2_docx_export_emits_valid_zip_with_word_document_xml() {
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -571,7 +571,7 @@ async fn t1_m2_13_3_docx_export_renders_native_word_omml_math() {
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -608,7 +608,7 @@ async fn t1_m2_13_4_docx_export_preserves_preprocessed_github_callouts() {
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -647,7 +647,7 @@ async fn t1_m2_13_5_docx_export_citation_labels_and_references_table() {
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -682,7 +682,7 @@ async fn t2_m2_13_1_docx_export_cjk_plus_omml_mixed_paragraphs() {
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -729,7 +729,7 @@ async fn t2_m2_13_2_docx_export_missing_pandoc_yields_export_tool_missing() {
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -751,7 +751,7 @@ async fn t2_m2_13_3_docx_export_empty_content_produces_valid_docx_archive() {
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -780,7 +780,7 @@ async fn t2_m2_13_4_docx_export_special_xml_chars_escaped() {
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -813,7 +813,7 @@ async fn t2_m2_13_5_docx_export_unwritable_output_path_rejected() {
             artifact_ids: vec![aid],
             output_path: bad_out.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -862,7 +862,7 @@ async fn t1_m2_14_2_pandoc_to_typst_intermediate_preserves_structure() {
             artifact_ids: vec![aid],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -893,7 +893,7 @@ async fn t1_m2_14_3_typst_compile_produces_valid_pdf_bytes() {
             artifact_ids: vec![aid],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -926,7 +926,7 @@ async fn t1_m2_14_4_pdf_export_cjk_and_noto_fonts_configured() {
             artifact_ids: vec![aid],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -956,7 +956,7 @@ async fn t1_m2_14_5_pdf_export_math_equations_and_callouts_compile() {
             artifact_ids: vec![aid],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -986,7 +986,7 @@ async fn t2_m2_14_1_pdf_export_cjk_mixed_with_latex_math_boundary() {
             artifact_ids: vec![aid],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1027,7 +1027,7 @@ async fn t2_m2_14_2_pdf_export_missing_typst_yields_export_tool_missing() {
             artifact_ids: vec![aid],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1054,7 +1054,7 @@ async fn t2_m2_14_3_pdf_export_special_typst_characters_escaped() {
             artifact_ids: vec![aid],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1077,7 +1077,7 @@ async fn t2_m2_14_4_pdf_export_empty_document_compiles_cleanly() {
             artifact_ids: vec![aid],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1119,7 +1119,7 @@ async fn t2_m2_14_5_pdf_export_missing_pandoc_prevents_typ_generation() {
             artifact_ids: vec![aid],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1149,7 +1149,7 @@ async fn t2_m2_14_6_pdf_and_docx_export_unescaped_at_identifiers_and_bracket_lab
             artifact_ids: vec![aid.clone()],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1166,7 +1166,7 @@ async fn t2_m2_14_6_pdf_and_docx_export_unescaped_at_identifiers_and_bracket_lab
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1197,7 +1197,7 @@ async fn t2_m2_14_7_pdf_and_docx_export_leading_thematic_break_without_yaml_erro
             artifact_ids: vec![aid.clone()],
             output_path: pdf_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1214,7 +1214,7 @@ async fn t2_m2_14_7_pdf_and_docx_export_leading_thematic_break_without_yaml_erro
             artifact_ids: vec![aid],
             output_path: docx_path.to_string_lossy().to_string(),
             include_citations: false,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1411,7 +1411,7 @@ async fn t1_m2_15_5_export_artifact_supports_all_four_formats() {
                 artifact_ids: vec![aid.clone()],
                 output_path: out_path.to_string_lossy().to_string(),
                 include_citations: true,
-                title: None, venue: None, project_id: None,
+                title: None,
             },
         )
         .await
@@ -1472,7 +1472,7 @@ async fn t2_m2_15_2_export_tool_missing_error_code_defined_in_error_rs() {
             artifact_ids: vec![aid],
             output_path: dir.path().join("err.docx").to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1504,7 +1504,7 @@ async fn t2_m2_15_3_invalid_export_format_rejected() {
             artifact_ids: vec![aid],
             output_path: "   ".to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1558,7 +1558,7 @@ async fn t2_m2_15_4_settings_override_nonexistent_binary_falls_back_or_errors() 
             artifact_ids: vec![aid],
             output_path: dir.path().join("bad.docx").to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await
@@ -1576,7 +1576,7 @@ async fn t2_m2_15_5_empty_artifact_ids_list_rejected() {
             artifact_ids: Vec::new(),
             output_path: dir.path().join("empty.md").to_string_lossy().to_string(),
             include_citations: true,
-            title: None, venue: None, project_id: None,
+            title: None,
         },
     )
     .await

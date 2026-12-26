@@ -32,7 +32,6 @@ import {
 import {
   api,
   isAppError,
-  type AcademicVenue,
   type ArtifactSummary,
   type ExportFormat,
   type ExportResult,
@@ -44,8 +43,6 @@ export interface ExportDialogTestIds {
   backdrop?: string;
   modal?: string;
   formatPrefix?: string;
-  venueSelector?: string;
-  venuePrefix?: string;
   toolsStatus?: string;
   recheckTools?: string;
   toolsError?: string;
@@ -70,18 +67,14 @@ export interface ExportDialogProps {
   disabledSubmit?: boolean;
   sessionKey?: string;
   availableFormats?: readonly ExportFormat[];
-  defaultVenue?: AcademicVenue;
-  showVenueForPdf?: boolean;
   obsidianContext?: {
     artifacts: ArtifactSummary[];
-    projectId?: string | null;
   };
   testIds?: ExportDialogTestIds;
   onExport: (params: {
     format: ExportFormat;
     outputPath: string;
     includeCitations: boolean;
-    venue?: AcademicVenue;
   }) => Promise<ExportResult>;
 }
 
@@ -90,8 +83,6 @@ export interface ExportModalProps {
   onClose: () => void;
   artifacts: ArtifactSummary[];
   availableFormats?: readonly ExportFormat[];
-  projectId?: string | null;
-  defaultVenue?: AcademicVenue;
 }
 
 const FORMAT_OPTIONS: readonly ExportFormat[] = [
@@ -100,15 +91,6 @@ const FORMAT_OPTIONS: readonly ExportFormat[] = [
   "docx",
   "pdf",
   "html",
-  "latex_zip",
-] as const;
-
-const ACADEMIC_VENUES: readonly AcademicVenue[] = [
-  "neurips",
-  "iclr",
-  "acl",
-  "ieee",
-  "generic",
 ] as const;
 
 const FORMAT_EXTENSIONS: Record<ExportFormat, string> = {
@@ -117,7 +99,6 @@ const FORMAT_EXTENSIONS: Record<ExportFormat, string> = {
   docx: "docx",
   pdf: "pdf",
   html: "html",
-  latex_zip: "zip",
 };
 
 function sanitizeFilename(raw: string): string {
@@ -166,8 +147,6 @@ export function ExportModal({
   onClose,
   artifacts,
   availableFormats,
-  projectId,
-  defaultVenue,
 }: ExportModalProps) {
   const { t } = useTranslation();
   const baseName =
@@ -178,23 +157,19 @@ export function ExportModal({
     artifacts.length === 1
       ? artifacts[0].title
       : t("export.selectedCount", { count: artifacts.length });
-  const isResearchContext =
-    Boolean(projectId) || artifacts.some((a) => a.stage === "research");
 
   return (
     <ExportDialog
       isOpen={isOpen}
       onClose={onClose}
-      sessionKey={`${artifacts.map((a) => a.id).join(",")}:${projectId ?? ""}:${defaultVenue ?? ""}:${(availableFormats ?? FORMAT_OPTIONS).join(",")}`}
+      sessionKey={`${artifacts.map((a) => a.id).join(",")}:${(availableFormats ?? FORMAT_OPTIONS).join(",")}`}
       title={t("export.title")}
       subtitle={subtitle}
       defaultFileNameBase={baseName}
       disabledSubmit={artifacts.length === 0}
       availableFormats={availableFormats}
-      defaultVenue={defaultVenue ?? (isResearchContext ? "neurips" : "generic")}
-      showVenueForPdf={isResearchContext}
-      obsidianContext={{ artifacts, projectId }}
-      onExport={async ({ format, outputPath, includeCitations, venue }) => {
+      obsidianContext={{ artifacts }}
+      onExport={async ({ format, outputPath, includeCitations }) => {
         const artifactIds = artifacts.map((a) => a.id);
         const mermaidImages =
           format === "pdf" || format === "docx"
@@ -206,8 +181,6 @@ export function ExportModal({
             artifactIds,
             outputPath,
             includeCitations,
-            ...(venue ? { venue } : {}),
-            ...(projectId ? { projectId } : {}),
           },
           mermaidImages && Object.keys(mermaidImages).length > 0
             ? mermaidImages
@@ -226,8 +199,6 @@ function ExportDialogInner({
   submitLabel,
   disabledSubmit = false,
   availableFormats,
-  defaultVenue = "generic",
-  showVenueForPdf = false,
   obsidianContext,
   testIds,
   onExport,
@@ -247,7 +218,6 @@ function ExportDialogInner({
   const [format, setFormat] = useState<ExportFormat>(() =>
     formatOptions.includes("markdown") ? "markdown" : formatOptions[0],
   );
-  const [venue, setVenue] = useState<AcademicVenue>(defaultVenue);
   const [includeCitations, setIncludeCitations] = useState(true);
   const [outputPath, setOutputPath] = useState("");
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
@@ -272,8 +242,6 @@ function ExportDialogInner({
     backdrop: testIds?.backdrop ?? "export-modal-backdrop",
     modal: testIds?.modal ?? "export-modal",
     formatPrefix: testIds?.formatPrefix ?? "export-format",
-    venueSelector: testIds?.venueSelector ?? "export-venue-selector",
-    venuePrefix: testIds?.venuePrefix ?? "export-venue",
     toolsStatus: testIds?.toolsStatus ?? "export-tools-status",
     recheckTools: testIds?.recheckTools ?? "export-recheck-tools",
     toolsError: testIds?.toolsError ?? "export-tools-error",
@@ -305,7 +273,6 @@ function ExportDialogInner({
       format: ExportFormat;
       outputPath: string;
       includeCitations: boolean;
-      venue?: AcademicVenue;
     }) => onExport(params),
     onMutate: () => {
       setErrorMsg(null);
@@ -339,7 +306,6 @@ function ExportDialogInner({
         subfolder: obsidianSubfolder.trim() || null,
         includeCitations,
         useWikilinkEmbeds,
-        ...(obsidianContext.projectId ? { projectId: obsidianContext.projectId } : {}),
       });
     },
     onMutate: () => {
@@ -402,13 +368,9 @@ function ExportDialogInner({
         return { name: t("export.filters.pdf"), extensions: ["pdf"] };
       case "html":
         return { name: t("export.filters.html"), extensions: ["html"] };
-      case "latex_zip":
-        return { name: t("export.filters.latexZip"), extensions: ["zip"] };
     }
   };
 
-  const showVenueSelector =
-    format === "latex_zip" || (showVenueForPdf && format === "pdf");
 
   const tools = toolsQuery.data;
   const toolsMissingForSelectedFormat = Boolean(
@@ -552,7 +514,6 @@ function ExportDialogInner({
         format,
         outputPath: targetPath,
         includeCitations,
-        ...(showVenueSelector ? { venue } : {}),
       })
       .catch(() => {
         // Error state already captured by onError
@@ -633,50 +594,6 @@ function ExportDialogInner({
               })}
             </div>
           </div>
-
-          {showVenueSelector && (
-            <div
-              data-testid={ids.venueSelector}
-              className="space-y-2 rounded-lg border border-border bg-muted/20 p-3"
-            >
-              <div className="space-y-0.5">
-                <Label>{t("export.venueLabel")}</Label>
-                <p className="text-xs text-muted-foreground">
-                  {t("export.venueDesc")}
-                </p>
-              </div>
-              <div className="flex flex-wrap gap-1.5" role="radiogroup">
-                {ACADEMIC_VENUES.map((v) => {
-                  const active = venue === v;
-                  return (
-                    <button
-                      key={v}
-                      type="button"
-                      data-testid={`${ids.venuePrefix}-${v}`}
-                      aria-pressed={active}
-                      disabled={anyPending}
-                      onClick={() => {
-                        setVenue(v);
-                        setErrorMsg(null);
-                        setExportResult(null);
-                      }}
-                      className={cn(
-                        "rounded-md border px-3 py-1.5 text-xs font-medium transition-colors",
-                        active
-                          ? "border-primary bg-primary text-primary-foreground"
-                          : "ks-glass-surface text-foreground hover:bg-accent/55",
-                      )}
-                    >
-                      {t(`export.venues.${v}`)}
-                    </button>
-                  );
-                })}
-              </div>
-              <p className="text-[11px] text-muted-foreground">
-                {t(`export.venueHints.${venue}`)}
-              </p>
-            </div>
-          )}
 
           <div
             data-testid={ids.toolsStatus}

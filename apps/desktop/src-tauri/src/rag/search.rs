@@ -946,7 +946,7 @@ fn resolve_eligible_material_ids(
          JOIN course c ON c.id = m.course_id
          WHERE m.deleted_at IS NULL
            AND c.deleted_at IS NULL
-           AND m.parse_status = 'ready'",
+           AND c.is_implicit != 2 AND m.parse_status = 'ready'",
     );
     let mut bind: Vec<SqlValue> = Vec::new();
 

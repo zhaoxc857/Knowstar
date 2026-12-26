@@ -29,35 +29,14 @@ pub fn resolve_scope_context_with_options(
     requested_section_ids: Option<&[String]>,
     allow_empty_materials: bool,
 ) -> AppResult<ScopeContext> {
-    resolve_scope_context_with_options_and_papers(
-        conn,
-        scope_kind,
-        scope_id,
-        requested_section_ids,
-        allow_empty_materials,
-        None,
-    )
-}
-
-pub fn resolve_scope_context_with_options_and_papers(
-    conn: &Connection,
-    scope_kind: &str,
-    scope_id: &str,
-    requested_section_ids: Option<&[String]>,
-    allow_empty_materials: bool,
-    requested_paper_ids: Option<&[String]>,
-) -> AppResult<ScopeContext> {
     let scope_id = scope_id.trim();
     if scope_id.is_empty() {
         return Err(AppError::invalid_input("scopeId cannot be empty"));
     }
 
-    let mut course_id: Option<String> = None;
+    let course_id: Option<String>;
     let mut material_id: Option<String> = None;
     let mut plan_id: Option<String> = None;
-    let mut research_project_id: Option<String> = None;
-    let mut paper_id: Option<String> = None;
-    let mut paper_ids: Vec<String> = Vec::new();
     let default_title: String;
     let mut materials: Vec<(String, String, String, i32, i64)> = Vec::new();
     let mut explicit_sections = requested_section_ids
@@ -77,7 +56,7 @@ pub fn resolve_scope_context_with_options_and_papers(
                      FROM section s
                      JOIN material m ON m.id = s.material_id
                      JOIN course c ON c.id = m.course_id
-                     WHERE s.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                     WHERE s.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit != 2",
                     [scope_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
@@ -98,7 +77,7 @@ pub fn resolve_scope_context_with_options_and_papers(
                     "SELECT m.course_id, m.title, m.page_count, m.parse_status
                      FROM material m
                      JOIN course c ON c.id = m.course_id
-                     WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                     WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit != 2",
                     [scope_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                 )
@@ -118,7 +97,7 @@ pub fn resolve_scope_context_with_options_and_papers(
         "course" => {
             let title: Option<String> = conn
                 .query_row(
-                    "SELECT title FROM course WHERE id = ?1 AND deleted_at IS NULL",
+                    "SELECT title FROM course WHERE id = ?1 AND deleted_at IS NULL AND is_implicit != 2",
                     [scope_id],
                     |r| r.get(0),
                 )
@@ -148,7 +127,10 @@ pub fn resolve_scope_context_with_options_and_papers(
         "plan" => {
             let row: Option<(String, Option<String>)> = conn
                 .query_row(
-                    "SELECT title, course_id FROM study_plan WHERE id = ?1 AND deleted_at IS NULL",
+                    "SELECT sp.title, sp.course_id FROM study_plan sp
+                     LEFT JOIN course c ON c.id = sp.course_id
+                     WHERE sp.id = ?1 AND sp.deleted_at IS NULL
+                       AND (sp.course_id IS NULL OR (c.deleted_at IS NULL AND c.is_implicit <> 2))",
                     [scope_id],
                     |r| Ok((r.get(0)?, r.get(1)?)),
                 )
@@ -162,7 +144,7 @@ pub fn resolve_scope_context_with_options_and_papers(
                  FROM plan_material pm
                  JOIN material m ON m.id = pm.material_id
                  JOIN course c ON c.id = m.course_id
-                 WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND m.parse_status = 'ready'
+                 WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit != 2 AND m.parse_status = 'ready'
                  ORDER BY pm.ord ASC, m.created_at ASC, m.id ASC",
             )?;
             let rows = stmt.query_map([scope_id], |r| {
@@ -191,7 +173,7 @@ pub fn resolve_scope_context_with_options_and_papers(
                      LEFT JOIN material qm ON qm.id = q_raw.material_id
                      WHERE m.id = ?1
                        AND m.deleted_at IS NULL
-                       AND c.deleted_at IS NULL
+                       AND c.deleted_at IS NULL AND c.is_implicit != 2
                        AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
                        AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
                        AND (kp.id IS NOT NULL OR q_raw.material_id IS NOT NULL OR m.question_id IS NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = m.question_id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = m.question_id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))"),
@@ -229,94 +211,6 @@ pub fn resolve_scope_context_with_options_and_papers(
                 materials.push((mid, mcid, mtitle, pc, idx as i64));
             }
         }
-        "paper" => {
-            let paper = crate::research::research_paper_get(conn, scope_id)?;
-            paper_id = Some(paper.id.clone());
-            paper_ids.push(paper.id.clone());
-            default_title = paper.title.clone();
-            if let Some(ref mid) = paper.material_id {
-                let row: Option<(String, String, i32, String)> = conn
-                    .query_row(
-                        "SELECT m.course_id, m.title, m.page_count, m.parse_status
-                         FROM material m
-                         JOIN course c ON c.id = m.course_id
-                         WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
-                        [mid],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                    )
-                    .optional()?;
-                if let Some((cid, mtitle, pc, parse_status)) = row
-                    && parse_status == "ready"
-                {
-                    course_id = Some(cid.clone());
-                    material_id = Some(mid.clone());
-                    materials.push((mid.clone(), cid, mtitle, pc, 0));
-                }
-            }
-        }
-        "research_project" => {
-            let proj = crate::research::research_project_get(conn, scope_id)?;
-            research_project_id = Some(proj.id.clone());
-            default_title = proj.title;
-
-            let mut stmt = conn.prepare(
-                "SELECT rpp.paper_id
-                 FROM research_project_paper rpp
-                 JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
-                 WHERE rpp.project_id = ?1
-                 ORDER BY rpp.added_at ASC",
-            )?;
-            let project_paper_ids: Vec<String> = stmt
-                .query_map([scope_id], |r| r.get::<_, String>(0))?
-                .collect::<Result<Vec<_>, _>>()?;
-            let project_set: HashSet<String> = project_paper_ids.iter().cloned().collect();
-
-            let selected_papers: Vec<String> = match requested_paper_ids {
-                Some(req_ids) if !req_ids.is_empty() => {
-                    let mut seen = HashSet::new();
-                    let mut out = Vec::new();
-                    for raw in req_ids {
-                        let pid = raw.trim();
-                        if !pid.is_empty() && seen.insert(pid.to_string()) {
-                            if project_set.contains(pid) {
-                                out.push(pid.to_string());
-                            } else {
-                                // Validate paper exists; allow explicit selection even if not yet linked
-                                let _ = crate::research::research_paper_get(conn, pid)?;
-                                out.push(pid.to_string());
-                            }
-                        }
-                    }
-                    out
-                }
-                _ => project_paper_ids,
-            };
-
-            paper_ids = selected_papers.clone();
-            let mut seen_mats = HashSet::new();
-            for (idx, pid) in selected_papers.iter().enumerate() {
-                if let Ok(p) = crate::research::research_paper_get(conn, pid)
-                    && let Some(ref mid) = p.material_id
-                    && seen_mats.insert(mid.clone())
-                {
-                    let row: Option<(String, String, i32, String)> = conn
-                        .query_row(
-                            "SELECT m.course_id, m.title, m.page_count, m.parse_status
-                             FROM material m
-                             JOIN course c ON c.id = m.course_id
-                             WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
-                            [mid],
-                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-                        )
-                        .optional()?;
-                    if let Some((cid, mtitle, pc, parse_status)) = row
-                        && parse_status == "ready"
-                    {
-                        materials.push((mid.clone(), cid, mtitle, pc, idx as i64));
-                    }
-                }
-            }
-        }
         other => {
             return Err(AppError::invalid_input(format!(
                 "Unsupported scopeKind: {other}"
@@ -331,9 +225,6 @@ pub fn resolve_scope_context_with_options_and_papers(
                 course_id,
                 material_id,
                 plan_id,
-                research_project_id,
-                paper_id,
-                paper_ids,
                 default_title,
                 materials,
                 sections: Vec::new(),
@@ -394,7 +285,6 @@ pub fn resolve_scope_context_with_options_and_papers(
                     is_virtual: true,
                     section_ids: Vec::new(),
                     est_tokens: est,
-                    paper_id: None,
                 });
             }
             continue;
@@ -430,7 +320,6 @@ pub fn resolve_scope_context_with_options_and_papers(
                         is_virtual: false,
                         section_ids: vec![sec.id.clone()],
                         est_tokens: est,
-                        paper_id: None,
                     });
                 }
             }
@@ -472,7 +361,6 @@ pub fn resolve_scope_context_with_options_and_papers(
                     is_virtual: false,
                     section_ids: vec![sec.id.clone()],
                     est_tokens: est,
-                    paper_id: None,
                 });
             }
         }
@@ -485,9 +373,6 @@ pub fn resolve_scope_context_with_options_and_papers(
                 course_id,
                 material_id,
                 plan_id,
-                research_project_id,
-                paper_id,
-                paper_ids,
                 default_title,
                 materials,
                 sections,
@@ -510,9 +395,6 @@ pub fn resolve_scope_context_with_options_and_papers(
         course_id,
         material_id,
         plan_id,
-        research_project_id,
-        paper_id,
-        paper_ids,
         default_title,
         materials,
         sections,
@@ -534,68 +416,6 @@ fn estimate_material_tokens(conn: &Connection, material_id: &str) -> AppResult<u
         };
     }
     Ok(total.max(64))
-}
-
-/// Materializes one `ScopeSectionItem` per paper in `scope.paper_ids` for `Map` steps with
-/// `over: "papers"`. Supports both full-text PDF papers (ready linked material) and
-/// metadata/abstract/TLDR-only papers (`material_id == ""`).
-pub fn build_paper_map_items(
-    conn: &Connection,
-    scope: &ScopeContext,
-) -> AppResult<Vec<ScopeSectionItem>> {
-    let mat_lookup: HashMap<&str, (&str, i32)> = scope
-        .materials
-        .iter()
-        .map(|(mid, cid, _, page_count, _)| (mid.as_str(), (cid.as_str(), *page_count)))
-        .collect();
-
-    let mut items = Vec::with_capacity(scope.paper_ids.len());
-    for (idx, pid) in scope.paper_ids.iter().enumerate() {
-        let paper = crate::research::research_paper_get(conn, pid)?;
-        if let Some(ref mid) = paper.material_id
-            && let Some(&(cid, page_count)) = mat_lookup.get(mid.as_str())
-        {
-            let est = estimate_material_tokens(conn, mid)?;
-            items.push(ScopeSectionItem {
-                id: format!("__paper__:{}", paper.id),
-                material_id: mid.clone(),
-                material_title: paper.title.clone(),
-                course_id: cid.to_string(),
-                material_ord: idx as i64,
-                ord: idx as i64,
-                title: paper.title.clone(),
-                page_start: 1,
-                page_end: page_count.max(1),
-                is_virtual: true,
-                section_ids: Vec::new(),
-                est_tokens: est,
-                paper_id: Some(paper.id),
-            });
-        } else {
-            let meta_chars = paper.title.len()
-                + paper.abstract_text.as_deref().map_or(0, str::len)
-                + paper.tldr_json.as_deref().map_or(0, str::len)
-                + paper.repro_checklist_json.as_deref().map_or(0, str::len);
-            let est = (meta_chars / 3).max(160);
-            items.push(ScopeSectionItem {
-                id: format!("__paper__:{}", paper.id),
-                material_id: String::new(),
-                material_title: paper.title.clone(),
-                course_id: String::new(),
-                material_ord: idx as i64,
-                ord: idx as i64,
-                title: paper.title.clone(),
-                page_start: 1,
-                page_end: 1,
-                is_virtual: true,
-                section_ids: Vec::new(),
-                est_tokens: est,
-                paper_id: Some(paper.id),
-            });
-        }
-    }
-
-    Ok(items)
 }
 
 pub fn expand_section_subtree(conn: &Connection, root_ids: &[String]) -> AppResult<Vec<String>> {

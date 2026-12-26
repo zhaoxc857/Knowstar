@@ -5,7 +5,7 @@ use rusqlite::{Connection, params, params_from_iter, types::Value as SqlValue};
 
 use crate::error::{AppError, AppResult};
 use crate::rag::chunker::estimate_tokens;
-use crate::rag::search::{rag_search, rag_search_materials};
+use crate::rag::search::rag_search;
 use crate::settings::ModelRole;
 use crate::skills::loader::SkillStepDef;
 use crate::skills::template::render_inline_template;
@@ -314,40 +314,6 @@ fn retrieve_kp_scoped_chunks(
     Ok(chunks)
 }
 
-pub(super) fn select_balanced_paper_chunks(mut chunks: Vec<RetrievedChunk>, top_k: usize) -> Vec<RetrievedChunk> {
-    if top_k == 0 || chunks.len() <= top_k {
-        return chunks;
-    }
-
-    let distinct_sections: HashSet<&str> = chunks.iter().map(|c| c.section_id.as_str()).collect();
-    if distinct_sections.len() >= 2 {
-        return select_balanced_chunks(chunks, top_k);
-    }
-
-    // Flat single-section PDF: stride-sample evenly from start to end so intro, methods,
-    // experiments, and limitations/conclusion are all represented.
-    chunks.sort_by(|a, b| {
-        a.material_ord
-            .cmp(&b.material_ord)
-            .then_with(|| a.ord.cmp(&b.ord))
-            .then_with(|| a.id.cmp(&b.id))
-    });
-    if top_k == 1 {
-        return vec![chunks.remove(0)];
-    }
-    let total = chunks.len();
-    let mut picked_indices = Vec::with_capacity(top_k);
-    let mut used = HashSet::with_capacity(top_k);
-    for slot in 0..top_k {
-        let idx = (slot * (total - 1)) / (top_k - 1);
-        if used.insert(idx) {
-            picked_indices.push(idx);
-        }
-    }
-    picked_indices.sort_unstable();
-    picked_indices.into_iter().map(|i| chunks[i].clone()).collect()
-}
-
 pub fn retrieve_chunks_sync(
     conn: &Connection,
     scope: &ScopeContext,
@@ -364,7 +330,6 @@ pub fn retrieve_chunks_sync(
     let mut chunks: Vec<RetrievedChunk> = Vec::new();
 
     if let Some(sec_item) = item {
-        // Metadata-only paper item has no linked ready PDF material -> return empty cleanly.
         if sec_item.material_id.trim().is_empty() {
             return Ok(Vec::new());
         }
@@ -426,11 +391,7 @@ pub fn retrieve_chunks_sync(
                 .then_with(|| a.id.cmp(&b.id))
         });
         if top_k > 0 && chunks.len() > top_k {
-            if sec_item.paper_id.is_some() {
-                chunks = select_balanced_paper_chunks(chunks, top_k);
-            } else {
                 chunks.truncate(top_k);
-            }
         }
         return Ok(chunks);
     }
@@ -647,23 +608,7 @@ pub async fn execute_retrieve_step(
             (top_k.max(1) as u32).clamp(1, 50)
         };
 
-        let search_res = if scope.scope_kind == "research_project" {
-            let scoped_mat_ids: Vec<String> = if let Some(sec_item) = item {
-                vec![sec_item.material_id.clone()]
-            } else {
-                scope.materials.iter().map(|m| m.0.clone()).collect()
-            };
-            rag_search_materials(
-                state,
-                query,
-                None,
-                None,
-                None,
-                Some(scoped_mat_ids),
-                Some(rag_fetch_limit),
-            )
-            .await
-        } else {
+        let search_res = {
             let mat_filter = item
                 .map(|i| i.material_id.clone())
                 .or_else(|| scope.material_id.clone());

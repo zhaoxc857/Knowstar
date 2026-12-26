@@ -17,5 +17,4 @@ mod m4_tutor_e2e;
 mod m5_skills_e2e;
 mod m6_release_e2e;
 mod r2_backend_opt_e2e;
-mod research_e2e;
 mod slimming_r1_r4_e2e;

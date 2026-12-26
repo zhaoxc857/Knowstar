@@ -10,8 +10,6 @@ import type {
   Course,
   Material,
   MistakeView,
-  PaperView,
-  ResearchProjectView,
   SearchHit,
   SkillView,
 } from "@/lib/ipc";
@@ -199,17 +197,17 @@ describe("SpotlightCommandPalette", () => {
     const input = await screen.findByTestId("spotlight-search-input");
 
     fireEvent.change(input, {
-      target: { value: "https://arxiv.org/abs/2501.01234" },
+      target: { value: "https://example.org/course" },
     });
 
     expect(
       screen.getByTestId("spotlight-action-clipTypedUrl"),
-    ).toHaveTextContent("https://arxiv.org/abs/2501.01234");
+    ).toHaveTextContent("https://example.org/course");
 
     fireEvent.keyDown(screen.getByTestId("spotlight-dialog"), { key: "Enter" });
 
     expect(await screen.findByTestId("quick-clip-modal")).toBeInTheDocument();
-    expect(prefillUrls).toEqual(["https://arxiv.org/abs/2501.01234"]);
+    expect(prefillUrls).toEqual(["https://example.org/course"]);
 
     window.removeEventListener(QUICK_CLIP_PREFILL_EVENT, onPrefill);
   });
@@ -254,8 +252,8 @@ describe("SpotlightCommandPalette", () => {
     expect(countKeydownCalls(removeSpy)).toBe(1);
   });
 
-  it("queries debounced RAG, papers, research projects, artifacts, mistakes, and skills and jumps to exact sources", async () => {
-    const ragQueries: string[] = [];
+  it("queries debounced RAG, artifacts, mistakes, and skills and jumps to exact sources", async () => {
+    const ragQueries: unknown[] = [];
     const ragHits: SearchHit[] = [
       {
         chunkId: "chk-eig-42",
@@ -269,82 +267,6 @@ describe("SpotlightCommandPalette", () => {
         bboxJson: null,
         snippet: "Every symmetric matrix admits an orthonormal eigenbasis decomposition.",
         score: 0.92,
-      },
-    ];
-    const papers: PaperView[] = [
-      {
-        id: "pap-trans",
-        materialId: null,
-        materialParseStatus: null,
-        title: "Spectral Attention Transformers",
-        authors: ["Alice Smith", "Bob Lee"],
-        abstractText: "Spectral methods for attention",
-        year: 2025,
-        venue: "NeurIPS",
-        doi: null,
-        arxivId: "2501.00001",
-        openalexId: null,
-        s2Id: null,
-        url: null,
-        pdfUrl: null,
-        isOpenAccess: true,
-        citationCount: 120,
-        referenceCount: 30,
-        bibtexRaw: null,
-        readStatus: "reading",
-        rating: 5,
-        tags: ["spectral"],
-        tldrJson: null,
-        reproChecklistJson: null,
-        sourceProvider: "arxiv",
-        projectIds: ["rp-spec"],
-        noteCount: 2,
-        createdAt: 1000,
-        updatedAt: 2000,
-      },
-      {
-        id: "pap-pdf",
-        materialId: "m-paper-pdf",
-        materialParseStatus: "ready",
-        title: "Spectral Diffusion PDF",
-        authors: ["Carol Wu"],
-        abstractText: null,
-        year: 2024,
-        venue: "ICLR",
-        doi: null,
-        arxivId: null,
-        openalexId: null,
-        s2Id: null,
-        url: null,
-        pdfUrl: null,
-        isOpenAccess: true,
-        citationCount: 55,
-        referenceCount: 20,
-        bibtexRaw: null,
-        readStatus: "finished",
-        rating: 4,
-        tags: [],
-        tldrJson: null,
-        reproChecklistJson: null,
-        sourceProvider: "arxiv",
-        projectIds: [],
-        noteCount: 0,
-        createdAt: 1000,
-        updatedAt: 2000,
-      },
-    ];
-    const projects: ResearchProjectView[] = [
-      {
-        id: "rp-spec",
-        title: "Spectral Theory Survey",
-        description: "Matrix analysis in deep learning",
-        field: "Machine Learning",
-        tags: ["spectral"],
-        status: "active",
-        paperCount: 2,
-        finishedCount: 1,
-        createdAt: 1000,
-        updatedAt: 2000,
       },
     ];
     const artifacts: ArtifactSummary[] = [
@@ -409,13 +331,9 @@ describe("SpotlightCommandPalette", () => {
       if (cmd === "course_list") return [];
       if (cmd === "material_list") return [];
       if (cmd === "rag_search") {
-        ragQueries.push((args as { query: string }).query);
+        ragQueries.push(args);
         return ragHits;
       }
-      if (cmd === "research_paper_list") {
-        return { items: papers, total: papers.length };
-      }
-      if (cmd === "research_project_list") return projects;
       if (cmd === "artifacts_list") return artifacts;
       if (cmd === "mistakes_list") return mistakes;
       if (cmd === "skill_list") return skills;
@@ -457,13 +375,12 @@ describe("SpotlightCommandPalette", () => {
     });
 
     expect(await screen.findByTestId("spotlight-rag-chk-eig-42")).toBeInTheDocument();
-    expect(screen.getByTestId("spotlight-paper-pap-trans")).toBeInTheDocument();
-    expect(screen.getByTestId("spotlight-paper-pap-pdf")).toBeInTheDocument();
-    expect(screen.getByTestId("spotlight-research-project-rp-spec")).toBeInTheDocument();
     expect(screen.getByTestId("spotlight-artifact-art-spec")).toBeInTheDocument();
     expect(screen.getByTestId("spotlight-mistake-mis-spec")).toBeInTheDocument();
     expect(screen.getByTestId("spotlight-skill-ks.math.spectral")).toBeInTheDocument();
-    expect(ragQueries).toEqual(["Spectral"]);
+    expect(ragQueries).toEqual([
+      { query: "Spectral", courseId: null, materialId: null, planId: null, limit: 8 },
+    ]);
 
     // Press Enter on top RAG hit -> jumps directly to PDF page & chunkId!
     fireEvent.keyDown(screen.getByTestId("spotlight-dialog"), { key: "Enter" });
@@ -471,34 +388,6 @@ describe("SpotlightCommandPalette", () => {
       expect(screen.getByTestId("location-probe")).toHaveTextContent(
         "/reader/m-linalg?page=14&chunkId=chk-eig-42",
       ),
-    );
-
-    // Reopen and verify paper without PDF jumps to /research?tab=library&paperId=...
-    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    fireEvent.change(await screen.findByTestId("spotlight-search-input"), {
-      target: { value: "Spectral" },
-    });
-    act(() => {
-      vi.advanceTimersByTime(200);
-    });
-    fireEvent.click(await screen.findByTestId("spotlight-paper-pap-trans"));
-    await waitFor(() =>
-      expect(screen.getByTestId("location-probe")).toHaveTextContent(
-        "/research?tab=library&paperId=pap-trans",
-      ),
-    );
-
-    // Reopen and verify paper WITH PDF jumps directly to reader
-    fireEvent.keyDown(window, { key: "k", ctrlKey: true });
-    fireEvent.change(await screen.findByTestId("spotlight-search-input"), {
-      target: { value: "Spectral" },
-    });
-    act(() => {
-      vi.advanceTimersByTime(200);
-    });
-    fireEvent.click(await screen.findByTestId("spotlight-paper-pap-pdf"));
-    await waitFor(() =>
-      expect(screen.getByTestId("location-probe")).toHaveTextContent("/reader/m-paper-pdf"),
     );
 
     // Reopen and verify mistake jumps to /courses/:courseId?tab=mistakes

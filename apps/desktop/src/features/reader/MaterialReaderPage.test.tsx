@@ -916,7 +916,7 @@ describe("MaterialReaderPage", () => {
     }
   });
 
-  it("propagates material scopeKind/scopeId into SelectionActionMenu and guards __research_library__ (R2-03)", async () => {
+  it("propagates material scopeKind/scopeId into SelectionActionMenu", async () => {
     const startCalls: AgentSessionStartInput[] = [];
     const courseMat: MaterialDetail = {
       material: makeMaterial({
@@ -930,23 +930,9 @@ describe("MaterialReaderPage", () => {
       slideImages: [],
       textContent: "Eigenvalues solve the characteristic equation det(A - lambda I) = 0.",
     };
-    const researchLibMat: MaterialDetail = {
-      material: makeMaterial({
-        id: "m_res_sel",
-        courseId: "__research_library__",
-        kind: "md",
-        title: "Unlinked Research PDF.md",
-        pageCount: 1,
-      }),
-      sections: [],
-      slideImages: [],
-      textContent: "Attention mechanisms weight token interactions across sequence length.",
-    };
-
     mockIPC((cmd, args) => {
       if (cmd === "material_get") {
-        const { id } = args as { id: string };
-        return id === "m_res_sel" ? researchLibMat : courseMat;
+        return courseMat;
       }
       if (cmd === "agent_session_start") {
         const input = (args as { input: AgentSessionStartInput }).input;
@@ -1025,17 +1011,6 @@ describe("MaterialReaderPage", () => {
     expect(startCalls[0].scopeKind).toBe("material");
     expect(startCalls[0].scopeId).toBe("m_course_sel");
     first.unmount();
-
-    renderWithProviders(<MaterialReaderPage />, {
-      route: "/reader/m_res_sel",
-      path: "/reader/:materialId",
-    });
-    const reader2 = await screen.findByTestId("text-reader");
-    selectFirstText(reader2);
-    fireEvent.click(await screen.findByTestId("selection-action-socratic-walkthrough"));
-    await waitFor(() => expect(startCalls).toHaveLength(2));
-    expect(startCalls[1].scopeKind).toBe("global");
-    expect(startCalls[1].scopeId).toBeNull();
   });
 
   it("supports persistent PDF bookmarks, multi-color highlights, AnnotationsSidebar CRUD, Flashcard, and Tutor send", async () => {

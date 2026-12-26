@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{AppError, AppResult};
 use crate::materials::Material;
 use crate::materials::import::import_material;
-use crate::research::download::{DownloadPolicy, build_pinned_client, validate_and_resolve_url};
+use crate::download::{DownloadPolicy, build_pinned_client, validate_and_resolve_url};
 use crate::state::AppState;
 
 const MAX_CLIP_BYTES: usize = 2 * 1024 * 1024;

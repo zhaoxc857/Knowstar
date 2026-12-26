@@ -56,9 +56,9 @@ KnowStar invokes Pandoc and Typst strictly as separate CLI subprocesses over tem
 
 ---
 
-## 4. Bundled Community Skills (12 Curated Open-Source Packs)
+## 4. Bundled Community Skills (9 Curated Open-Source Packs)
 
-KnowStar bundles 12 curated, opt-in (default `enabled = false`) community `SKILL.md` prompt packs under `skills/community/` (10 `MIT` + 2 `Apache-2.0`), all verified compatible with `AGPL-3.0-only`:
+KnowStar bundles 9 curated, opt-in (default `enabled = false`) community `SKILL.md` prompt packs under `skills/community/` (7 `MIT` + 2 `Apache-2.0`), all verified compatible with `AGPL-3.0-only`:
 
 - **Full Provenance, Pinned Commit SHAs, Copyright Notices & Apache-2.0 §4(b) Wrapper Notice**: see [`skills/community/THIRD_PARTY_NOTICES.md`](./skills/community/THIRD_PARTY_NOTICES.md).
 - **Apache License 2.0 Full Text**: see [`skills/community/LICENSE-APACHE-2.0.txt`](./skills/community/LICENSE-APACHE-2.0.txt).

@@ -28,7 +28,7 @@ use crate::backup::snapshot::{
     write_atomic_backup, write_workspace_snapshot_zip,
 };
 use crate::error::{AppError, AppResult};
-use crate::research::download::DownloadPolicy;
+use crate::download::DownloadPolicy;
 use crate::state::{AppState, DEFAULT_MAINTENANCE_DRAIN_TIMEOUT};
 
 fn validate_local_file_path(raw: &str, field_name: &str) -> AppResult<PathBuf> {

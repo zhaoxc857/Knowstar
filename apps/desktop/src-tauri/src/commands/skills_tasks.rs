@@ -72,12 +72,7 @@ pub struct RunSkillCommandInput {
     pub base: RunSkillRequest,
     #[serde(default)]
     pub addon_skill_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub paper_ids: Option<Vec<String>>,
-    #[serde(default)]
-    pub paper_id: Option<String>,
-    #[serde(default)]
-    pub citation_style: Option<String>,
+
 }
 
 #[tauri::command]
@@ -95,12 +90,11 @@ pub fn skill_estimate_cost(
     req: RunSkillCommandInput,
 ) -> AppResult<CostEstimate> {
     let conn = state.db_read()?;
-    crate::tasks::estimator::estimate_skill_cost_with_addons_and_papers(
+    crate::tasks::estimator::estimate_skill_cost_with_addons(
         &conn,
         state.secrets.as_ref(),
         &req.base,
         req.addon_skill_ids.as_deref(),
-        req.paper_ids.as_deref(),
     )
 }
 
@@ -121,34 +115,6 @@ pub async fn task_start_skill(
     if !addon_ids.is_empty() {
         extra_map.insert("addonSkillIds".to_string(), serde_json::json!(addon_ids));
     }
-    if let Some(paper_ids) = req.paper_ids
-        && !paper_ids.is_empty()
-    {
-        extra_map.insert("paperIds".to_string(), serde_json::json!(paper_ids));
-    }
-    if let Some(paper_id) = req
-        .paper_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        extra_map.insert(
-            "paperId".to_string(),
-            serde_json::Value::String(paper_id.to_string()),
-        );
-    }
-    if let Some(citation_style) = req
-        .citation_style
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        extra_map.insert(
-            "citationStyle".to_string(),
-            serde_json::Value::String(citation_style.to_string()),
-        );
-    }
-
     if extra_map.is_empty() {
         tasks::start_skill_task_bg(state_arc, req.base, emit).await
     } else {

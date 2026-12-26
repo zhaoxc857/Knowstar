@@ -1,12 +1,9 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
-  Brain,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Clock,
   ExternalLink,
   ListChecks,
@@ -14,7 +11,6 @@ import {
   Play,
   RotateCcw,
   Square,
-  Wrench,
   X,
   XCircle,
 } from "lucide-react";
@@ -22,12 +18,6 @@ import { useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
-import {
-  reduceAgentStreamState,
-  subscribeAgentStream,
-  type AgentStreamPayload,
-  type LiveAgentStreamState,
-} from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
@@ -41,68 +31,10 @@ import {
   invalidateHomeDashboard,
   invalidateLearningSkillTaskOutputs,
 } from "@/lib/learningCacheSync";
-import {
-  buildResearchProjectUrl,
-  invalidateResearchTaskOutput,
-  isResearchAgentId,
-  isResearchSkillId,
-  isResearchTaskActionableStatus,
-} from "@/lib/researchCacheSync";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { useStore } from "zustand";
 import { importFileName, materialImportQueue } from "@/lib/materialImportQueue";
-
-const MAX_TRACKED_TASK_STREAMS = 32;
-const taskAgentStreams = new Map<string, LiveAgentStreamState>();
-const taskAgentStreamListeners = new Set<() => void>();
-
-function notifyTaskAgentStreamListeners() {
-  for (const listener of taskAgentStreamListeners) {
-    listener();
-  }
-}
-
-function applyAgentStreamPayloadToTaskStore(payload: AgentStreamPayload): void {
-  const taskId = payload.taskId?.trim();
-  if (!taskId) return;
-  const prev = taskAgentStreams.get(taskId) ?? null;
-  const next = reduceAgentStreamState(prev, payload);
-  taskAgentStreams.delete(taskId);
-  taskAgentStreams.set(taskId, next);
-  while (taskAgentStreams.size > MAX_TRACKED_TASK_STREAMS) {
-    const oldest = taskAgentStreams.keys().next().value;
-    if (!oldest) break;
-    taskAgentStreams.delete(oldest);
-  }
-  notifyTaskAgentStreamListeners();
-}
-
-function clearTaskAgentStream(taskId: string): void {
-  if (taskAgentStreams.delete(taskId)) {
-    notifyTaskAgentStreamListeners();
-  }
-}
-
-export function resetTaskAgentStreams(): void {
-  if (taskAgentStreams.size > 0) {
-    taskAgentStreams.clear();
-    notifyTaskAgentStreamListeners();
-  }
-}
-
-function useTaskAgentStream(taskId: string | null): LiveAgentStreamState | null {
-  return useSyncExternalStore(
-    (onStoreChange) => {
-      taskAgentStreamListeners.add(onStoreChange);
-      return () => {
-        taskAgentStreamListeners.delete(onStoreChange);
-      };
-    },
-    () => (taskId ? taskAgentStreams.get(taskId) ?? null : null),
-    () => null,
-  );
-}
 
 function upsertTaskInList(list: TaskView[] | undefined, next: TaskView): TaskView[] {
   const prev = list ?? [];
@@ -113,62 +45,7 @@ function upsertTaskInList(list: TaskView[] | undefined, next: TaskView): TaskVie
   return copy;
 }
 
-const notifiedResearchTaskStatusByClient = new WeakMap<QueryClient, Map<string, string>>();
-
-function getNotifiedResearchTaskMap(qc: QueryClient): Map<string, string> {
-  let map = notifiedResearchTaskStatusByClient.get(qc);
-  if (!map) {
-    map = new Map<string, string>();
-    notifiedResearchTaskStatusByClient.set(qc, map);
-  }
-  return map;
-}
-
-function clearNotifiedResearchTaskStatus(qc: QueryClient, taskId: string): void {
-  notifiedResearchTaskStatusByClient.get(qc)?.delete(taskId);
-}
-
-function normalizeResearchSkillOrAgentId(skillId: string | null | undefined): string | null {
-  const trimmed = skillId?.trim() ?? "";
-  if (!trimmed) return null;
-  if (isResearchAgentId(trimmed)) return trimmed;
-  const stripped = trimmed.replace(/^ks\.research\./, "");
-  if (isResearchAgentId(stripped)) return stripped;
-  if (isResearchSkillId(trimmed)) return trimmed;
-  return null;
-}
-
-function maybeInvalidateResearchTaskOnce(
-  qc: QueryClient,
-  task: Pick<TaskView, "id" | "skillId" | "scopeKind" | "scopeId" | "status" | "artifactId">,
-  effectiveStatus?: TaskStatus | string,
-  artifactIdOverride?: string | null,
-): boolean {
-  const normalizedId = normalizeResearchSkillOrAgentId(task.skillId);
-  const status = effectiveStatus ?? task.status;
-  if (!normalizedId || !isResearchTaskActionableStatus(normalizedId, status)) {
-    return false;
-  }
-  const notifiedMap = getNotifiedResearchTaskMap(qc);
-  if (notifiedMap.get(task.id) === status) {
-    return true;
-  }
-  notifiedMap.set(task.id, status);
-  void invalidateResearchTaskOutput(qc, {
-    skillId: normalizedId,
-    status,
-    scopeKind: task.scopeKind,
-    scopeId: task.scopeId,
-    artifactId: artifactIdOverride ?? task.artifactId,
-  });
-  return true;
-}
-
 function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
-  if (maybeInvalidateResearchTaskOnce(qc, task, "completed")) {
-    return;
-  }
-
   const invalidate = (key: string) => {
     void qc.invalidateQueries({ queryKey: [key] });
   };
@@ -178,35 +55,8 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
   invalidate("providerBalance");
 
   const skillId = task.skillId?.trim() ?? "";
-  const scopeKind = task.scopeKind.trim();
-
-  if (task.kind === "agent") {
-    invalidate("agentMemories");
-  }
-
-  if (task.kind === "agent" && scopeKind === "research_project") {
-    invalidate("researchArtifacts");
-    invalidate("researchCharter");
-    invalidate("researchProjects");
-    void invalidateHomeDashboard(qc);
-    return;
-  }
 
   if (invalidateLearningSkillTaskOutputs(qc, skillId)) {
-    return;
-  }
-
-  if (scopeKind === "paper" || scopeKind === "research_project") {
-    invalidate("researchArtifacts");
-    if (scopeKind === "paper") {
-      invalidate("researchPapers");
-      invalidate("researchPaper");
-      invalidate("researchPaperByMaterial");
-    }
-    if (scopeKind === "research_project") {
-      invalidate("researchCharter");
-    }
-    void invalidateHomeDashboard(qc);
     return;
   }
 
@@ -230,33 +80,23 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
  */
 export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
   if (ev.type === "started") {
-    if (ev.task.status === "running" || ev.task.status === "queued") {
-      clearNotifiedResearchTaskStatus(qc, ev.task.id);
-    }
     qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, ev.task));
     qc.setQueryData<TaskDetailView>(["task", ev.task.id], (old) =>
       old ? { ...old, task: ev.task } : old,
     );
-    if (!maybeInvalidateResearchTaskOnce(qc, ev.task)) {
-      void invalidateHomeDashboard(qc);
-    }
+    void invalidateHomeDashboard(qc);
     return;
   }
 
   if (ev.type === "completed" || ev.type === "failed" || ev.type === "cancelled") {
-    clearTaskAgentStream(ev.task.id);
     qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, ev.task));
     qc.setQueryData<TaskDetailView>(["task", ev.task.id], (old) =>
       old ? { ...old, task: ev.task } : old,
     );
     void qc.invalidateQueries({ queryKey: ["task", ev.task.id] });
     if (ev.type === "completed") {
-      const effectiveStatus =
-        ev.task.status === "awaiting_approval" ? "awaiting_approval" : "completed";
-      if (!maybeInvalidateResearchTaskOnce(qc, ev.task, effectiveStatus, ev.artifactId)) {
-        invalidateOutputsForTask(qc, ev.task);
-      }
-    } else if (!maybeInvalidateResearchTaskOnce(qc, ev.task)) {
+      invalidateOutputsForTask(qc, ev.task);
+    } else {
       void invalidateHomeDashboard(qc);
     }
     return;
@@ -265,20 +105,13 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
   if (ev.type === "step_started" || ev.type === "step_completed") {
     const pct =
       ev.totalSteps > 0 ? Math.round((ev.completedSteps / ev.totalSteps) * 100) : 0;
-    const isHitlApprovalStep =
-      ev.type === "step_started" && ev.stepKey === "hitl_screening_approval";
-    const nextTaskStatus: TaskStatus = isHitlApprovalStep ? "awaiting_approval" : "running";
-    if (isHitlApprovalStep) {
-      clearTaskAgentStream(ev.taskId);
-    }
-
     qc.setQueryData<TaskView[]>(["tasks"], (old) => {
       if (!old) return old;
       return old.map((t) =>
         t.id === ev.taskId
           ? {
               ...t,
-              status: nextTaskStatus,
+              status: "running",
               completedSteps: ev.completedSteps,
               totalSteps: ev.totalSteps,
               progressPct: pct,
@@ -289,16 +122,12 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
 
     qc.setQueryData<TaskDetailView>(["task", ev.taskId], (old) => {
       if (!old) return old;
-      const stepStatus: TaskStepStatus = isHitlApprovalStep
-        ? "paused"
-        : ev.type === "step_started"
-          ? "running"
-          : "completed";
+      const stepStatus: TaskStepStatus = ev.type === "step_started" ? "running" : "completed";
       const nowMs = Date.now();
       return {
         task: {
           ...old.task,
-          status: nextTaskStatus,
+          status: "running",
           completedSteps: ev.completedSteps,
           totalSteps: ev.totalSteps,
           progressPct: pct,
@@ -310,23 +139,6 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
       };
     });
     void qc.invalidateQueries({ queryKey: ["task", ev.taskId] });
-    if (isHitlApprovalStep) {
-      const cachedTask =
-        qc.getQueryData<TaskDetailView>(["task", ev.taskId])?.task ??
-        qc.getQueryData<TaskView[]>(["tasks"])?.find((t) => t.id === ev.taskId);
-      maybeInvalidateResearchTaskOnce(
-        qc,
-        cachedTask ?? {
-          id: ev.taskId,
-          skillId: "literature-scout",
-          scopeKind: "research_project",
-          scopeId: "",
-          status: "awaiting_approval",
-          artifactId: null,
-        },
-        "awaiting_approval",
-      );
-    }
     if (ev.type === "step_completed") {
       void qc.invalidateQueries({ queryKey: ["tasks"] });
       void qc.invalidateQueries({ queryKey: ["usageSummary"] });
@@ -354,22 +166,28 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
   }
 }
 
+export async function cancelTaskAndRefresh(qc: QueryClient, taskId: string): Promise<void> {
+  const updated = await api.taskCancel(taskId);
+  if (updated) {
+    qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, updated));
+  }
+  await Promise.all([
+    qc.invalidateQueries({ queryKey: ["tasks"] }),
+    qc.invalidateQueries({ queryKey: ["task", taskId] }),
+    invalidateHomeDashboard(qc),
+  ]);
+}
+
 function useTaskEventsListener(): void {
   const qc = useQueryClient();
 
   useEffect(() => {
-    const unsubscribeStream = subscribeAgentStream((payload) => {
-      if (payload.taskId) {
-        applyAgentStreamPayloadToTaskStore(payload);
-      }
-    });
-
     if (
       typeof window === "undefined" ||
       !("__TAURI_INTERNALS__" in window) ||
       !("__TAURI_EVENT_PLUGIN_INTERNALS__" in window)
     ) {
-      return unsubscribeStream;
+      return;
     }
 
     let unlisten: (() => void) | null = null;
@@ -378,20 +196,11 @@ function useTaskEventsListener(): void {
     listen<TaskView>("task://updated", (event) => {
       const task = event.payload;
       if (!task) return;
-      if (task.status === "running" || task.status === "queued") {
-        clearNotifiedResearchTaskStatus(qc, task.id);
-      }
-      if (task.status !== "running") {
-        clearTaskAgentStream(task.id);
-      }
       qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, task));
       qc.setQueryData<TaskDetailView>(["task", task.id], (old) =>
         old ? { ...old, task } : old,
       );
       void qc.invalidateQueries({ queryKey: ["task", task.id] });
-      if (maybeInvalidateResearchTaskOnce(qc, task)) {
-        return;
-      }
       if (task.status === "completed") {
         invalidateOutputsForTask(qc, task);
       } else {
@@ -411,7 +220,6 @@ function useTaskEventsListener(): void {
 
     return () => {
       disposed = true;
-      unsubscribeStream();
       if (unlisten) {
         try {
           void Promise.resolve(unlisten()).catch(() => {});
@@ -555,7 +363,6 @@ export function TaskDrawer() {
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
   const [nowTick, setNowTick] = useState<number>(() => Date.now());
-  const [thinkingOpenByTask, setThinkingOpenByTask] = useState<Record<string, boolean>>({});
 
   useTaskEventsListener();
 
@@ -565,25 +372,6 @@ export function TaskDrawer() {
   });
 
   const tasks = tasksQuery.data ?? [];
-  const prevTaskStatusesRef = useRef<Map<string, TaskStatus>>(new Map());
-
-  useEffect(() => {
-    const prevMap = prevTaskStatusesRef.current;
-    for (const task of tasksQuery.data ?? []) {
-      const prevStatus = prevMap.get(task.id);
-      prevMap.set(task.id, task.status);
-      if (task.status === "running" || task.status === "queued") {
-        clearNotifiedResearchTaskStatus(qc, task.id);
-        continue;
-      }
-      if (
-        task.status === "awaiting_approval" ||
-        (prevStatus !== undefined && prevStatus !== task.status && task.status === "completed")
-      ) {
-        maybeInvalidateResearchTaskOnce(qc, task);
-      }
-    }
-  }, [qc, tasksQuery.data]);
   const activeTaskId =
     selectedTaskId && tasks.some((item) => item.id === selectedTaskId)
       ? selectedTaskId
@@ -607,8 +395,6 @@ export function TaskDrawer() {
   const selectedDetail = detailQuery.data ?? null;
   const selectedTask =
     selectedDetail?.task ?? tasks.find((item) => item.id === activeTaskId) ?? null;
-  const selectedLiveStream = useTaskAgentStream(selectedTask?.id ?? null);
-  const isSelectedThinkingOpen = selectedTask ? Boolean(thinkingOpenByTask[selectedTask.id]) : false;
 
   const hasRunningStep = Boolean(
     isOpen &&
@@ -678,15 +464,7 @@ export function TaskDrawer() {
     setBusyTaskId(taskId);
     setActionError(null);
     try {
-      const updated = await api.taskCancel(taskId);
-      if (updated) {
-        qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, updated));
-      }
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["tasks"] }),
-        qc.invalidateQueries({ queryKey: ["task", taskId] }),
-        invalidateHomeDashboard(qc),
-      ]);
+      await cancelTaskAndRefresh(qc, taskId);
     } catch (err) {
       setActionError(errorText(err));
     } finally {
@@ -697,15 +475,6 @@ export function TaskDrawer() {
   const handleOpenArtifact = (artifactId: string) => {
     closeDrawer();
     navigate(`/artifacts/${artifactId}`);
-  };
-
-  const handleOpenApprovalProject = (task: TaskView) => {
-    const targetPath =
-      task.scopeKind === "research_project" && task.scopeId.trim()
-        ? buildResearchProjectUrl(task.scopeId.trim(), { tab: "scout" })
-        : "/research";
-    closeDrawer();
-    navigate(targetPath);
   };
 
   return (
@@ -942,18 +711,6 @@ export function TaskDrawer() {
                       {t("tasks.actions.approve")}
                     </Button>
                   )}
-                  {selectedTask.status === "awaiting_approval" && selectedTask.scopeKind === "research_project" &&
-                    (selectedTask.skillId === "literature-scout" || selectedTask.skillId === "ks.research.literature-scout") && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      data-testid="task-open-approval-btn"
-                      onClick={() => handleOpenApprovalProject(selectedTask)}
-                    >
-                      <ExternalLink className="size-3.5" />
-                      {t("tasks.actions.openApproval")}
-                    </Button>
-                  )}
 
                   {selectedTask.status === "completed" && selectedTask.artifactId && (
                     <Button
@@ -966,127 +723,6 @@ export function TaskDrawer() {
                     </Button>
                   )}
                 </div>
-
-                {selectedTask.status === "running" && selectedLiveStream && (
-                  <div
-                    data-testid="task-live-agent-stream"
-                    className="ks-glass-surface space-y-2.5 rounded-xl border border-primary/30 p-3 text-xs"
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex items-center gap-2 font-medium text-foreground">
-                        <Loader2 className="size-3.5 animate-spin text-primary" />
-                        <span>{t("agentStream.streamingLabel")}</span>
-                        <Badge className="bg-muted text-[10px] text-muted-foreground">
-                          {selectedLiveStream.agentId}
-                        </Badge>
-                      </div>
-                      {selectedLiveStream.turn > 0 && (
-                        <Badge className="bg-primary/10 text-[10px] text-primary">
-                          {t("agentStream.turnBadge", { turn: selectedLiveStream.turn })}
-                        </Badge>
-                      )}
-                    </div>
-
-                    {selectedLiveStream.reasoning.trim().length > 0 && (
-                      <div className="rounded-lg border border-border/60 bg-muted/40 px-2.5 py-1.5">
-                        <button
-                          type="button"
-                          data-testid="task-live-thinking-toggle"
-                          aria-expanded={isSelectedThinkingOpen}
-                          onClick={() =>
-                            setThinkingOpenByTask((prev) => ({
-                              ...prev,
-                              [selectedTask.id]: !prev[selectedTask.id],
-                            }))
-                          }
-                          className="flex w-full items-center justify-between gap-2 text-left font-medium text-muted-foreground hover:text-foreground"
-                        >
-                          <span className="inline-flex items-center gap-1.5">
-                            {isSelectedThinkingOpen ? (
-                              <ChevronDown className="size-3.5 shrink-0" />
-                            ) : (
-                              <ChevronRight className="size-3.5 shrink-0" />
-                            )}
-                            <Brain className="size-3.5 shrink-0 text-primary" />
-                            <span>{t("agentStream.thinkingTitle")}</span>
-                          </span>
-                          <span className="text-[11px] opacity-80">
-                            {isSelectedThinkingOpen
-                              ? t("agentStream.thinkingCollapse")
-                              : t("agentStream.thinkingExpand")}
-                          </span>
-                        </button>
-                        {isSelectedThinkingOpen && (
-                          <div
-                            data-testid="task-live-thinking-content"
-                            className="mt-1.5 max-h-40 overflow-y-auto whitespace-pre-wrap break-words border-t border-border/50 pt-1.5 text-muted-foreground"
-                          >
-                            {selectedLiveStream.reasoning}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {selectedLiveStream.tools.length > 0 && (
-                      <div data-testid="task-live-tools" className="space-y-1.5">
-                        <div className="inline-flex items-center gap-1 font-medium text-muted-foreground">
-                          <Wrench className="size-3" />
-                          <span>{t("agentStream.liveToolsLabel")}</span>
-                        </div>
-                        <div className="flex flex-wrap gap-1.5">
-                          {selectedLiveStream.tools.map((tool) => (
-                            <Badge
-                              key={tool.callId}
-                              data-testid={`task-live-tool-${tool.callId}`}
-                              data-status={tool.status}
-                              title={tool.outputPreview || tool.argsPreview || tool.toolName}
-                              className={cn(
-                                "max-w-full truncate text-[11px]",
-                                tool.status === "running"
-                                  ? "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300"
-                                  : tool.status === "done"
-                                    ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300"
-                                    : "border-destructive/40 bg-destructive/10 text-destructive",
-                              )}
-                            >
-                              {tool.status === "running" ? (
-                                <Loader2 className="mr-1 size-3 shrink-0 animate-spin" />
-                              ) : tool.status === "done" ? (
-                                <CheckCircle2 className="mr-1 size-3 shrink-0" />
-                              ) : (
-                                <XCircle className="mr-1 size-3 shrink-0" />
-                              )}
-                              <span className="truncate">
-                                {tool.toolName}
-                                {tool.status === "running"
-                                  ? ` · ${t("agentStream.toolRunning")}`
-                                  : tool.status === "denied"
-                                    ? ` · ${t("agentStream.toolDenied")}`
-                                    : tool.status === "error"
-                                      ? ` · ${t("agentStream.toolError")}`
-                                      : ` · ${t("agentStream.toolDone")}`}
-                              </span>
-                            </Badge>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {selectedLiveStream.text.trim().length > 0 && (
-                      <div className="space-y-1">
-                        <div className="font-medium text-muted-foreground">
-                          {t("agentStream.liveOutputLabel")}
-                        </div>
-                        <div
-                          data-testid="task-live-text"
-                          className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words rounded-lg border border-border/60 bg-background/60 p-2.5 text-foreground"
-                        >
-                          {selectedLiveStream.text}
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
 
                 <div className="space-y-2 border-t border-border pt-4">
                   <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">

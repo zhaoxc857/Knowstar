@@ -7,6 +7,37 @@ on:
   pull_request:
 
 jobs:
+  windows-installer:
+    name: Windows candidate install and WebView2 smoke test
+    if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'dev/v')
+    runs-on: windows-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: "pnpm"
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+      - uses: astral-sh/setup-uv@v7
+        with:
+          python-version: "3.12"
+      - run: pnpm install --frozen-lockfile
+      - run: uv --directory sidecar run python build.py
+      - run: pnpm --dir apps/desktop tauri build --config src-tauri/tauri.release.conf.json
+      - name: Install the Lite bundle and check the installed application
+        timeout-minutes: 6
+        env:
+          KNOWSTAR_RUNNER: ${{ runner.environment }}
+        run: uv run --with playwright==1.66.1 python scripts/check_windows_installer.py
+
   frontend:
     name: Frontend (Lint, Typecheck, Test)
     runs-on: ubuntu-latest

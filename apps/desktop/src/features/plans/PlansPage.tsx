@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  BookOpen,
   CalendarCheck,
   Clock,
   FileText,
@@ -157,7 +156,7 @@ export function PlansPage() {
     setFormError(null);
   };
 
-  const applyTemplate = (preset: "sprint7d" | "chapter14d" | "literature14d") => {
+  const applyTemplate = (preset: "sprint7d" | "chapter14d") => {
     setEditing("new");
     if (preset === "sprint7d") {
       setTitle(
@@ -171,7 +170,7 @@ export function PlansPage() {
         }),
       );
       setDeadline(formatOffsetDateYmd(7));
-    } else if (preset === "chapter14d") {
+    } else {
       setTitle(
         t("plans.templates.chapter14dPlanName", {
           defaultValue: "14天章节循序精学计划",
@@ -180,18 +179,6 @@ export function PlansPage() {
       setGoal(
         t("plans.templates.chapter14dGoal", {
           defaultValue: "按章节完成课前导读、知识点提取、分层练习与 FSRS 间隔闪卡巩固。",
-        }),
-      );
-      setDeadline(formatOffsetDateYmd(14));
-    } else {
-      setTitle(
-        t("plans.templates.literature14dPlanName", {
-          defaultValue: "14天文献与专题深度精读计划",
-        }),
-      );
-      setGoal(
-        t("plans.templates.literature14dGoal", {
-          defaultValue: "系统梳理专题核心资料与方法脉络，提炼关键结论并完成结构化综述笔记。",
         }),
       );
       setDeadline(formatOffsetDateYmd(14));
@@ -435,15 +422,6 @@ export function PlansPage() {
                 >
                   <Layers className="size-3.5 text-sky-500" />
                   {t("plans.templates.chapter14dTitle", { defaultValue: "章节循序精学" })}
-                </button>
-                <button
-                  type="button"
-                  data-testid="plan-template-literature14d"
-                  onClick={() => applyTemplate("literature14d")}
-                  className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
-                >
-                  <BookOpen className="size-3.5 text-purple-500" />
-                  {t("plans.templates.literature14dTitle", { defaultValue: "文献专题攻坚" })}
                 </button>
               </div>
             </div>

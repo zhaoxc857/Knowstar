@@ -9,7 +9,6 @@ use crate::error::{AppError, AppResult};
 use crate::rag::chunker::estimate_tokens;
 use crate::skills::community::COMMUNITY_SKILLS;
 use crate::skills::registry::{BUILTIN_SKILLS, builtin_templates_map};
-use crate::skills::research_registry::{RESEARCH_SKILLS, research_templates_map};
 use crate::skills::template::{build_jinja_env, render_inline_template};
 
 pub const MAX_ADDON_SKILLS: usize = 4;
@@ -585,9 +584,9 @@ fn validate_steps_with_depth(
                     step.id
                 )));
             }
-            if step.over.as_deref().map(str::trim).unwrap_or("").is_empty() {
+            if !matches!(step.over.as_deref(), Some("sections" | "batches")) {
                 return Err(AppError::skill_invalid(format!(
-                    "Map step '{}' must define 'over'",
+                    "Map step '{}' must define 'over' as sections or batches",
                     step.id
                 )));
             }
@@ -674,8 +673,18 @@ fn validate_steps_with_depth(
 }
 
 pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinition> {
-    let def: SkillDefinition = serde_yaml_ng::from_str(yaml_str)
+    parse_skill_yaml(yaml_str, false).map(|(def, _)| def)
+}
+
+// Previously imported skills defaulted to a mix of course and retired document scopes.
+// Narrow only persisted definitions, keeping validation strict on new imports.
+fn parse_skill_yaml(yaml_str: &str, persisted: bool) -> AppResult<(SkillDefinition, bool)> {
+    let mut def: SkillDefinition = serde_yaml_ng::from_str(yaml_str)
         .map_err(|e| AppError::skill_invalid(format!("Failed to parse skill.yaml: {e}")))?;
+    let original_scope_count = def.scope.len();
+    if persisted {
+        def.scope.retain(|scope| !matches!(scope.as_str(), "paper" | "research_project"));
+    }
 
     if def.id.trim().is_empty() {
         return Err(AppError::skill_invalid("Skill id cannot be empty"));
@@ -685,7 +694,7 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
     }
     if !matches!(
         def.stage.as_str(),
-        "preview" | "learn" | "practice" | "mistakes" | "review" | "research" | "any"
+        "preview" | "learn" | "practice" | "mistakes" | "review" | "any"
     ) {
         return Err(AppError::skill_invalid(format!(
             "Invalid skill stage: {}",
@@ -698,7 +707,7 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
     for sc in &def.scope {
         if !matches!(
             sc.as_str(),
-            "section" | "material" | "course" | "plan" | "mistake" | "paper" | "research_project"
+            "section" | "material" | "course" | "plan" | "mistake"
         ) {
             return Err(AppError::skill_invalid(format!("Invalid skill scope: {sc}")));
         }
@@ -829,7 +838,8 @@ pub fn parse_and_validate_skill_yaml(yaml_str: &str) -> AppResult<SkillDefinitio
         }
     }
 
-    Ok(def)
+    let narrowed = def.scope.len() != original_scope_count;
+    Ok((def, narrowed))
 }
 
 pub fn seed_builtin_skills(conn: &Connection) -> AppResult<()> {
@@ -893,86 +903,6 @@ pub fn seed_builtin_skills(conn: &Connection) -> AppResult<()> {
                         name_json,
                         description_json,
                         asset.yaml,
-                        now
-                    ],
-                )?;
-            }
-        }
-    }
-    Ok(())
-}
-
-pub fn seed_research_skills(conn: &Connection) -> AppResult<()> {
-    let now = now_millis();
-    for asset in RESEARCH_SKILLS {
-        let def = parse_and_validate_skill_yaml(asset.yaml)?;
-        if def.id != asset.slug {
-            return Err(AppError::skill_invalid(format!(
-                "Research skill slug mismatch: expected {}, got {}",
-                asset.slug, def.id
-            )));
-        }
-
-        let mut templates = HashMap::new();
-        for &(name, src) in asset.templates {
-            templates.insert(name.to_string(), src.to_string());
-        }
-        validate_skill_templates(&def, &templates)?;
-
-        let scope_json = serde_json::to_string(&def.scope)?;
-        let name_json = serde_json::to_string(&def.name)?;
-        let description_json = serde_json::to_string(&def.description)?;
-        let templates_json = serde_json::to_string(&templates)?;
-
-        let existing_id: Option<String> = conn
-            .query_row(
-                "SELECT id FROM skill WHERE slug = ?1",
-                [&def.id],
-                |r| r.get(0),
-            )
-            .optional()?;
-
-        match existing_id {
-            Some(row_id) => {
-                conn.execute(
-                    "UPDATE skill
-                     SET version = ?1, source = 'research', stage = ?2, scope_json = ?3,
-                         name_json = ?4, description_json = ?5, definition_yaml = ?6,
-                         prompt_templates_json = ?7,
-                         enabled = CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE enabled END,
-                         deleted_at = NULL, updated_at = ?8
-                     WHERE id = ?9",
-                    params![
-                        def.version,
-                        def.stage,
-                        scope_json,
-                        name_json,
-                        description_json,
-                        asset.yaml,
-                        templates_json,
-                        now,
-                        row_id
-                    ],
-                )?;
-            }
-            None => {
-                let row_id = Uuid::now_v7().to_string();
-                conn.execute(
-                    "INSERT INTO skill (
-                        id, slug, version, source, stage, scope_json,
-                        name_json, description_json, definition_yaml,
-                        prompt_templates_json, enabled, created_at, updated_at
-                     ) VALUES (?1, ?2, ?3, 'research', ?4, ?5, ?6, ?7, ?8, ?9, 1, ?10, ?10)",
-                    params![
-                        row_id,
-                        def.id,
-                        def.version,
-                        def.stage,
-                        scope_json,
-                        name_json,
-                        description_json,
-                        asset.yaml,
-                        templates_json,
                         now
                     ],
                 )?;
@@ -1148,13 +1078,19 @@ pub fn seed_community_skills(conn: &Connection) -> AppResult<()> {
     Ok(())
 }
 
+// Older databases may contain inactive product modules and community bundles.
+fn is_learning_skill(slug: &str, source: &str, stage: &str) -> bool {
+    source != "research" && stage != "research"
+        && (source != "community" || crate::skills::community::is_community_slug(slug))
+}
+
 pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
     let mut stmt = conn.prepare(
         "SELECT slug, version, source, stage, scope_json, name_json, description_json,
                 definition_yaml, enabled, attribution_json
          FROM skill
          WHERE deleted_at IS NULL
-         ORDER BY CASE source WHEN 'builtin' THEN 0 WHEN 'research' THEN 1 WHEN 'community' THEN 2 ELSE 3 END ASC, slug ASC",
+         ORDER BY CASE source WHEN 'builtin' THEN 0 WHEN 'community' THEN 1 ELSE 2 END ASC, slug ASC",
     )?;
     let rows = stmt.query_map([], |r| {
         Ok((
@@ -1186,8 +1122,11 @@ pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
             attribution_raw,
         ) = row?;
         let attribution = parse_attribution_json(attribution_raw.as_deref());
-        match parse_and_validate_skill_yaml(&yaml) {
-            Ok(def) => {
+        if !is_learning_skill(&slug, &source, &db_stage) {
+            continue;
+        }
+        match parse_skill_yaml(&yaml, true) {
+            Ok((def, _)) => {
                 let params_val = serde_json::to_value(&def.params)?;
                 out.push(SkillView {
                     id: def.id,
@@ -1210,7 +1149,11 @@ pub fn skill_list(conn: &Connection) -> AppResult<Vec<SkillView>> {
                     source,
                     err
                 );
-                let scope = serde_json::from_str::<Vec<String>>(&scope_json).unwrap_or_default();
+                let mut scope = serde_json::from_str::<Vec<String>>(&scope_json).unwrap_or_default();
+                scope.retain(|s| !matches!(s.as_str(), "paper" | "research_project"));
+                if scope.is_empty() {
+                    continue;
+                }
                 let name = serde_json::from_str::<HashMap<String, String>>(&name_json)
                     .ok()
                     .filter(|m| !m.is_empty())
@@ -1287,11 +1230,12 @@ pub fn get_skill_bundle(conn: &Connection, skill_id_or_slug: &str) -> AppResult<
             "Skill '{slug}' is disabled"
         )));
     }
-    let definition = parse_and_validate_skill_yaml(&yaml)?;
+    let (definition, _) = parse_skill_yaml(&yaml, true)?;
+    if !is_learning_skill(&slug, &source, &definition.stage) {
+        return Err(AppError::skill_not_found(&slug));
+    }
     let templates = if source == "builtin" {
         builtin_templates_map(&slug)
-    } else if source == "research" {
-        research_templates_map(&slug)
     } else {
         parse_templates_json(&templates_json)?
     };
@@ -1630,7 +1574,7 @@ fn synthesize_skill_md(
         detail: Option<bool>,
     }
 
-    let export_id = if source == "builtin" || source == "research" {
+    let export_id = if source == "builtin" {
         let trimmed = def.id.strip_prefix("ks.").unwrap_or(&def.id);
         format!("custom.{trimmed}")
     } else if source == "community" {
@@ -1742,11 +1686,17 @@ pub fn skill_get(conn: &Connection, slug: &str) -> AppResult<SkillDetail> {
         created_at,
         updated_at,
     } = row.ok_or_else(|| AppError::skill_not_found(slug))?;
-    let def = parse_and_validate_skill_yaml(&definition_yaml)?;
+    let (def, narrowed) = parse_skill_yaml(&definition_yaml, true)?;
+    if !is_learning_skill(&row_slug, &source, &def.stage) {
+        return Err(AppError::skill_not_found(&row_slug));
+    }
+    let definition_yaml = if narrowed {
+        serde_yaml_ng::to_string(&def).map_err(|e| AppError::skill_invalid(e.to_string()))?
+    } else {
+        definition_yaml
+    };
     let prompt_templates = if source == "builtin" {
         builtin_templates_map(&row_slug)
-    } else if source == "research" {
-        research_templates_map(&row_slug)
     } else {
         parse_templates_json(&templates_json)?
     };
@@ -1779,6 +1729,7 @@ pub fn skill_get(conn: &Connection, slug: &str) -> AppResult<SkillDetail> {
 }
 
 pub fn skill_toggle(conn: &Connection, slug: &str, enabled: bool) -> AppResult<SkillView> {
+    let detail = skill_get(conn, slug)?;
     let now = now_millis();
     let changed = conn.execute(
         "UPDATE skill
@@ -1790,29 +1741,18 @@ pub fn skill_toggle(conn: &Connection, slug: &str, enabled: bool) -> AppResult<S
         return Err(AppError::skill_not_found(slug));
     }
 
-    let (source, yaml, is_enabled, attribution_raw): (String, String, bool, Option<String>) = conn
-        .query_row(
-            "SELECT source, definition_yaml, enabled, attribution_json
-             FROM skill
-             WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
-            [slug],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0, r.get(3)?)),
-        )?;
-    let def = parse_and_validate_skill_yaml(&yaml)?;
-    let params_val = serde_json::to_value(&def.params)?;
-    let attribution = parse_attribution_json(attribution_raw.as_deref());
     Ok(SkillView {
-        id: def.id,
-        version: def.version,
-        source,
-        stage: def.stage,
-        scope: def.scope,
-        name: def.name,
-        description: def.description,
-        params: params_val,
-        enabled: is_enabled,
-        output_type: def.output.output_type,
-        attribution,
+        id: detail.id,
+        version: detail.version,
+        source: detail.source,
+        stage: detail.stage,
+        scope: detail.scope,
+        name: detail.name,
+        description: detail.description,
+        params: detail.params,
+        enabled,
+        output_type: detail.output_type,
+        attribution: detail.attribution,
     })
 }
 
@@ -1854,7 +1794,6 @@ fn fill_bilingual_map(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProtectedSkillKind {
     Builtin,
-    Research,
     Community,
     ReservedKs,
     ReservedCommunity,
@@ -1873,12 +1812,6 @@ pub(crate) fn classify_protected_or_reserved_skill_slug(
         .any(|b| b.slug.eq_ignore_ascii_case(trimmed))
     {
         return Ok(Some(ProtectedSkillKind::Builtin));
-    }
-    if RESEARCH_SKILLS
-        .iter()
-        .any(|r| r.slug.eq_ignore_ascii_case(trimmed))
-    {
-        return Ok(Some(ProtectedSkillKind::Research));
     }
     if COMMUNITY_SKILLS
         .iter()
@@ -1900,7 +1833,6 @@ pub(crate) fn classify_protected_or_reserved_skill_slug(
             .optional()?;
         if let Some(src) = existing_src {
             return Ok(Some(match src.as_str() {
-                "research" => ProtectedSkillKind::Research,
                 "community" => ProtectedSkillKind::Community,
                 _ => ProtectedSkillKind::Builtin,
             }));
@@ -1929,7 +1861,6 @@ fn ensure_not_protected_or_reserved_for_save(conn: &Connection, slug: &str) -> A
     if let Some(kind) = classify_protected_or_reserved_skill_slug(Some(conn), slug)? {
         let msg = match kind {
             ProtectedSkillKind::Builtin => "Cannot overwrite builtin skill".to_string(),
-            ProtectedSkillKind::Research => "Cannot overwrite research skill".to_string(),
             ProtectedSkillKind::Community => "Cannot overwrite community skill".to_string(),
             ProtectedSkillKind::ReservedKs => format!(
                 "Reserved builtin skill namespace 'ks.*' is not allowed for custom skill '{slug}'"
@@ -2038,11 +1969,8 @@ fn persist_custom_skill_internal(
             )
             .optional()?;
         if let Some((_, src)) = &orig_row {
-            if src == "builtin" {
+            if src == "builtin" || src == "research" {
                 return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
-            }
-            if src == "research" {
-                return Err(AppError::skill_invalid("Cannot overwrite research skill"));
             }
             if src == "community" {
                 return Err(AppError::skill_invalid("Cannot overwrite community skill"));
@@ -2059,11 +1987,8 @@ fn persist_custom_skill_internal(
         .optional()?;
 
     if let Some((_, ref src, _)) = existing_target {
-        if src == "builtin" {
+        if src == "builtin" || src == "research" {
             return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
-        }
-        if src == "research" {
-            return Err(AppError::skill_invalid("Cannot overwrite research skill"));
         }
         if src == "community" {
             return Err(AppError::skill_invalid("Cannot overwrite community skill"));
@@ -2083,11 +2008,8 @@ fn persist_custom_skill_internal(
             )
             .optional()?;
         if let Some((oid, src)) = found {
-            if src == "builtin" {
+            if src == "builtin" || src == "research" {
                 return Err(AppError::skill_invalid("Cannot overwrite builtin skill"));
-            }
-            if src == "research" {
-                return Err(AppError::skill_invalid("Cannot overwrite research skill"));
             }
             if src == "community" {
                 return Err(AppError::skill_invalid("Cannot overwrite community skill"));
@@ -2432,11 +2354,8 @@ pub fn skill_delete_custom(conn: &Connection, slug: &str) -> AppResult<()> {
         .optional()?;
 
     let (row_id, source) = row.ok_or_else(|| AppError::skill_not_found(slug))?;
-    if source == "builtin" {
+    if source == "builtin" || source == "research" {
         return Err(AppError::skill_invalid("Cannot delete builtin skill"));
-    }
-    if source == "research" {
-        return Err(AppError::skill_invalid("Cannot delete research skill"));
     }
     if source == "community" {
         return Err(AppError::skill_invalid("Cannot delete community skill"));
@@ -2635,9 +2554,6 @@ pub fn skill_import_md_with_options(
                 ProtectedSkillKind::Builtin => {
                     format!("Cannot overwrite builtin skill '{raw_id}'")
                 }
-                ProtectedSkillKind::Research => {
-                    format!("Cannot overwrite research skill '{raw_id}'")
-                }
                 ProtectedSkillKind::Community => {
                     format!("Cannot overwrite community skill '{raw_id}'")
                 }
@@ -2658,14 +2574,9 @@ pub fn skill_import_md_with_options(
             )
             .optional()?;
         if let Some((existing_slug, src)) = existing_row {
-            if src == "builtin" {
+            if src == "builtin" || src == "research" {
                 return Err(AppError::skill_invalid(format!(
                     "Cannot overwrite builtin skill '{raw_id}'"
-                )));
-            }
-            if src == "research" {
-                return Err(AppError::skill_invalid(format!(
-                    "Cannot overwrite research skill '{raw_id}'"
                 )));
             }
             if src == "community" {
@@ -2819,8 +2730,6 @@ pub fn skill_import_md_with_options(
             "material".to_string(),
             "course".to_string(),
             "plan".to_string(),
-            "paper".to_string(),
-            "research_project".to_string(),
         ]
     };
 
@@ -3042,12 +2951,15 @@ pub fn resolve_addon_skill_guidance(
         templates_json: String,
         stored_skill_md: Option<String>,
         attribution_raw: Option<String>,
+        stage: String,
+        scope_json: String,
     }
 
     for raw_id in &normalized {
         let row: Option<AddonSkillRow> = conn
             .query_row(
-                "SELECT slug, source, enabled, COALESCE(prompt_templates_json, '{}'), skill_md, attribution_json
+                "SELECT slug, source, enabled, COALESCE(prompt_templates_json, '{}'),
+                        skill_md, attribution_json, stage, scope_json
                  FROM skill
                  WHERE (slug = ?1 OR id = ?1) AND deleted_at IS NULL",
                 [raw_id],
@@ -3059,6 +2971,8 @@ pub fn resolve_addon_skill_guidance(
                         templates_json: r.get(3)?,
                         stored_skill_md: r.get(4)?,
                         attribution_raw: r.get(5)?,
+                        stage: r.get(6)?,
+                        scope_json: r.get(7)?,
                     })
                 },
             )
@@ -3071,9 +2985,17 @@ pub fn resolve_addon_skill_guidance(
             templates_json,
             stored_skill_md,
             attribution_raw,
+            stage,
+            scope_json,
         } = row.ok_or_else(|| {
             AppError::skill_invalid(format!("Add-on skill '{raw_id}' not found"))
         })?;
+        let scopes: Vec<String> = serde_json::from_str(&scope_json).unwrap_or_default();
+        if !is_learning_skill(&slug, &source, &stage)
+            || !scopes.iter().any(|s| !matches!(s.as_str(), "paper" | "research_project"))
+        {
+            return Err(AppError::skill_invalid(format!("Add-on skill '{raw_id}' unavailable")));
+        }
 
         if primary_trimmed == Some(slug.as_str()) || !seen_canonical.insert(slug.clone()) {
             continue;
@@ -3098,8 +3020,6 @@ pub fn resolve_addon_skill_guidance(
         } else {
             let templates = if source == "builtin" {
                 builtin_templates_map(&slug)
-            } else if source == "research" {
-                research_templates_map(&slug)
             } else {
                 parse_templates_json(&templates_json)?
             };
@@ -3182,6 +3102,37 @@ mod tests {
     use super::*;
     use crate::db::open_memory;
     use crate::skills::template::split_system_user_messages;
+
+    #[test]
+    fn mixed_legacy_scopes_are_narrowed_only_for_saved_skills() {
+        let conn = open_memory().unwrap();
+        let yaml = r#"
+id: custom.old
+version: "1.0"
+name: { zh-CN: "Old", en-US: "Old" }
+description: { zh-CN: "Notes", en-US: "Notes" }
+stage: any
+scope: [course, paper, research_project]
+steps:
+  - id: ctx
+    use: retrieve
+output: { type: document, from: "{{ ctx.output }}" }
+"#;
+        assert!(parse_and_validate_skill_yaml(yaml).is_err());
+        conn.execute(
+            "INSERT INTO skill (id, slug, version, source, stage, scope_json, name_json, description_json, definition_yaml, enabled, created_at, updated_at)
+             VALUES ('s1','custom.old','1.0','custom','any','[\"course\",\"paper\",\"research_project\"]','{}','{}',?1,1,1,1)",
+            [yaml],
+        ).unwrap();
+        let detail = skill_get(&conn, "custom.old").unwrap();
+        assert_eq!(detail.scope, vec!["course"]);
+        assert!(parse_and_validate_skill_yaml(&detail.definition_yaml).is_ok());
+        assert_eq!(get_skill_bundle(&conn, "custom.old").unwrap().definition.scope, detail.scope);
+        conn.execute("UPDATE skill SET source = 'community', slug = 'community.old'", []).unwrap();
+        assert!(skill_list(&conn).unwrap().is_empty());
+        assert!(skill_toggle(&conn, "community.old", false).is_err());
+        assert!(resolve_addon_skill_guidance(&conn, None, &["community.old".into()]).is_err());
+    }
 
     #[test]
     fn skill_toggle_persists_across_seed_builtin_skills() {
@@ -3834,7 +3785,7 @@ mod tests {
     }
 
     #[test]
-    fn seed_community_skills_seeds_10_disabled_with_attribution_and_preserves_enabled() {
+    fn seed_community_skills_seed_disabled_with_attribution_and_preserves_enabled() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
         assert_eq!(skill_list(&conn).unwrap().len(), BUILTIN_SKILLS.len());
@@ -3844,7 +3795,7 @@ mod tests {
         assert_eq!(all.len(), BUILTIN_SKILLS.len() + COMMUNITY_SKILLS.len());
 
         let community: Vec<&SkillView> = all.iter().filter(|s| s.source == "community").collect();
-        assert_eq!(community.len(), 12);
+        assert_eq!(community.len(), COMMUNITY_SKILLS.len());
         for sk in &community {
             assert!(sk.id.starts_with("community."), "bad slug: {}", sk.id);
             assert!(!sk.enabled, "community skill {} must default disabled", sk.id);
@@ -3912,7 +3863,7 @@ mod tests {
         assert!(detail.attribution.is_some());
         assert!(detail.skill_md.contains("name: discernment-nudge"));
 
-        // Verify wrapped template renders cleanly for all 10 community skills
+        // Verify wrapped template renders cleanly for all registered community skills
         for sk in &community {
             let det = skill_get(&conn, &sk.id).unwrap();
             let env = build_jinja_env(&det.prompt_templates).unwrap();
@@ -4048,7 +3999,7 @@ mod tests {
         let five = [
             "community.humanizer-zh",
             "community.humanizer",
-            "community.scientific-writing",
+            "community.scientific-critical-thinking",
             "community.frontend-slides",
             "community.obsidian-markdown",
         ];
@@ -4138,203 +4089,6 @@ mod tests {
     }
 
     #[test]
-    fn seed_research_skills_seeds_8_enabled_renders_templates_and_protects_mutations() {
-        let conn = open_memory().unwrap();
-        seed_builtin_skills(&conn).unwrap();
-        seed_research_skills(&conn).unwrap();
-        seed_community_skills(&conn).unwrap();
-
-        let all = skill_list(&conn).unwrap();
-        assert_eq!(
-            all.len(),
-            BUILTIN_SKILLS.len() + COMMUNITY_SKILLS.len() + RESEARCH_SKILLS.len()
-        );
-        let research: Vec<&SkillView> = all.iter().filter(|s| s.source == "research").collect();
-        assert_eq!(research.len(), 8);
-        for sk in &research {
-            assert!(sk.id.starts_with("ks.research."), "bad slug: {}", sk.id);
-            assert!(sk.enabled, "research skill {} must default enabled", sk.id);
-            assert_eq!(sk.stage, "research");
-            assert_eq!(sk.output_type, "document");
-            assert!(!sk.name["zh-CN"].is_empty() && !sk.name["en-US"].is_empty());
-            assert!(!sk.description["zh-CN"].is_empty() && !sk.description["en-US"].is_empty());
-        }
-
-        // Verify sort order: builtin (0) -> research (1) -> community (2) -> custom (3)
-        let _custom = skill_import_md(
-            &conn,
-            "---\nid: custom.research-sort-check\nname: Sort Check\n---\nKeep outputs concise.",
-            Some("sort.md"),
-        )
-        .unwrap();
-        let sorted = skill_list(&conn).unwrap();
-        let ranks: Vec<u8> = sorted
-            .iter()
-            .map(|s| match s.source.as_str() {
-                "builtin" => 0,
-                "research" => 1,
-                "community" => 2,
-                _ => 3,
-            })
-            .collect();
-        assert!(ranks.windows(2).all(|w| w[0] <= w[1]));
-
-        // Verify all 8 research skill bundles load and render cleanly in zh-CN & en-US
-        for sk in &research {
-            let bundle = get_skill_bundle(&conn, &sk.id).unwrap();
-            assert_eq!(bundle.source, "research");
-            assert!(bundle.templates.contains_key("prompts/zh-CN.md.j2"));
-            assert!(bundle.templates.contains_key("prompts/en-US.md.j2"));
-            let env = build_jinja_env(&bundle.templates).unwrap();
-            for lang in ["zh-CN", "en-US"] {
-                let rendered = crate::skills::template::render_named_template(
-                    &env,
-                    &format!("prompts/{lang}.md.j2"),
-                    &serde_json::json!({
-                        "out_lang": lang,
-                        "detail": "standard",
-                        "citationStyle": "apa",
-                        "paperContext": "Title: Attention Is All You Need (2017)",
-                        "papersContext": "[1] Vaswani et al. (2017)\n[2] Devlin et al. (2019)",
-                        "paperCount": 2,
-                        "ctx": { "output": { "formattedContext": "[chunk:c1|p.1] Transformer architecture." } },
-                        "custom_prompt": "Focus on self-attention complexity"
-                    }),
-                )
-                .unwrap();
-                let msgs = split_system_user_messages(&rendered);
-                assert_eq!(msgs.len(), 2, "expected system+user for {} ({lang})", sk.id);
-                assert!(msgs[1].content.contains("[chunk:c1|p.1] Transformer architecture."));
-                assert!(msgs[1].content.contains("Focus on self-attention complexity"));
-            }
-        }
-
-        // Verify synthesize_skill_md maps ks.research.* -> custom.* and re-imports cleanly
-        let qc = skill_get(&conn, "ks.research.quick-card").unwrap();
-        assert!(qc.skill_md.contains("id: custom.research.quick-card"));
-        let reimported = skill_import_md(&conn, &qc.skill_md, None).unwrap();
-        assert_eq!(reimported.id, "custom.research.quick-card");
-        assert_eq!(reimported.source, "skill_md");
-
-        // Verify delete, save_custom, and import_md protections
-        let del_err = skill_delete_custom(&conn, "ks.research.quick-card").unwrap_err();
-        assert_eq!(del_err.code, "skill_invalid");
-        assert!(del_err.message.contains("research"));
-
-        let tmpls = HashMap::from([
-            (
-                "prompts/main.zh-CN.md.j2".to_string(),
-                "<!-- SYSTEM -->\nHi\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
-            ),
-            (
-                "prompts/main.en-US.md.j2".to_string(),
-                "<!-- SYSTEM -->\nHi\n<!-- USER -->\n{{ ctx.output.formattedContext }}".to_string(),
-            ),
-        ]);
-        for orig in [Some("ks.research.three-pass".to_string()), None] {
-            let save_err = skill_save_custom(
-                &conn,
-                SaveCustomSkillInput {
-                    slug: orig,
-                    id: Some("ks.research.three-pass".to_string()),
-                    version: None,
-                    stage: Some("research".to_string()),
-                    scope: Some(vec!["paper".to_string()]),
-                    name: Some(HashMap::from([("en-US".to_string(), "Hijack".to_string())])),
-                    description: None,
-                    detail_enabled: None,
-                    output_type: None,
-                    definition_yaml: None,
-                    prompt_templates: tmpls.clone(),
-                    enabled: None,
-                    skill_md: None,
-                },
-            )
-            .unwrap_err();
-            assert_eq!(save_err.code, "skill_invalid");
-            assert!(save_err.message.contains("research"));
-        }
-
-        let imp_err = skill_import_md(
-            &conn,
-            "---\nid: ks.research.peer-review\nname: Spoof\n---\nSpoofed body.",
-            Some("spoof.md"),
-        )
-        .unwrap_err();
-        assert_eq!(imp_err.code, "skill_invalid");
-        assert!(imp_err.message.contains("research"));
-
-        // Preserves disabled state across re-seeding
-        let toggled = skill_toggle(&conn, "ks.research.idea-spark", false).unwrap();
-        assert!(!toggled.enabled);
-        seed_research_skills(&conn).unwrap();
-        assert!(!skill_get(&conn, "ks.research.idea-spark").unwrap().enabled);
-
-        // Recommended Research Hub community addons must declare paper & research_project scopes
-        for slug in [
-            "community.brainstorming",
-            "community.scientific-writing",
-            "community.scientific-critical-thinking",
-            "community.literature-review",
-            "community.research-paper-writing",
-        ] {
-            let detail = skill_get(&conn, slug).unwrap();
-            assert!(
-                detail.scope.iter().any(|s| s == "paper"),
-                "expected {slug} to include paper scope, got {:?}",
-                detail.scope
-            );
-            assert!(
-                detail.scope.iter().any(|s| s == "research_project"),
-                "expected {slug} to include research_project scope, got {:?}",
-                detail.scope
-            );
-        }
-
-        // Simulate pre-existing DB upgrade where community skills were previously seeded with legacy DEFAULT_SCOPE
-        // and enabled by the user: re-running seed_community_skills must upgrade scope_json while preserving enabled=1.
-        for slug in [
-            "community.brainstorming",
-            "community.scientific-critical-thinking",
-        ] {
-            skill_toggle(&conn, slug, true).unwrap();
-            conn.execute(
-                "UPDATE skill SET scope_json = ?1, definition_yaml = replace(definition_yaml, 'paper', 'section') WHERE slug = ?2",
-                params![r#"["section","material","course","plan"]"#, slug],
-            )
-            .unwrap();
-        }
-        seed_community_skills(&conn).unwrap();
-        for slug in [
-            "community.brainstorming",
-            "community.scientific-critical-thinking",
-        ] {
-            let upgraded = skill_get(&conn, slug).unwrap();
-            assert!(
-                upgraded.enabled,
-                "user-enabled state for {slug} must be preserved across scope upgrade"
-            );
-            assert!(
-                upgraded.scope.iter().any(|s| s == "paper")
-                    && upgraded.scope.iter().any(|s| s == "research_project"),
-                "scope for {slug} must upgrade to include paper & research_project, got {:?}",
-                upgraded.scope
-            );
-        }
-
-        // Verify v2 research skill templates (extract, fact-check, parallel critics, meta-review)
-        // validate cleanly across zh-CN and en-US.
-        for slug in [
-            "ks.research.compare-matrix",
-            "ks.research.literature-review",
-            "ks.research.peer-review",
-        ] {
-            let bundle = get_skill_bundle(&conn, slug).unwrap();
-            validate_skill_templates(&bundle.definition, &bundle.templates).unwrap();
-        }
-    }
-
-    #[test]
     fn v2_skill_yaml_validates_fast_role_parallel_and_llm_synthesize() {
         let valid_yaml = r#"
 id: custom.v2-dag
@@ -4345,13 +4099,13 @@ name:
 description:
   zh-CN: 测试 Fast/Parallel/Map/Reduce
   en-US: Test Fast/Parallel/Map/Reduce
-stage: research
+stage: review
 scope:
-  - research_project
+  - course
 steps:
-  - id: map_papers
+  - id: map_sections
     use: map
-    over: papers
+    over: sections
     steps:
       - id: extract
         use: llm
@@ -4362,7 +4116,7 @@ steps:
     role: main
     prompt: "prompts/synth-{{ out_lang }}.md.j2"
     with:
-      from: map_papers
+      from: map_sections
       mode: llm_synthesize
   - id: critics
     use: parallel
@@ -4391,8 +4145,8 @@ id: custom.bad-par
 version: "1.0.0"
 name: { zh-CN: "坏", en-US: "Bad" }
 description: { zh-CN: "坏", en-US: "Bad" }
-stage: research
-scope: [paper]
+stage: review
+scope: [material]
 steps:
   - id: p
     use: parallel
@@ -4410,8 +4164,8 @@ id: custom.bad-red
 version: "1.0.0"
 name: { zh-CN: "坏", en-US: "Bad" }
 description: { zh-CN: "坏", en-US: "Bad" }
-stage: research
-scope: [research_project]
+stage: review
+scope: [course]
 steps:
   - id: r
     use: reduce
@@ -4433,20 +4187,20 @@ id: custom.hitl-workflow
 version: "2.0.0"
 name: { zh-CN: "人工检查点", en-US: "HITL Workflow" }
 description: { zh-CN: "测试 Checkpoint 与 AgentLoop", en-US: "Test Checkpoint and AgentLoop" }
-stage: research
-scope: [research_project]
+stage: review
+scope: [course]
 steps:
   - id: loop_step
     use: agent_loop
     role: main
     with:
-      agent: literature-scout
+      agent: socratic-coach
       maxTurns: 4
   - id: gate
     use: checkpoint
     with:
-      kind: screening_review
-      prompt: "Review candidate papers before drafting"
+      kind: study_review
+      prompt: "Review notes before continuing"
   - id: finalize
     use: render
     with:
@@ -4470,12 +4224,12 @@ id: custom.bad-nested-map
 version: "2.0.0"
 name: { zh-CN: "坏", en-US: "Bad" }
 description: { zh-CN: "坏", en-US: "Bad" }
-stage: research
-scope: [research_project]
+stage: review
+scope: [course]
 steps:
   - id: outer
     use: map
-    over: papers
+    over: sections
     steps:
       - id: inner
         use: map
@@ -4515,8 +4269,8 @@ id: custom.bad-cp
 version: "2.0.0"
 name: { zh-CN: "坏", en-US: "Bad" }
 description: { zh-CN: "坏", en-US: "Bad" }
-stage: research
-scope: [research_project]
+stage: review
+scope: [course]
 steps:
   - id: par
     use: parallel
@@ -4535,33 +4289,31 @@ output: { type: document, from: "{{ par.output }}" }
     fn skill_import_md_defaults_to_any_stage_full_scope_and_supports_overwrite_options() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
-        seed_research_skills(&conn).unwrap();
         seed_community_skills(&conn).unwrap();
 
         let ext_md = "---\nname: Universal Polish\ndescription: Works everywhere\n---\n\nPolish prose cleanly.\n";
         let imported = skill_import_md(&conn, ext_md, Some("SKILL.md")).unwrap();
         assert_eq!(imported.id, "custom.universal-polish");
         assert_eq!(imported.stage, "any");
-        assert!(imported.scope.contains(&"paper".to_string()));
-        assert!(imported.scope.contains(&"research_project".to_string()));
+        assert_eq!(imported.scope, vec!["section", "material", "course", "plan"]);
         assert!(imported.scope.contains(&"course".to_string()));
 
         // Overwrite existing imported skill with stage & scope override
-        let updated_md = "---\nid: custom.universal-polish\nname: Universal Polish v2\ndescription: Research focused\n---\n\nUpdated prose instructions.\n";
+        let updated_md = "---\nid: custom.universal-polish\nname: Universal Polish v2\ndescription: Study focused\n---\n\nUpdated prose instructions.\n";
         let overwritten = skill_import_md_with_options(
             &conn,
             updated_md,
             Some("SKILL.md"),
             Some(SkillImportMdOptions {
-                stage_override: Some("research".to_string()),
-                scope_override: Some(vec!["paper".to_string(), "research_project".to_string()]),
+                stage_override: Some("review".to_string()),
+                scope_override: Some(vec!["material".to_string(), "course".to_string()]),
                 overwrite: Some(true),
             }),
         )
         .unwrap();
         assert_eq!(overwritten.id, "custom.universal-polish");
-        assert_eq!(overwritten.stage, "research");
-        assert_eq!(overwritten.scope, vec!["paper".to_string(), "research_project".to_string()]);
+        assert_eq!(overwritten.stage, "review");
+        assert_eq!(overwritten.scope, vec!["material".to_string(), "course".to_string()]);
         assert_eq!(overwritten.name["en-US"], "Universal Polish v2");
 
         // Protected skills can never be overwritten even with overwrite = true
@@ -4583,7 +4335,6 @@ output: { type: document, from: "{{ par.output }}" }
     fn r1_rejects_case_insensitive_protected_reserved_slugs_case_collisions_and_oversized_payloads() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
-        seed_research_skills(&conn).unwrap();
         seed_community_skills(&conn).unwrap();
 
         let tmpls = HashMap::from([
@@ -4599,7 +4350,6 @@ output: { type: document, from: "{{ par.output }}" }
 
         for spoof_slug in [
             "KS.learn.lecture-notes",
-            "KS.research.quick-card",
             "Community.obsidian-markdown",
             "ks.custom-spoof",
             "COMMUNITY.evil",

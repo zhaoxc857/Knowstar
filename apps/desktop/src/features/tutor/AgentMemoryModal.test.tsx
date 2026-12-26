@@ -27,12 +27,12 @@ describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration"
     let memories: AgentMemoryRecord[] = [
       {
         id: "mem_1",
-        scopeKind: "research_project",
-        scopeId: "proj_1",
-        category: "hypothesis",
-        memoryKey: "h1_sparse_routing",
-        content: "Block-sparse routing cuts 128K prefill latency by >=30%.",
-        sourceAgentId: "research-design-advisor",
+        scopeKind: "course",
+        scopeId: "course_1",
+        category: "weakness_profile",
+        memoryKey: "weakness_derivatives",
+        content: "Review the chain rule when differentiating composite functions.",
+        sourceAgentId: "socratic-coach",
         confidence: 0.9,
         pinned: true,
         accessCount: 4,
@@ -41,12 +41,12 @@ describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration"
       },
       {
         id: "mem_2",
-        scopeKind: "research_project",
-        scopeId: "proj_1",
-        category: "dataset_spec",
-        memoryKey: "ds_cutoff_2025",
-        content: "Exclude repositories modified before 2025-10-01.",
-        sourceAgentId: "dataset-architect",
+        scopeKind: "course",
+        scopeId: "course_1",
+        category: "preference",
+        memoryKey: "worked_examples",
+        content: "Use worked examples to explain new concepts.",
+        sourceAgentId: "feynman-examiner",
         confidence: 0.85,
         pinned: false,
         accessCount: 1,
@@ -122,20 +122,20 @@ describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration"
       <AgentMemoryModal
         isOpen
         onClose={vi.fn()}
-        defaultScopeKind="research_project"
-        defaultScopeId="proj_1"
-        scopeTitle="Attention Study"
+        defaultScopeKind="course"
+        defaultScopeId="course_1"
+        scopeTitle="Calculus"
       />,
     );
 
     expect(await screen.findByTestId("agent-memory-modal")).toBeInTheDocument();
     expect(await screen.findByTestId("memory-row-mem_1")).toBeInTheDocument();
     expect(screen.getByTestId("memory-row-mem_2")).toBeInTheDocument();
-    expect(listFilters[0]?.scopeKind).toBe("research_project");
+    expect(listFilters[0]?.scopeKind).toBe("course");
     expect(listFilters[0]?.includeGlobal).toBe(true);
 
-    // Filter by category badge: dataset_spec hides hypothesis mem_1
-    fireEvent.click(screen.getByTestId("memory-category-filter-dataset_spec"));
+    // Filter by category badge: preference hides weakness_profile mem_1
+    fireEvent.click(screen.getByTestId("memory-category-filter-preference"));
     expect(screen.queryByTestId("memory-row-mem_1")).not.toBeInTheDocument();
     expect(screen.getByTestId("memory-row-mem_2")).toBeInTheDocument();
     fireEvent.click(screen.getByTestId("memory-category-filter-all"));
@@ -146,28 +146,28 @@ describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration"
       target: { value: "finding" },
     });
     fireEvent.change(screen.getByTestId("memory-key-input"), {
-      target: { value: "finding_hopper_warp" },
+      target: { value: "finding_chain_rule" },
     });
     fireEvent.change(screen.getByTestId("memory-content-input"), {
-      target: { value: "Warp specialization removes barrier stalls above 32K tokens." },
+      target: { value: "Identify the inner function before applying the chain rule." },
     });
     fireEvent.click(screen.getByTestId("memory-save-btn"));
 
     expect(await screen.findByText("Agent memory saved.")).toBeInTheDocument();
-    expect(screen.getByText("finding_hopper_warp")).toBeInTheDocument();
+    expect(screen.getByText("finding_chain_rule")).toBeInTheDocument();
 
     // Toggle pin on mem_2 -> becomes pinned
     fireEvent.click(screen.getByTestId("memory-pin-btn-mem_2"));
     expect(await screen.findByTestId("memory-pinned-badge-mem_2")).toBeInTheDocument();
 
-    // Clear unpinned memories via ConfirmModal -> removes unpinned finding_hopper_warp while keeping pinned mem_1 & mem_2
+    // Clear unpinned memories via ConfirmModal -> removes unpinned finding_chain_rule while keeping pinned mem_1 & mem_2
     fireEvent.click(screen.getByTestId("memory-clear-unpinned-btn"));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
 
     await waitFor(() => expect(clearArgs).toHaveLength(1));
     expect(clearArgs[0]?.keepPinned).toBe(true);
     await waitFor(() =>
-      expect(screen.queryByText("finding_hopper_warp")).not.toBeInTheDocument(),
+      expect(screen.queryByText("finding_chain_rule")).not.toBeInTheDocument(),
     );
     expect(screen.getByTestId("memory-row-mem_1")).toBeInTheDocument();
     expect(screen.getByTestId("memory-row-mem_2")).toBeInTheDocument();
@@ -180,7 +180,7 @@ describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration"
     );
   });
 
-  it("blocks unpinned clear when scoped ID is empty or only global unpinned memories exist, renders course/project selectors, and surfaces query errors", async () => {
+  it("blocks unpinned clear when scoped ID is empty or only global unpinned memories exist, renders a course selector, and surfaces query errors", async () => {
     await i18n.changeLanguage("en-US");
 
     const globalUnpinned: AgentMemoryRecord = {
@@ -227,18 +227,6 @@ describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration"
           },
         ];
       }
-      if (cmd === "research_project_list") {
-        return [
-          {
-            id: "rp_sparse",
-            title: "Sparse Routing Study",
-            description: null,
-            paperCount: 3,
-            createdAt: 1000,
-            updatedAt: 1000,
-          },
-        ];
-      }
       if (cmd === "agent_memories_list") {
         if (shouldFailList) {
           throw { code: "db", message: "ledger offline" };
@@ -269,14 +257,6 @@ describe("AgentMemoryModal & SpecializedAgentModal Epistemic/Memory Integration"
     expect(screen.getByTestId("memory-row-mem_global_1")).toBeInTheDocument();
     expect(screen.getByTestId("memory-clear-unpinned-btn")).toBeDisabled();
 
-    // Switch to Research Project scope -> dropdown populates from research_project_list & clears previous course ID
-    fireEvent.click(screen.getByTestId("memory-scope-tab-research_project"));
-    await waitFor(() =>
-      expect(screen.getByRole("option", { name: "Sparse Routing Study" })).toBeInTheDocument(),
-    );
-    const projSelect = screen.getByTestId("memory-scope-id-filter") as HTMLSelectElement;
-    expect(projSelect.value).toBe("");
-    expect(screen.getByTestId("memory-clear-unpinned-btn")).toBeDisabled();
     unmount();
 
     // Verify query error banner renders cleanly

@@ -34,7 +34,6 @@ import {
   agentApi,
   reduceAgentStreamState,
   subscribeAgentStream,
-  type AgentMemoryScope,
   type AgentSessionSnapshot,
   type AgentStreamPayload,
   type EpistemicMode,
@@ -1196,11 +1195,7 @@ export function SpecializedAgentModal({
         <AgentMemoryModal
           isOpen={memoryModalOpen}
           onClose={() => setMemoryModalOpen(false)}
-          defaultScopeKind={
-            (scopeKind === "course" || scopeKind === "research_project"
-              ? scopeKind
-              : "global") as AgentMemoryScope
-          }
+          defaultScopeKind={scopeKind === "course" ? "course" : "global"}
           defaultScopeId={scopeId ?? null}
           scopeTitle={displayTitle}
         />

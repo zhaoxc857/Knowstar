@@ -122,7 +122,7 @@ def test_t1_m6_05_desktop_bilingual_and_navigation_dom_ready(
     res = live_desktop_smoke_result
     assert res.dom_summary.get("hasMainContent") is True
     assert int(res.dom_summary.get("navLinksCount") or 0) >= 4
-    assert res.dom_summary.get("hasResearchNavLink") is True
+    assert res.dom_summary.get("hasResearchNavLink") is False
     assert "KnowStar" in (res.dom_summary.get("title") or res.uia_window_title)
 
 

@@ -6,7 +6,7 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::error::{AppError, AppResult};
-use crate::rag::search::{rag_search, rag_search_materials};
+use crate::rag::search::rag_search;
 use crate::tasks::repo::artifact_get;
 use crate::tools::registry::{AgentTool, ToolAccess, ToolContext, ToolOutput};
 use crate::tutor::memory::{
@@ -80,7 +80,6 @@ fn ensure_chunk_in_scope(
     conn: &Connection,
     scope_kind: &str,
     scope_id: &str,
-    chunk_id: &str,
     chunk_material_id: &str,
     chunk_course_id: &str,
 ) -> AppResult<bool> {
@@ -113,41 +112,7 @@ fn ensure_chunk_in_scope(
                 .optional()?;
             m_course.as_deref() == Some(chunk_course_id)
         }
-        "paper" => {
-            let p_mat: Option<String> = conn
-                .query_row(
-                    "SELECT material_id FROM paper WHERE id = ?1 AND deleted_at IS NULL",
-                    [sid],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .flatten();
-            p_mat.as_deref() == Some(chunk_material_id)
-        }
-        "research_project" | "project" | "researchproject" => {
-            let cite_needle = format!("%[[cite:{chunk_id}%");
-            let link_needle = format!("%chunk:{chunk_id}%");
-            conn.query_row(
-                "SELECT EXISTS(
-                     SELECT 1 FROM research_project_paper rpp
-                     JOIN paper p ON p.id = rpp.paper_id
-                     WHERE rpp.project_id = ?1
-                       AND p.material_id = ?2
-                       AND p.deleted_at IS NULL
-                 ) OR EXISTS(
-                     SELECT 1 FROM manuscript_section ms
-                     WHERE ms.project_id = ?1
-                       AND ms.draft_md LIKE ?3
-                 ) OR EXISTS(
-                     SELECT 1 FROM claim_audit ca
-                     WHERE ca.project_id = ?1
-                       AND ca.evidence_links_json LIKE ?4
-                 )",
-                params![sid, chunk_material_id, cite_needle, link_needle],
-                |r| r.get(0),
-            )?
-        }
-        _ => true,
+        _ => false,
     };
     Ok(allowed)
 }
@@ -233,65 +198,7 @@ fn ensure_artifact_in_scope(
                 .optional()?;
             m_course.is_some() && resolve_artifact_course()? == m_course
         }
-        "research_project" | "project" | "researchproject" => conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1
-                 FROM artifact a
-                 LEFT JOIN task t ON t.id = a.task_id
-                 WHERE a.id = ?1
-                   AND (
-                       (t.scope_kind IN ('research_project', 'project') AND t.scope_id = ?2)
-                       OR json_extract(a.metadata_json, '$.researchProjectId') = ?2
-                       OR EXISTS (
-                           SELECT 1 FROM research_project_paper rpp
-                           LEFT JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
-                           WHERE rpp.project_id = ?2
-                             AND (
-                                 (t.scope_kind = 'paper' AND t.scope_id = rpp.paper_id)
-                                 OR json_extract(a.metadata_json, '$.paperId') = rpp.paper_id
-                                 OR (a.material_id IS NOT NULL AND a.material_id = p.material_id)
-                                 OR (
-                                     json_type(a.metadata_json, '$.paperIds') = 'array'
-                                     AND EXISTS (
-                                         SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
-                                         WHERE je.value = rpp.paper_id
-                                     )
-                                 )
-                             )
-                       )
-                   )
-             )",
-            params![&detail.summary.id, sid],
-            |r| r.get(0),
-        )?,
-        "paper" => conn.query_row(
-            "SELECT EXISTS(
-                 SELECT 1
-                 FROM artifact a
-                 LEFT JOIN task t ON t.id = a.task_id
-                 WHERE a.id = ?1
-                   AND (
-                       (t.scope_kind = 'paper' AND t.scope_id = ?2)
-                       OR json_extract(a.metadata_json, '$.paperId') = ?2
-                       OR (
-                           a.material_id IS NOT NULL
-                           AND a.material_id = (
-                               SELECT p.material_id FROM paper p WHERE p.id = ?2 AND p.deleted_at IS NULL
-                           )
-                       )
-                       OR (
-                           json_type(a.metadata_json, '$.paperIds') = 'array'
-                           AND EXISTS (
-                               SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
-                               WHERE je.value = ?2
-                           )
-                       )
-                   )
-             )",
-            params![&detail.summary.id, sid],
-            |r| r.get(0),
-        )?,
-        _ => true,
+        _ => false,
     };
 
     if !allowed {
@@ -312,7 +219,7 @@ impl AgentTool for RagSearchScopeTool {
     }
 
     fn description(&self) -> &'static str {
-        "Search indexed course, material, study plan, paper, or research project chunks within the active scope using KnowStar hybrid lexical+vector RAG."
+        "Search indexed course, material, or study plan chunks within the active scope using KnowStar hybrid lexical+vector RAG."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -413,84 +320,6 @@ impl AgentTool for RagSearchScopeTool {
                     None,
                     material_override,
                     Some(scope_id),
-                    Some(limit),
-                )
-                .await?
-            }
-            "paper" if !scope_id.is_empty() => {
-                let linked_material_id: Option<String> = {
-                    let conn = ctx
-                        .state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    conn.query_row(
-                        "SELECT material_id FROM paper WHERE id = ?1 AND deleted_at IS NULL",
-                        [&scope_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?
-                    .flatten()
-                };
-                match linked_material_id {
-                    Some(mid) => {
-                        if let Some(ref req_mid) = material_override
-                            && req_mid != &mid
-                        {
-                            return Err(tool_access_denied(format!(
-                                "Cross-scope access denied: material '{req_mid}' is not linked to paper '{scope_id}'"
-                            )));
-                        }
-                        rag_search(&ctx.state, query, None, Some(mid), None, Some(limit)).await?
-                    }
-                    None => {
-                        return Ok(ToolOutput::ok(
-                            format!("No indexed PDF material linked to paper '{scope_id}'."),
-                            Some(json!({ "hits": [] })),
-                        ));
-                    }
-                }
-            }
-            "research_project" | "project" | "researchproject" if !scope_id.is_empty() => {
-                let project_material_ids: Vec<String> = {
-                    let conn = ctx
-                        .state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
-                    let mut stmt = conn.prepare(
-                        "SELECT DISTINCT p.material_id
-                         FROM research_project_paper rpp
-                         JOIN paper p ON p.id = rpp.paper_id
-                         WHERE rpp.project_id = ?1
-                           AND p.deleted_at IS NULL
-                           AND p.material_id IS NOT NULL",
-                    )?;
-                    let rows = stmt.query_map([&scope_id], |r| r.get::<_, String>(0))?;
-                    rows.collect::<Result<Vec<_>, _>>()?
-                };
-                if let Some(ref req_mid) = material_override
-                    && !project_material_ids.iter().any(|m| m == req_mid)
-                {
-                    return Err(tool_access_denied(format!(
-                        "Cross-scope access denied: material '{req_mid}' does not belong to research project '{scope_id}'"
-                    )));
-                }
-                if project_material_ids.is_empty() {
-                    return Ok(ToolOutput::ok(
-                        format!(
-                            "No indexed PDF materials linked to research project '{scope_id}'."
-                        ),
-                        Some(json!({ "hits": [] })),
-                    ));
-                }
-                rag_search_materials(
-                    &ctx.state,
-                    query,
-                    None,
-                    material_override,
-                    None,
-                    Some(project_material_ids),
                     Some(limit),
                 )
                 .await?
@@ -709,7 +538,7 @@ impl AgentTool for FetchChunksByIdTool {
                      JOIN course co ON co.id = m.course_id
                      WHERE c.id IN ({placeholders})
                        AND m.deleted_at IS NULL
-                       AND co.deleted_at IS NULL"
+                       AND co.deleted_at IS NULL AND co.is_implicit != 2"
                 );
                 let bind: Vec<SqlValue> = batch
                     .iter()
@@ -741,7 +570,6 @@ impl AgentTool for FetchChunksByIdTool {
                         &conn,
                         &ctx.scope_kind,
                         &ctx.scope_id,
-                        &rec.chunk_id,
                         &rec.material_id,
                         &chunk_course_id,
                     )? {
@@ -807,7 +635,7 @@ impl AgentTool for ReadArtifactTool {
     }
 
     fn description(&self) -> &'static str {
-        "Read an existing KnowStar artifact (lecture notes, review summary, paper quick card, or report) by ID in read-only mode."
+        "Read an existing KnowStar artifact (lecture notes, review summary, or report) by ID in read-only mode."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -894,7 +722,7 @@ impl AgentTool for RecallAgentMemoriesTool {
     }
 
     fn description(&self) -> &'static str {
-        "Recall persisted cross-session agent memories for the active course, research project, and global scope, optionally filtered by keyword query or category."
+        "Recall persisted cross-session agent memories for the active course and global scope, optionally filtered by keyword query or category."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -908,8 +736,6 @@ impl AgentTool for RecallAgentMemoriesTool {
                 "category": {
                     "type": "string",
                     "enum": [
-                        "hypothesis",
-                        "dataset_spec",
                         "weakness_profile",
                         "finding",
                         "preference",
@@ -1029,7 +855,7 @@ impl AgentTool for SaveAgentMemoryTool {
     }
 
     fn description(&self) -> &'static str {
-        "Persist a concise cross-session memory (research hypothesis, validated dataset spec, learner weakness rule, key finding, preference, or constraint) into the active course, research project, or global scope."
+        "Persist a concise cross-session memory (learner weakness rule, key finding, preference, or constraint) into the active course or global scope."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -1038,13 +864,11 @@ impl AgentTool for SaveAgentMemoryTool {
             "properties": {
                 "memoryKey": {
                     "type": "string",
-                    "description": "Stable snake_case identifier for deduplication/updates within the scope (e.g. 'h1_sparse_routing' or 'chain_rule_inner_deriv')."
+                    "description": "Stable snake_case identifier for deduplication/updates within the scope (e.g. 'chain_rule_inner_deriv')."
                 },
                 "category": {
                     "type": "string",
                     "enum": [
-                        "hypothesis",
-                        "dataset_spec",
                         "weakness_profile",
                         "finding",
                         "preference",
@@ -1058,8 +882,8 @@ impl AgentTool for SaveAgentMemoryTool {
                 },
                 "scopeKind": {
                     "type": "string",
-                    "enum": ["global", "course", "research_project"],
-                    "description": "Optional target scope override; defaults to the active course or research_project scope."
+                    "enum": ["global", "course"],
+                    "description": "Optional target scope override; defaults to the active course scope."
                 },
                 "confidence": {
                     "type": "number",
@@ -1120,8 +944,6 @@ impl AgentTool for SaveAgentMemoryTool {
             .or_else(|| args.get("scope_id"))
             .or_else(|| args.get("courseId"))
             .or_else(|| args.get("course_id"))
-            .or_else(|| args.get("projectId"))
-            .or_else(|| args.get("project_id"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty());

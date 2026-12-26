@@ -84,145 +84,6 @@ pub const BUILTIN_AGENT_ASSETS: &[BuiltinAgentAsset] = &[
         ],
     },
     // === End P2 Learning Agent ===
-    BuiltinAgentAsset {
-        id: "literature-scout",
-        yaml: include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../agents/literature-scout/agent.yaml"
-        )),
-        prompts: &[
-            (
-                "zh-CN",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/literature-scout/prompts/zh-CN.md.j2"
-                )),
-            ),
-            (
-                "en-US",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/literature-scout/prompts/en-US.md.j2"
-                )),
-            ),
-        ],
-    },
-    BuiltinAgentAsset {
-        id: "claim-citation-auditor",
-        yaml: include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../agents/claim-citation-auditor/agent.yaml"
-        )),
-        prompts: &[
-            (
-                "zh-CN",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/claim-citation-auditor/prompts/zh-CN.md.j2"
-                )),
-            ),
-            (
-                "en-US",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/claim-citation-auditor/prompts/en-US.md.j2"
-                )),
-            ),
-        ],
-    },
-    // === P2 Research Agents ===
-    BuiltinAgentAsset {
-        id: "manuscript-drafter",
-        yaml: include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../agents/manuscript-drafter/agent.yaml"
-        )),
-        prompts: &[
-            (
-                "zh-CN",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/manuscript-drafter/prompts/zh-CN.md.j2"
-                )),
-            ),
-            (
-                "en-US",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/manuscript-drafter/prompts/en-US.md.j2"
-                )),
-            ),
-        ],
-    },
-    BuiltinAgentAsset {
-        id: "research-design-advisor",
-        yaml: include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../agents/research-design-advisor/agent.yaml"
-        )),
-        prompts: &[
-            (
-                "zh-CN",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/research-design-advisor/prompts/zh-CN.md.j2"
-                )),
-            ),
-            (
-                "en-US",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/research-design-advisor/prompts/en-US.md.j2"
-                )),
-            ),
-        ],
-    },
-    BuiltinAgentAsset {
-        id: "dataset-architect",
-        yaml: include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../agents/dataset-architect/agent.yaml"
-        )),
-        prompts: &[
-            (
-                "zh-CN",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/dataset-architect/prompts/zh-CN.md.j2"
-                )),
-            ),
-            (
-                "en-US",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/dataset-architect/prompts/en-US.md.j2"
-                )),
-            ),
-        ],
-    },
-    BuiltinAgentAsset {
-        id: "experiment-analyst",
-        yaml: include_str!(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../../agents/experiment-analyst/agent.yaml"
-        )),
-        prompts: &[
-            (
-                "zh-CN",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/experiment-analyst/prompts/zh-CN.md.j2"
-                )),
-            ),
-            (
-                "en-US",
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/../../../agents/experiment-analyst/prompts/en-US.md.j2"
-                )),
-            ),
-        ],
-    },
 ];
 
 static SHARED_BUILTIN_REGISTRY: OnceLock<AgentRegistry> = OnceLock::new();
@@ -399,13 +260,12 @@ mod tests {
     use serde_json::json;
 
     use super::*;
-    use crate::agents::manifest::is_prose_write_tool;
     use crate::settings::ModelRole;
 
     #[test]
     fn builtin_registry_parses_all_builtin_agents_and_prompts() {
         let registry = AgentRegistry::try_builtin().expect("builtin agents must parse");
-        assert_eq!(registry.len(), 9);
+        assert_eq!(registry.len(), 3);
 
         let ids: Vec<&str> = registry.list().iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
@@ -415,21 +275,12 @@ mod tests {
                 "feynman-examiner",
                 // === P2 Learning Agent ===
                 "misconception-diagnostician",
-                // === End P2 Learning Agent ===
-                "literature-scout",
-                "claim-citation-auditor",
-                // === P2 Research Agents ===
-                "manuscript-drafter",
-                "research-design-advisor",
-                "dataset-architect",
-                "experiment-analyst",
             ]
         );
 
         assert_eq!(registry.list_by_domain(AgentDomain::Learning).len(), 3);
-        assert_eq!(registry.list_by_domain(AgentDomain::Research).len(), 6);
         assert_eq!(registry.list_by_mode(AgentMode::Interactive).len(), 3);
-        assert_eq!(registry.list_by_mode(AgentMode::Background).len(), 6);
+        assert_eq!(registry.list_by_mode(AgentMode::Background).len(), 0);
 
         let ctx = json!({
             "state": { "phase": "diagnose", "hint_tier": 1, "attempts": 1, "probe_count": 1, "turn_count": 1 },
@@ -438,12 +289,6 @@ mod tests {
             "targetKnowledgePoint": "Chain Rule",
             "targetMistake": "Missed inner derivative of sin(x^2)",
             "learnerInput": "I think gradients multiply.",
-            "charterContext": "RQ: Agentic workflows",
-            "existingPapersContext": "Paper A",
-            "taskGoal": "Find 2024-2026 baselines",
-            "manuscriptContext": "Section 4 results {{fact:N001}}",
-            "resultFactsSummary": "N001 = 94.2%",
-            "auditScope": "Results section"
         });
 
         for manifest in registry.list() {
@@ -503,78 +348,6 @@ mod tests {
                 "save_agent_memory",
             ]
         );
-
-        let scout = registry.get("literature-scout").unwrap();
-        assert_eq!(scout.domain, AgentDomain::Research);
-        assert_eq!(scout.mode, AgentMode::Background);
-        assert_eq!(scout.default_role, ModelRole::Main);
-        assert_eq!(
-            scout.allowed_tools,
-            vec![
-                "search_academic_providers",
-                "fetch_citation_neighbors",
-                "read_paper_summary",
-                "record_screening_candidate",
-                "recall_agent_memories",
-                "save_agent_memory",
-            ]
-        );
-        assert!(scout.state_machine.is_empty());
-        assert!(scout.escalation_role.is_none());
-
-        let auditor = registry.get("claim-citation-auditor").unwrap();
-        assert_eq!(auditor.domain, AgentDomain::Research);
-        assert_eq!(auditor.mode, AgentMode::Background);
-        assert_eq!(auditor.default_role, ModelRole::Reasoner);
-        assert_eq!(
-            auditor.allowed_tools,
-            vec![
-                "run_manuscript_linters",
-                "fetch_chunks_by_id",
-                "lookup_result_facts",
-                "list_dataset_specs",
-                "verify_doi_metadata",
-                "record_claim_audit",
-            ]
-        );
-        assert!(
-            auditor
-                .allowed_tools
-                .iter()
-                .all(|tool| !is_prose_write_tool(tool)),
-            "claim-citation-auditor must never include any prose-write tool"
-        );
-        for locale in ["zh-CN", "en-US"] {
-            let prompt = auditor.prompt_for_lang(locale).unwrap();
-            for status in ["supported", "overclaimed", "unsupported", "contradicted", "unverified"] {
-                assert!(
-                    prompt.contains(status),
-                    "claim-citation-auditor ({locale}) prompt must reference audit_status '{status}'"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn auditor_manifest_validation_rejects_prose_write_tool() {
-        assert!(is_prose_write_tool("propose_section_draft"));
-
-        for forbidden in [
-            "write_manuscript_section",
-            "propose_section_draft",
-            "save_agent_memory",
-        ] {
-            let mut auditor = AgentRegistry::builtin()
-                .get("claim-citation-auditor")
-                .unwrap()
-                .clone();
-            auditor.allowed_tools.push(forbidden.to_string());
-            let err = auditor
-                .validate()
-                .expect_err("auditor with prose/memory-write tool must be rejected");
-            assert_eq!(err.code, "agent_manifest_invalid");
-            assert!(err.message.contains(forbidden));
-        }
     }
 
     #[test]
@@ -660,105 +433,6 @@ mod tests {
     }
     // === End P2 Learning Agent ===
 
-    // === P2 Research Agents ===
-    #[test]
-    fn p2_research_agents_have_expected_roles_allowlists_and_modes() {
-        let registry = AgentRegistry::builtin();
-
-        let drafter = registry.get("manuscript-drafter").unwrap();
-        assert_eq!(drafter.domain, AgentDomain::Research);
-        assert_eq!(drafter.mode, AgentMode::Background);
-        assert_eq!(drafter.default_role, ModelRole::Main);
-        assert_eq!(
-            drafter.allowed_tools,
-            vec![
-                "rag_search_scope",
-                "fetch_chunks_by_id",
-                "lookup_result_facts",
-                "list_dataset_specs",
-                "list_experiment_plans",
-                "propose_section_draft",
-                "recall_agent_memories",
-            ]
-        );
-        assert!(
-            !drafter.allows_tool("record_claim_audit"),
-            "manuscript-drafter must NEVER hold record_claim_audit"
-        );
-
-        let advisor = registry.get("research-design-advisor").unwrap();
-        assert_eq!(advisor.domain, AgentDomain::Research);
-        assert_eq!(advisor.mode, AgentMode::Background);
-        assert_eq!(advisor.default_role, ModelRole::Main);
-        assert!(advisor.escalation_role.is_none());
-        assert!(advisor.state_machine.is_empty());
-        assert_eq!(
-            advisor.allowed_tools,
-            vec![
-                "search_academic_providers",
-                "read_paper_summary",
-                "propose_charter_patch",
-                "recall_agent_memories",
-                "save_agent_memory",
-            ]
-        );
-
-        let dataset_arch = registry.get("dataset-architect").unwrap();
-        assert_eq!(dataset_arch.domain, AgentDomain::Research);
-        assert_eq!(dataset_arch.mode, AgentMode::Background);
-        assert_eq!(dataset_arch.default_role, ModelRole::Main);
-        assert!(dataset_arch.escalation_role.is_none());
-        assert!(dataset_arch.state_machine.is_empty());
-        assert_eq!(
-            dataset_arch.allowed_tools,
-            vec![
-                "search_academic_providers",
-                "read_paper_summary",
-                "rag_search_scope",
-                "list_dataset_specs",
-                "upsert_dataset_spec",
-                "recall_agent_memories",
-                "save_agent_memory",
-            ]
-        );
-
-        let exp_analyst = registry.get("experiment-analyst").unwrap();
-        assert_eq!(exp_analyst.domain, AgentDomain::Research);
-        assert_eq!(exp_analyst.mode, AgentMode::Background);
-        assert_eq!(exp_analyst.default_role, ModelRole::Reasoner);
-        assert!(exp_analyst.escalation_role.is_none());
-        assert!(exp_analyst.state_machine.is_empty());
-        assert_eq!(
-            exp_analyst.allowed_tools,
-            vec![
-                "lookup_result_facts",
-                "read_paper_summary",
-                "rag_search_scope",
-                "list_dataset_specs",
-                "list_experiment_plans",
-                "upsert_experiment_plan",
-                "recall_agent_memories",
-                "save_agent_memory",
-            ]
-        );
-
-        for mode in ["scoping", "red_team"] {
-            let ctx = json!({
-                "advisorMode": mode,
-                "charterContext": "RQ: Sparse attention",
-                "paperEvidenceContext": "Baseline: FlashAttention-2",
-                "paperNotesContext": "Note 1",
-                "userQuestion": "Stress-test our evaluation protocol"
-            });
-            for locale in ["zh-CN", "en-US"] {
-                let rendered = advisor.render_prompt(locale, &ctx).unwrap();
-                assert!(rendered.contains("<!-- SYSTEM -->"));
-                assert!(rendered.contains("<!-- USER -->"));
-                assert!(rendered.contains(mode));
-            }
-        }
-    }
-
     #[test]
     fn shared_registry_and_precompiled_prompts_match_try_builtin_with_speedup() {
         use std::time::Instant;
@@ -782,13 +456,6 @@ mod tests {
             "targetKnowledgePoint": "Chain Rule",
             "targetMistake": "Missed inner derivative",
             "learnerInput": "I think gradients multiply.",
-            "charterContext": "RQ: Agentic workflows",
-            "existingPapersContext": "Paper A",
-            "taskGoal": "Find 2024-2026 baselines",
-            "manuscriptContext": "Section 4 results",
-            "resultFactsSummary": "N001 = 94.2%",
-            "auditScope": "Results section",
-            "advisorMode": "scoping"
         });
 
         for manifest in fresh.list() {

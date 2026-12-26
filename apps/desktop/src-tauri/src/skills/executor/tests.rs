@@ -5,7 +5,7 @@ use rusqlite::params;
 use tokio_util::sync::CancellationToken;
 
 use super::context::estimate_messages_tokens;
-use super::retrieval::{select_balanced_chunks, select_balanced_paper_chunks};
+use super::retrieval::select_balanced_chunks;
 use super::steps::{complete_text_with_garble_guard, resolve_and_read_controlled_vision_image};
 use super::*;
 use crate::db::{now_millis, open_memory};
@@ -1012,9 +1012,6 @@ fn persist_mistake_classification_preserves_open_status_without_premature_closur
         course_id: Some(course.id),
         material_id: None,
         plan_id: None,
-        research_project_id: None,
-        paper_id: None,
-        paper_ids: Vec::new(),
         default_title: "Calculus".to_string(),
         materials: Vec::new(),
         sections: Vec::new(),
@@ -1058,29 +1055,6 @@ fn persist_mistake_classification_preserves_open_status_without_premature_closur
         )
         .unwrap();
     assert_eq!(status2, "resolved");
-}
-
-#[test]
-fn select_balanced_paper_chunks_covers_flat_single_section_paper_start_to_end() {
-    let chunks: Vec<RetrievedChunk> = (0..30)
-        .map(|i| RetrievedChunk {
-            id: format!("chk_{i}"),
-            material_id: "mat_p1".to_string(),
-            material_title: "Paper 1".to_string(),
-            section_id: "sec_all".to_string(),
-            section_title: "Full Paper".to_string(),
-            page_start: (i / 3) + 1,
-            page_end: (i / 3) + 1,
-            ord: i as i64,
-            material_ord: 0,
-            text: format!("Chunk {i}"),
-        })
-        .collect();
-    let picked = select_balanced_paper_chunks(chunks, 6);
-    assert_eq!(picked.len(), 6);
-    assert_eq!(picked.first().unwrap().ord, 0);
-    assert_eq!(picked.last().unwrap().ord, 29);
-    assert!(picked.windows(2).all(|w| w[0].ord < w[1].ord));
 }
 
 #[tokio::test]

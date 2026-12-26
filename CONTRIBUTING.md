@@ -3,20 +3,19 @@
 ## Repository layout / 仓库结构
 
 ```text
-agents/                         9 specialized agent manifests (agent.yaml + zh-CN/en-US prompts)
-apps/desktop/                   React 19 + TS frontend (14 routes)
+agents/                         3 learning agent manifests (agent.yaml + zh-CN/en-US prompts)
+apps/desktop/                   React 19 + TS frontend
 apps/desktop/src-tauri/         Rust core (Tauri 2, SQLite schema v17)
 packages/interactive-templates/ Sandboxed KP-scoped interactive micro-widget templates
 scripts/                        Export binary fetcher (fetch-export-bins.py) & desktop icon pipeline (generate_icons.py)
 sidecar/                        Python 3.12 worker for PDF parsing and bge-m3 embeddings over JSON-RPC
 skills/builtin/                 14 built-in learning skills (YAML + Jinja2 prompt templates)
-skills/research/                8 built-in empirical research skills (independent from learning skills)
-skills/community/               12 curated opt-in community SKILL.md packs (see skills/community/THIRD_PARTY_NOTICES.md)
+skills/community/               9 curated opt-in community SKILL.md packs (see skills/community/THIRD_PARTY_NOTICES.md)
 skills/_shared/                 Shared detail-tier and KnowStar Doc formatting partials
 tests/e2e/                      Cross-stack contract tests, offline frontend E2E, Rust E2E, and Sidecar E2E suites
 ```
 
-Total built-in/bundled skills: **34** (14 builtin learning + 8 research + 12 community).
+Total built-in/bundled skills: **23** (14 builtin learning + 9 community).
 
 ## Setup / 环境
 

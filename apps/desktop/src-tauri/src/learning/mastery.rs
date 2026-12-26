@@ -56,6 +56,7 @@ pub struct KnowledgeGraphNode {
     pub open_mistake_count: i64,
     pub due_card_count: i64,
     pub chunk_ids: Vec<String>,
+    practice_insight: profile::PracticeInsight,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -170,7 +171,7 @@ fn compute_raw_kp_mastery_for_ids(
              LEFT JOIN material km ON km.id = kp.material_id
              WHERE kp.id IN ({placeholders})
                AND kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)"
         );
         let mut kp_stmt = conn.prepare(&kp_sql)?;
@@ -216,7 +217,7 @@ fn compute_raw_kp_mastery_for_ids(
              JOIN attempt a ON a.question_id = q.id
              WHERE qk.kp_id IN ({placeholders})
                AND q.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
                AND a.deleted_at IS NULL"
         );
@@ -300,7 +301,7 @@ fn compute_raw_kp_mastery_for_ids(
              LEFT JOIN material fkm ON fkm.id = fkp.material_id
              WHERE COALESCE(rc.kp_id, fc.kp_id) IN ({placeholders_shifted})
                AND rc.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
                AND (fc.id IS NULL OR fkp.id IS NULL OR fkp.material_id IS NULL OR fkm.deleted_at IS NULL)
              GROUP BY COALESCE(rc.kp_id, fc.kp_id)"
@@ -351,7 +352,7 @@ fn compute_raw_kp_mastery_for_ids(
                 WHERE m.kp_id IN ({kp_placeholders})
                   AND (q_raw.id IS NULL OR q_raw.course_id = m.course_id)
                   AND m.deleted_at IS NULL
-                  AND c.deleted_at IS NULL
+                  AND c.deleted_at IS NULL AND c.is_implicit <> 2
                   AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
                   AND m.status != 'resolved'
                 UNION
@@ -372,7 +373,7 @@ fn compute_raw_kp_mastery_for_ids(
                   AND q_raw.course_id = m.course_id
                   AND m.question_id IS NOT NULL
                   AND m.deleted_at IS NULL
-                  AND c.deleted_at IS NULL
+                  AND c.deleted_at IS NULL AND c.is_implicit <> 2
                   AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
                   AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
                   AND m.status != 'resolved'
@@ -746,7 +747,7 @@ pub fn knowledge_graph_get_scoped(
                 "SELECT m.course_id
                  FROM material m
                  JOIN course c ON c.id = m.course_id
-                 WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                 WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit <> 2",
                 [mid],
                 |r| r.get::<_, String>(0),
             )
@@ -772,7 +773,7 @@ pub fn knowledge_graph_get_scoped(
     } else if let Some(cid) = c_opt {
         let exists: bool = conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
+                "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL AND is_implicit <> 2)",
                 [cid],
                 |r| r.get::<_, i64>(0),
             )
@@ -814,6 +815,7 @@ pub fn knowledge_graph_get_scoped(
                 open_mistake_count: m.open_mistake_count,
                 due_card_count: m.due_card_count,
                 chunk_ids: m.chunk_ids.clone(),
+                practice_insight: m.into(),
             });
         }
     }
@@ -884,7 +886,7 @@ pub(crate) const MATERIAL_KP_IDS_SQL: &str = "
         JOIN chunk ch ON ch.id = kpc.chunk_id
         WHERE kpc.kp_id = kp.id AND ch.material_id = km.id
     )))
-      AND kp.deleted_at IS NULL AND c.deleted_at IS NULL AND km.deleted_at IS NULL";
+      AND kp.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit <> 2 AND km.deleted_at IS NULL";
 
 pub fn collect_scoped_kp_ids(
     conn: &Connection,
@@ -918,7 +920,7 @@ pub fn collect_scoped_kp_ids(
              LEFT JOIN material pm_m ON pm_m.id = pm.material_id AND pm_m.deleted_at IS NULL
              LEFT JOIN study_plan sp ON sp.id = ?1 AND sp.deleted_at IS NULL
              WHERE kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
                AND (
                  pm_m.id IS NOT NULL
@@ -954,7 +956,7 @@ pub fn collect_scoped_kp_ids(
              LEFT JOIN material km ON km.id = kp.material_id
              WHERE kp.course_id = ?1
                AND kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
              ORDER BY kp.created_at ASC, kp.id ASC",
         )?;

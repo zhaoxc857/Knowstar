@@ -26,7 +26,6 @@ pub enum AgentMemoryScope {
     #[default]
     Global,
     Course,
-    ResearchProject,
 }
 
 impl AgentMemoryScope {
@@ -34,7 +33,6 @@ impl AgentMemoryScope {
         match self {
             Self::Global => "global",
             Self::Course => "course",
-            Self::ResearchProject => "research_project",
         }
     }
 
@@ -42,9 +40,8 @@ impl AgentMemoryScope {
         match raw.trim().to_ascii_lowercase().as_str() {
             "global" => Ok(Self::Global),
             "course" => Ok(Self::Course),
-            "research_project" | "researchproject" | "project" => Ok(Self::ResearchProject),
             other => Err(AppError::invalid_input(format!(
-                "Invalid agent memory scopeKind '{other}': expected global, course, or research_project"
+                "Invalid agent memory scopeKind '{other}': expected global or course"
             ))),
         }
     }
@@ -53,8 +50,6 @@ impl AgentMemoryScope {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum AgentMemoryCategory {
-    Hypothesis,
-    DatasetSpec,
     WeaknessProfile,
     #[default]
     Finding,
@@ -65,8 +60,6 @@ pub enum AgentMemoryCategory {
 impl AgentMemoryCategory {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Hypothesis => "hypothesis",
-            Self::DatasetSpec => "dataset_spec",
             Self::WeaknessProfile => "weakness_profile",
             Self::Finding => "finding",
             Self::Preference => "preference",
@@ -76,8 +69,6 @@ impl AgentMemoryCategory {
 
     pub fn from_raw(raw: &str) -> AppResult<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "hypothesis" => Ok(Self::Hypothesis),
-            "dataset_spec" | "datasetspec" => Ok(Self::DatasetSpec),
             "weakness_profile" | "weaknessprofile" => Ok(Self::WeaknessProfile),
             "finding" => Ok(Self::Finding),
             "preference" => Ok(Self::Preference),
@@ -218,9 +209,9 @@ fn map_memory_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AgentMemoryRecord
     })
 }
 
-fn is_course_soft_deleted(conn: &Connection, course_id: &str) -> bool {
+fn is_course_archived(conn: &Connection, course_id: &str) -> bool {
     conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NOT NULL)",
+        "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND (deleted_at IS NOT NULL OR is_implicit = 2))",
         [course_id],
         |r| r.get(0),
     )
@@ -233,29 +224,8 @@ fn is_course_active(conn: &Connection, course_id: &str) -> bool {
         && cid != RESEARCH_LIBRARY_COURSE_ID
         && conn
             .query_row(
-                "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL)",
+                "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND deleted_at IS NULL AND is_implicit <> 2)",
                 [cid],
-                |r| r.get(0),
-            )
-            .unwrap_or(false)
-}
-
-fn is_research_project_soft_deleted(conn: &Connection, project_id: &str) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM research_project WHERE id = ?1 AND deleted_at IS NOT NULL)",
-        [project_id],
-        |r| r.get(0),
-    )
-    .unwrap_or(false)
-}
-
-fn is_research_project_active(conn: &Connection, project_id: &str) -> bool {
-    let pid = project_id.trim();
-    !pid.is_empty()
-        && conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM research_project WHERE id = ?1 AND deleted_at IS NULL)",
-                [pid],
                 |r| r.get(0),
             )
             .unwrap_or(false)
@@ -272,7 +242,7 @@ fn resolve_material_active_course_id(conn: &Connection, material_id: &str) -> Op
          JOIN course c ON c.id = m.course_id
          WHERE m.id = ?1
            AND m.deleted_at IS NULL
-           AND c.deleted_at IS NULL",
+           AND c.deleted_at IS NULL AND c.is_implicit <> 2",
         [mid],
         |r| r.get::<_, String>(0),
     )
@@ -290,7 +260,7 @@ fn resolve_plan_active_course_id(conn: &Connection, plan_id: &str) -> Option<Str
     let row: Option<Option<String>> = conn
         .query_row(
             "SELECT CASE
-                      WHEN sp.course_id IS NOT NULL AND c.deleted_at IS NULL THEN sp.course_id
+                      WHEN sp.course_id IS NOT NULL AND c.deleted_at IS NULL AND c.is_implicit <> 2 THEN sp.course_id
                       ELSE NULL
                     END
              FROM study_plan sp
@@ -320,7 +290,7 @@ fn resolve_plan_active_course_id(conn: &Connection, plan_id: &str) -> Option<Str
          JOIN course c ON c.id = m.course_id
          WHERE pm.plan_id = ?1
            AND m.deleted_at IS NULL
-           AND c.deleted_at IS NULL
+           AND c.deleted_at IS NULL AND c.is_implicit <> 2
          ORDER BY pm.ord ASC, pm.rowid ASC
          LIMIT 1",
         [pid],
@@ -330,40 +300,6 @@ fn resolve_plan_active_course_id(conn: &Connection, plan_id: &str) -> Option<Str
     .ok()
     .flatten()
     .filter(|c| !c.is_empty() && c != RESEARCH_LIBRARY_COURSE_ID)
-}
-
-fn resolve_paper_active_project_id(conn: &Connection, paper_id: &str) -> Option<String> {
-    paper_project_id(conn, paper_id, None)
-}
-
-pub(super) fn paper_project_id(
-    conn: &Connection,
-    paper_id: &str,
-    requested_project: Option<&str>,
-) -> Option<String> {
-    let pid = paper_id.trim();
-    if pid.is_empty() {
-        return None;
-    }
-    // A paper may belong to several projects. A legacy or library session
-    // without explicit provenance can only infer an unambiguous association.
-    conn.query_row(
-        "SELECT MIN(rpp.project_id)
-         FROM research_project_paper rpp
-         JOIN paper p ON p.id = rpp.paper_id
-         JOIN research_project rp ON rp.id = rpp.project_id
-         WHERE rpp.paper_id = ?1
-           AND p.deleted_at IS NULL
-           AND rp.deleted_at IS NULL
-           AND (?2 IS NULL OR rpp.project_id = ?2)
-         HAVING COUNT(*) = 1",
-        params![pid, requested_project],
-        |r| r.get::<_, String>(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
-    .filter(|s| !s.trim().is_empty())
 }
 
 pub fn resolve_memory_scope_for_context(
@@ -377,15 +313,8 @@ pub fn resolve_memory_scope_for_context(
         return (AgentMemoryScope::Global, String::new());
     }
     match kind.as_str() {
-        "research_project" | "researchproject" | "project" => {
-            if is_research_project_soft_deleted(conn, sid) {
-                (AgentMemoryScope::Global, String::new())
-            } else {
-                (AgentMemoryScope::ResearchProject, sid.to_string())
-            }
-        }
         "course" => {
-            if sid == RESEARCH_LIBRARY_COURSE_ID || is_course_soft_deleted(conn, sid) {
+            if sid == RESEARCH_LIBRARY_COURSE_ID || is_course_archived(conn, sid) {
                 (AgentMemoryScope::Global, String::new())
             } else {
                 (AgentMemoryScope::Course, sid.to_string())
@@ -403,7 +332,7 @@ pub fn resolve_memory_scope_for_context(
                      JOIN course c ON c.id = kp.course_id
                      WHERE kp.id = ?1
                        AND kp.deleted_at IS NULL
-                       AND c.deleted_at IS NULL",
+                       AND c.deleted_at IS NULL AND c.is_implicit <> 2",
                     [sid],
                     |r| r.get(0),
                 )
@@ -425,7 +354,7 @@ pub fn resolve_memory_scope_for_context(
                      JOIN course c ON c.id = m.course_id
                      WHERE m.id = ?1
                        AND m.deleted_at IS NULL
-                       AND c.deleted_at IS NULL",
+                       AND c.deleted_at IS NULL AND c.is_implicit <> 2",
                     [sid],
                     |r| r.get(0),
                 )
@@ -439,80 +368,28 @@ pub fn resolve_memory_scope_for_context(
                 _ => (AgentMemoryScope::Global, String::new()),
             }
         }
-        "paper" => match resolve_paper_active_project_id(conn, sid) {
-            Some(pid) => (AgentMemoryScope::ResearchProject, pid),
-            None => (AgentMemoryScope::Global, String::new()),
-        },
         "plan" | "study_plan" => match resolve_plan_active_course_id(conn, sid) {
             Some(cid) => (AgentMemoryScope::Course, cid),
             None => (AgentMemoryScope::Global, String::new()),
         },
         "artifact" => {
-            type ArtifactScopeRow = (
-                Option<String>,
-                Option<String>,
-                Option<String>,
-                String,
-                String,
-            );
+            type ArtifactScopeRow = (Option<String>, Option<String>, Option<String>);
             let row: Option<ArtifactScopeRow> = conn
                 .query_row(
-                    "SELECT course_id, material_id, plan_id, stage, metadata_json
+                    "SELECT course_id, material_id, plan_id
                      FROM artifact
                      WHERE id = ?1
-                       AND deleted_at IS NULL",
+                       AND deleted_at IS NULL AND stage <> 'research'
+                       AND COALESCE(skill_id, '') NOT LIKE 'ks.research.%'",
                     [sid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .ok()
                 .flatten();
-            let Some((course_id, material_id, plan_id, stage, metadata_json)) = row else {
+            let Some((course_id, material_id, plan_id)) = row else {
                 return (AgentMemoryScope::Global, String::new());
             };
-            let meta: serde_json::Value =
-                serde_json::from_str(&metadata_json).unwrap_or_else(|_| serde_json::json!({}));
-            let is_research = stage == "research"
-                || course_id.as_deref() == Some(RESEARCH_LIBRARY_COURSE_ID)
-                || meta.get("researchProjectId").is_some()
-                || meta.get("projectId").is_some()
-                || meta.get("paperId").is_some()
-                || meta.get("paperIds").is_some();
-            if is_research {
-                let explicit_proj = ["researchProjectId", "projectId"]
-                    .into_iter()
-                    .find_map(|key| {
-                        meta.get(key)
-                            .and_then(|v| v.as_str())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                    });
-                if let Some(rpid) = explicit_proj {
-                    return if is_research_project_active(conn, rpid) {
-                        (AgentMemoryScope::ResearchProject, rpid.to_string())
-                    } else {
-                        (AgentMemoryScope::Global, String::new())
-                    };
-                }
-                if let Some(pid) = meta
-                    .get("paperId")
-                    .and_then(|v| v.as_str())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    && let Some(rpid) = resolve_paper_active_project_id(conn, pid)
-                {
-                    return (AgentMemoryScope::ResearchProject, rpid);
-                }
-                if let Some(arr) = meta.get("paperIds").and_then(|v| v.as_array()) {
-                    for v in arr {
-                        if let Some(pid) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
-                            && let Some(rpid) = resolve_paper_active_project_id(conn, pid)
-                        {
-                            return (AgentMemoryScope::ResearchProject, rpid);
-                        }
-                    }
-                }
-            }
             if let Some(cid) = course_id.as_deref().map(str::trim)
                 && is_course_active(conn, cid)
             {
@@ -534,6 +411,13 @@ pub fn resolve_memory_scope_for_context(
     }
 }
 
+const LEARNING_MEMORY: &str = "scope_kind IN ('global', 'course')
+    AND category IN ('weakness_profile', 'finding', 'preference', 'constraint')
+    AND NOT EXISTS (
+        SELECT 1 FROM course c
+        WHERE agent_memories.scope_kind = 'course' AND c.id = agent_memories.scope_id AND c.is_implicit = 2
+    )";
+
 pub fn list_agent_memories(
     conn: &Connection,
     filter: Option<AgentMemoryListFilter>,
@@ -544,7 +428,7 @@ pub fn list_agent_memories(
         .map(|n| (n as usize).clamp(1, MAX_LIST_LIMIT))
         .unwrap_or(MAX_LIST_LIMIT);
 
-    let mut clauses: Vec<String> = Vec::new();
+    let mut clauses = vec![LEARNING_MEMORY.to_string()];
     let mut binds: Vec<SqlValue> = Vec::new();
 
     if let Some(raw_scope) = f
@@ -621,11 +505,7 @@ pub fn list_agent_memories(
         binds.push(SqlValue::Text(pat));
     }
 
-    let where_sql = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
-    };
+    let where_sql = format!("WHERE {}", clauses.join(" AND "));
 
     binds.push(SqlValue::Integer(limit as i64));
 
@@ -650,10 +530,10 @@ pub fn list_agent_memories(
 fn get_agent_memory_by_id(conn: &Connection, id: &str) -> AppResult<Option<AgentMemoryRecord>> {
     let row = conn
         .query_row(
-            "SELECT id, scope_kind, scope_id, category, memory_key, content, source_agent_id,
+            &format!("SELECT id, scope_kind, scope_id, category, memory_key, content, source_agent_id,
                     confidence, pinned, access_count, created_at, updated_at
              FROM agent_memories
-             WHERE id = ?1",
+             WHERE id = ?1 AND {LEARNING_MEMORY}"),
             [id],
             map_memory_row,
         )
@@ -741,48 +621,20 @@ fn prune_excess_unpinned_memories(
     scope_id: &str,
 ) -> AppResult<()> {
     let pruned_ids: Vec<String> = {
-        let mut stmt = conn.prepare(
-            "SELECT id FROM agent_memories
-             WHERE scope_kind = ?1
-               AND scope_id = ?2
-               AND pinned = 0
-               AND id NOT IN (
-                   SELECT id FROM agent_memories
-                   WHERE scope_kind = ?1 AND scope_id = ?2 AND pinned = 0
-                   ORDER BY updated_at DESC, id DESC
-                   LIMIT ?3
-               )",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "DELETE FROM agent_memories WHERE id IN (
+                 SELECT id FROM agent_memories
+                 WHERE scope_kind = ?1 AND scope_id = ?2 AND pinned = 0 AND {LEARNING_MEMORY}
+                 ORDER BY updated_at DESC, id DESC
+                 LIMIT -1 OFFSET ?3
+             ) RETURNING id"
+        ))?;
         let rows = stmt.query_map(
-            params![
-                scope_kind.as_str(),
-                scope_id,
-                MAX_UNPINNED_MEMORIES_PER_SCOPE as i64
-            ],
-            |r| r.get::<_, String>(0),
+            params![scope_kind.as_str(), scope_id, MAX_UNPINNED_MEMORIES_PER_SCOPE as i64],
+            |r| r.get(0),
         )?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
-    if pruned_ids.is_empty() {
-        return Ok(());
-    }
-    conn.execute(
-        "DELETE FROM agent_memories
-         WHERE scope_kind = ?1
-           AND scope_id = ?2
-           AND pinned = 0
-           AND id NOT IN (
-               SELECT id FROM agent_memories
-               WHERE scope_kind = ?1 AND scope_id = ?2 AND pinned = 0
-               ORDER BY updated_at DESC, id DESC
-               LIMIT ?3
-           )",
-        params![
-            scope_kind.as_str(),
-            scope_id,
-            MAX_UNPINNED_MEMORIES_PER_SCOPE as i64
-        ],
-    )?;
     delete_memory_vec_ids(conn, &pruned_ids);
     Ok(())
 }
@@ -794,7 +646,7 @@ pub fn upsert_agent_memory(
     let scope_kind = AgentMemoryScope::from_raw(&input.scope_kind)?;
     let scope_id = match scope_kind {
         AgentMemoryScope::Global => String::new(),
-        AgentMemoryScope::Course | AgentMemoryScope::ResearchProject => input
+        AgentMemoryScope::Course => input
             .scope_id
             .as_deref()
             .map(str::trim)
@@ -807,6 +659,16 @@ pub fn upsert_agent_memory(
             })?
             .to_string(),
     };
+    if scope_kind == AgentMemoryScope::Course
+        && (scope_id == RESEARCH_LIBRARY_COURSE_ID
+            || conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM course WHERE id = ?1 AND is_implicit = 2)",
+                [&scope_id],
+                |r| r.get::<_, bool>(0),
+            )?)
+    {
+        return Err(AppError::invalid_input("Invalid course scope"));
+    }
 
     let category = match input
         .category
@@ -873,6 +735,17 @@ pub fn upsert_agent_memory(
 
     conn.execute_batch("SAVEPOINT sp_upsert_agent_memory;")?;
     let tx_res: AppResult<AgentMemoryRecord> = (|| {
+        // Preserve a legacy memory when a learning record reuses its key.
+        if conn.query_row(
+            &format!("SELECT EXISTS(
+                SELECT 1 FROM agent_memories
+                WHERE scope_kind = ?1 AND scope_id = ?2 AND memory_key = ?3 AND NOT ({LEARNING_MEMORY})
+            )"),
+            params![scope_kind.as_str(), &scope_id, &memory_key],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(AppError::invalid_input("Memory key is unavailable"));
+        }
         if let Some(existing_id) = input.id.as_deref().map(str::trim).filter(|s| !s.is_empty())
             && let Some(existing) = get_agent_memory_by_id(conn, existing_id)?
         {
@@ -1021,7 +894,10 @@ pub fn delete_agent_memory(conn: &Connection, id: &str) -> AppResult<bool> {
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("Memory id cannot be empty"));
     }
-    let deleted = conn.execute("DELETE FROM agent_memories WHERE id = ?1", [trimmed])?;
+    let deleted = conn.execute(
+        &format!("DELETE FROM agent_memories WHERE id = ?1 AND {LEARNING_MEMORY}"),
+        [trimmed],
+    )?;
     if deleted > 0 {
         delete_memory_vec_ids(conn, &[trimmed.to_string()]);
     }
@@ -1037,56 +913,31 @@ pub fn clear_agent_memories(
     let scope = AgentMemoryScope::from_raw(raw_scope_kind)?;
     let scope_id = match scope {
         AgentMemoryScope::Global => String::new(),
-        AgentMemoryScope::Course | AgentMemoryScope::ResearchProject => raw_scope_id
+        AgentMemoryScope::Course => raw_scope_id
             .map(str::trim)
             .unwrap_or("")
             .to_string(),
     };
 
-    let (select_sql, delete_sql, binds): (&str, &str, Vec<SqlValue>) =
-        if scope != AgentMemoryScope::Global && scope_id.is_empty() {
-            if keep_pinned {
-                (
-                    "SELECT id FROM agent_memories WHERE scope_kind = ?1 AND pinned = 0",
-                    "DELETE FROM agent_memories WHERE scope_kind = ?1 AND pinned = 0",
-                    vec![SqlValue::Text(scope.as_str().to_string())],
-                )
-            } else {
-                (
-                    "SELECT id FROM agent_memories WHERE scope_kind = ?1",
-                    "DELETE FROM agent_memories WHERE scope_kind = ?1",
-                    vec![SqlValue::Text(scope.as_str().to_string())],
-                )
-            }
-        } else if keep_pinned {
-            (
-                "SELECT id FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2 AND pinned = 0",
-                "DELETE FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2 AND pinned = 0",
-                vec![
-                    SqlValue::Text(scope.as_str().to_string()),
-                    SqlValue::Text(scope_id.clone()),
-                ],
-            )
-        } else {
-            (
-                "SELECT id FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2",
-                "DELETE FROM agent_memories WHERE scope_kind = ?1 AND scope_id = ?2",
-                vec![
-                    SqlValue::Text(scope.as_str().to_string()),
-                    SqlValue::Text(scope_id.clone()),
-                ],
-            )
-        };
-
+    let mut predicate = format!("scope_kind = ?1 AND {LEARNING_MEMORY}");
+    let mut binds = vec![scope.as_str()];
+    if scope == AgentMemoryScope::Global || !scope_id.is_empty() {
+        predicate.push_str(" AND scope_id = ?2");
+        binds.push(&scope_id);
+    }
+    if keep_pinned {
+        predicate.push_str(" AND pinned = 0");
+    }
     let ids_to_delete: Vec<String> = {
-        let mut stmt = conn.prepare(select_sql)?;
-        let rows = stmt.query_map(params_from_iter(binds.iter().cloned()), |r| {
-            r.get::<_, String>(0)
-        })?;
+        let mut stmt = conn.prepare(&format!("SELECT id FROM agent_memories WHERE {predicate}"))?;
+        let rows = stmt.query_map(params_from_iter(&binds), |r| r.get(0))?;
         rows.collect::<Result<Vec<_>, _>>()?
     };
 
-    let deleted = conn.execute(delete_sql, params_from_iter(binds))?;
+    let deleted = conn.execute(
+        &format!("DELETE FROM agent_memories WHERE {predicate}"),
+        params_from_iter(binds),
+    )?;
     if !ids_to_delete.is_empty() {
         delete_memory_vec_ids(conn, &ids_to_delete);
     }
@@ -1204,7 +1055,7 @@ pub fn touch_memory_access_counts(conn: &Connection, ids: &[String]) -> AppResul
     for batch in ids.chunks(MEMORY_SQL_BATCH_SIZE) {
         let placeholders = vec!["?"; batch.len()].join(", ");
         let sql = format!(
-            "UPDATE agent_memories SET access_count = access_count + 1 WHERE id IN ({placeholders})"
+            "UPDATE agent_memories SET access_count = access_count + 1 WHERE id IN ({placeholders}) AND {LEARNING_MEMORY}"
         );
         let binds: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         conn.execute(&sql, params_from_iter(binds))?;
@@ -1314,17 +1165,18 @@ fn missing_memory_embeddings(
 ) -> AppResult<Vec<AgentMemoryRecord>> {
     // Repair old and temporarily offline records in bounded batches without
     // blocking startup or sending another scope's notes to the embedding model.
-    let mut stmt = conn.prepare(
+    let mut stmt = conn.prepare(&format!(
         "SELECT id, scope_kind, scope_id, category, memory_key, content, source_agent_id,
                 confidence, pinned, access_count, created_at, updated_at
-         FROM agent_memories m
+         FROM agent_memories
          WHERE ((scope_kind = ?1 AND scope_id = ?2) OR (scope_kind = 'global' AND scope_id = ''))
+           AND {LEARNING_MEMORY}
            AND NOT EXISTS (
-               SELECT 1 FROM memory_vec v WHERE v.memory_id = m.id
-                 AND v.scope_kind = m.scope_kind AND v.scope_id = m.scope_id
+               SELECT 1 FROM memory_vec v WHERE v.memory_id = agent_memories.id
+                 AND v.scope_kind = agent_memories.scope_kind AND v.scope_id = agent_memories.scope_id
            )
-         ORDER BY updated_at DESC, id LIMIT 8",
-    )?;
+         ORDER BY updated_at DESC, id LIMIT 8"
+    ))?;
     let rows = stmt.query_map(params![scope.as_str(), scope_id], map_memory_row)?;
     Ok(rows.collect::<Result<_, _>>()?)
 }
@@ -1375,7 +1227,7 @@ fn hydrate_memories_by_ids(
         "SELECT id, scope_kind, scope_id, category, memory_key, content, source_agent_id,
                 confidence, pinned, access_count, created_at, updated_at
          FROM agent_memories
-         WHERE id IN ({placeholders})
+         WHERE id IN ({placeholders}) AND {LEARNING_MEMORY}
            AND ((scope_kind = ? AND scope_id = ?) OR (scope_kind = 'global' AND scope_id = ''))"
     );
     let mut binds: Vec<SqlValue> = ids.iter().cloned().map(SqlValue::Text).collect();
@@ -1562,11 +1414,39 @@ mod tests {
     use crate::db::open_memory;
 
     #[test]
+    fn legacy_project_memories_stay_hidden_and_unchanged() {
+        let conn = open_memory().unwrap();
+        crate::db::ensure_research_library_course(&conn).unwrap();
+        conn.execute(
+            "INSERT INTO agent_memories
+                (id, scope_kind, scope_id, category, memory_key, content, created_at, updated_at)
+             VALUES ('old', 'research_project', 'p', 'finding', 'h', 'legacy', 1, 1),
+                    ('archive', 'course', ?1, 'finding', 'h', 'legacy', 1, 1),
+                    ('hyp', 'global', '', 'hypothesis', 'h', 'legacy', 1, 1),
+                    ('dataset', 'course', 'c', 'dataset_spec', 'h', 'legacy', 1, 1)",
+            [RESEARCH_LIBRARY_COURSE_ID],
+        )
+        .unwrap();
+        assert!(list_agent_memories(&conn, None).unwrap().is_empty());
+        assert!(get_agent_memory_by_id(&conn, "old").unwrap().is_none());
+        assert!(!delete_agent_memory(&conn, "old").unwrap());
+        assert_eq!(clear_agent_memories(&conn, "course", None, false).unwrap(), 0);
+        assert_eq!(clear_agent_memories(&conn, "global", None, false).unwrap(), 0);
+        assert!(missing_memory_embeddings(&conn, AgentMemoryScope::Course, "c").unwrap().is_empty());
+        assert!(AgentMemoryCategory::from_raw("hypothesis").is_err());
+        assert!(AgentMemoryCategory::from_raw("dataset_spec").is_err());
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM agent_memories", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 4);
+    }
+
+    #[test]
     fn moving_or_rewriting_memory_invalidates_vectors_and_rejects_late_results() {
         let conn = open_memory().unwrap();
         let input = |id, scope: &str, text: &str| AgentMemoryUpsertInput {
             id,
-            scope_kind: "research_project".into(),
+            scope_kind: "course".into(),
             scope_id: Some(scope.into()),
             category: None,
             memory_key: Some("active_result".into()),
@@ -1577,7 +1457,7 @@ mod tests {
         };
         let record = upsert_agent_memory(&conn, input(None, "a", "old")).unwrap();
         let vec = vec![1.0; EMBEDDING_DIM];
-        let scope = AgentMemoryScope::ResearchProject;
+        let scope = AgentMemoryScope::Course;
         let missing = |sid| missing_memory_embeddings(&conn, scope, sid).unwrap();
         assert_eq!(missing("a").len(), 1);
         upsert_memory_embedding(&conn, &record, &vec).unwrap();
@@ -1585,7 +1465,7 @@ mod tests {
         let moved = upsert_agent_memory(&conn, input(Some(record.id.clone()), "b", "new")).unwrap();
         let ids = [record.id.clone()];
         assert!(search_memory_vec_scope(&conn, &vec, scope, "a", 1).unwrap().is_empty());
-        // A stale hit from an old database must not load another project's current content.
+        // A stale hit from an old database must not load another course's current content.
         assert!(hydrate_memories_by_ids(&conn, &ids, scope, "a").unwrap().is_empty());
         assert_eq!(hydrate_memories_by_ids(&conn, &ids, scope, "b").unwrap().len(), 1);
         assert_eq!(missing("b").len(), 1);
@@ -1623,17 +1503,17 @@ mod tests {
         assert_eq!(g1.scope_id, "");
         assert!(g1.pinned);
 
-        // Project memory upsert + conflict update on (scope_kind, scope_id, memory_key)
+        // Course memory upsert + conflict update on (scope_kind, scope_id, memory_key)
         let p1 = upsert_agent_memory(
             &conn,
             AgentMemoryUpsertInput {
                 id: None,
-                scope_kind: "research_project".to_string(),
-                scope_id: Some("rp-1".to_string()),
-                category: Some("hypothesis".to_string()),
-                memory_key: Some("h1_sparse_kv".to_string()),
-                content: "Block-sparse KV retention preserves >99% long-context recall.".to_string(),
-                source_agent_id: Some("research-design-advisor".to_string()),
+                scope_kind: "course".to_string(),
+                scope_id: Some("course-1".to_string()),
+                category: Some("weakness_profile".to_string()),
+                memory_key: Some("chain_rule".to_string()),
+                content: "Review the chain rule for derivatives.".to_string(),
+                source_agent_id: Some("socratic-coach".to_string()),
                 confidence: Some(0.8),
                 pinned: Some(false),
             },
@@ -1644,11 +1524,11 @@ mod tests {
             &conn,
             AgentMemoryUpsertInput {
                 id: None,
-                scope_kind: "research_project".to_string(),
-                scope_id: Some("rp-1".to_string()),
-                category: Some("hypothesis".to_string()),
-                memory_key: Some("h1_sparse_kv".to_string()),
-                content: "Refined H1: Block-sparse KV retention at 25% budget.".to_string(),
+                scope_kind: "course".to_string(),
+                scope_id: Some("course-1".to_string()),
+                category: Some("weakness_profile".to_string()),
+                memory_key: Some("chain_rule".to_string()),
+                content: "Practice applying the chain rule to nested expressions.".to_string(),
                 source_agent_id: None,
                 confidence: Some(0.9),
                 pinned: None,
@@ -1656,23 +1536,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(p1.id, p1_updated.id);
-        assert!(p1_updated.content.contains("Refined H1"));
+        assert!(p1_updated.content.contains("nested expressions"));
         assert_eq!(
             p1_updated.source_agent_id.as_deref(),
-            Some("research-design-advisor")
+            Some("socratic-coach")
         );
 
         // Prompt formatter includes global + scoped and increments access_count
         let prompt_block =
-            format_memories_for_prompt(&conn, "research_project", "rp-1", 4000).unwrap();
+            format_memories_for_prompt(&conn, "course", "course-1", 4000).unwrap();
         assert!(prompt_block.contains("math_notation"));
-        assert!(prompt_block.contains("h1_sparse_kv"));
+        assert!(prompt_block.contains("chain_rule"));
 
         let listed = list_agent_memories(
             &conn,
             Some(AgentMemoryListFilter {
-                scope_kind: Some("research_project".to_string()),
-                scope_id: Some("rp-1".to_string()),
+                scope_kind: Some("course".to_string()),
+                scope_id: Some("course-1".to_string()),
                 include_global: Some(true),
                 ..Default::default()
             }),
@@ -1682,7 +1562,7 @@ mod tests {
         assert!(listed.iter().all(|m| m.access_count == 1));
 
         // Clear unpinned keeps pinned; delete removes by id
-        let cleared = clear_agent_memories(&conn, "research_project", Some("rp-1"), true).unwrap();
+        let cleared = clear_agent_memories(&conn, "course", Some("course-1"), true).unwrap();
         assert_eq!(cleared, 1);
         let cleared_global = clear_agent_memories(&conn, "global", None, true).unwrap();
         assert_eq!(cleared_global, 0);
@@ -1690,7 +1570,7 @@ mod tests {
     }
 
     #[test]
-    fn resolve_memory_scope_maps_paper_plan_artifact_and_filters_soft_deleted_entities() {
+    fn resolve_memory_scope_maps_plan_artifact_and_filters_soft_deleted_entities() {
         let conn = open_memory().unwrap();
         let now = now_millis();
 
@@ -1724,30 +1604,8 @@ mod tests {
         .unwrap();
 
         conn.execute(
-            "INSERT INTO research_project (id, title, status, created_at, updated_at, deleted_at)
-             VALUES ('rp_active', 'Active Project', 'active', ?1, ?1, NULL),
-                    ('rp_deleted', 'Deleted Project', 'archived', ?1, ?1, ?1)",
-            params![now],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO paper (id, title, authors_json, tags_json, read_status, created_at, updated_at, deleted_at)
-             VALUES ('paper_1', 'Sparse Attention', '[]', '[]', 'unread', ?1, ?1, NULL)",
-            params![now],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
-             VALUES ('rp_deleted', 'paper_1', 'core', ?1),
-                    ('rp_active', 'paper_1', 'baseline', ?1)",
-            params![now],
-        )
-        .unwrap();
-
-        conn.execute(
             "INSERT INTO artifact (id, course_id, material_id, plan_id, skill_id, stage, output_type, title, content_md, out_lang, metadata_json, created_at, updated_at, deleted_at)
-             VALUES ('art_course', NULL, NULL, 'plan_via_mat', 'study-guide', 'review', 'guide', 'Guide', 'body', 'en-US', '{}', ?1, ?1, NULL),
-                    ('art_research', NULL, NULL, NULL, 'lit-review', 'research', 'report', 'Lit', 'body', 'en-US', '{\"paperId\":\"paper_1\"}', ?1, ?1, NULL)",
+             VALUES ('art_course', NULL, NULL, 'plan_via_mat', 'study-guide', 'review', 'guide', 'Guide', 'body', 'en-US', '{}', ?1, ?1, NULL)",
             params![now],
         )
         .unwrap();
@@ -1777,41 +1635,9 @@ mod tests {
             (AgentMemoryScope::Global, String::new())
         );
         assert_eq!(
-            resolve_memory_scope_for_context(&conn, "research_project", "rp_deleted"),
-            (AgentMemoryScope::Global, String::new())
-        );
-        assert_eq!(
-            resolve_memory_scope_for_context(&conn, "paper", "paper_1"),
-            (AgentMemoryScope::ResearchProject, "rp_active".to_string())
-        );
-        assert_eq!(
             resolve_memory_scope_for_context(&conn, "artifact", "art_course"),
             (AgentMemoryScope::Course, "c_active".to_string())
         );
-        assert_eq!(
-            resolve_memory_scope_for_context(&conn, "artifact", "art_research"),
-            (AgentMemoryScope::ResearchProject, "rp_active".to_string())
-        );
-
-        // Sharing a paper never licenses picking the project with the highest role.
-        conn.execute(
-            "INSERT INTO research_project (id, title, status, created_at, updated_at)
-             VALUES ('rp_second', 'Other Project', 'active', ?1, ?1)",
-            [now],
-        ).unwrap();
-        conn.execute(
-            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
-             VALUES ('rp_second', 'paper_1', 'core', ?1)",
-            [now],
-        ).unwrap();
-        assert_eq!(
-            resolve_memory_scope_for_context(&conn, "paper", "paper_1"),
-            (AgentMemoryScope::Global, String::new())
-        );
-        for id in ["rp_active", "rp_second"] {
-            assert_eq!(paper_project_id(&conn, "paper_1", Some(id)).as_deref(), Some(id));
-        }
-        assert_eq!(paper_project_id(&conn, "paper_1", Some("rp_deleted")), None);
 
         // Transactional id-rename conflict replacement in upsert_agent_memory
         let m1 = upsert_agent_memory(

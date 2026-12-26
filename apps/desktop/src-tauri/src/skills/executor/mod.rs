@@ -12,15 +12,14 @@ mod tests;
 
 pub use artifact_writer::{
     persist_document_artifact, persist_document_artifact_with_addons,
-    persist_document_artifact_with_options, persist_flashcards_from_skill,
+    persist_flashcards_from_skill,
     persist_knowledge_points, persist_mistake_classification, persist_questions_from_skill,
     persist_questions_from_skill_returning_ids,
 };
 pub use context::{
-    build_paper_map_items, compute_prompt_token_budget, enforce_prompt_token_budget,
+    compute_prompt_token_budget, enforce_prompt_token_budget,
     expand_section_subtree, parse_model_role, plan_section_batches, resolve_ctx_ref,
     resolve_role_target, resolve_scope_context, resolve_scope_context_with_options,
-    resolve_scope_context_with_options_and_papers,
 };
 #[allow(unused_imports)]
 pub(crate) use context::{inject_adaptive_learner_context, inject_addon_guidance_into_messages};

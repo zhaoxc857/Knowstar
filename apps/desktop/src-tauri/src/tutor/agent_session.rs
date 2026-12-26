@@ -179,7 +179,6 @@ fn replace_token_outside_fenced_code(text: &str, needle: &str, replacement: &str
 
 fn apply_epistemic_guard_to_output(
     conn: &Connection,
-    row: &StoredAgentSessionRow,
     session_state: &mut AgentSessionState,
     normalized_content: &str,
     observed_tool_outputs: &[String],
@@ -187,20 +186,9 @@ fn apply_epistemic_guard_to_output(
     let Some(mode) = session_state.epistemic_mode else {
         return Ok(normalized_content.to_string());
     };
-    let (resolved_scope, resolved_scope_id) =
-        crate::tutor::memory::resolve_memory_scope_for_context(
-            conn,
-            &row.session.scope_type,
-            row.session.scope_id.as_deref().unwrap_or(""),
-        );
-    let project_id_opt = (resolved_scope == crate::tutor::memory::AgentMemoryScope::ResearchProject
-        && !resolved_scope_id.trim().is_empty())
-    .then_some(resolved_scope_id.as_str());
-
     let tool_refs: Vec<&str> = observed_tool_outputs.iter().map(String::as_str).collect();
     let report = validate_epistemic_output(
         conn,
-        project_id_opt,
         mode,
         normalized_content,
         &tool_refs,
@@ -595,7 +583,7 @@ fn hydrate_kp_mastery_block(conn: &Connection, kp_id: &str) -> AppResult<Option<
          WHERE kpp.kp_id = ?1
            AND kpp.prereq_kp_id != kpp.kp_id
            AND pkp.deleted_at IS NULL
-           AND pc.deleted_at IS NULL
+           AND pc.deleted_at IS NULL AND pc.is_implicit <> 2
            AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
          ORDER BY kpp.strength DESC, pkp.title ASC",
     )?;
@@ -680,7 +668,7 @@ fn hydrate_kp_mastery_block(conn: &Connection, kp_id: &str) -> AppResult<Option<
 fn hydrate_course_outline_block(conn: &Connection, course_id: &str) -> AppResult<Option<String>> {
     let course_title: Option<String> = conn
         .query_row(
-            "SELECT title FROM course WHERE id = ?1 AND deleted_at IS NULL",
+            "SELECT title FROM course WHERE id = ?1 AND deleted_at IS NULL AND is_implicit <> 2",
             [course_id],
             |r| r.get(0),
         )
@@ -827,7 +815,7 @@ fn hydrate_prereq_chain_block(conn: &Connection, kp_id: &str) -> AppResult<Optio
              WHERE kpp.kp_id = ?1
                AND kpp.prereq_kp_id != kpp.kp_id
                AND pkp.deleted_at IS NULL
-               AND pc.deleted_at IS NULL
+               AND pc.deleted_at IS NULL AND pc.is_implicit <> 2
                AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
              ORDER BY kpp.strength DESC, pkp.title ASC",
         )?;
@@ -860,7 +848,7 @@ fn hydrate_prereq_chain_block(conn: &Connection, kp_id: &str) -> AppResult<Optio
                  WHERE kpp.kp_id IN ({placeholders})
                    AND kpp.prereq_kp_id != kpp.kp_id
                    AND pkp.deleted_at IS NULL
-                   AND pc.deleted_at IS NULL
+                   AND pc.deleted_at IS NULL AND pc.is_implicit <> 2
                    AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
                  ORDER BY kpp.strength DESC, pkp.title ASC, pkp.id ASC"
             );
@@ -939,7 +927,7 @@ fn hydrate_past_mistakes_block(
          FROM mistake m
          JOIN course c ON c.id = m.course_id
          WHERE m.deleted_at IS NULL
-           AND c.deleted_at IS NULL
+           AND c.deleted_at IS NULL AND c.is_implicit <> 2
            AND m.id != ?2
            AND (
              m.kp_id = ?1
@@ -1240,7 +1228,7 @@ fn pre_hydrate_session_init(
                      LEFT JOIN material m ON m.id = kp.material_id
                      WHERE kp.id = ?1
                        AND kp.deleted_at IS NULL
-                       AND c.deleted_at IS NULL
+                       AND c.deleted_at IS NULL AND c.is_implicit <> 2
                        AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
                     [&resolved_kp_id],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
@@ -1365,7 +1353,7 @@ fn pre_hydrate_session_init(
                  JOIN course c ON c.id = m.course_id
                  WHERE m.id = ?1
                    AND m.deleted_at IS NULL
-                   AND c.deleted_at IS NULL",
+                   AND c.deleted_at IS NULL AND c.is_implicit <> 2",
                 [&resolved_mistake_id],
                 |r| {
                     Ok((
@@ -1614,7 +1602,6 @@ fn pre_hydrate_session_init(
         title: target_title,
         scope_type: final_scope_type,
         scope_id: final_scope_id,
-        paper_project_id: None,
         material_id,
         kp_id,
         mistake_id,
@@ -2316,7 +2303,7 @@ fn allowed_agent_chunks(
          SELECT DISTINCT ch.id FROM sources src
          JOIN chunk ch ON ch.id = src.id
          JOIN material m ON m.id = ch.material_id AND m.deleted_at IS NULL
-         JOIN course c ON c.id = m.course_id AND c.deleted_at IS NULL
+         JOIN course c ON c.id = m.course_id AND c.deleted_at IS NULL AND c.is_implicit <> 2
          WHERE (src.course_id IS NULL OR src.course_id = c.id)
            AND (?3 IS NULL OR c.id = ?3)
            AND (?5 != 'course' OR c.id = ?6)
@@ -2979,7 +2966,6 @@ async fn execute_agent_llm_turn(
         let conn = state.db_write_in_generation(generation)?;
         apply_epistemic_guard_to_output(
             &conn,
-            row,
             session_state,
             &raw_normalized_content,
             &observed_tool_outputs,

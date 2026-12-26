@@ -2,7 +2,8 @@
 //! Multiple retries on a single item never qualify a learner for a higher tier.
 use super::mastery::{Guidance, KpMasteryMetric};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 enum Goal {
     Foundation,
     Repair,
@@ -12,7 +13,7 @@ enum Goal {
     Transfer,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub(crate) struct PracticeRecommendation {
     pub difficulty: &'static str,
     pub count: u32,

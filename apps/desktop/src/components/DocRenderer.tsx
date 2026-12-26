@@ -15,7 +15,6 @@ import {
   type ReactElement,
   type ReactNode,
 } from "react";
-import { QueryClientContext } from "@tanstack/react-query";
 import {
   AlertTriangle,
   ChevronDown,
@@ -32,7 +31,7 @@ import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { useTranslation } from "react-i18next";
-import { isSafePaperUrl, openExternalPaperUrl } from "@/lib/external";
+import { isSafeWebUrl, openExternalWebUrl } from "@/lib/external";
 import { api, type ResolvedChunk } from "@/lib/ipc";
 import { useDocumentDark } from "@/lib/useDocumentDark";
 import {
@@ -55,7 +54,6 @@ import {
   type CalloutKind,
 } from "./docPlugins";
 
-const RESEARCH_LIBRARY_COURSE_ID = "__research_library__";
 const MAX_DOC_RENDER_DEPTH = 2;
 const CHUNKS_RESOLVE_DEBOUNCE_MS = 120;
 
@@ -100,8 +98,6 @@ export interface DocSelectionContext {
   materialId?: string | null;
   planId?: string | null;
   artifactId?: string | null;
-  paperId?: string | null;
-  researchProjectId?: string | null;
   page?: number | null;
   label?: string | null;
 }
@@ -120,7 +116,7 @@ export interface DocRendererProps {
 }
 
 function buildSelectionPrompt(
-  action: Exclude<SelectionActionType, "addFlashcard" | "saveResearchNote">,
+  action: Exclude<SelectionActionType, "addFlashcard">,
   selectedText: string,
   lang: string,
 ): string {
@@ -138,14 +134,6 @@ function buildSelectionPrompt(
       return isZh
         ? `请基于以下内容出一道练习题（包含参考答案与解析）：\n\n"${selectedText}"`
         : `Please create a practice question (with answer and explanation) based on:\n\n"${selectedText}"`;
-    case "translateAcademic":
-      return isZh
-        ? `请将以下学术论文片段精准翻译为中文，保留关键英文专业术语（括注原文）和数学符号/公式：\n\n"${selectedText}"`
-        : `Please provide a precise academic translation of the following passage, preserving technical terms and mathematical symbols:\n\n"${selectedText}"`;
-    case "explainFormula":
-      return isZh
-        ? `请逐符号拆解并解释以下数学公式或核心概念的含义、假设与直观理解：\n\n"${selectedText}"`
-        : `Please break down every symbol, assumption, and intuition in the following equation or concept:\n\n"${selectedText}"`;
     case "followUp":
       return "";
   }
@@ -911,7 +899,7 @@ function DocAnchorNode({ href, children, ...rest }: ComponentPropsWithoutRef<"a"
       </a>
     );
   }
-  if (isSafePaperUrl(trimmed)) {
+  if (isSafeWebUrl(trimmed)) {
     return (
       <a
         {...rest}
@@ -921,7 +909,7 @@ function DocAnchorNode({ href, children, ...rest }: ComponentPropsWithoutRef<"a"
         data-testid="doc-external-link"
         onClick={(e) => {
           e.preventDefault();
-          void openExternalPaperUrl(trimmed);
+          void openExternalWebUrl(trimmed);
         }}
       >
         {children}
@@ -942,7 +930,7 @@ function DocImgNode({ src, alt, ...rest }: ComponentPropsWithoutRef<"img">) {
     return <img {...rest} src={trimmed} alt={alt ?? ""} loading="lazy" />;
   }
   const label = alt?.trim() || trimmed || t("common.untitled");
-  if (isSafePaperUrl(trimmed)) {
+  if (isSafeWebUrl(trimmed)) {
     return (
       <a
         href={trimmed}
@@ -951,7 +939,7 @@ function DocImgNode({ src, alt, ...rest }: ComponentPropsWithoutRef<"img">) {
         data-testid="doc-blocked-external-image"
         onClick={(e) => {
           e.preventDefault();
-          void openExternalPaperUrl(trimmed);
+          void openExternalWebUrl(trimmed);
         }}
         className="ks-glass-surface my-1 inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs text-primary no-underline hover:bg-accent/55 hover:underline"
       >
@@ -1044,7 +1032,6 @@ export function DocRenderer({
   depth,
 }: DocRendererProps) {
   const { i18n } = useTranslation();
-  const qc = useContext(QueryClientContext);
   const inheritedDepth = useContext(DocRenderDepthContext);
   const effectiveDepth = depth ?? inheritedDepth;
   const allowQuestionDirectives = effectiveDepth < MAX_DOC_RENDER_DEPTH;
@@ -1219,43 +1206,15 @@ export function DocRenderer({
     [autoResolveCitations, effectiveCitations, onNavigateCitation, resolving],
   );
 
-  const selectionScope = useMemo<{
-    type: string;
-    id: string | null;
-    scopeKind: string;
-    scopeId: string | null;
-  }>(() => {
-    const ctx = selectionContext;
-    const isResearchContext =
-      ctx?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
-      Boolean(ctx?.paperId || ctx?.researchProjectId);
-    if (ctx?.paperId) {
-      return { type: "paper", id: ctx.paperId, scopeKind: "paper", scopeId: ctx.paperId };
-    }
-    if (ctx?.researchProjectId) {
-      return {
-        type: "research_project",
-        id: ctx.researchProjectId,
-        scopeKind: "research_project",
-        scopeId: ctx.researchProjectId,
-      };
-    }
-    if (ctx?.planId) {
-      return { type: "plan", id: ctx.planId, scopeKind: "plan", scopeId: ctx.planId };
-    }
-    if (ctx?.materialId && !isResearchContext) {
-      return {
-        type: "material",
-        id: ctx.materialId,
-        scopeKind: "material",
-        scopeId: ctx.materialId,
-      };
-    }
-    if (ctx?.courseId && ctx.courseId !== RESEARCH_LIBRARY_COURSE_ID) {
-      return { type: "course", id: ctx.courseId, scopeKind: "course", scopeId: ctx.courseId };
-    }
-    return { type: "global", id: null, scopeKind: "global", scopeId: null };
-  }, [selectionContext]);
+  const scopeKind = selectionContext?.planId
+    ? "plan"
+    : selectionContext?.materialId
+      ? "material"
+      : selectionContext?.courseId
+        ? "course"
+        : "global";
+  const scopeId =
+    selectionContext?.planId || selectionContext?.materialId || selectionContext?.courseId || null;
 
   const handleSelectionAction = useCallback(
     (action: SelectionActionType, selectedText: string) => {
@@ -1263,77 +1222,18 @@ export function DocRenderer({
         setFlashcardSeed({ front: selectedText, back: "" });
         return;
       }
-      if (action === "saveResearchNote") {
-        if (selectionScope.type === "paper" && selectionScope.id) {
-          const paperId = selectionScope.id;
-          void api
-            .researchNoteUpsert({
-              paperId,
-              pageNumber: Math.max(1, selectionContext?.page ?? 1),
-              quoteText: selectedText,
-              contentMd: selectedText,
-              noteKind: "insight",
-            })
-            .then(async () => {
-              if (qc) {
-                await Promise.all([
-                  qc.invalidateQueries({ queryKey: ["researchNotes", paperId] }),
-                  qc.invalidateQueries({ queryKey: ["paperNotes", paperId] }),
-                  qc.invalidateQueries({ queryKey: ["researchPaperByMaterial"] }),
-                  qc.invalidateQueries({ queryKey: ["researchPapers"] }),
-                ]);
-              }
-            })
-            .catch(() => {
-              // Ignore transient note save failure when invoked inline
-            });
-          return;
-        }
-
-        const isZh = (i18n.language ?? "").toLowerCase().startsWith("zh");
-        openTutor(
-          {
-            scopeType:
-              selectionScope.type === "research_project" ? "research_project" : "global",
-            scopeId: selectionScope.id,
-            materialId: selectionContext?.materialId ?? null,
-            artifactId: selectionContext?.artifactId ?? null,
-            selectionText: selectedText,
-            label: selectionContext?.label ?? null,
-          },
-          {
-            draftPrompt: isZh
-              ? `请为以下科研文献/课题摘录整理一条结构化科研笔记（提炼核心论点、方法与启示）：\n\n"${selectedText}"`
-              : `Please synthesize a structured research note (claim, method, and takeaway) for the following excerpt:\n\n"${selectedText}"`,
-          },
-        );
-        return;
-      }
       const ctx = selectionContext;
-      const nonSystemCourseId =
-        ctx?.courseId && ctx.courseId !== RESEARCH_LIBRARY_COURSE_ID ? ctx.courseId : null;
-      const scopeType = ctx?.paperId
-        ? "paper"
-        : ctx?.researchProjectId
-          ? "research_project"
-          : ctx?.planId
-            ? "plan"
-            : nonSystemCourseId
-              ? "course"
-              : ctx?.materialId
-                ? "material"
-                : "global";
-      const scopeId =
-        ctx?.paperId ??
-        ctx?.researchProjectId ??
-        ctx?.planId ??
-        nonSystemCourseId ??
-        ctx?.materialId ??
-        null;
+      const scopeType = ctx?.planId
+        ? "plan"
+        : ctx?.courseId
+          ? "course"
+          : ctx?.materialId
+            ? "material"
+            : "global";
       openTutor(
         {
           scopeType,
-          scopeId,
+          scopeId: ctx?.planId || ctx?.courseId || ctx?.materialId || null,
           materialId: ctx?.materialId ?? null,
           artifactId: ctx?.artifactId ?? null,
           selectionText: selectedText,
@@ -1342,7 +1242,7 @@ export function DocRenderer({
         { draftPrompt: buildSelectionPrompt(action, selectedText, i18n.language) },
       );
     },
-    [i18n.language, openTutor, qc, selectionContext, selectionScope],
+    [i18n.language, openTutor, selectionContext],
   );
 
   return (
@@ -1363,11 +1263,8 @@ export function DocRenderer({
               <>
                 <SelectionActionMenu
                   containerRef={containerRef}
-                  enableResearchActions={
-                    selectionScope.type === "paper" || selectionScope.type === "research_project"
-                  }
-                  scopeKind={selectionScope.scopeKind}
-                  scopeId={selectionScope.scopeId}
+                  scopeKind={scopeKind}
+                  scopeId={scopeId}
                   onAction={handleSelectionAction}
                 />
                 <FlashcardQuickModal
@@ -1375,18 +1272,8 @@ export function DocRenderer({
                   onClose={() => setFlashcardSeed(null)}
                   initialFront={flashcardSeed?.front ?? ""}
                   initialBack={flashcardSeed?.back ?? ""}
-                  courseId={
-                    selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
-                    Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
-                      ? null
-                      : (selectionContext?.courseId ?? null)
-                  }
-                  materialId={
-                    selectionContext?.courseId === RESEARCH_LIBRARY_COURSE_ID ||
-                    Boolean(selectionContext?.paperId || selectionContext?.researchProjectId)
-                      ? null
-                      : (selectionContext?.materialId ?? null)
-                  }
+                  courseId={selectionContext?.courseId ?? null}
+                  materialId={selectionContext?.materialId ?? null}
                   planId={selectionContext?.planId ?? null}
                 />
               </>

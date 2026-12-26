@@ -544,7 +544,7 @@ export interface MockWallpaperRecord {
 
 export interface MockAgentMemoryRecord {
   id: string;
-  scopeKind: "global" | "course" | "research_project";
+  scopeKind: "global" | "course";
   scopeId: string;
   category:
     | "hypothesis"
@@ -3551,7 +3551,7 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
     // Scoped Cross-Session Agent Memory
     case "agent_memories_list": {
       const filter = (args.filter ?? null) as {
-        scopeKind?: "global" | "course" | "research_project" | null;
+        scopeKind?: "global" | "course" | null;
         scopeId?: string | null;
         category?: string | null;
         query?: string | null;
@@ -3594,7 +3594,7 @@ export const mockInvoke = vi.fn(async (cmd: string, rawArgs: unknown = {}) => {
     case "agent_memory_upsert": {
       const input = (args.input ?? {}) as {
         id?: string | null;
-        scopeKind: "global" | "course" | "research_project";
+        scopeKind: "global" | "course";
         scopeId?: string | null;
         category: MockAgentMemoryRecord["category"];
         memoryKey: string;

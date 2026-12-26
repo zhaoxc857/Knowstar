@@ -344,7 +344,7 @@ export function TutorChatPane({
     },
     onSuccess: async (detail) => {
       setSavedNoteArtifact(detail);
-      await invalidateAfterArtifactMutation(qc, { includeResearch: true });
+      await invalidateAfterArtifactMutation(qc);
     },
     onError: (err) => setSaveNoteError(errorText(err)),
   });

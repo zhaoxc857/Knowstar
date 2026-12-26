@@ -335,7 +335,7 @@ describe("ModelSettings", () => {
     const fastSelect = (await screen.findByLabelText("快速模型")) as HTMLSelectElement;
     expect(fastSelect.id).toBe("role-fast");
     expect(fastSelect.value).toBe("");
-    expect(screen.getByText("快速摘要、文献初筛与轻量提取等任务（可选）")).toBeInTheDocument();
+    expect(screen.getByText("快速摘要与知识点提取等任务（可选）")).toBeInTheDocument();
     expect(screen.queryByText("settings.models.role.fast")).toBeNull();
 
     fireEvent.change(fastSelect, { target: { value: "p-gem::gemini-2.5-flash" } });
@@ -357,7 +357,7 @@ describe("ModelSettings", () => {
     });
     expect(await screen.findByLabelText("Fast model")).toBe(fastSelect);
     expect(
-      screen.getByText("Quick summaries, screening, and lightweight extraction (optional)"),
+      screen.getByText("Quick summaries and key concept extraction (optional)"),
     ).toBeInTheDocument();
   });
 

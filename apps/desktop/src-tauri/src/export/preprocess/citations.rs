@@ -1,4 +1,4 @@
-use crate::research::bibtex::AcademicBibliography;
+use crate::export::bibliography::AcademicBibliography;
 
 use super::sanitizers::rescue_standalone_math_citations;
 use super::scanner::{
@@ -103,10 +103,7 @@ impl<'a> Scanner<'a> {
                 && let Some(citekey) = self
                     .academic_bib
                     .and_then(|b| {
-                        b.paper_to_citekey
-                            .get(chunk_id)
-                            .map(String::as_str)
-                            .or_else(|| b.resolve_key(chunk_id))
+                            b.resolve_key(chunk_id)
                     })
                     .map(ToOwned::to_owned)
             {
@@ -123,10 +120,7 @@ impl<'a> Scanner<'a> {
                 && let Some(citekey) = self
                     .academic_bib
                     .and_then(|b| {
-                        b.paper_to_citekey
-                            .get(chunk_id)
-                            .map(String::as_str)
-                            .or_else(|| b.resolve_key(chunk_id))
+                            b.resolve_key(chunk_id)
                     })
                     .map(ToOwned::to_owned)
             {
@@ -253,7 +247,7 @@ pub(crate) fn strip_knowstar_cite_tokens_plain(input: &str) -> String {
 pub(super) fn select_academic_bib_entries<'a>(
     bib: &'a AcademicBibliography,
     used_order: &[String],
-) -> Vec<&'a crate::research::bibtex::BibEntryRecord> {
+) -> Vec<&'a crate::export::bibliography::BibEntryRecord> {
     if used_order.is_empty() {
         return bib.entries.iter().collect();
     }
@@ -304,7 +298,7 @@ fn extract_simple_bib_field(bibtex_entry: &str, field_name: &str) -> Option<Stri
     None
 }
 
-pub(super) fn format_academic_bib_markdown_item(entry: &crate::research::bibtex::BibEntryRecord) -> String {
+pub(super) fn format_academic_bib_markdown_item(entry: &crate::export::bibliography::BibEntryRecord) -> String {
     let title = extract_simple_bib_field(&entry.bibtex_entry, "title")
         .unwrap_or_else(|| entry.citekey.clone());
     let authors = extract_simple_bib_field(&entry.bibtex_entry, "author")

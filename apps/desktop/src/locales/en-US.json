@@ -1,7 +1,7 @@
 {
   "app": {
-    "tagline": "AI Learning & Research Studio",
-    "shortTagline": "Study & Research"
+    "tagline": "AI learning workspace",
+    "shortTagline": "AI learning"
   },
   "nav": {
     "home": "Home",
@@ -9,14 +9,12 @@
     "files": "Standalone files",
     "reviewStudio": "Review Studio",
     "plans": "Study plans",
-    "research": "Research",
     "skills": "Skills",
     "playground": "Model playground",
     "settings": "Settings",
     "spaces": {
       "home": "Home",
       "learningHub": "Learning Hub",
-      "research": "Research",
       "aiAssistant": "AI Assistant",
       "extensions": "Extensions",
       "toggleLearningSubnav": "Toggle Learning Hub sub-navigation"
@@ -98,21 +96,19 @@
     },
     "hero": {
       "greetingMorning": "Good morning. What would you like to learn?",
-      "greetingAfternoon": "Good afternoon. What shall we explore?",
+      "greetingAfternoon": "Good afternoon. What would you like to learn next?",
       "greetingEvening": "Good evening. What would you like to revisit?",
       "pills": {
         "importCourseware": "Import files",
         "reviewStudio": "Review Studio",
         "quickClip": "Web clip",
-        "newPlan": "New plan",
-        "researchLibrary": "Papers & Zotero"
+        "newPlan": "New plan"
       },
       "tryLabel": "Ideas",
       "starters": {
         "reviewGuide": "Make a study guide",
         "clipArticle": "Save a web article",
-        "examSprint": "Plan a week of review",
-        "paperScout": "Find papers on arXiv"
+        "examSprint": "Plan a week of review"
       },
       "contextCourses": "{{count}} courses",
       "contextToday": "Today {{done}}/{{total}}",
@@ -304,10 +300,7 @@
       "sprint7dGoal": "Focus on core formulas, cram sheets, and weak-point practice variants over a 7-day sprint.",
       "chapter14dTitle": "Chapter-by-Chapter Mastery",
       "chapter14dPlanName": "14-Day Chapter Mastery Plan",
-      "chapter14dGoal": "Complete preview guides, KP extraction, tiered practice, and FSRS flashcard review chapter by chapter.",
-      "literature14dTitle": "Literature Topic Deep-Dive",
-      "literature14dPlanName": "14-Day Literature Deep-Dive Plan",
-      "literature14dGoal": "Synthesize key materials and methodology, extract core findings, and produce structured review notes."
+      "chapter14dGoal": "Complete preview guides, KP extraction, tiered practice, and FSRS flashcard review chapter by chapter."
     },
     "filters": {
       "all": "All plans",
@@ -469,8 +462,7 @@
     },
     "notFound": "Material not found",
     "tabs": {
-      "search": "Search & Citations",
-      "notes": "Research Notes"
+      "search": "Search & Citations"
     },
     "totalPagesSlash": "/ {{total}}",
     "activeCitation": "Jumped to citation (p. {{start}}–{{end}}): {{title}}",
@@ -482,16 +474,6 @@
       "quiz": "Quiz Me",
       "followUp": "Follow Up",
       "addFlashcard": "Add Flashcard",
-      "translateAcademic": "Academic Translate",
-      "explainFormula": "Explain Formula",
-      "saveResearchNote": "Save Paper Note",
-      "noteModalTitle": "Add Paper Page Note",
-      "noteKindLabel": "Note kind",
-      "notePageLabel": "Page",
-      "noteQuoteLabel": "Quoted excerpt (optional)",
-      "noteContentLabel": "Note content (Markdown / KaTeX)",
-      "noteContentPlaceholder": "Capture insights, methods, derivations, or critique…",
-      "saveNoteAction": "Save Note",
       "flashcardTitle": "Quick Flashcard",
       "front": "Front (Prompt / Concept)",
       "back": "Back (Answer / Explanation)",
@@ -602,7 +584,6 @@
     "customBadge": "Custom",
     "importedBadge": "SKILL.md",
     "builtinBadge": "Built-in",
-    "researchBadge": "Research",
     "communityBadge": "Community",
     "searchPlaceholder": "Search skill ID, name, repo, or description…",
     "allStages": "All stages",
@@ -610,7 +591,6 @@
     "sources": {
       "all": "All",
       "builtin": "Built-in",
-      "research": "Research",
       "community": "Community",
       "custom": "Custom / Imported",
       "customShort": "Custom"
@@ -624,8 +604,6 @@
     "categories": {
       "notes": "Notes",
       "writing-polish": "Writing Polish",
-      "academic": "Academic",
-      "research": "Research Synthesis",
       "critical-thinking": "Critical Thinking",
       "diagrams": "Diagrams",
       "reflection": "Reflection",
@@ -667,7 +645,6 @@
       "practice": "Practice",
       "mistakes": "Mistakes",
       "review": "Review",
-      "research": "Research",
       "any": "Any"
     },
     "scopes": {
@@ -675,16 +652,13 @@
       "material": "Material",
       "course": "Course",
       "plan": "Study plan",
-      "mistake": "Mistake",
-      "paper": "Paper",
-      "research_project": "Research project"
+      "mistake": "Mistake"
     },
     "enabled": "Enabled",
     "disabled": "Disabled",
     "toggleAria": "Toggle {{name}}",
     "selectPrompt": "Select a skill on the left to inspect its metadata, step pipeline, and prompt templates.",
     "readonlyBuiltinHint": "Built-in skills cannot be overwritten or deleted. You can toggle availability or duplicate one as a custom skill.",
-    "readonlyResearchHint": "Built-in research skills are system workflows and cannot be overwritten or deleted. You can toggle availability or duplicate one as a custom skill.",
     "readonlyCommunityHint": "Curated community skills come from open-source GitHub repositories, are disabled by default, and are read-only. Enable them directly, attach them as add-ons, or duplicate one as a custom skill.",
     "actions": {
       "duplicate": "Duplicate as Custom",
@@ -798,9 +772,7 @@
       "material": "Material",
       "kp": "Knowledge point",
       "mistake": "Mistake",
-      "artifact": "Artifact",
-      "paper": "Paper",
-      "research_project": "Research project"
+      "artifact": "Artifact"
     },
     "coaches": {
       "title": "AI Learning Coaches",
@@ -889,14 +861,12 @@
       "exportToolsDownloadBtn": "Download Missing Export Tools",
       "exportToolsDownloading": "Downloading {{tool}} ({{percent}}%)…",
       "exportToolsReadyHint": "Installed in app data or detected on system",
-      "ecosystemTitle": "External Knowledge Base & Ecosystem",
-      "ecosystemDesc": "Configure your local Obsidian Vault and Zotero data directory for one-click note push, incremental sync, and library inspection.",
+      "ecosystemTitle": "Obsidian note sync",
+      "ecosystemDesc": "Choose your local Obsidian vault and attachments folder to send and sync study notes.",
       "obsidianVaultPath": "Default Obsidian Vault folder",
       "obsidianVaultPlaceholder": "Choose your Obsidian Vault root folder…",
       "obsidianAssetsDir": "Obsidian attachments subfolder",
-      "obsidianAssetsPlaceholder": "e.g. assets or attachments",
-      "zoteroDataDir": "Local Zotero data directory",
-      "zoteroDataDirPlaceholder": "Leave blank to auto-detect ~/Zotero (containing zotero.sqlite)"
+      "obsidianAssetsPlaceholder": "e.g. assets or attachments"
     },
     "models": {
       "providers": "Model providers",
@@ -978,7 +948,7 @@
         "main": "Most generation: notes, questions, Q&A",
         "reasoner": "Grading, fact-checking and other hard tasks (optional)",
         "vision": "Slide images, formulas, photographed mistakes (optional)",
-        "fast": "Quick summaries, screening, and lightweight extraction (optional)"
+        "fast": "Quick summaries and key concept extraction (optional)"
       },
       "modelId": "Model ID",
       "testOk": "Connected: {{latency}} ms, {{count}} models",
@@ -1077,7 +1047,7 @@
         },
         "warm-parchment": {
           "title": "Warm Parchment",
-          "desc": "Fixed light mode with soft academic paper warmth"
+          "desc": "Light mode with a soft, warm parchment texture"
         },
         "ocean-glass": {
           "title": "Ocean Glass",
@@ -1316,16 +1286,9 @@
     "sandbox_invalid": "Interactive HTML contains unsafe or unsupported script references",
     "repair_limit_exceeded": "Maximum automatic repair rounds (2) exceeded",
     "package_invalid": "Invalid skill package or security policy violation",
-    "research_project_not_found": "Research project not found",
-    "paper_not_found": "Paper not found",
-    "paper_note_not_found": "Paper note not found",
     "ssrf_blocked": "Blocked unsafe or private network URL",
     "download_too_large": "Downloaded file exceeds maximum allowed size (100 MB)",
     "invalid_pdf": "Downloaded content is not a valid PDF",
-    "bibtex_parse_failed": "Failed to parse bibliography entries",
-    "zotero_import_failed": "Zotero import failed",
-    "dataset_spec_frozen": "Dataset specification is frozen and cannot be modified until unfrozen",
-    "dataset_spec_conflict": "This dataset specification changed or the name is already taken. Refresh and check the name before trying again.",
     "unknown": "Unknown error",
     "tutor_busy": "A reply is in progress in this conversation. Wait for it to finish."
   },
@@ -1446,7 +1409,6 @@
       "resume": "Resume",
       "retryFailed": "Retry failed",
       "openArtifact": "Open artifact",
-      "openApproval": "Review & approve in project",
       "approve": "Approve and continue"
     },
     "checkpointHint": "Review the details below before allowing the task to continue."
@@ -1487,40 +1449,21 @@
       "markdown_zip": "Markdown Bundle (.zip)",
       "docx": "Word Document (.docx)",
       "pdf": "PDF Document (.pdf)",
-      "html": "Standalone HTML (.html)",
-      "latex_zip": "LaTeX + BibTeX (.zip)"
+      "html": "Standalone HTML (.html)"
     },
     "formatDesc": {
       "markdown": "Clean Markdown with readable page citations and reference table",
       "markdown_zip": "ZIP archive with Markdown and bundled images",
       "docx": "Native Word OMML equations and styled callouts via Pandoc",
-      "pdf": "Minimalist academic-paper PDF with booktabs tables, TeX math, and rendered Mermaid diagrams",
-      "html": "Interactive offline HTML with KaTeX math, pan/zoom Mermaid diagrams, TOC, search, themes, and filterable tables",
-      "latex_zip": "CS top-venue LaTeX bundle (NeurIPS / ICLR / ACL / IEEE) with deduplicated references.bib"
+      "pdf": "Print-friendly study notes with tables, TeX math, and Mermaid diagrams.",
+      "html": "Interactive offline HTML with KaTeX math, pan/zoom Mermaid diagrams, TOC, search, themes, and filterable tables"
     },
     "filters": {
       "markdown": "Markdown file",
       "markdownZip": "Markdown ZIP archive",
       "docx": "Word document",
       "pdf": "PDF document",
-      "html": "HTML document",
-      "latexZip": "LaTeX + BibTeX ZIP archive"
-    },
-    "venueLabel": "Academic Venue Template",
-    "venueDesc": "Choose a target CS conference or generic layout (adapts LaTeX template, citation macros, and bibliography style)",
-    "venues": {
-      "neurips": "NeurIPS",
-      "iclr": "ICLR",
-      "acl": "ACL / EMNLP",
-      "ieee": "IEEE (IEEEtran)",
-      "generic": "Generic"
-    },
-    "venueHints": {
-      "neurips": "Single-column preprint · natbib author-year citations · includes NeurIPS Paper Checklist stub",
-      "iclr": "Single-column conference · natbib citations · includes Ethics & Reproducibility sections",
-      "acl": "Two-column conference · natbib citations · includes required ACL/EMNLP Limitations section",
-      "ieee": "IEEEtran two-column · numeric \\cite{} citations · includes IEEEkeywords",
-      "generic": "Clean single-column article · natbib citations · standalone TeX Live ready"
+      "html": "HTML document"
     },
     "includeCitations": "Include citations & reference appendix",
     "includeCitationsDesc": "Convert [[cite:...]] markers into readable page labels with a source table; uncheck for plain prose.",
@@ -1621,6 +1564,47 @@
     }
   },
   "practice": {
+    "insight": {
+      "title": "Study strategy",
+      "first": "First try correct",
+      "latest": "Latest try correct",
+      "observation": "In the last {{days}} days, you answered {{correct}}/{{total}} new {{level}} questions correctly on your first try 12 hours to 7 days after {{method}}. This pattern alone cannot establish cause.",
+      "methods": {
+        "practice": "practicing new questions",
+        "guided": "guided practice without hints",
+        "hints": "using step-by-step hints",
+        "teachback": "explaining the idea in your own words",
+        "transfer": "transfer practice",
+        "review": "spaced review"
+      },
+      "guidance": {
+        "diagnose": "No answers yet. Try one short question to find your starting point.",
+        "contrast": "Your latest answer was incorrect on {{missed}} of the last {{sampled}} distinct questions in 14 days. Compare two examples that differ by one condition, then try a variation.",
+        "fade_hints": "You used {{hints}} hints last time. Write the first step on your own before asking for a hint.",
+        "repair": "Some mistakes are still open. Find the step that went wrong, then check it on a new question.",
+        "retry": "You missed the last question. Try another short one on the same topic.",
+        "recall": "Review is due. Recall the key conditions before checking the source.",
+        "verify": "Try a question in a new setting to see if you can apply the method independently.",
+        "practice": "Explain why the key step works, then change one condition and check whether it still applies."
+      },
+      "goals": {
+        "foundation": "Check prerequisites",
+        "repair": "Compare conditions",
+        "independent_step": "Start independently",
+        "recall": "Recall from memory",
+        "consolidate": "Consolidate",
+        "transfer": "Apply in a new setting"
+      },
+      "plan": "Suggested set · {{count}} × {{level}}",
+      "start": "Practice from bank ({{count}})",
+      "apply": "Fill in suggested settings",
+      "select": "Use topic for generation",
+      "draft": "Suggested draft · {{topics}}",
+      "unavailable": "A selected topic is unavailable. Restore manual settings to choose again.",
+      "allTopics": "All topics",
+      "restore": "Restore manual settings",
+      "noItems": "No matching questions. Adjust your filters or import related questions."
+    },
     "tools": {
       "bank": "Question bank",
       "generate": "Generate",
@@ -1685,7 +1669,7 @@
       "proof": "Proof"
     },
     "examImport": {
-      "title": "Import Exam Paper",
+      "title": "Import an exam",
       "desc": "Import an exam file or parse an already indexed material into structured practice questions.",
       "modeFile": "Local file",
       "modeMaterial": "Existing material",
@@ -2061,324 +2045,6 @@
       "laterHint": "You can also download them anytime later in Settings → General."
     }
   },
-  "research": {
-    "title": "Research Hub",
-    "desc": "Search multi-source literature, manage your paper library and research projects, run reading/synthesis/review skills, and explore citation graphs.",
-    "tabs": {
-      "search": "Search Papers",
-      "library": "Literature Library",
-      "projects": "Research Projects"
-    },
-    "search": {
-      "queryPlaceholder": "Search by title, keywords, DOI (e.g. 10.1145/...), or arXiv ID (e.g. 1706.03762)…",
-      "submit": "Search Papers",
-      "searching": "Searching…",
-      "providersLabel": "Providers",
-      "yearFrom": "Year from",
-      "yearTo": "Year to",
-      "openAccessOnly": "Open Access only",
-      "sortOptions": {
-        "relevance": "Relevance",
-        "citations": "Citations",
-        "year": "Year"
-      },
-      "s2KeyBtn": "S2 API Key",
-      "s2KeyConfigured": "Configured",
-      "s2KeyUnconfigured": "Optional",
-      "s2KeyTitle": "Semantic Scholar API Key (optional)",
-      "s2KeyDesc": "Provides higher rate limits for Semantic Scholar queries; stored only in your OS keychain.",
-      "s2KeyPlaceholder": "Enter Semantic Scholar API Key…",
-      "s2KeyClear": "Clear Key",
-      "s2KeySaved": "Semantic Scholar API key saved",
-      "s2KeyCleared": "Semantic Scholar API key cleared",
-      "empty": "No matching papers found. Try broadening your query, year range, or OA filter.",
-      "citationsCount": "{{count}} citations",
-      "referencesCount": "{{count}} refs",
-      "openAccessBadge": "Open Access",
-      "inLibraryBadge": "In Library",
-      "bookmark": "Bookmark",
-      "bookmarked": "Bookmarked",
-      "ingestPdf": "Download & Parse PDF",
-      "ingesting": "Ingesting PDF…",
-      "downloadingProgress": "Downloading {{pct}}%",
-      "downloadingBytes": "Downloaded {{kb}} KB",
-      "importingStage": "{{stage}} ({{done}}/{{total}})",
-      "openReader": "Open Reader",
-      "openExternal": "Open External Link",
-      "providerOk": "{{provider}} ({{count}})",
-      "providerFailed": "{{provider}} unavailable"
-    },
-    "library": {
-      "importBtn": "Import Papers",
-      "exportCitations": "Export Citations ({{count}})",
-      "viewCard": "Card view",
-      "viewList": "List view",
-      "searchPlaceholder": "Filter by title, author, abstract, DOI, or arXiv ID…",
-      "allProjects": "All projects",
-      "allStatuses": "All read statuses",
-      "tagPlaceholder": "Filter by tag…",
-      "hasPdfOnly": "PDF Ready only",
-      "totalCount": "{{count}} paper(s)",
-      "showingRange": "Showing {{start}}–{{end}} of {{total}}",
-      "pageOf": "Page {{current}} / {{total}}",
-      "prevPage": "Previous",
-      "nextPage": "Next",
-      "selectAll": "Select all",
-      "deselectAll": "Clear selection",
-      "empty": "No papers in library yet",
-      "emptyDesc": "Bookmark papers from Search Papers or click Import Papers above for DOI / arXiv / BibTeX / RIS / Zotero / local PDF import.",
-      "readStatusLabel": "Read status",
-      "readStatuses": {
-        "unread": "Unread",
-        "skimming": "Skimming",
-        "reading": "Reading",
-        "finished": "Finished",
-        "revisit": "Revisit"
-      },
-      "ratingAria": "Rate {{stars}} star(s)",
-      "notesCount": "{{count}} note(s)",
-      "hasPdfBadge": "PDF Ready",
-      "parseStatusBadge": "Parse: {{status}}",
-      "metadataOnlyBadge": "Metadata only",
-      "attachLocalPdf": "Attach Local PDF",
-      "deleteConfirm": "Delete paper \"{{title}}\" from your library? Linked notes and project associations will also be removed.",
-      "exportModalTitle": "Export Citations",
-      "exportModalDesc": "{{count}} paper(s) selected. Choose a bibliography format.",
-      "exportFormatLabel": "Citation format",
-      "exportFormats": {
-        "bibtex": "BibTeX (.bib)",
-        "ris": "RIS (.ris)",
-        "apa": "APA 7th",
-        "gbt7714": "GB/T 7714-2015"
-      },
-      "copyCitations": "Copy citations",
-      "copiedCitations": "Copied",
-      "saveCitationsFile": "Save to file",
-      "citationsSaved": "Citations saved: {{path}}",
-      "includeNotes": "Include tags, TL;DR & reading notes (BibTeX annote / RIS N1)",
-      "pushZoteroBtn": "Push to Zotero",
-      "pushingZotero": "Pushing…",
-      "pushZoteroSuccess": "Pushed {{count}} paper(s) to Zotero Desktop via local Connector.",
-      "pushZoteroOffline": "Zotero Desktop Connector (127.0.0.1:23119) is not reachable. Save a compatible .ris file instead:",
-      "saveFallbackRisBtn": "Save .ris File"
-    },
-    "importModal": {
-      "title": "Import Academic Papers",
-      "tabs": {
-        "identifier": "DOI / arXiv",
-        "bib": "BibTeX / RIS",
-        "zotero": "Zotero",
-        "localPdf": "Local PDF"
-      },
-      "targetProject": "Target project (optional)",
-      "noProject": "Global library only",
-      "identifierLabel": "DOI or arXiv identifier",
-      "identifierPlaceholder": "e.g. 10.1145/3292500.3330919 or 1706.03762 or https://arxiv.org/abs/1706.03762",
-      "downloadOaPdf": "Automatically download & parse Open Access PDF if available",
-      "identifierSubmit": "Resolve & Import",
-      "bibFileBtn": "Choose .bib / .ris file",
-      "bibContentLabel": "Paste BibTeX or RIS content",
-      "bibPlaceholder": "@article{vaswani2017attention,\n  title={Attention Is All You Need},\n  author={Vaswani, Ashish and others},\n  year={2017}\n}",
-      "bibFormatHint": "Format hint",
-      "bibFormats": {
-        "auto": "Auto-detect",
-        "bibtex": "BibTeX",
-        "ris": "RIS"
-      },
-      "bibImportPdfs": "Import attached local PDFs referenced in Better BibTeX / file fields",
-      "bibBaseDir": "Attachment base directory (for relative paths, optional)",
-      "bibBaseDirPlaceholder": "e.g. D:\\Papers\\Zotero",
-      "chooseDir": "Browse folder",
-      "bibSubmit": "Parse & Import",
-      "zoteroDirLabel": "Zotero data directory (containing zotero.sqlite)",
-      "zoteroDirPlaceholder": "e.g. C:\\Users\\name\\Zotero",
-      "zoteroDetectedBadge": "Auto-detected local Zotero directory",
-      "zoteroInvalidHint": "No zotero.sqlite found in this directory",
-      "zoteroCollectionSelectLabel": "Collection (includes subcollections)",
-      "zoteroAllCollections": "Entire Library (all collections)",
-      "zoteroCollectionCount": "{{path}} ({{count}})",
-      "zoteroCollection": "Collection name filter (optional, leave blank for all)",
-      "zoteroCollectionPlaceholder": "e.g. Transformer Survey",
-      "zoteroImportPdfs": "Import local PDF attachments from Zotero storage",
-      "zoteroImportNotes": "Import item notes & PDF highlight annotations",
-      "zoteroNotice": "KnowStar creates a read-only snapshot copy so a running Zotero instance is never locked or modified.",
-      "zoteroSubmit": "Scan & Import Zotero",
-      "localPdfLabel": "Choose a local paper PDF",
-      "localPdfPlaceholder": "Click Browse to select a local .pdf file…",
-      "choosePdf": "Choose PDF",
-      "localPdfSubmit": "Import & Parse PDF",
-      "importing": "Importing…",
-      "summaryTitle": "Batch Import Complete",
-      "summaryStats": "{{imported}} imported · {{deduplicated}} deduplicated · {{pdfs}} PDF(s) ingested · {{skipped}} skipped",
-      "warningsTitle": "Warnings ({{count}})"
-    },
-    "projects": {
-      "create": "New Research Project",
-      "edit": "Edit Research Project",
-      "empty": "No research projects yet",
-      "emptyDesc": "Create a research project to group papers, run multi-paper comparison matrices and literature reviews, and explore citation graphs.",
-      "titleLabel": "Project title",
-      "titlePlaceholder": "e.g. LLM Inference Acceleration & Speculative Decoding",
-      "fieldLabel": "Research field (optional)",
-      "fieldPlaceholder": "e.g. Natural Language Processing / Systems",
-      "descLabel": "Description & research questions (optional)",
-      "descPlaceholder": "Record core research questions, baseline focus, or scope…",
-      "tagsLabel": "Tags (comma-separated, optional)",
-      "tagsPlaceholder": "e.g. LLM, Inference, Survey",
-      "statusLabel": "Status",
-      "statuses": {
-        "active": "Active",
-        "completed": "Completed",
-        "archived": "Archived"
-      },
-      "paperProgress": "{{finished}} / {{total}} finished",
-      "openProject": "Open Project",
-      "deleteConfirm": "Delete research project \"{{title}}\"? Papers and notes in your library will remain.",
-      "backToHub": "Back to Research Hub",
-      "notFound": "Research project not found",
-      "statsPapers": "{{count}} paper(s)",
-      "statsFinished": "{{count}} finished",
-      "statsPdfs": "{{count}} PDF(s) ready"
-    },
-    "workspace": {
-      "tabs": {
-        "papers": "Papers",
-        "reading": "Deep Reading",
-        "synthesis": "Synthesis",
-        "review": "Review / Repro / Ideas",
-        "graph": "Citation Graph"
-      },
-      "addPaper": "Add from Library",
-      "selectLibraryPaper": "Select a library paper to add…",
-      "addRole": "Role",
-      "addAction": "Add to Project",
-      "removeFromProject": "Remove",
-      "noPapers": "No papers in this project yet",
-      "noPapersDesc": "Import new papers above or add existing papers from your literature library.",
-      "roles": {
-        "core": "Core",
-        "baseline": "Baseline",
-        "survey": "Survey",
-        "related": "Related"
-      },
-      "reading": {
-        "selectPaper": "Select a paper to read",
-        "noSelection": "Add at least one paper to this project first.",
-        "quickCardBtn": "Generate Quick Card",
-        "threePassBtn": "Run Keshav 3-Pass",
-        "bilingualBtn": "Generate Bilingual Digest",
-        "detailLabel": "Detail level",
-        "tldrTitle": "Structured Paper Quick Card (TL;DR)",
-        "tldrEmpty": "No quick card generated yet. Click Generate Quick Card to extract and save structured insights.",
-        "tldrFields": {
-          "researchQuestion": "Research Question",
-          "coreHypothesis": "Core Hypothesis",
-          "methodology": "Methodology",
-          "datasetsAndBaselines": "Datasets & Baselines",
-          "keyFindings": "Key Findings",
-          "novelty": "Novelty",
-          "limitations": "Limitations",
-          "codeAndDataLinks": "Code & Data Links"
-        },
-        "artifactsTitle": "Research Artifacts ({{count}})",
-        "noArtifacts": "No research artifacts yet. Run a research skill above to generate one."
-      },
-      "synthesis": {
-        "selectPapersTitle": "Select papers for synthesis ({{count}} selected)",
-        "selectAll": "Select all",
-        "clearSelection": "Clear",
-        "compareHint": "Select 2–50 papers to generate a comparison matrix.",
-        "runCompare": "Generate Comparison Matrix",
-        "citationStyleLabel": "Bibliography style",
-        "runReview": "Generate Literature Review",
-        "compareTableTitle": "Interactive Comparison Matrix",
-        "exportCsv": "Export CSV",
-        "exportDoc": "Export MD / DOCX / PDF / LaTeX",
-        "csvExported": "Comparison matrix CSV exported: {{path}}",
-        "switchBibPreview": "Preview & export selected papers' bibliography"
-      },
-      "review": {
-        "selectPaper": "Target paper",
-        "peerReviewBtn": "Generate Peer Review",
-        "reproBtn": "Run Reproducibility Audit",
-        "ideaSparkBtn": "Spark Follow-up Ideas",
-        "ideaScopeLabel": "Idea generation scope",
-        "ideaScopeProject": "Entire project ({{count}} papers)",
-        "ideaScopePaper": "Selected paper only",
-        "simulateRebuttal": "Simulate Rebuttal (AI Tutor)",
-        "rebuttalPrompt": "Act as Reviewer #2 and a Rebuttal Strategist. Grounded in this peer review and the paper's text, help me address each weakness and draft strong rebuttal responses.",
-        "reproTitle": "Reproducibility Checklist",
-        "reproProgress": "{{done}} / {{total}} checked ({{pct}}%)",
-        "reproEmpty": "No reproducibility checklist yet. Click Run Reproducibility Audit to extract checklist items across 8 dimensions.",
-        "reproStatuses": {
-          "present": "Present",
-          "partial": "Partial",
-          "missing": "Missing"
-        }
-      }
-    },
-    "notes": {
-      "addBtn": "New Page Note",
-      "exportMd": "Export Notes (.md)",
-      "exportSuccess": "Notes exported: {{path}}",
-      "allKinds": "All kinds",
-      "kinds": {
-        "insight": "Insight",
-        "method": "Method",
-        "question": "Question",
-        "critique": "Critique",
-        "equation": "Equation",
-        "todo": "TODO"
-      },
-      "empty": "No research notes yet",
-      "emptyDesc": "Select text in the reader and choose Save Paper Note, or click New Page Note above.",
-      "pageLabel": "p. {{page}}",
-      "jumpToPage": "Jump to p. {{page}}",
-      "deleteConfirm": "Delete this paper note?",
-      "generateTldr": "Generate Quick Card",
-      "tldrSummary": "TL;DR Quick Card"
-    },
-    "graph": {
-      "title": "Citation Graph",
-      "desc": "Visualize cited references (Cites) and citing works (Cited By) to discover and ingest key prior and follow-up papers.",
-      "fetchBtn": "Fetch / Refresh Citations",
-      "fetching": "Fetching citations…",
-      "cachedAt": "Cached: {{time}}",
-      "empty": "No citation graph data yet",
-      "emptyDesc": "Click Fetch / Refresh Citations above to resolve OpenAlex / Semantic Scholar references and store an offline graph.",
-      "statuses": {
-        "finished": "Finished",
-        "in_library_pdf": "In Library (PDF)",
-        "metadata_only": "Metadata Only",
-        "recommended": "Recommended"
-      },
-      "edgeKinds": {
-        "all": "All edges",
-        "cites": "Cites",
-        "cited_by": "Cited By"
-      },
-      "hops": {
-        "all": "All hops",
-        "one": "1-hop only"
-      },
-      "yearMin": "Min year",
-      "yearMax": "Max year",
-      "minCitations": "Min citations",
-      "bookmarkToProject": "Bookmark to Project",
-      "downloadAndIngest": "Download OA PDF & Ingest",
-      "openInLibrary": "In Library"
-    },
-    "stepper": {
-      "progressLabel": "Stage Progress: {{completed}} / {{total}} completed",
-      "completed": "Completed",
-      "inProgress": "In Progress",
-      "notStarted": "Pending",
-      "activeStageTabs": "Stage {{stage}} Views",
-      "allViewsShow": "All views (+{{count}})",
-      "allViewsHide": "Hide other views",
-      "otherStageViews": "Other Stage Views"
-    }
-  },
   "agentsLearning": {
     "socraticHintTrigger": "Socratic Hint",
     "feynmanTeachBackTrigger": "Feynman Teach-Back",
@@ -2415,167 +2081,6 @@
     "youLabel": "You",
     "turnCount": "Turn {{count}}"
   },
-  "researchWorkbench": {
-    "tabs": {
-      "scout": "Scout & PRISMA",
-      "datasets": "Dataset Specs",
-      "results": "Result Facts",
-      "experiments": "Experiment Matrix",
-      "manuscript": "Manuscript & Audit"
-    },
-    "scout": {
-      "charterTitle": "Research Charter & Screening Protocol",
-      "charterDesc": "Define your research question, inclusion/exclusion rules, and target CS venue to guide Literature Scout and manuscript linters.",
-      "targetVenue": "Target Venue",
-      "charterStatus": "Charter Status",
-      "statusDraft": "Draft",
-      "statusLocked": "Locked",
-      "saveCharter": "Save Charter",
-      "charterSaved": "Research Charter saved.",
-      "rqLabel": "Primary Research Question (RQ)",
-      "rqPlaceholder": "e.g. How can block-sparse attention kernels reduce long-context decoding latency without accuracy loss?",
-      "inclusionLabel": "Inclusion Criteria",
-      "inclusionPlaceholder": "e.g. Peer-reviewed or arXiv papers (2022–2026) reporting empirical latency/accuracy on long-context LLM benchmarks",
-      "exclusionLabel": "Exclusion Criteria",
-      "exclusionPlaceholder": "e.g. Non-English papers, pure position pieces without experiments",
-      "subQuestionsLabel": "Sub-Questions (one per line)",
-      "subQuestionsPlaceholder": "RQ1: Memory bandwidth trade-offs\nRQ2: Hardware kernel efficiency",
-      "scopeInLabel": "In Scope",
-      "scopeOutLabel": "Out of Scope",
-      "hypothesesLabel": "Testable Hypotheses (one per line or JSON)",
-      "hypothesesPlaceholder": "H1: Block-sparse routing reduces 128k prefill latency by >=30% with <0.5% accuracy drop",
-      "protocolLabel": "Experimental Protocol (JSON or notes)",
-      "protocolPlaceholder": "{\"datasets\": [\"LongBench\"], \"baselines\": [\"FlashAttention-3\"], \"ablations\": [\"random-routing\"]}",
-      "invalidHypothesesJson": "Invalid JSON syntax in Hypotheses field.",
-      "invalidProtocolJson": "Experimental Protocol JSON must be a valid JSON object.",
-      "prismaTitle": "Literature Scout & PRISMA Screening",
-      "prismaDesc": "Adaptive multi-provider search + citation snowballing with mandatory human-in-the-loop (HITL) screening approval.",
-      "scoutPromptPlaceholder": "Optional focus instructions for Literature Scout…",
-      "runScoutBtn": "Run Literature Scout",
-      "scoutPausedNotice": "Literature Scout logged {{count}} candidate(s) and paused at the HITL PRISMA checkpoint awaiting your approval.",
-      "hitlBannerTitle": "Human-in-the-Loop PRISMA Screening Approval Required",
-      "awaitingApprovalBadge": "Awaiting Approval",
-      "approvalNotePlaceholder": "Optional approval note…",
-      "approvePrismaBtn": "Approve & Finalize PRISMA Decisions",
-      "cancelCheckpointBtn": "Cancel Checkpoint",
-      "checkpointApprovedNotice": "Approved {{count}} PRISMA decision(s) as human and seeded {{seeded}} new Evidence Matrix row(s).",
-      "checkpointCancelledNotice": "Literature Scout checkpoint cancelled.",
-      "filterAll": "All",
-      "stages": {
-        "candidate": "Candidate",
-        "ta_in": "TA Included",
-        "ta_out": "TA Excluded",
-        "ft_in": "Full-Text Included",
-        "ft_out": "Full-Text Excluded"
-      },
-      "noScreeningCandidates": "No screening candidates yet. Click Run Literature Scout above to discover and screen papers.",
-      "colPaper": "Paper",
-      "colProvenance": "Query Provenance",
-      "colStage": "PRISMA Stage",
-      "colReason": "Rationale",
-      "colActions": "Actions",
-      "evidenceTitle": "Structured Paper Evidence Matrix",
-      "evidenceDesc": "Canonical extraction of problem, method, datasets, baselines, limitations, and risk of bias across approved papers.",
-      "addEvidenceBtn": "Add Evidence Row",
-      "editingEvidenceFor": "Editing Evidence",
-      "verifiedByHuman": "Verified by human researcher",
-      "verifiedBadge": "Human Verified",
-      "noEvidenceRows": "No structured evidence rows yet. Approve PRISMA candidates or add an entry manually.",
-      "colProblem": "Problem",
-      "colMethod": "Method",
-      "colDatasets": "Datasets",
-      "colBaselines": "Baselines",
-      "colLimitations": "Limitations",
-      "colAssumptions": "Assumptions",
-      "colRiskOfBias": "Risk of Bias"
-    },
-    "results": {
-      "title": "Deterministic Experiment Result Facts",
-      "desc": "SHA-256 verified numeric registry (`{{fact:N###}}`). Eliminates LLM metric fabrication and table-vs-prose drift.",
-      "importFileBtn": "Import CSV / JSON",
-      "pasteImportBtn": "Paste CSV / JSON",
-      "addFactBtn": "Add Fact",
-      "pasteModalTitle": "Import Result Facts from CSV / TSV / JSON",
-      "sourceFilePlaceholder": "Source filename (e.g. eval_main.csv)",
-      "pastePlaceholder": "metric,value,uncertainty,unit,condition,status\nTop-1 Accuracy,94.2,±0.3,%,ImageNet-1K,observed",
-      "importSubmitBtn": "Parse & Import (SHA-256)",
-      "importSuccess": "Imported {{count}} result fact(s) from {{source}}",
-      "filterAll": "All",
-      "statuses": {
-        "observed": "Observed",
-        "null": "Null",
-        "pending": "Pending"
-      },
-      "searchPlaceholder": "Filter by code, metric, condition…",
-      "empty": "No result facts registered yet. Import a CSV/JSON experiment table or add a fact manually.",
-      "colCode": "Fact Token",
-      "colMetric": "Metric",
-      "colValue": "Value",
-      "colCondition": "Condition / Split",
-      "colStatus": "Status",
-      "colProvenance": "Provenance (SHA-256)",
-      "colActions": "Edit",
-      "uncertaintyLabel": "Uncertainty",
-      "unitLabel": "Unit",
-      "copyTokenTitle": "Click to copy placeholder token"
-    },
-    "manuscript": {
-      "runLinterBtn": "Run Free Rust Linter",
-      "runAuditorBtn": "Run Isolated Claim & Citation Auditor",
-      "forceRecheck": "Force re-check unchanged claims",
-      "exportVenueBtn": "Export {{venue}} LaTeX / PDF",
-      "sectionsTitle": "Manuscript Sections",
-      "newSectionBtn": "New Section",
-      "noSections": "No manuscript sections yet.",
-      "blockingClaimsHint": "Contains unsupported or contradicted claims",
-      "creatingSection": "New Manuscript Section",
-      "selectOrCreateSection": "Select or Create a Section",
-      "editorHint": "Use {{fact:N###}} for verified metrics, [claim:C1] for explicit claim tags, and \\cite{key} or [[cite:chunkId|p.N]] for citations.",
-      "saveSectionBtn": "Save Section",
-      "sectionSaved": "Section saved (version v{{version}}).",
-      "deleteConfirm": "Delete manuscript section \"{{title}}\"? This action cannot be undone.",
-      "discardConfirmTitle": "Discard unsaved section changes?",
-      "discardConfirmDesc": "You have unsaved edits in the current section. Switching or creating a new section will discard them.",
-      "createFirstSection": "Create First Section",
-      "titleLabel": "Section Title",
-      "slugLabel": "Slug",
-      "statusLabel": "Status",
-      "parentLabel": "Parent Section",
-      "topLevel": "Top-level section",
-      "orderLabel": "Order",
-      "statuses": {
-        "outline": "Outline",
-        "draft": "Draft",
-        "audited": "Audited",
-        "locked": "Locked"
-      },
-      "insertFactChips": "Quick-Insert Verified Result Facts",
-      "draftMdLabel": "Markdown / LaTeX Content",
-      "draftPlaceholder": "[claim:C1] Our method achieves {{fact:N001}} accuracy on ImageNet-1K \\cite{vaswani2017attention}.",
-      "glossaryLabel": "Section Acronyms / Glossary (one `ACRONYM: Expansion` per line)",
-      "lintReportTitle": "Deterministic Rust Linter Report",
-      "lintZeroTokenDesc": "Zero-LLM checks for broken citations, unbound numeric literals, fact drift, undefined acronyms, and venue checklist items.",
-      "lintErrors": "Errors",
-      "lintWarnings": "Warnings",
-      "lintInfo": "Info",
-      "lintClean": "All deterministic manuscript linter checks passed cleanly!",
-      "auditsTitle": "Isolated Claim & Citation Audit Ledger",
-      "auditsDesc": "Read-only adversarial verdicts (zero prose-write privileges).",
-      "deltaStats": "{{extracted}} extracted · {{delta}} audited · {{skipped}} unchanged skipped",
-      "auditorCompleteNotice": "Claim & Citation Auditor finished: audited {{delta}} changed claim(s) ({{skipped}} unchanged skipped).",
-      "auditorSkippedAllNotice": "All {{skipped}} claim(s) already matched verified SHA-256 hashes (0 LLM tokens used).",
-      "noAudits": "No claim audits recorded yet. Click Run Isolated Claim & Citation Auditor above.",
-      "verdicts": {
-        "supported": "Supported",
-        "overclaimed": "Overclaimed",
-        "unsupported": "Unsupported",
-        "contradicted": "Contradicted",
-        "unverified": "Unverified"
-      },
-      "updatedWhileEditing": "A new version was saved. Your later edits are still here. Review them before saving again.",
-      "compareSaved": "View saved version"
-    }
-  },
   "p2Learning": {
     "diagnosticianBadge": "Misconception Diagnostician",
     "deepDiagnoseBtn": "Deep Diagnose",
@@ -2600,75 +2105,6 @@
     "inputPlaceholderDiagnostician": "Walk through why you chose your original answer, or test the repaired rule...",
     "transferDefenseBadge": "Transfer Defense",
     "inputPlaceholderDefense": "Defend your cross-KP synthesis, pinpoint the planted flaw, and give a counterexample..."
-  },
-  "p2Research": {
-    "drafter": {
-      "focusPlaceholder": "Optional section focus (e.g. compare BSR vs FlashAttention-3 using N001)...",
-      "draftSectionBtn": "Draft Section (Grounded)",
-      "drafting": "Drafting grounded section...",
-      "draftSuccessNotice": "Grounded draft saved (v{{version}}). {{claims}} claim(s) reset to unverified for independent audit.",
-      "summaryTitle": "Grounded Drafter Summary",
-      "unverifiedResetHint": "{{claims}} [claim:C#] tag(s) strictly set to unverified — run Claim & Citation Auditor to verify.",
-      "lockedSectionHint": "Section is locked. Change status from Locked and save before drafting or polishing."
-    },
-    "polish": {
-      "polishSectionBtn": "Guarded Academic Polish",
-      "polishing": "Polishing & checking invariants...",
-      "passedBadge": "Token Invariants Preserved",
-      "passedNotice": "Guarded Academic Polish applied (v{{version}}): all citations, facts, claims, math, and numbers preserved.",
-      "passedCounts": "Preserved: {{cites}} chunk cite(s) · {{bibs}} bib key(s) · {{facts}} fact(s) · {{claims}} claim(s) · {{math}} math · {{nums}} numeric token(s)",
-      "retriesLabel": "Repair retries: {{count}}",
-      "rejectedTitle": "Guarded Polish Hard-Rejected (Original Draft Preserved)",
-      "rejectedDesc": "Invariant checker blocked overwriting the section because {{count}} conserved token(s) were dropped or altered after repair retry.",
-      "candidatePreviewToggle": "Inspect rejected candidate text",
-      "violationFormat": "[{{category}}] {{message}}"
-    },
-    "designAdvisor": {
-      "title": "Design Advisor: Scope RQ / Red-Team Protocol",
-      "desc": "Pre-hydrates charter, paper evidence baselines/limitations, and notes. Scoping runs on Main; Red-Team escalates to Reasoner.",
-      "modeScoping": "Scope RQ (Socratic · Main)",
-      "modeRedTeam": "Red-Team Protocol Critic (Reasoner)",
-      "promptPlaceholder": "Ask a design scoping question or target specific baselines, ablations, or leakage risks...",
-      "runBtn": "Run Design Advisor",
-      "running": "Analyzing design...",
-      "roleBadge": "Role: {{role}}",
-      "patchAppliedBadge": "Charter Patch Applied",
-      "charterLockedBadge": "Charter Locked — Recommendation Only",
-      "noPatchBadge": "Advisory Only (No Patch)",
-      "critiqueTitle": "Design Advisor Critique & Prior-Art Notes",
-      "proposedPatchTitle": "Structured Charter Patch",
-      "appliedNotice": "Design Advisor completed ({{mode}}) and updated the draft Research Charter.",
-      "lockedNotice": "Design Advisor completed ({{mode}}). Research Charter is locked — proposed patch returned as a non-mutating recommendation only.",
-      "completedNotice": "Design Advisor completed ({{mode}})."
-    }
-  },
-  "p2Providers": {
-    "names": {
-      "arxiv": "arXiv",
-      "dblp": "DBLP",
-      "openalex": "OpenAlex",
-      "semantic_scholar": "Semantic Scholar",
-      "crossref": "Crossref",
-      "pubmed": "PubMed",
-      "biorxiv": "bioRxiv"
-    },
-    "presets": {
-      "csDefault": "CS Top Venues",
-      "toggleBiomed": "+ Bio/Med",
-      "biomedActive": "Bio/Med On"
-    },
-    "idleHint": "Enter keywords or a topic to concurrently search and deduplicate across arXiv, DBLP, OpenAlex, Semantic Scholar, Crossref, PubMed, and bioRxiv.",
-    "yearFilterHint": "Server-side year filtering for OpenAlex, Semantic Scholar, PubMed, and bioRxiv; client-side for arXiv, DBLP, and Crossref.",
-    "importModal": {
-      "tabSearch": "Search Providers",
-      "queryPlaceholder": "Search papers across DBLP, arXiv, OpenAlex, PubMed, bioRxiv…",
-      "searchBtn": "Search",
-      "searching": "Searching…",
-      "importBtn": "Import",
-      "importedBadge": "Imported",
-      "emptyHint": "No matching papers found across the selected providers.",
-      "idleHint": "Search academic providers directly and import selected papers into your library or target project."
-    }
   },
   "quickAppearance": {
     "triggerLabel": "Appearance",
@@ -2702,8 +2138,6 @@
       "courses": "Courses",
       "materials": "Materials (Open in Reader)",
       "rag": "Passages & Semantic Hits (Jump to Page)",
-      "papers": "Research Papers",
-      "researchProjects": "Research Projects",
       "artifacts": "Artifacts & Notes",
       "mistakes": "Mistakes Notebook",
       "skills": "Skills & Workflows"
@@ -2712,7 +2146,7 @@
       "searching": "Searching full library…",
       "pageBadge": "p. {{page}}",
       "pageRangeBadge": "pp. {{start}}-{{end}}",
-      "hint": "Type 2+ characters to search passages, papers, artifacts & mistakes"
+      "hint": "Enter at least 2 characters to search study materials, notes, and mistakes."
     },
     "actions": {
       "quickClip": "Open Quick Clip (Markdown / Web URL)",
@@ -2728,18 +2162,15 @@
   "agentMemory": {
     "triggerBtn": "Agent Memory",
     "modalTitle": "Scoped Cross-Session Agent Memory",
-    "modalSubtitle": "Persist verified hypotheses, dataset schemas, learner weakness profiles, and preferences across sessions.",
+    "modalSubtitle": "Keep track of difficult topics, study insights, and preferences so your tutor can tailor future sessions.",
     "scopes": {
       "global": "Global",
-      "course": "Course",
-      "research_project": "Research Project"
+      "course": "Course"
     },
     "categories": {
       "all": "All Categories",
-      "hypothesis": "Hypothesis",
-      "dataset_spec": "Dataset Spec",
       "weakness_profile": "Weakness Profile",
-      "finding": "Empirical Finding",
+      "finding": "Study insight",
       "preference": "Preference",
       "constraint": "Constraint"
     },
@@ -2754,17 +2185,17 @@
     "savedNotice": "Agent memory saved.",
     "deletedNotice": "Agent memory deleted.",
     "emptyTitle": "No Agent Memories Yet",
-    "emptyDesc": "Specialized agents distill durable insights automatically, or click New Memory to add one manually.",
+    "emptyDesc": "Your tutor can remember topics to revisit and how you prefer to learn. You can also add a memory yourself.",
     "formTitleCreate": "Create Scoped Agent Memory",
     "formTitleEdit": "Edit Agent Memory",
     "scopeLabel": "Scope",
     "scopeIdLabel": "Scope ID",
-    "scopeIdPlaceholder": "Project or Course ID (blank for Global)",
+    "scopeIdPlaceholder": "Course ID (leave blank for global memories)",
     "categoryLabel": "Category",
     "keyLabel": "Memory Key",
     "keyPlaceholder": "e.g. h1_sparse_routing_latency",
     "contentLabel": "Memory Content",
-    "contentPlaceholder": "Describe the durable hypothesis, dataset constraint, or learner rule…",
+    "contentPlaceholder": "Describe a difficult topic, study habit, or preference for your tutor to remember…",
     "confidenceLabel": "Confidence ({{pct}}%)",
     "pinLabel": "Pin for priority recall",
     "pinnedBadge": "Pinned",
@@ -2776,170 +2207,8 @@
   "epistemic": {
     "explorationShort": "Exploration",
     "groundedShort": "Grounded",
-    "explorationDesc": "Encourages bold hypotheses tagged [Hypothesis] while blocking fabricated DOIs and fake citation/fact IDs.",
-    "groundedDesc": "Zero-tolerance provenance: every citation must resolve to real library chunks/DOIs and metrics to observed {{fact:N###}}.",
-    "inspectorBtn": "Epistemic Guard",
-    "inspectorTitle": "Dual-Track Epistemic Contract Inspector",
-    "quickCheckPlaceholder": "Paste research prose (with [[cite:...]], DOIs, or {{fact:N###}}) to run deterministic validation…",
-    "validateBtn": "Validate Prose",
-    "validating": "Validating…",
-    "passedBadge": "Epistemic Check Passed",
-    "blockedBadge": "{{errors}} Violation(s)",
-    "warningsBadge": "{{warnings}} Warning(s)",
-    "noViolations": "No fabricated identifiers, unresolved citations, or unbound metrics detected.",
-    "sanitizedPreviewLabel": "Sanitized / Tagged Output"
-  },
-  "researchStages": {
-    "navAriaLabel": "5-Stage Research Lifecycle",
-    "stage1": {
-      "num": "1",
-      "title": "Topic & Literature",
-      "short": "1. Topic & Literature",
-      "desc": "Multi-source discovery, paper pool, deep reading, synthesis matrix & citation graph"
-    },
-    "stage2": {
-      "num": "2",
-      "title": "Direction & Charter",
-      "short": "2. Direction & Charter",
-      "desc": "Scope RQ, testable hypotheses, PRISMA screening & red-team protocol critique"
-    },
-    "stage3": {
-      "num": "3",
-      "title": "Dataset Curation",
-      "short": "3. Dataset Curation",
-      "desc": "Provenance, schema & annotation rubric, leakage-safe splits & bias audit"
-    },
-    "stage4": {
-      "num": "4",
-      "title": "Experiments & Facts",
-      "short": "4. Experiments & Facts",
-      "desc": "SHA-256 empirical fact ledger, fair baseline/ablation matrix & statistical analysis"
-    },
-    "stage5": {
-      "num": "5",
-      "title": "Manuscript & Audit",
-      "short": "5. Manuscript & Audit",
-      "desc": "Grounded section drafting, zero-token linter, guarded polish & isolated claim audit"
-    },
-    "subViewsLabel": "Stage Views",
-    "kpiPapers": "Papers {{total}} · PDFs {{pdfs}}",
-    "kpiCharterLocked": "Charter Locked",
-    "kpiCharterDraft": "Charter Draft",
-    "kpiDatasets": "Datasets {{validated}}/{{total}} Validated",
-    "kpiFacts": "Observed Facts {{observed}} · Plans {{plans}}",
-    "kpiClaims": "Verified Claims {{supported}}/{{total}}",
-    "launchScoutCta": "Launch Literature Scout",
-    "launchAdvisorCta": "Launch Design Advisor",
-    "launchDatasetCta": "Launch Dataset Architect",
-    "launchExperimentCta": "Launch Experiment Analyst",
-    "launchAuditorCta": "Run Claim Auditor"
-  },
-  "researchDataset": {
-    "title": "Dataset Architecture & Curation Ledger",
-    "desc": "Manage benchmark and custom dataset provenance, field schemas, leakage-safe split protocols, and bias rubrics with frozen-state write protection.",
-    "architectCardTitle": "Dataset Architect Specialized Agent",
-    "architectCardDesc": "Synthesizes charter hypotheses and paper evidence to design schemas, stratified splits, and decontamination checklists.",
-    "focusPlaceholder": "Describe dataset curation focus (e.g. 128K code reasoning benchmark with temporal split & n-gram decontamination)…",
-    "runArchitectBtn": "Run Dataset Architect",
-    "runningArchitect": "Designing dataset architecture…",
-    "architectDoneNotice": "Dataset Architect completed. {{count}} dataset specification(s) in ledger.",
-    "architectSummaryTitle": "Dataset Architect Curation Report",
-    "newSpecBtn": "New Dataset Spec",
-    "emptyTitle": "No Dataset Specifications Yet",
-    "emptyDesc": "Run Dataset Architect to synthesize dataset specs from your charter, or click New Dataset Spec to create one.",
-    "roles": {
-      "primary": "Primary Corpus",
-      "benchmark": "Public Benchmark",
-      "synthetic": "Synthetic Corpus",
-      "evaluation": "Holdout Evaluation"
-    },
-    "statuses": {
-      "draft": "Draft",
-      "validated": "Validated",
-      "frozen": "Frozen (Locked)"
-    },
-    "frozenGuardHint": "Frozen specs are write-protected against edits and agent overwrite. Confirm unfreezing to Validated first, then submit edits separately.",
-    "unfreezeBtn": "Unfreeze to Validated",
-    "freezeBtn": "Freeze Spec",
-    "unfrozenNotice": "Dataset spec \"{{name}}\" unfrozen to Validated. You can now edit its fields.",
-    "unfreezeConfirmTitle": "Unfreeze Dataset Specification",
-    "unfreezeConfirmDesc": "Unfreeze \"{{name}}\" to Validated? Field edits are not applied during unfreeze and must be saved separately afterward.",
-    "formCreateTitle": "New Dataset Specification",
-    "formEditTitle": "Edit Dataset Specification",
-    "nameLabel": "Dataset Name",
-    "namePlaceholder": "e.g. LongCodeBench-128K",
-    "roleLabel": "Dataset Role",
-    "statusLabel": "Lifecycle Status",
-    "provenanceLabel": "Source & Provenance",
-    "provenancePlaceholder": "e.g. Permissively licensed 2025-Q4 repositories filtered by commit timestamp",
-    "sampleSizeLabel": "Target Sample Size",
-    "sampleSizePlaceholder": "e.g. 12,500 instances (1,500 holdout test)",
-    "licenseLabel": "License",
-    "licensePlaceholder": "e.g. Apache-2.0 / CC-BY-4.0",
-    "schemaLabel": "Field Schema (JSON)",
-    "schemaPlaceholder": "{\"input_context\": \"string (<=128k tokens)\", \"reference_patch\": \"diff\", \"unit_tests\": \"string[]\"}",
-    "splitLabel": "Split & Grouping Strategy (JSON)",
-    "splitPlaceholder": "{\"train\": 0.8, \"val\": 0.1, \"test\": 0.1, \"groupBy\": \"repo_owner\", \"temporalCutoff\": \"2025-10-01\"}",
-    "leakageLabel": "Decontamination & Leakage Checks (one per line or JSON array)",
-    "leakagePlaceholder": "13-gram exact & MinHash near-deduplication\nRepo-level entity isolation across train/test\nBenchmark prompt overlap audit",
-    "qualityRubricLabel": "Annotation & Quality Rubric",
-    "qualityRubricPlaceholder": "e.g. Dual-annotator executable unit-test verification + Cohen's κ >= 0.82",
-    "biasNotesLabel": "Selection Bias & Limitations",
-    "biasNotesPlaceholder": "e.g. Skewed toward Python/Rust; limited low-resource language coverage",
-    "invalidJsonError": "Invalid JSON in Schema or Split Strategy.",
-    "savedNotice": "Dataset spec \"{{name}}\" saved.",
-    "deletedNotice": "Dataset specification deleted.",
-    "deleteConfirmTitle": "Delete Dataset Specification",
-    "deleteConfirmDesc": "Delete dataset specification \"{{name}}\"? This action cannot be undone."
-  },
-  "researchExperiment": {
-    "title": "Experiment Matrix, Statistical Protocol & Empirical Attribution",
-    "desc": "Align baseline and ablation matrices with charter hypotheses, binding every observed claim to SHA-256 {{fact:N###}} fact codes.",
-    "analystCardTitle": "Experiment Matrix & Empirical Analyst (Reasoner)",
-    "analystCardDesc": "Cross-examines dataset specs and SHA-256 result facts to design fair ablation matrices, significance tests, and anomaly attributions.",
-    "focusPlaceholder": "Describe experiment design or empirical analysis focus (e.g. ablation matrix for H1 and throughput scaling attribution on N001/N002)…",
-    "runAnalystBtn": "Run Experiment Analyst",
-    "runningAnalyst": "Analyzing experiment matrix & empirical facts…",
-    "analystDoneNotice": "Experiment Analyst completed. {{count}} experiment plan(s) updated.",
-    "analystSummaryTitle": "Experiment Analyst Summary",
-    "newPlanBtn": "New Experiment Plan",
-    "emptyTitle": "No Experiment Plans Yet",
-    "emptyDesc": "Run Experiment Analyst to synthesize grounded baseline/ablation plans, or click New Experiment Plan.",
-    "statuses": {
-      "planned": "Planned",
-      "running": "Running",
-      "analyzed": "Analyzed",
-      "verified": "Verified"
-    },
-    "formCreateTitle": "New Experiment Plan",
-    "formEditTitle": "Edit Experiment Plan",
-    "titleLabel": "Experiment Plan Title",
-    "titlePlaceholder": "e.g. Main Baseline Comparison & Block-Size Ablation (H1/H2)",
-    "hypothesisRefLabel": "Linked Charter Hypothesis",
-    "hypothesisRefPlaceholder": "e.g. H1 (>=30% prefill latency reduction at <0.5% accuracy drop)",
-    "statusLabel": "Plan Status",
-    "baselinesLabel": "Baselines (one per line or JSON array)",
-    "baselinesPlaceholder": "FlashAttention-3 (FP16, matched FLOPs)\nRingAttention\nMInference 1.0",
-    "ablationsLabel": "Ablation Matrix (one per line or JSON array)",
-    "ablationsPlaceholder": "w/o dynamic routing gate (uniform local blocks)\nBlock size B in {32, 64, 128} sensitivity sweep",
-    "metricsLabel": "Evaluation Metrics (one per line or JSON array)",
-    "metricsPlaceholder": "TTFT prefill latency (ms)\nPass@1 accuracy (%)\nPeak VRAM (GiB)",
-    "statsLabel": "Statistical Significance & Multi-Seed Protocol (JSON)",
-    "statsPlaceholder": "{\"seeds\": [42, 1337, 2026], \"test\": \"Paired bootstrap (n=10000)\", \"alpha\": 0.05}",
-    "boundFactsLabel": "Bound SHA-256 Result Fact Codes",
-    "noFactsHint": "No result facts in ledger yet. Switch to Result Facts sub-view to import CSV/JSON metrics.",
-    "interpretationLabel": "Empirical Interpretation (Markdown, cite {{fact:N###}})",
-    "interpretationPlaceholder": "Empirical results show {{fact:N001}} at 128K context; unrun cells remain marked [Pending Run].",
-    "anomalyNotesLabel": "Anomalies & Failure Mode Attribution",
-    "anomalyNotesPlaceholder": "e.g. Routing index overhead dominates below 4K tokens, yielding neutral speedup",
-    "invalidStatsJsonError": "Statistical protocol must be a valid JSON object.",
-    "savedNotice": "Experiment plan \"{{title}}\" saved.",
-    "deletedNotice": "Experiment plan deleted.",
-    "deleteConfirmTitle": "Delete Experiment Plan",
-    "deleteConfirmDesc": "Delete experiment plan \"{{title}}\"? This action cannot be undone.",
-    "baselinesBadge": "{{count}} Baselines",
-    "ablationsBadge": "{{count}} Ablations",
-    "boundFactsBadge": "{{count}} Bound Facts"
+    "explorationDesc": "Explore ideas with analogies and examples. Flag inferences that need checking.",
+    "groundedDesc": "Use your study materials to explain the answer and point out where information is missing."
   },
   "reviewStudio": {
     "title": "Review Document Studio",
@@ -2983,49 +2252,6 @@
     "thinkingCollapse": "Hide",
     "liveToolsLabel": "Live tool calls",
     "toolRunning": "Running…",
-    "toolDone": "Done",
-    "toolError": "Failed",
-    "toolDenied": "Denied",
-    "liveOutputLabel": "Live output",
     "waitingForTokens": "Waiting for model response…"
-  },
-  "researchFlow": {
-    "shortcuts": {
-      "importSubmitHint": "Ctrl/⌘+Enter Quick Import",
-      "importKeyBadge": "Ctrl/⌘+Enter",
-      "scoutLegendLabel": "Quick Triage",
-      "scoutNavigate": "↑/↓ or J/K Select",
-      "scoutTaIn": "1 / I TA In",
-      "scoutTaOut": "2 / E TA Out",
-      "scoutFtIn": "3 / F FT In",
-      "scoutFtOut": "4 / X FT Out",
-      "manuscriptSaveHint": "Save Section (Ctrl/⌘+S)",
-      "manuscriptSaveKeyBadge": "Ctrl/⌘+S",
-      "manuscriptLintHint": "Run Rust Linter (Ctrl/⌘+Shift+L)",
-      "manuscriptLintKeyBadge": "Ctrl/⌘+Shift+L"
-    },
-    "handoffs": {
-      "deepReadInProject": "Deep Read",
-      "peerReviewInProject": "Peer Review",
-      "viewInPapersPool": "Papers Pool",
-      "openProjectWorkspace": "Open in Project",
-      "jumpToSection": "Locate in Section",
-      "jumpToSectionLine": "Jump to Line {{line}}",
-      "locateClaimInDraft": "Locate Claim",
-      "openFactInResults": "Inspect Fact {{code}}",
-      "openResultsLedger": "Open Fact Ledger",
-      "openCharterInScout": "Open Charter",
-      "bindInExperiments": "Bind in Experiments",
-      "focusedFactBanner": "Focused on fact {{code}} from cross-stage link",
-      "clearFocus": "Clear Focus"
-    },
-    "stepper": {
-      "synthesisDocsBadge": "Synthesis {{count}}",
-      "reviewDocsBadge": "Reviews {{count}}",
-      "awaitingTriageBadge": "Triage {{count}}",
-      "evidenceRowsBadge": "Evidence {{count}}",
-      "frozenDatasetsBadge": "Frozen {{count}}",
-      "manuscriptSectionsBadge": "Sections {{count}}"
-    }
   }
 }

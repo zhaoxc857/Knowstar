@@ -1,5 +1,4 @@
 import { useRef } from "react";
-import { QueryClient } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { save } from "@tauri-apps/plugin-dialog";
 import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
@@ -797,7 +796,7 @@ describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tut
     expect(screen.getByTestId("interactive-repair-btn")).toBeEnabled();
   });
 
-  it("DocRenderer propagates material scopeKind/scopeId into SelectionActionMenu and guards __research_library__ (R2-03)", async () => {
+  it("uses the material scope for a selection and falls back to global without context", async () => {
     const startCalls: AgentSessionStartInput[] = [];
     mockIPC((cmd, args) => {
       if (cmd === "agent_session_start") {
@@ -883,10 +882,9 @@ describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tut
 
     renderWithProviders(
       <DocRenderer
-        content="Research paper excerpt under __research_library__."
+        content="An excerpt without a bound course."
         autoResolveCitations={false}
         enableSelectionMenu
-        selectionContext={{ courseId: "__research_library__", materialId: "mat_res_1" }}
       />,
     );
     selectRendererText(screen.getByTestId("doc-renderer"));
@@ -894,97 +892,5 @@ describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tut
     await waitFor(() => expect(startCalls).toHaveLength(2));
     expect(startCalls[1].scopeKind).toBe("global");
     expect(startCalls[1].scopeId).toBeNull();
-  });
-
-  it("enables research selection actions for paper & research_project scopes and saves paper notes via research_note_upsert without opening FlashcardQuickModal", async () => {
-    const noteUpsertCalls: Array<Record<string, unknown>> = [];
-    mockIPC((cmd, args) => {
-      if (cmd === "research_note_upsert") {
-        const input = (args as { input: Record<string, unknown> }).input;
-        noteUpsertCalls.push(input);
-        return {
-          id: "pnote-1",
-          paperId: input.paperId,
-          pageNumber: input.pageNumber ?? 1,
-          quoteText: input.quoteText ?? null,
-          contentMd: input.contentMd,
-          noteKind: input.noteKind ?? "insight",
-          createdAt: 1000,
-          updatedAt: 1000,
-        };
-      }
-      return undefined;
-    });
-
-    const selectFirstWords = (container: HTMLElement) => {
-      const walker = document.createTreeWalker(container, NodeFilter.SHOW_TEXT);
-      const textNode = walker.nextNode()!;
-      const range = document.createRange();
-      range.setStart(textNode, 0);
-      range.setEnd(textNode, Math.min(24, textNode.textContent?.length ?? 0));
-      range.getBoundingClientRect = () =>
-        ({
-          top: 120,
-          left: 160,
-          bottom: 140,
-          right: 260,
-          width: 100,
-          height: 20,
-          x: 160,
-          y: 120,
-          toJSON: () => ({}),
-        }) as DOMRect;
-      const sel = window.getSelection()!;
-      sel.removeAllRanges();
-      sel.addRange(range);
-      fireEvent.mouseUp(container);
-    };
-
-    const invalidateSpy = vi.spyOn(QueryClient.prototype, "invalidateQueries");
-    const paperRender = renderWithProviders(
-      <DocRenderer
-        content="Scaled dot-product attention divides by sqrt(d_k)."
-        autoResolveCitations={false}
-        enableSelectionMenu
-        selectionContext={{ paperId: "paper_attn_1", page: 4 }}
-      />,
-    );
-
-    selectFirstWords(screen.getByTestId("doc-renderer"));
-    const saveNoteBtn = await screen.findByTestId("selection-action-save-note");
-    expect(screen.getByTestId("selection-action-translate-academic")).toBeInTheDocument();
-    expect(screen.getByTestId("selection-action-explain-formula")).toBeInTheDocument();
-
-    fireEvent.click(saveNoteBtn);
-    await waitFor(() => expect(noteUpsertCalls).toHaveLength(1));
-    expect(noteUpsertCalls[0]).toMatchObject({
-      paperId: "paper_attn_1",
-      pageNumber: 4,
-      quoteText: "Scaled dot-product atten",
-      contentMd: "Scaled dot-product atten",
-    });
-    expect(screen.queryByTestId("flashcard-quick-modal")).not.toBeInTheDocument();
-    await waitFor(() =>
-      expect(invalidateSpy).toHaveBeenCalledWith({
-        queryKey: ["researchNotes", "paper_attn_1"],
-      }),
-    );
-    paperRender.unmount();
-
-    // Project-level saveResearchNote opens Tutor scoped to research_project instead of FlashcardQuickModal
-    renderWithProviders(
-      <DocRenderer
-        content="Charter hypothesis H1 targets 30% prefill latency reduction."
-        autoResolveCitations={false}
-        enableSelectionMenu
-        selectionContext={{ researchProjectId: "proj_sparse_1" }}
-      />,
-    );
-    selectFirstWords(screen.getByTestId("doc-renderer"));
-    fireEvent.click(await screen.findByTestId("selection-action-save-note"));
-    expect(screen.queryByTestId("flashcard-quick-modal")).not.toBeInTheDocument();
-    expect(useTutorDrawerStore.getState().isOpen).toBe(true);
-    expect(useTutorDrawerStore.getState().context.scopeType).toBe("research_project");
-    expect(useTutorDrawerStore.getState().context.scopeId).toBe("proj_sparse_1");
   });
 });

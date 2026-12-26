@@ -368,75 +368,6 @@ fn rewrite_cite_tokens(raw: &str, chunk_id_map: &HashMap<String, String>) -> Opt
     if changed { Some(out) } else { None }
 }
 
-fn rewrite_json_value_chunk_refs(
-    val: &mut serde_json::Value,
-    chunk_id_map: &HashMap<String, String>,
-) -> bool {
-    match val {
-        serde_json::Value::String(s) => {
-            let trimmed = s.trim();
-            if let Some(new_id) = chunk_id_map.get(trimmed)
-                && new_id != trimmed
-            {
-                *s = new_id.clone();
-                return true;
-            }
-            if let Some(rest) = trimmed.strip_prefix("chunk:") {
-                let (id_part, suffix) = match rest.split_once('|') {
-                    Some((id, suf)) => (id.trim(), Some(suf)),
-                    None => (rest.trim(), None),
-                };
-                if let Some(new_id) = chunk_id_map.get(id_part)
-                    && new_id != id_part
-                {
-                    *s = match suffix {
-                        Some(suf) => format!("chunk:{new_id}|{suf}"),
-                        None => format!("chunk:{new_id}"),
-                    };
-                    return true;
-                }
-            }
-            if let Some(rewritten) = rewrite_cite_tokens(s, chunk_id_map) {
-                *s = rewritten;
-                return true;
-            }
-            false
-        }
-        serde_json::Value::Array(items) => {
-            let mut changed = false;
-            for item in items {
-                changed |= rewrite_json_value_chunk_refs(item, chunk_id_map);
-            }
-            changed
-        }
-        serde_json::Value::Object(map) => {
-            let mut changed = false;
-            for v in map.values_mut() {
-                changed |= rewrite_json_value_chunk_refs(v, chunk_id_map);
-            }
-            changed
-        }
-        _ => false,
-    }
-}
-
-fn rewrite_json_chunk_refs(
-    raw_json: &str,
-    chunk_id_map: &HashMap<String, String>,
-) -> Option<String> {
-    if raw_json.trim().is_empty() || chunk_id_map.is_empty() {
-        return None;
-    }
-    if let Ok(mut parsed) = serde_json::from_str::<serde_json::Value>(raw_json) {
-        if rewrite_json_value_chunk_refs(&mut parsed, chunk_id_map) {
-            return serde_json::to_string(&parsed).ok();
-        }
-        None
-    } else {
-        rewrite_cite_tokens(raw_json, chunk_id_map)
-    }
-}
-
 struct MaterialRemapPlan {
     sec_pairs: Vec<(String, String)>,
     chunk_pairs: Vec<(String, String)>,
@@ -880,218 +811,6 @@ fn apply_material_remap_plan_tx(
             }
         }
     }
-
-    // 7. Research blackboard: manuscript_section (draft_md, outline_json)
-    {
-        let mut stmt = tx.prepare(
-            "SELECT id, draft_md, outline_json
-             FROM manuscript_section
-             WHERE draft_md LIKE '%cite:%' OR outline_json LIKE '%cite:%'",
-        )?;
-        let rows: Vec<(String, String, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (ms_id, draft_md, outline_json) in rows {
-            let new_draft = rewrite_cite_tokens(&draft_md, chunk_id_map);
-            let new_outline = rewrite_json_chunk_refs(&outline_json, chunk_id_map);
-            if new_draft.is_some() || new_outline.is_some() {
-                tx.execute(
-                    "UPDATE manuscript_section SET draft_md = ?1, outline_json = ?2 WHERE id = ?3",
-                    params![
-                        new_draft.unwrap_or(draft_md),
-                        new_outline.unwrap_or(outline_json),
-                        ms_id
-                    ],
-                )?;
-            }
-        }
-    }
-
-    // 8. Research blackboard: paper_evidence
-    {
-        type EvidenceRow = (
-            String,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            Option<String>,
-            String,
-            Option<String>,
-            Option<String>,
-        );
-        let mut stmt = tx.prepare(
-            "SELECT id, problem, method, assumptions, datasets, baselines,
-                    metrics_json, limitations, risk_of_bias
-             FROM paper_evidence
-             WHERE problem LIKE '%cite:%'
-                OR method LIKE '%cite:%'
-                OR assumptions LIKE '%cite:%'
-                OR datasets LIKE '%cite:%'
-                OR baselines LIKE '%cite:%'
-                OR metrics_json LIKE '%cite:%'
-                OR limitations LIKE '%cite:%'
-                OR risk_of_bias LIKE '%cite:%'",
-        )?;
-        let rows: Vec<EvidenceRow> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                    r.get(6)?,
-                    r.get(7)?,
-                    r.get(8)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (pe_id, prob, meth, assump, ds, base, metrics_json, lim, bias) in rows {
-            let new_prob = prob
-                .as_deref()
-                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
-            let new_meth = meth
-                .as_deref()
-                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
-            let new_assump = assump
-                .as_deref()
-                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
-            let new_ds = ds
-                .as_deref()
-                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
-            let new_base = base
-                .as_deref()
-                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
-            let new_metrics = rewrite_json_chunk_refs(&metrics_json, chunk_id_map);
-            let new_lim = lim
-                .as_deref()
-                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
-            let new_bias = bias
-                .as_deref()
-                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
-            if new_prob.is_some()
-                || new_meth.is_some()
-                || new_assump.is_some()
-                || new_ds.is_some()
-                || new_base.is_some()
-                || new_metrics.is_some()
-                || new_lim.is_some()
-                || new_bias.is_some()
-            {
-                tx.execute(
-                    "UPDATE paper_evidence
-                     SET problem = ?1, method = ?2, assumptions = ?3, datasets = ?4,
-                         baselines = ?5, metrics_json = ?6, limitations = ?7, risk_of_bias = ?8
-                     WHERE id = ?9",
-                    params![
-                        new_prob.or(prob),
-                        new_meth.or(meth),
-                        new_assump.or(assump),
-                        new_ds.or(ds),
-                        new_base.or(base),
-                        new_metrics.unwrap_or(metrics_json),
-                        new_lim.or(lim),
-                        new_bias.or(bias),
-                        pe_id
-                    ],
-                )?;
-            }
-        }
-    }
-
-    // 9. Research blackboard: claim_audit (claim_text, evidence_links_json, auditor_note, review_items_json)
-    {
-        type AuditRow = (String, String, String, String, Option<String>, String);
-        let mut stmt = tx.prepare(
-            "SELECT id, claim_text, claim_hash, evidence_links_json, auditor_note, review_items_json
-             FROM claim_audit
-             WHERE claim_text LIKE '%cite:%'
-                OR auditor_note LIKE '%cite:%'
-                OR evidence_links_json != '[]'
-                OR review_items_json != '[]'",
-        )?;
-        let rows: Vec<AuditRow> = stmt
-            .query_map([], |r| {
-                Ok((
-                    r.get(0)?,
-                    r.get(1)?,
-                    r.get(2)?,
-                    r.get(3)?,
-                    r.get(4)?,
-                    r.get(5)?,
-                ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (ca_id, claim_text, claim_hash, links_json, auditor_note, review_json) in rows {
-            let new_claim = rewrite_cite_tokens(&claim_text, chunk_id_map);
-            let new_links = rewrite_json_chunk_refs(&links_json, chunk_id_map);
-            let new_note = auditor_note
-                .as_deref()
-                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
-            let new_review = rewrite_json_chunk_refs(&review_json, chunk_id_map);
-            if new_claim.is_some()
-                || new_links.is_some()
-                || new_note.is_some()
-                || new_review.is_some()
-            {
-                let next_claim_hash = if let Some(ref updated_claim) = new_claim {
-                    let old_sha = format!("{:x}", Sha256::digest(claim_text.as_bytes()));
-                    if claim_hash == old_sha {
-                        format!("{:x}", Sha256::digest(updated_claim.as_bytes()))
-                    } else {
-                        claim_hash
-                    }
-                } else {
-                    claim_hash
-                };
-                tx.execute(
-                    "UPDATE claim_audit
-                     SET claim_text = ?1, claim_hash = ?2, evidence_links_json = ?3,
-                         auditor_note = ?4, review_items_json = ?5
-                     WHERE id = ?6",
-                    params![
-                        new_claim.unwrap_or(claim_text),
-                        next_claim_hash,
-                        new_links.unwrap_or(links_json),
-                        new_note.or(auditor_note),
-                        new_review.unwrap_or(review_json),
-                        ca_id
-                    ],
-                )?;
-            }
-        }
-    }
-
-    // 10. Research Hub: paper_note (quote_text, content_md)
-    {
-        let mut stmt = tx.prepare(
-            "SELECT id, quote_text, content_md
-             FROM paper_note
-             WHERE content_md LIKE '%cite:%' OR quote_text LIKE '%cite:%'",
-        )?;
-        let rows: Vec<(String, Option<String>, String)> = stmt
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-        for (pn_id, quote_text, content_md) in rows {
-            let new_quote = quote_text
-                .as_deref()
-                .and_then(|s| rewrite_cite_tokens(s, chunk_id_map));
-            let new_content = rewrite_cite_tokens(&content_md, chunk_id_map);
-            if new_quote.is_some() || new_content.is_some() {
-                tx.execute(
-                    "UPDATE paper_note SET quote_text = ?1, content_md = ?2 WHERE id = ?3",
-                    params![
-                        new_quote.or(quote_text),
-                        new_content.unwrap_or(content_md),
-                        pn_id
-                    ],
-                )?;
-            }
-        }
-    }
-
     Ok(())
 }
 
@@ -1802,11 +1521,7 @@ fn import_scope_lock_prefix(conn: &Connection, cid: &str) -> AppResult<String> {
         )
         .optional()?;
     match raw_implicit {
-        None => Err(AppError::course_not_found(cid)),
-        Some(2) => Ok("research_library".to_string()),
-        Some(_) if cid == crate::research::RESEARCH_LIBRARY_COURSE_ID => {
-            Ok("research_library".to_string())
-        }
+        None | Some(2) => Err(AppError::course_not_found(cid)),
         Some(1) => Ok("implicit".to_string()),
         Some(_) => Ok(format!("course:{cid}")),
     }
@@ -4352,11 +4067,8 @@ mod tests {
         let state = make_test_state(dir.path(), Arc::clone(&sidecar) as Arc<dyn SidecarClient>);
         let course = {
             let conn = state.db.lock().unwrap();
-            crate::research::ensure_research_library_course(&conn).unwrap();
-            assert_eq!(
-                import_scope_lock_prefix(&conn, crate::research::RESEARCH_LIBRARY_COURSE_ID).unwrap(),
-                "research_library"
-            );
+            crate::db::ensure_research_library_course(&conn).unwrap();
+            assert!(import_scope_lock_prefix(&conn, crate::db::RESEARCH_LIBRARY_COURSE_ID).is_err());
             course_create(&conn, "Explicit Course", None).unwrap()
         };
 
@@ -4504,22 +4216,23 @@ mod tests {
             .unwrap();
         assert!(m_stem.contains(&new_chk) && m_flaw.contains(&new_chk) && m_inv.contains(&new_chk));
 
+        // Reindexing course materials must leave archived project records untouched.
         let pn_body: String = conn
             .query_row("SELECT content_md FROM paper_note WHERE id = 'pn_1'", [], |r| r.get(0))
             .unwrap();
-        assert!(pn_body.contains(&format!("[[cite:{new_chk}|p.1]]")));
+        assert!(pn_body.contains(&format!("[[cite:{old_chk}|p.1]]")));
 
         let ms_draft: String = conn
             .query_row("SELECT draft_md FROM manuscript_section WHERE id = 'ms_1'", [], |r| r.get(0))
             .unwrap();
-        assert!(ms_draft.contains(&format!("[[cite:{new_chk}|p.1]]")));
+        assert!(ms_draft.contains(&format!("[[cite:{old_chk}|p.1]]")));
 
         let (pe_meth, pe_metrics): (String, String) = conn
             .query_row("SELECT method, metrics_json FROM paper_evidence WHERE id = 'pe_1'", [], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })
             .unwrap();
-        assert!(pe_meth.contains(&new_chk) && pe_metrics.contains(&new_chk));
+        assert!(pe_meth.contains(&old_chk) && pe_metrics.contains(&old_chk));
 
         let (ca_claim, ca_links, ca_note): (String, String, String) = conn
             .query_row(
@@ -4528,8 +4241,8 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert!(ca_claim.contains(&new_chk));
-        assert!(ca_links.contains(&format!("chunk:{new_chk}")));
-        assert!(ca_note.contains(&new_chk));
+        assert!(ca_claim.contains(&old_chk));
+        assert!(ca_links.contains(&format!("chunk:{old_chk}")));
+        assert!(ca_note.contains(&old_chk));
     }
 }

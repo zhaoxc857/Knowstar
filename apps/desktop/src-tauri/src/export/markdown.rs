@@ -7,7 +7,7 @@ use zip::ZipWriter;
 use zip::write::SimpleFileOptions;
 
 use crate::error::{AppError, AppResult};
-use crate::research::bibtex::AcademicBibliography;
+use crate::export::bibliography::AcademicBibliography;
 use crate::tasks::ResolvedChunk;
 
 use super::image_util::read_bounded_local_image;

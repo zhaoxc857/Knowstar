@@ -15,128 +15,6 @@ use crate::tasks;
 use crate::tutor::repo::{load_prior_messages, normalize_opt};
 use crate::tutor::types::TutorSession;
 
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct PaperTldrCardDoc {
-    #[serde(default)]
-    research_question: String,
-    #[serde(default)]
-    core_hypothesis: String,
-    #[serde(default)]
-    methodology: String,
-    #[serde(default)]
-    datasets_and_baselines: Vec<String>,
-    #[serde(default)]
-    key_findings: Vec<String>,
-    #[serde(default)]
-    novelty: Vec<String>,
-    #[serde(default)]
-    limitations: Vec<String>,
-    #[serde(default)]
-    code_and_data_links: Vec<String>,
-}
-
-#[derive(Debug, Default, serde::Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReproChecklistItemDoc {
-    #[serde(default)]
-    category: String,
-    #[serde(default)]
-    item: String,
-    #[serde(default)]
-    status: String,
-    #[serde(default)]
-    checked: bool,
-    #[serde(default)]
-    evidence_citation: Option<String>,
-}
-
-struct PaperRowMeta {
-    title: String,
-    authors: Vec<String>,
-    year: Option<i32>,
-    venue: Option<String>,
-    doi: Option<String>,
-    abstract_text: Option<String>,
-    material_id: Option<String>,
-    tldr_json: Option<String>,
-    repro_checklist_json: Option<String>,
-}
-
-fn load_paper_row_meta(conn: &Connection, paper_id: &str) -> AppResult<Option<PaperRowMeta>> {
-    let row = conn
-        .query_row(
-            "SELECT title, authors_json, year, venue, doi, abstract_text, material_id, tldr_json, repro_checklist_json
-             FROM paper
-             WHERE id = ?1 AND deleted_at IS NULL",
-            [paper_id],
-            |r| {
-                let authors_json: String = r.get(1)?;
-                let authors: Vec<String> = serde_json::from_str(&authors_json).unwrap_or_default();
-                Ok(PaperRowMeta {
-                    title: r.get(0)?,
-                    authors,
-                    year: r.get(2)?,
-                    venue: r.get(3)?,
-                    doi: r.get(4)?,
-                    abstract_text: r.get(5)?,
-                    material_id: r.get(6)?,
-                    tldr_json: r.get(7)?,
-                    repro_checklist_json: r.get(8)?,
-                })
-            },
-        )
-        .optional()?;
-    Ok(row)
-}
-
-fn load_paper_notes_entries(conn: &Connection, paper_id: &str) -> AppResult<Vec<NoteEntry>> {
-    let mut stmt = conn.prepare(
-        "SELECT page_number, note_kind, quote_text, content_md
-         FROM paper_note
-         WHERE paper_id = ?1 AND deleted_at IS NULL
-         ORDER BY page_number ASC, created_at ASC",
-    )?;
-    let rows = stmt.query_map([paper_id], |r| {
-        Ok(NoteEntry {
-            paper_title: None,
-            page_number: r.get(0)?,
-            note_kind: r.get(1)?,
-            quote_text: r.get(2)?,
-            content_md: r.get(3)?,
-        })
-    })?;
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
-}
-
-struct ResearchProjectMeta {
-    title: String,
-    field: Option<String>,
-    description: Option<String>,
-}
-
-fn load_research_project_meta(
-    conn: &Connection,
-    project_id: &str,
-) -> AppResult<Option<ResearchProjectMeta>> {
-    let row = conn
-        .query_row(
-            "SELECT title, field, description
-             FROM research_project
-             WHERE id = ?1 AND deleted_at IS NULL",
-            [project_id],
-            |r| {
-                Ok(ResearchProjectMeta {
-                    title: r.get(0)?,
-                    field: r.get(1)?,
-                    description: r.get(2)?,
-                })
-            },
-        )
-        .optional()?;
-    Ok(row)
-}
-
 #[derive(Debug, Clone)]
 pub struct HydratedChunk {
     pub chunk_id: String,
@@ -173,7 +51,7 @@ fn load_kp_context(conn: &Connection, kp_id: &str) -> AppResult<Option<KpContext
              LEFT JOIN material m ON m.id = kp.material_id
              WHERE kp.id = ?1
                AND kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
             [kp_id],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
@@ -192,7 +70,7 @@ fn load_kp_context(conn: &Connection, kp_id: &str) -> AppResult<Option<KpContext
          LEFT JOIN material pm ON pm.id = pkp.material_id
          WHERE kpp.kp_id = ?1
            AND pkp.deleted_at IS NULL
-           AND pc.deleted_at IS NULL
+           AND pc.deleted_at IS NULL AND pc.is_implicit <> 2
            AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)
          ORDER BY pkp.title ASC",
     )?;
@@ -229,19 +107,13 @@ fn resolve_eligible_material_ids(
     course_id: Option<&str>,
     material_id: Option<&str>,
     plan_id: Option<&str>,
-    material_ids: Option<&[String]>,
 ) -> AppResult<Vec<String>> {
-    if let Some(mids) = material_ids
-        && mids.iter().all(|s| s.trim().is_empty())
-    {
-        return Ok(Vec::new());
-    }
     let mut sql = String::from(
         "SELECT m.id
          FROM material m
          JOIN course c ON c.id = m.course_id
          WHERE m.deleted_at IS NULL
-           AND c.deleted_at IS NULL
+           AND c.deleted_at IS NULL AND c.is_implicit <> 2
            AND m.parse_status = 'ready'",
     );
     let mut bind: Vec<SqlValue> = Vec::new();
@@ -263,22 +135,6 @@ fn resolve_eligible_material_ids(
         );
         bind.push(SqlValue::Text(pid.to_string()));
     }
-    if let Some(mids) = material_ids {
-        let mut seen = HashSet::new();
-        let unique: Vec<String> = mids
-            .iter()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty() && seen.insert(s.clone()))
-            .collect();
-        if unique.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placeholders = vec!["?"; unique.len()].join(", ");
-        sql.push_str(&format!(" AND m.id IN ({placeholders})"));
-        for mid in unique {
-            bind.push(SqlValue::Text(mid));
-        }
-    }
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))?;
     let mut ids = Vec::new();
@@ -294,10 +150,9 @@ fn lexical_fallback_chunk_ids(
     course_id: Option<&str>,
     material_id: Option<&str>,
     plan_id: Option<&str>,
-    material_ids: Option<&[String]>,
     limit: usize,
 ) -> AppResult<Vec<String>> {
-    let eligible = resolve_eligible_material_ids(conn, course_id, material_id, plan_id, material_ids)?;
+    let eligible = resolve_eligible_material_ids(conn, course_id, material_id, plan_id)?;
     if eligible.is_empty() || limit == 0 {
         return Ok(Vec::new());
     }
@@ -419,7 +274,7 @@ fn hydrate_chunks(conn: &Connection, chunk_ids: &[String]) -> AppResult<Vec<Hydr
              JOIN course co ON co.id = m.course_id
              WHERE c.id IN ({placeholders})
                AND m.deleted_at IS NULL
-               AND co.deleted_at IS NULL"
+               AND co.deleted_at IS NULL AND co.is_implicit <> 2"
         );
         let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
@@ -489,7 +344,7 @@ pub(super) fn load_page_summary(
          JOIN material m ON m.id = c.material_id
          JOIN course co ON co.id = m.course_id
          WHERE c.material_id = ?1 AND ?2 BETWEEN c.page_start AND c.page_end
-           AND m.deleted_at IS NULL AND co.deleted_at IS NULL
+           AND m.deleted_at IS NULL AND co.deleted_at IS NULL AND co.is_implicit <> 2
          ORDER BY c.ord, c.id LIMIT 64",
     )?;
     let rows = stmt.query_map(rusqlite::params![material_id, page], |r| {
@@ -802,190 +657,6 @@ fn build_learner_mastery_section(
     Ok(Some(truncate_to_tokens(&body, 500)))
 }
 
-fn format_tldr_summary(raw_json: &str, max_tokens: usize) -> Option<String> {
-    let trimmed = raw_json.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let mut parts: Vec<String> = Vec::new();
-    if let Ok(card) = serde_json::from_str::<PaperTldrCardDoc>(trimmed) {
-        if !card.research_question.trim().is_empty() {
-            parts.push(format!(
-                "- Research question: {}",
-                card.research_question.trim()
-            ));
-        }
-        if !card.core_hypothesis.trim().is_empty() {
-            parts.push(format!("- Core hypothesis: {}", card.core_hypothesis.trim()));
-        }
-        if !card.methodology.trim().is_empty() {
-            parts.push(format!("- Methodology: {}", card.methodology.trim()));
-        }
-        if !card.datasets_and_baselines.is_empty() {
-            parts.push(format!(
-                "- Datasets & baselines: {}",
-                card.datasets_and_baselines.join("; ")
-            ));
-        }
-        if !card.key_findings.is_empty() {
-            parts.push(format!("- Key findings: {}", card.key_findings.join("; ")));
-        }
-        if !card.novelty.is_empty() {
-            parts.push(format!("- Novelty: {}", card.novelty.join("; ")));
-        }
-        if !card.limitations.is_empty() {
-            parts.push(format!("- Limitations: {}", card.limitations.join("; ")));
-        }
-        if !card.code_and_data_links.is_empty() {
-            parts.push(format!(
-                "- Code & data: {}",
-                card.code_and_data_links.join("; ")
-            ));
-        }
-    }
-
-    if parts.is_empty() {
-        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(trimmed)
-        {
-            for (k, v) in map {
-                if k == "generatedAt" || k == "generated_at" {
-                    continue;
-                }
-                match v {
-                    serde_json::Value::String(s) if !s.trim().is_empty() => {
-                        parts.push(format!("- {k}: {}", s.trim()));
-                    }
-                    serde_json::Value::Array(arr) => {
-                        let vals: Vec<String> = arr
-                            .into_iter()
-                            .filter_map(|item| item.as_str().map(str::trim).map(ToOwned::to_owned))
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                        if !vals.is_empty() {
-                            parts.push(format!("- {k}: {}", vals.join("; ")));
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        } else {
-            parts.push(trimmed.to_string());
-        }
-    }
-
-    if parts.is_empty() {
-        return None;
-    }
-    Some(truncate_to_tokens(&parts.join("\n"), max_tokens))
-}
-
-fn format_repro_checklist_summary(raw_json: &str, max_tokens: usize) -> Option<String> {
-    let trimmed = raw_json.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let items: Option<Vec<ReproChecklistItemDoc>> = serde_json::from_str(trimmed).ok().or_else(|| {
-        serde_json::from_str::<serde_json::Value>(trimmed)
-            .ok()
-            .and_then(|v| v.get("items").cloned())
-            .and_then(|arr| serde_json::from_value(arr).ok())
-    });
-
-    let summary = if let Some(list) = items
-        && !list.is_empty()
-    {
-        let total = list.len();
-        let checked = list.iter().filter(|i| i.checked).count();
-        let mut lines = vec![format!("- Progress: {checked}/{total} items verified/checked")];
-        for item in list {
-            let mark = if item.checked { "x" } else { " " };
-            let cat = if item.category.trim().is_empty() {
-                "General"
-            } else {
-                item.category.trim()
-            };
-            let st = if item.status.trim().is_empty() {
-                String::new()
-            } else {
-                format!(" ({})", item.status.trim())
-            };
-            let cite = item
-                .evidence_citation
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(|c| format!(" [{c}]"))
-                .unwrap_or_default();
-            lines.push(format!("- [{mark}] [{cat}] {}{st}{cite}", item.item.trim()));
-        }
-        lines.join("\n")
-    } else {
-        trimmed.to_string()
-    };
-
-    if summary.trim().is_empty() {
-        None
-    } else {
-        Some(truncate_to_tokens(&summary, max_tokens))
-    }
-}
-
-struct NoteEntry {
-    paper_title: Option<String>,
-    page_number: i32,
-    note_kind: String,
-    quote_text: Option<String>,
-    content_md: String,
-}
-
-fn format_paper_notes_budgeted(entries: &[NoteEntry], max_tokens: usize) -> Option<String> {
-    if entries.is_empty() || max_tokens == 0 {
-        return None;
-    }
-    let mut lines: Vec<String> = Vec::new();
-    let mut used_tokens = 0usize;
-    let mut omitted = 0usize;
-
-    for (idx, note) in entries.iter().enumerate() {
-        let prefix = match note.paper_title.as_deref() {
-            Some(title) => format!("[{title} | p.{} | {}]", note.page_number, note.note_kind),
-            None => format!("[p.{} | {}]", note.page_number, note.note_kind),
-        };
-        let quote_suffix = note
-            .quote_text
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|q| {
-                let compact = q.split_whitespace().collect::<Vec<_>>().join(" ");
-                let short = truncate_to_tokens(&compact, 35);
-                format!(" (quote: \"{short}\")")
-            })
-            .unwrap_or_default();
-        let line = format!("- {prefix} {}{quote_suffix}", note.content_md.trim());
-        let tok = estimate_tokens(&line);
-
-        if !lines.is_empty() && used_tokens + tok > max_tokens {
-            omitted = entries.len() - idx;
-            break;
-        }
-        if lines.is_empty() && tok > max_tokens {
-            lines.push(truncate_to_tokens(&line, max_tokens));
-            omitted = entries.len().saturating_sub(1);
-            break;
-        }
-        used_tokens += tok;
-        lines.push(line);
-    }
-
-    if omitted > 0 {
-        lines.push(format!("- ... ({omitted} more notes omitted for token budget)"));
-    }
-    Some(lines.join("\n"))
-}
-
 pub fn build_system_prompt(
     out_lang: &str,
     has_chunks: bool,
@@ -1137,7 +808,7 @@ pub(super) async fn build_tutor_context_for_turn(
     } else {
         cw
     };
-    // Page summaries exclude selections, previous turns, paper notes, linked
+    // Page summaries exclude selections, previous turns, linked
     // knowledge points and memories which could refer to another page.
     if let Some(summary) = page_summary {
         return assemble_tutor_prompt(
@@ -1151,8 +822,6 @@ pub(super) async fn build_tutor_context_for_turn(
             },
         );
     }
-    let research_notes_budget = (((effective_cw as f64) * 0.08) as usize).clamp(200, 1_000);
-    let project_papers_budget = (((effective_cw as f64) * 0.10) as usize).clamp(300, 1_400);
     let memories_char_budget = (((effective_cw as f64) * 0.06) as usize * 3).clamp(600, 2_400);
 
     // Phase 1: DB read for entity context, RAG scope resolution & prior messages
@@ -1160,7 +829,6 @@ pub(super) async fn build_tutor_context_for_turn(
         rag_course_id,
         rag_material_id,
         rag_plan_id,
-        rag_material_ids,
         entity_sections,
         priority_chunk_ids,
         prior_messages,
@@ -1184,192 +852,12 @@ pub(super) async fn build_tutor_context_for_turn(
         let mut rag_course_id: Option<String> = None;
         let mut rag_material_id: Option<String> = eff_material_id.clone();
         let mut rag_plan_id: Option<String> = None;
-        let mut rag_material_ids: Option<Vec<String>> = None;
 
         if rag_material_id.is_none() {
             match session.scope_type.as_str() {
                 "course" => rag_course_id = session.scope_id.clone(),
                 "plan" | "study_plan" => rag_plan_id = session.scope_id.clone(),
                 _ => {}
-            }
-        }
-
-        if session.scope_type == "paper"
-            && let Some(ref pid) = session.scope_id
-            && let Ok(Some(paper)) = load_paper_row_meta(&conn, pid)
-        {
-            if rag_material_id.is_none() {
-                rag_material_id = paper.material_id.clone();
-            }
-            if rag_material_id.is_none() {
-                rag_material_ids = Some(Vec::new());
-            }
-            let mut lines = vec![format!("### [Paper Metadata]\n- Title: {}", paper.title)];
-            if !paper.authors.is_empty() {
-                lines.push(format!("- Authors: {}", paper.authors.join(", ")));
-            }
-            if let Some(y) = paper.year {
-                lines.push(format!("- Year: {y}"));
-            }
-            if let Some(ref v) = paper.venue {
-                lines.push(format!("- Venue: {v}"));
-            }
-            if let Some(ref d) = paper.doi {
-                lines.push(format!("- DOI: {d}"));
-            }
-            if let Some(ref ab) = paper.abstract_text {
-                lines.push(format!("- Abstract: {}", ab.trim()));
-            }
-            entity_sections.push(lines.join("\n"));
-
-            if let Some(ref tldr_raw) = paper.tldr_json
-                && let Some(tldr_summary) = format_tldr_summary(tldr_raw, 450)
-            {
-                entity_sections.push(format!("### [Paper TL;DR Summary]\n{tldr_summary}"));
-            }
-
-            if let Some(ref repro_raw) = paper.repro_checklist_json
-                && let Some(repro_summary) = format_repro_checklist_summary(repro_raw, 350)
-            {
-                entity_sections.push(format!(
-                    "### [Reproducibility Checklist]\n{repro_summary}"
-                ));
-            }
-
-            if let Ok(entries) = load_paper_notes_entries(&conn, pid)
-                && let Some(notes_block) =
-                    format_paper_notes_budgeted(&entries, research_notes_budget)
-            {
-                entity_sections.push(format!("### [Saved Paper Notes]\n{notes_block}"));
-            }
-        } else if session.scope_type == "research_project"
-            && let Some(ref proj_id) = session.scope_id
-        {
-            if let Ok(Some(proj)) = load_research_project_meta(&conn, proj_id) {
-                let mut proj_lines =
-                    vec![format!("### [Research Project]\n- Title: {}", proj.title)];
-                if let Some(ref field) = proj.field {
-                    proj_lines.push(format!("- Field: {field}"));
-                }
-                if let Some(ref desc) = proj.description {
-                    proj_lines.push(format!("- Description: {}", desc.trim()));
-                }
-                entity_sections.push(proj_lines.join("\n"));
-            }
-
-            let mut stmt = conn.prepare(
-                "SELECT p.id, p.title, p.year,
-                        CASE WHEN mc.id IS NOT NULL THEN m.id ELSE NULL END,
-                        p.tldr_json, p.repro_checklist_json, rpp.role
-                 FROM research_project_paper rpp
-                 JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
-                 LEFT JOIN material m ON m.id = p.material_id
-                   AND m.deleted_at IS NULL
-                   AND m.parse_status = 'ready'
-                 LEFT JOIN course mc ON mc.id = m.course_id
-                   AND mc.deleted_at IS NULL
-                 WHERE rpp.project_id = ?1
-                 ORDER BY CASE rpp.role
-                            WHEN 'core' THEN 0
-                            WHEN 'baseline' THEN 1
-                            WHEN 'survey' THEN 2
-                            ELSE 3
-                          END ASC,
-                          rpp.added_at ASC",
-            )?;
-            let rows = stmt.query_map([proj_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<i32>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                    r.get::<_, Option<String>>(5)?,
-                    r.get::<_, String>(6)?,
-                ))
-            })?;
-            let mut proj_mat_ids = Vec::new();
-            let mut summary_lines = vec!["### [Research Project Papers]".to_string()];
-            let mut used_paper_tokens = 0usize;
-            for r in rows.flatten() {
-                let (_pid, ptitle, pyear, ready_mat_opt, tldr_opt, repro_opt, role) = r;
-                if let Some(mid) = ready_mat_opt {
-                    proj_mat_ids.push(mid);
-                }
-                let mut entry = if let Some(y) = pyear {
-                    format!("- {ptitle} ({y}, role: {role})")
-                } else {
-                    format!("- {ptitle} (role: {role})")
-                };
-                if let Some(ref tldr_raw) = tldr_opt
-                    && let Some(tldr_sum) = format_tldr_summary(tldr_raw, 120)
-                {
-                    let compact = tldr_sum.lines().collect::<Vec<_>>().join(" | ");
-                    entry.push_str(&format!("\n  - TL;DR: {compact}"));
-                }
-                if let Some(ref repro_raw) = repro_opt
-                    && let Some(repro_sum) = format_repro_checklist_summary(repro_raw, 90)
-                {
-                    let compact = repro_sum.lines().collect::<Vec<_>>().join(" | ");
-                    entry.push_str(&format!("\n  - Repro Checklist: {compact}"));
-                }
-                let entry_tok = estimate_tokens(&entry);
-                if summary_lines.len() > 1 && used_paper_tokens + entry_tok > project_papers_budget
-                {
-                    let compact_line = if let Some(y) = pyear {
-                        format!("- {ptitle} ({y}, role: {role})")
-                    } else {
-                        format!("- {ptitle} (role: {role})")
-                    };
-                    if used_paper_tokens + estimate_tokens(&compact_line) <= project_papers_budget {
-                        used_paper_tokens += estimate_tokens(&compact_line);
-                        summary_lines.push(compact_line);
-                    }
-                    continue;
-                }
-                used_paper_tokens += entry_tok;
-                summary_lines.push(entry);
-            }
-            if rag_material_id.is_none() {
-                rag_material_ids = Some(proj_mat_ids);
-            }
-            if summary_lines.len() > 1 {
-                entity_sections.push(summary_lines.join("\n"));
-            }
-
-            let mut note_stmt = conn.prepare(
-                "SELECT p.title, pn.page_number, pn.note_kind, pn.quote_text, pn.content_md
-                 FROM paper_note pn
-                 JOIN research_project_paper rpp ON rpp.paper_id = pn.paper_id
-                 JOIN paper p ON p.id = pn.paper_id AND p.deleted_at IS NULL
-                 WHERE rpp.project_id = ?1
-                   AND pn.deleted_at IS NULL
-                 ORDER BY CASE rpp.role
-                            WHEN 'core' THEN 0
-                            WHEN 'baseline' THEN 1
-                            WHEN 'survey' THEN 2
-                            ELSE 3
-                          END ASC,
-                          p.title ASC,
-                          pn.page_number ASC,
-                          pn.created_at ASC",
-            )?;
-            let note_entries: Vec<NoteEntry> = note_stmt
-                .query_map([proj_id], |r| {
-                    Ok(NoteEntry {
-                        paper_title: Some(r.get(0)?),
-                        page_number: r.get(1)?,
-                        note_kind: r.get(2)?,
-                        quote_text: r.get(3)?,
-                        content_md: r.get(4)?,
-                    })
-                })?
-                .flatten()
-                .collect();
-            if let Some(notes_block) =
-                format_paper_notes_budgeted(&note_entries, research_notes_budget)
-            {
-                entity_sections.push(format!("### [Saved Research Notes]\n{notes_block}"));
             }
         }
 
@@ -1446,7 +934,6 @@ pub(super) async fn build_tutor_context_for_turn(
                     rag_course_id.as_deref().or(Some(&kp.course_id)),
                     rag_material_id.as_deref(),
                     rag_plan_id.as_deref(),
-                    rag_material_ids.as_deref(),
                 )?
                 .into_iter()
                 .collect();
@@ -1484,14 +971,14 @@ pub(super) async fn build_tutor_context_for_turn(
             if rag_material_id.is_none()
                 && rag_plan_id.is_none()
                 && rag_course_id.is_none()
-                && rag_material_ids.is_none()
             {
-                let (art_course, art_mat, art_plan, art_mats) =
-                    resolve_artifact_rag_scope(&conn, &art)?;
-                rag_course_id = art_course;
-                rag_material_id = art_mat;
-                rag_plan_id = art_plan;
-                rag_material_ids = art_mats;
+                if let Some(mid) = art.summary.material_id {
+                    rag_material_id = Some(mid);
+                } else if let Some(pid) = art.summary.plan_id {
+                    rag_plan_id = Some(pid);
+                } else {
+                    rag_course_id = art.summary.course_id;
+                }
             }
             let excerpt = truncate_to_tokens(&art.content_md, 2_500);
             entity_sections.push(format!(
@@ -1500,26 +987,12 @@ pub(super) async fn build_tutor_context_for_turn(
             ));
         }
 
-        let (mut mem_scope, mut mem_scope_id) = if session.scope_type == "paper"
-            && let Some(project_id) = session.paper_project_id.as_deref()
-        {
-            // Re-check on every turn, including after removal from the project.
-            let bound = crate::tutor::memory::paper_project_id(
-                &conn,
-                session.scope_id.as_deref().unwrap_or_default(),
-                Some(project_id),
-            );
-            match bound {
-                Some(pid) => (crate::tutor::memory::AgentMemoryScope::ResearchProject, pid),
-                None => (crate::tutor::memory::AgentMemoryScope::Global, String::new()),
-            }
-        } else {
+        let (mut mem_scope, mut mem_scope_id) =
             crate::tutor::memory::resolve_memory_scope_for_context(
                 &conn,
                 &session.scope_type,
                 session.scope_id.as_deref().unwrap_or(""),
-            )
-        };
+            );
         if mem_scope == crate::tutor::memory::AgentMemoryScope::Global
             && session.scope_type == "global"
         {
@@ -1561,7 +1034,6 @@ pub(super) async fn build_tutor_context_for_turn(
             rag_course_id,
             rag_material_id,
             rag_plan_id,
-            rag_material_ids,
             entity_sections,
             priority_chunk_ids,
             prior_messages,
@@ -1585,13 +1057,12 @@ pub(super) async fn build_tutor_context_for_turn(
         None => user_query.trim().to_string(),
     };
 
-    let rag_result = search::rag_search_materials(
+    let rag_result = search::rag_search(
         state,
         rag_query.clone(),
         rag_course_id.clone(),
         rag_material_id.clone(),
         rag_plan_id.clone(),
-        rag_material_ids.clone(),
         Some(clamped_k),
     )
     .await;
@@ -1607,7 +1078,6 @@ pub(super) async fn build_tutor_context_for_turn(
                 rag_course_id.as_deref(),
                 rag_material_id.as_deref(),
                 rag_plan_id.as_deref(),
-                rag_material_ids.as_deref(),
                 clamped_k as usize,
             )?
         }
@@ -1803,186 +1273,11 @@ fn assemble_tutor_prompt(
     })
 }
 
-#[allow(clippy::type_complexity)]
-fn resolve_artifact_rag_scope(
-    conn: &Connection,
-    art: &tasks::ArtifactDetail,
-) -> AppResult<(
-    Option<String>,
-    Option<String>,
-    Option<String>,
-    Option<Vec<String>>,
-)> {
-    if let Some(ref mid) = art.summary.material_id {
-        return Ok((None, Some(mid.clone()), None, None));
-    }
-    if let Some(ref pid) = art.summary.plan_id {
-        return Ok((None, None, Some(pid.clone()), None));
-    }
-    let is_research_artifact = art.summary.stage == "research"
-        || art.summary.course_id.as_deref() == Some(RESEARCH_LIBRARY_COURSE_ID);
-    if is_research_artifact {
-        let mut mat_ids: Vec<String> = Vec::new();
-        let mut seen = HashSet::new();
-        let meta: serde_json::Value =
-            serde_json::from_str(&art.metadata_json).unwrap_or_else(|_| serde_json::json!({}));
-
-        let mut unique_paper_ids: Vec<String> = Vec::new();
-        let mut seen_papers = HashSet::new();
-        if let Some(pid) = meta
-            .get("paperId")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            && seen_papers.insert(pid.to_string())
-        {
-            unique_paper_ids.push(pid.to_string());
-        }
-        if let Some(arr) = meta.get("paperIds").and_then(|v| v.as_array()) {
-            for v in arr {
-                if let Some(pid) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
-                    && seen_papers.insert(pid.to_string())
-                {
-                    unique_paper_ids.push(pid.to_string());
-                }
-            }
-        }
-        if !unique_paper_ids.is_empty() {
-            let mut ready_by_paper: HashMap<String, String> = HashMap::new();
-            for batch in unique_paper_ids.chunks(CONTEXT_BATCH_SIZE) {
-                let placeholders = vec!["?"; batch.len()].join(", ");
-                let sql = format!(
-                    "SELECT p.id, m.id
-                     FROM paper p
-                     JOIN material m ON m.id = p.material_id
-                     JOIN course mc ON mc.id = m.course_id
-                     WHERE p.id IN ({placeholders})
-                       AND p.deleted_at IS NULL
-                       AND m.deleted_at IS NULL
-                       AND mc.deleted_at IS NULL
-                       AND m.parse_status = 'ready'"
-                );
-                let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
-                let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params_from_iter(bind), |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                for row in rows {
-                    let (pid, mid) = row?;
-                    ready_by_paper.insert(pid, mid);
-                }
-            }
-            for pid in &unique_paper_ids {
-                if let Some(mid) = ready_by_paper.get(pid)
-                    && seen.insert(mid.clone())
-                {
-                    mat_ids.push(mid.clone());
-                }
-            }
-        }
-        if mat_ids.is_empty()
-            && let Some(rpid) = meta
-                .get("researchProjectId")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        {
-            let mut stmt = conn.prepare(
-                "SELECT m.id
-                 FROM research_project_paper rpp
-                 JOIN paper p ON p.id = rpp.paper_id AND p.deleted_at IS NULL
-                 JOIN material m ON m.id = p.material_id AND m.deleted_at IS NULL AND m.parse_status = 'ready'
-                 JOIN course mc ON mc.id = m.course_id AND mc.deleted_at IS NULL
-                 WHERE rpp.project_id = ?1
-                 ORDER BY rpp.added_at ASC",
-            )?;
-            let rows = stmt.query_map([rpid], |r| r.get::<_, String>(0))?;
-            for mid in rows.flatten() {
-                if seen.insert(mid.clone()) {
-                    mat_ids.push(mid);
-                }
-            }
-        }
-        return Ok((None, None, None, Some(mat_ids)));
-    }
-    let safe_course_id = art
-        .summary
-        .course_id
-        .clone()
-        .filter(|cid| cid != RESEARCH_LIBRARY_COURSE_ID);
-    Ok((safe_course_id, None, None, None))
-}
-
 #[cfg(test)]
 mod addon_tests {
-    use super::{build_system_prompt, resolve_artifact_rag_scope};
-    use crate::db::{
-        RESEARCH_LIBRARY_COURSE_ID, ensure_research_library_course, now_millis, open_memory,
-    };
-    use crate::tasks;
+    use super::build_system_prompt;
+    use crate::db::{now_millis, open_memory};
     use rusqlite::params;
-
-    #[test]
-    fn resolve_artifact_rag_scope_isolates_research_artifacts_from_full_library() {
-        let conn = open_memory().unwrap();
-        ensure_research_library_course(&conn).unwrap();
-        let now = now_millis();
-
-        let proj_id = "proj_rag_scope_1".to_string();
-        let p_in_proj_id = "paper_rag_a".to_string();
-        let p_other_id = "paper_rag_b".to_string();
-        conn.execute(
-            "INSERT INTO research_project (id, title, tags_json, status, created_at, updated_at)
-             VALUES (?1, 'NLP Project', '[]', 'active', ?2, ?2)",
-            params![&proj_id, now],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO paper (id, title, authors_json, created_at, updated_at)
-             VALUES (?1, 'Paper A', '[]', ?3, ?3), (?2, 'Unrelated Paper B', '[]', ?3, ?3)",
-            params![&p_in_proj_id, &p_other_id, now],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
-             VALUES (?1, ?2, 'related', ?3)",
-            params![&proj_id, &p_in_proj_id, now],
-        )
-        .unwrap();
-
-        conn.execute(
-            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
-             VALUES ('mat_a', ?1, 'pdf', 'A.pdf', 'a.pdf', 'sha_a', 'ready', ?2, ?2),
-                    ('mat_b', ?1, 'pdf', 'B.pdf', 'b.pdf', 'sha_b', 'ready', ?2, ?2)",
-            params![RESEARCH_LIBRARY_COURSE_ID, now],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE paper SET material_id = 'mat_a' WHERE id = ?1",
-            [&p_in_proj_id],
-        )
-        .unwrap();
-        conn.execute(
-            "UPDATE paper SET material_id = 'mat_b' WHERE id = ?1",
-            [&p_other_id],
-        )
-        .unwrap();
-
-        // Artifact scoped to project (course_id = __research_library__, material_id = NULL)
-        let meta = serde_json::json!({ "researchProjectId": proj_id }).to_string();
-        conn.execute(
-            "INSERT INTO artifact (id, course_id, material_id, plan_id, task_id, skill_id, stage, output_type, title, content_md, out_lang, detail_tier, metadata_json, created_at, updated_at)
-             VALUES ('art_proj_1', ?1, NULL, NULL, NULL, 'ks.research.literature-review', 'research', 'document', 'Review', '# Review', 'en-US', NULL, ?2, ?3, ?3)",
-            params![RESEARCH_LIBRARY_COURSE_ID, meta, now],
-        )
-        .unwrap();
-        let art = tasks::artifact_get(&conn, "art_proj_1").unwrap();
-        let (cid, mid, pid, mids) = resolve_artifact_rag_scope(&conn, &art).unwrap();
-        assert!(cid.is_none(), "must never leak __research_library__ as course_id");
-        assert!(mid.is_none());
-        assert!(pid.is_none());
-        assert_eq!(mids, Some(vec!["mat_a".to_string()]));
-    }
 
     #[test]
     fn build_system_prompt_injects_addon_guidance_and_preserves_rules() {
@@ -2367,299 +1662,6 @@ mod addon_tests {
                 );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn research_scopes_inject_paper_notes_tldr_and_repro_checklist() {
-        use super::{BuildTutorContextParams, build_tutor_context};
-        use crate::tutor::repo::tutor_session_create;
-        use crate::tutor::types::CreateTutorSessionInput;
-
-        let tmp = tempfile::tempdir().unwrap();
-        let conn = open_memory().unwrap();
-        ensure_research_library_course(&conn).unwrap();
-        let now = now_millis();
-
-        let proj_id = "proj_tldr_1".to_string();
-        let paper_id = "paper_tldr_1".to_string();
-        conn.execute(
-            "INSERT INTO research_project (id, title, field, description, tags_json, status, created_at, updated_at)
-             VALUES (?1, 'Transformer Scaling Project', 'NLP', 'Study attention efficiency', '[]', 'active', ?2, ?2)",
-            params![&proj_id, now],
-        )
-        .unwrap();
-
-        let tldr_json = serde_json::json!({
-            "researchQuestion": "How to improve GPU occupancy of IO-aware attention?",
-            "coreHypothesis": "Parallelizing over sequence length reduces non-matmul FLOPs.",
-            "methodology": "Work partitioning across thread blocks and warps.",
-            "datasetsAndBaselines": ["GPT-3 1.3B vs FlashAttention-1"],
-            "keyFindings": ["2x speedup over FlashAttention-1 on A100."],
-            "novelty": ["Split-Q warp partitioning"],
-            "limitations": ["Hardware-specific SRAM sizing"],
-            "codeAndDataLinks": ["https://github.com/Dao-AILab/flash-attention"],
-            "generatedAt": now,
-        })
-        .to_string();
-        let repro_json = serde_json::json!([
-            {
-                "id": "r1",
-                "category": "Code",
-                "item": "Official CUDA kernel repository linked",
-                "status": "verified",
-                "checked": true,
-                "evidenceCitation": "p.2"
-            },
-            {
-                "id": "r2",
-                "category": "Hardware",
-                "item": "A100 80GB benchmark specs reported",
-                "status": "missing",
-                "checked": false,
-                "evidenceCitation": null
-            }
-        ])
-        .to_string();
-
-        conn.execute(
-            "INSERT INTO paper (id, title, authors_json, year, venue, tldr_json, repro_checklist_json, created_at, updated_at)
-             VALUES (?1, 'FlashAttention-2', '[]', 2023, 'ICLR', ?2, ?3, ?4, ?4)",
-            params![&paper_id, &tldr_json, &repro_json, now],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
-             VALUES (?1, ?2, 'related', ?3)",
-            params![&proj_id, &paper_id, now],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO paper_note (id, paper_id, page_number, quote_text, content_md, note_kind, created_at, updated_at)
-             VALUES ('note_tldr_1', ?1, 4, 'Reduce shared memory reads/writes', 'KEY_INSIGHT_WARP_SPLIT avoids inter-warp communication.', 'method', ?2, ?2)",
-            params![&paper_id, now],
-        )
-        .unwrap();
-
-        let s_paper = tutor_session_create(
-            &conn,
-            CreateTutorSessionInput {
-                scope_type: Some("paper".to_string()),
-                scope_id: Some(paper_id.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        let s_proj = tutor_session_create(
-            &conn,
-            CreateTutorSessionInput {
-                scope_type: Some("research_project".to_string()),
-                scope_id: Some(proj_id.clone()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-
-        let state = build_test_state(conn, tmp.path().to_path_buf());
-
-        // 1. Paper scope injects TL;DR, Repro Checklist, and Saved Paper Notes
-        let paper_prompt = build_tutor_context(
-            &state,
-            BuildTutorContextParams {
-                session: &s_paper,
-                user_query: "Summarize the key speedup and open reproducibility gaps",
-                context_snippet: None,
-                focus_material_id: None,
-                focus_kp_id: None,
-                focus_mistake_id: None,
-                focus_artifact_id: None,
-                top_k: 4,
-                context_window: Some(32_000),
-                out_lang: "en-US",
-                exclude_msg_ids: &[],
-            },
-        )
-        .await
-        .unwrap();
-        let paper_user = &paper_prompt.messages.last().unwrap().content;
-        assert!(paper_user.contains("### [Paper TL;DR Summary]"), "paper_user={paper_user}");
-        assert!(
-            paper_user.contains("2x speedup over FlashAttention-1"),
-            "paper_user={paper_user}"
-        );
-        assert!(
-            paper_user.contains("### [Reproducibility Checklist]"),
-            "paper_user={paper_user}"
-        );
-        assert!(
-            paper_user.contains("1/2 items verified/checked"),
-            "paper_user={paper_user}"
-        );
-        assert!(
-            paper_user.contains("Official CUDA kernel repository linked"),
-            "paper_user={paper_user}"
-        );
-        assert!(paper_user.contains("### [Saved Paper Notes]"), "paper_user={paper_user}");
-        assert!(
-            paper_user.contains("KEY_INSIGHT_WARP_SPLIT"),
-            "paper_user={paper_user}"
-        );
-
-        // 2. Research project scope injects project papers with TL;DR, Repro Checklist, and Saved Research Notes
-        let proj_prompt = build_tutor_context(
-            &state,
-            BuildTutorContextParams {
-                session: &s_proj,
-                user_query: "Compare methodology insights across the project",
-                context_snippet: None,
-                focus_material_id: None,
-                focus_kp_id: None,
-                focus_mistake_id: None,
-                focus_artifact_id: None,
-                top_k: 4,
-                context_window: Some(32_000),
-                out_lang: "en-US",
-                exclude_msg_ids: &[],
-            },
-        )
-        .await
-        .unwrap();
-        let proj_user = &proj_prompt.messages.last().unwrap().content;
-        assert!(proj_user.contains("Transformer Scaling Project"), "proj_user={proj_user}");
-        assert!(proj_user.contains("TL;DR:"), "proj_user={proj_user}");
-        assert!(proj_user.contains("Repro Checklist:"), "proj_user={proj_user}");
-        assert!(proj_user.contains("### [Saved Research Notes]"), "proj_user={proj_user}");
-        assert!(proj_user.contains("KEY_INSIGHT_WARP_SPLIT"), "proj_user={proj_user}");
-
-        // 3. Token-budget bounding on paper_note entries: many verbose notes are truncated cleanly.
-        {
-            let conn = state.db.lock().unwrap();
-            for i in 0..25 {
-                let note_id = format!("verbose_note_{i:02}");
-                let body = format!(
-                    "VERBOSE_NOTE_{i:02}: {}",
-                    "detailed analysis of memory hierarchy and warp scheduling ".repeat(6)
-                );
-                conn.execute(
-                    "INSERT INTO paper_note (id, paper_id, page_number, quote_text, content_md, note_kind, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, NULL, ?4, 'insight', ?5, ?5)",
-                    params![note_id, &paper_id, i + 5, body, now + i as i64 + 1],
-                )
-                .unwrap();
-            }
-        }
-        let tight_prompt = build_tutor_context(
-            &state,
-            BuildTutorContextParams {
-                session: &s_paper,
-                user_query: "Check notes",
-                context_snippet: None,
-                focus_material_id: None,
-                focus_kp_id: None,
-                focus_mistake_id: None,
-                focus_artifact_id: None,
-                top_k: 2,
-                context_window: Some(4_096),
-                out_lang: "en-US",
-                exclude_msg_ids: &[],
-            },
-        )
-        .await
-        .unwrap();
-        let tight_user = &tight_prompt.messages.last().unwrap().content;
-        assert!(tight_user.contains("### [Saved Paper Notes]"), "tight_user={tight_user}");
-        assert!(
-            tight_user.contains("more notes omitted for token budget"),
-            "expected verbose notes to be bounded by token budget: {tight_user}"
-        );
-        assert!(
-            !tight_user.contains("VERBOSE_NOTE_24"),
-            "tail note should be omitted under tight budget"
-        );
-
-        // 4. Cross-session agent_memories (global + paper->research_project) are recalled into general tutor context
-        {
-            let conn = state.db.lock().unwrap();
-            crate::tutor::memory::upsert_agent_memory(
-                &conn,
-                crate::tutor::memory::AgentMemoryUpsertInput {
-                    id: None,
-                    scope_kind: "global".to_string(),
-                    scope_id: None,
-                    category: Some("preference".to_string()),
-                    memory_key: Some("concise_derivations".to_string()),
-                    content: "GLOBAL_MEM_PREF_CONCISE_PROOFS".to_string(),
-                    source_agent_id: Some("socratic-coach".to_string()),
-                    confidence: Some(0.95),
-                    pinned: Some(true),
-                },
-            )
-            .unwrap();
-            crate::tutor::memory::upsert_agent_memory(
-                &conn,
-                crate::tutor::memory::AgentMemoryUpsertInput {
-                    id: None,
-                    scope_kind: "research_project".to_string(),
-                    scope_id: Some(proj_id.clone()),
-                    category: Some("hypothesis".to_string()),
-                    memory_key: Some("warp_hypothesis".to_string()),
-                    content: "PROJECT_MEM_WARP_HYPOTHESIS_ACTIVE".to_string(),
-                    source_agent_id: Some("research-design-advisor".to_string()),
-                    confidence: Some(0.9),
-                    pinned: Some(false),
-                },
-            )
-            .unwrap();
-            crate::tutor::memory::upsert_agent_memory(
-                &conn,
-                crate::tutor::memory::AgentMemoryUpsertInput {
-                    id: None,
-                    scope_kind: "course".to_string(),
-                    scope_id: Some("unrelated_course_id".to_string()),
-                    category: Some("weakness_profile".to_string()),
-                    memory_key: Some("unrelated_weakness".to_string()),
-                    content: "UNRELATED_COURSE_MEMORY_SHOULD_NOT_LEAK".to_string(),
-                    source_agent_id: None,
-                    confidence: Some(0.8),
-                    pinned: Some(true),
-                },
-            )
-            .unwrap();
-        }
-        let mem_prompt = build_tutor_context(
-            &state,
-            BuildTutorContextParams {
-                session: &s_paper,
-                user_query: "Summarize next experiment steps",
-                context_snippet: None,
-                focus_material_id: None,
-                focus_kp_id: None,
-                focus_mistake_id: None,
-                focus_artifact_id: None,
-                top_k: 2,
-                context_window: Some(32_000),
-                out_lang: "en-US",
-                exclude_msg_ids: &[],
-            },
-        )
-        .await
-        .unwrap();
-        let mem_user = &mem_prompt.messages.last().unwrap().content;
-        assert!(
-            mem_user.contains("### [Cross-Session Memories]"),
-            "mem_user={mem_user}"
-        );
-        assert!(
-            mem_user.contains("GLOBAL_MEM_PREF_CONCISE_PROOFS"),
-            "mem_user={mem_user}"
-        );
-        assert!(
-            mem_user.contains("PROJECT_MEM_WARP_HYPOTHESIS_ACTIVE"),
-            "paper session should resolve parent research_project memories: {mem_user}"
-        );
-        assert!(
-            !mem_user.contains("UNRELATED_COURSE_MEMORY_SHOULD_NOT_LEAK"),
-            "unrelated course memory leaked: {mem_user}"
-        );
     }
 
     #[tokio::test]

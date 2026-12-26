@@ -13,6 +13,28 @@ use crate::tutor::types::{
     CreateTutorSessionInput, TutorMessage, TutorSession, TutorSessionDetail,
 };
 
+// A previous edition could also open conversations about archived documents.
+// Keep those records intact, including sessions linked via an artifact or file.
+const LEARNING_SESSION: &str = "scope_type IN ('global','course','material','plan','kp','mistake','artifact')
+    AND NOT EXISTS (
+        SELECT 1 FROM artifact a
+        WHERE a.id = tutor_session.artifact_id
+          AND (a.stage = 'research' OR a.skill_id LIKE 'ks.research.%')
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM material m JOIN course c ON c.id = m.course_id
+        WHERE m.id = tutor_session.material_id AND c.is_implicit = 2
+    )
+    AND NOT EXISTS (
+        SELECT 1 FROM course c
+        WHERE c.is_implicit = 2 AND c.id = CASE tutor_session.scope_type
+            WHEN 'course' THEN tutor_session.scope_id
+            WHEN 'plan' THEN (SELECT course_id FROM study_plan WHERE id = tutor_session.scope_id)
+            WHEN 'kp' THEN (SELECT course_id FROM knowledge_point WHERE id = tutor_session.scope_id)
+            WHEN 'mistake' THEN (SELECT course_id FROM mistake WHERE id = tutor_session.scope_id)
+        END
+    )";
+
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct StoredResolvedChunk {
@@ -63,8 +85,6 @@ pub fn normalize_scope_type(raw: Option<&str>) -> AppResult<String> {
         Some("kp") => Ok("kp".to_string()),
         Some("mistake") => Ok("mistake".to_string()),
         Some("artifact") => Ok("artifact".to_string()),
-        Some("paper") => Ok("paper".to_string()),
-        Some("research_project") => Ok("research_project".to_string()),
         Some(other) => Err(AppError::invalid_input(format!(
             "Unsupported tutor scopeType: {other}"
         ))),
@@ -79,7 +99,7 @@ fn validate_plan_exists(conn: &Connection, plan_id: &str) -> AppResult<String> {
              LEFT JOIN course c ON c.id = sp.course_id
              WHERE sp.id = ?1
                AND sp.deleted_at IS NULL
-               AND (sp.course_id IS NULL OR c.deleted_at IS NULL)",
+               AND (sp.course_id IS NULL OR (c.deleted_at IS NULL AND c.is_implicit <> 2))",
             [plan_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )
@@ -97,7 +117,7 @@ fn validate_kp_exists(conn: &Connection, kp_id: &str) -> AppResult<String> {
              LEFT JOIN material m ON m.id = kp.material_id
              WHERE kp.id = ?1
                AND kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
             [kp_id],
             |r| r.get(0),
@@ -192,39 +212,6 @@ pub fn validate_session_scope_and_refs(
             scope_id = Some(art.summary.id.clone());
             artifact_id = Some(art.summary.id);
             derived_title = Some(art.summary.title);
-        }
-        "paper" => {
-            let pid = scope_id
-                .as_deref()
-                .ok_or_else(|| AppError::invalid_input("scopeId is required for paper scope"))?;
-            let (paper_id, paper_title, paper_material_id): (String, String, Option<String>) = conn
-                .query_row(
-                    "SELECT id, title, material_id FROM paper WHERE id = ?1 AND deleted_at IS NULL",
-                    [pid],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                )
-                .optional()?
-                .ok_or_else(|| AppError::paper_not_found(pid))?;
-            scope_id = Some(paper_id);
-            if material_id.is_none() {
-                material_id = paper_material_id;
-            }
-            derived_title = Some(paper_title);
-        }
-        "research_project" => {
-            let proj_id = scope_id.as_deref().ok_or_else(|| {
-                AppError::invalid_input("scopeId is required for research_project scope")
-            })?;
-            let (rp_id, rp_title): (String, String) = conn
-                .query_row(
-                    "SELECT id, title FROM research_project WHERE id = ?1 AND deleted_at IS NULL",
-                    [proj_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .optional()?
-                .ok_or_else(|| AppError::research_project_not_found(proj_id))?;
-            scope_id = Some(rp_id);
-            derived_title = Some(rp_title);
         }
         _ => {}
     }
@@ -323,7 +310,6 @@ fn map_session(r: &rusqlite::Row<'_>) -> rusqlite::Result<TutorSession> {
         title: r.get(1)?,
         scope_type: r.get(2)?,
         scope_id: r.get(3)?,
-        paper_project_id: r.get(12)?,
         material_id: r.get(4)?,
         kp_id: r.get(5)?,
         mistake_id: r.get(6)?,
@@ -384,12 +370,11 @@ pub fn tutor_session_list(
     };
     let norm_scope_id = normalize_opt(scope_id);
 
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
-                artifact_id, provider_id, model_id, created_at, updated_at,
-                CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.paperProjectId') END
+                artifact_id, provider_id, model_id, created_at, updated_at
          FROM tutor_session
-         WHERE agent_id = 'general_tutor'",
+         WHERE agent_id = 'general_tutor' AND {LEARNING_SESSION}",
     );
     let mut bind: Vec<SqlValue> = Vec::new();
     if let Some(st) = norm_scope {
@@ -416,19 +401,6 @@ pub fn tutor_session_create(
     input: CreateTutorSessionInput,
 ) -> AppResult<TutorSession> {
     let refs = validate_session_scope_and_refs(conn, &input)?;
-    let mut session_state = serde_json::json!({});
-    if let Some(project_id) = normalize_opt(input.paper_project_id.as_deref()) {
-        if refs.scope_type != "paper"
-            || super::memory::paper_project_id(
-                conn,
-                refs.scope_id.as_deref().unwrap_or_default(),
-                Some(&project_id),
-            ).is_none()
-        {
-            return Err(AppError::invalid_input("Paper is not in this research project"));
-        }
-        session_state["paperProjectId"] = serde_json::Value::String(project_id);
-    }
     let explicit_title = normalize_opt(input.title.as_deref());
     let title = explicit_title
         .or(refs.derived_title)
@@ -456,7 +428,7 @@ pub fn tutor_session_create(
             model_id,
             now,
             now,
-            session_state.to_string(),
+            "{}",
         ],
     )?;
 
@@ -470,11 +442,10 @@ pub fn get_session(conn: &Connection, session_id: &str) -> AppResult<TutorSessio
     }
     let session = conn
         .query_row(
-            "SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
-                    artifact_id, provider_id, model_id, created_at, updated_at,
-                    CASE WHEN json_valid(state_json) THEN json_extract(state_json, '$.paperProjectId') END
+            &format!("SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
+                    artifact_id, provider_id, model_id, created_at, updated_at
              FROM tutor_session
-             WHERE id = ?1",
+             WHERE id = ?1 AND {LEARNING_SESSION}"),
             [trimmed],
             map_session,
         )
@@ -505,7 +476,10 @@ pub fn tutor_session_delete(conn: &Connection, session_id: &str) -> AppResult<()
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("sessionId cannot be empty"));
     }
-    let affected = conn.execute("DELETE FROM tutor_session WHERE id = ?1", [trimmed])?;
+    let affected = conn.execute(
+        &format!("DELETE FROM tutor_session WHERE id = ?1 AND {LEARNING_SESSION}"),
+        [trimmed],
+    )?;
     if affected == 0 {
         return Err(AppError::tutor_session_not_found(trimmed));
     }
@@ -685,7 +659,7 @@ fn resolve_tutor_note_scope(
                  LEFT JOIN course c ON c.id = sp.course_id
                  WHERE sp.id = ?1
                    AND sp.deleted_at IS NULL
-                   AND (sp.course_id IS NULL OR c.deleted_at IS NULL)",
+                   AND (sp.course_id IS NULL OR (c.deleted_at IS NULL AND c.is_implicit <> 2))",
                 [pid],
                 |r| r.get(0),
             )
@@ -700,7 +674,7 @@ fn resolve_tutor_note_scope(
                              FROM plan_material pm
                              JOIN material m ON m.id = pm.material_id
                              JOIN course c ON c.id = m.course_id
-                             WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL
+                             WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit <> 2
                              LIMIT 1",
                             [pid],
                             |r| r.get(0),
@@ -724,7 +698,7 @@ fn resolve_tutor_note_scope(
                 "SELECT kp.course_id
                  FROM knowledge_point kp
                  JOIN course c ON c.id = kp.course_id
-                 WHERE kp.id = ?1 AND kp.deleted_at IS NULL AND c.deleted_at IS NULL",
+                 WHERE kp.id = ?1 AND kp.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit <> 2",
                 [kid],
                 |r| r.get(0),
             )
@@ -740,7 +714,7 @@ fn resolve_tutor_note_scope(
                 "SELECT m.course_id
                  FROM mistake m
                  JOIN course c ON c.id = m.course_id
-                 WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL",
+                 WHERE m.id = ?1 AND m.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit <> 2",
                 [msid],
                 |r| r.get(0),
             )
@@ -852,35 +826,13 @@ pub fn save_tutor_to_note(
 
     let (course_id, material_id, plan_id) = resolve_tutor_note_scope(conn, &detail.session);
     let cited_ids = crate::tutor::citations::extract_citation_ids(&content_md);
-    let mut meta = serde_json::json!({
+    let meta = serde_json::json!({
         "sessionId": detail.session.id,
         "messageIds": saved_message_ids,
         "citedChunkIds": cited_ids,
         "citationCount": cited_ids.len(),
     });
-    let stage = if detail.session.scope_type == "paper" {
-        if let Some(ref pid) = detail.session.scope_id
-            && let Some(obj) = meta.as_object_mut()
-        {
-            obj.insert("paperId".to_string(), serde_json::Value::String(pid.clone()));
-            if let Some(ref project_id) = detail.session.paper_project_id {
-                obj.insert("researchProjectId".into(), project_id.clone().into());
-            }
-        }
-        "research"
-    } else if detail.session.scope_type == "research_project" {
-        if let Some(ref rpid) = detail.session.scope_id
-            && let Some(obj) = meta.as_object_mut()
-        {
-            obj.insert(
-                "researchProjectId".to_string(),
-                serde_json::Value::String(rpid.clone()),
-            );
-        }
-        "research"
-    } else {
-        "learn"
-    };
+    let stage = "learn";
     let metadata_json = serde_json::to_string(&meta)?;
 
     let artifact_id = Uuid::now_v7().to_string();
@@ -939,26 +891,14 @@ pub struct InsertAgentMessageParams<'a> {
     pub visibility: &'a str,
 }
 
-fn extract_paper_project_id_from_state(state_json: &str) -> Option<String> {
-    serde_json::from_str::<serde_json::Value>(state_json)
-        .ok()?
-        .get("paperProjectId")?
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-}
-
 fn map_agent_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgentSessionRow> {
     let state_json: String = r.get(13)?;
-    let paper_project_id = extract_paper_project_id_from_state(&state_json);
     Ok(StoredAgentSessionRow {
         session: TutorSession {
             id: r.get(0)?,
             title: r.get(1)?,
             scope_type: r.get(2)?,
             scope_id: r.get(3)?,
-            paper_project_id,
             material_id: r.get(4)?,
             kp_id: r.get(5)?,
             mistake_id: r.get(6)?,
@@ -1056,10 +996,10 @@ pub fn agent_session_get_row(
     }
     let row = conn
         .query_row(
-            "SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
+            &format!("SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
                     artifact_id, provider_id, model_id, created_at, updated_at, agent_id, state_json
              FROM tutor_session
-             WHERE id = ?1",
+             WHERE id = ?1 AND {LEARNING_SESSION}"),
             [trimmed],
             map_agent_session_row,
         )
@@ -1075,11 +1015,11 @@ pub fn agent_session_list_recent(
     kp_id: Option<&str>,
     limit: usize,
 ) -> AppResult<Vec<StoredAgentSessionRow>> {
-    let mut sql = String::from(
+    let mut sql = format!(
         "SELECT id, title, scope_type, scope_id, material_id, kp_id, mistake_id,
                 artifact_id, provider_id, model_id, created_at, updated_at, agent_id, state_json
          FROM tutor_session
-         WHERE agent_id = ?",
+         WHERE agent_id = ? AND {LEARNING_SESSION}",
     );
     let mut bind: Vec<SqlValue> = vec![SqlValue::Text(agent_id.trim().to_string())];
     if let Some(st) = normalize_opt(scope_type) {
@@ -1213,6 +1153,29 @@ mod tests {
     }
 
     #[test]
+    fn legacy_document_sessions_stay_hidden_and_unchanged() {
+        let conn = open_memory().unwrap();
+        conn.execute(
+            "INSERT INTO tutor_session (id, title, scope_type, scope_id, created_at, updated_at)
+             VALUES ('old', 'Old', 'paper', 'doc', '1', '1')",
+            [],
+        )
+        .unwrap();
+        assert!(tutor_session_list(&conn, None, None).unwrap().is_empty());
+        assert!(get_session(&conn, "old").is_err());
+        assert!(tutor_session_delete(&conn, "old").is_err());
+
+        let session = tutor_session_create(&conn, Default::default()).unwrap();
+        let visible = tutor_session_list(&conn, None, None).unwrap();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].id, session.id);
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM tutor_session", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+    }
+
+    #[test]
     fn save_tutor_to_note_preserves_citations_and_maps_auto_skills() {
         let conn = open_v8_memory();
         let course = course_create(&conn, "Algorithms", None).unwrap();
@@ -1326,123 +1289,5 @@ mod tests {
             &conn, "[[cite:ck_t1|p.401]]",
         ).unwrap();
         assert_eq!((stale[0].page_start, stale[0].page_end), (11, 13));
-    }
-
-    #[test]
-    fn save_tutor_to_note_preserves_research_scope_metadata_and_stage() {
-        let conn = open_memory().unwrap();
-        let now = now_millis();
-        let proj_id = "proj_tutor_note_1".to_string();
-        let paper_id = "paper_tutor_note_1".to_string();
-        conn.execute(
-            "INSERT INTO research_project (id, title, tags_json, status, created_at, updated_at)
-             VALUES (?1, 'LLM Agents', '[]', 'active', ?2, ?2)",
-            params![&proj_id, now],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO paper (id, title, authors_json, created_at, updated_at)
-             VALUES (?1, 'ReAct', '[]', ?2, ?2)",
-            params![&paper_id, now],
-        )
-        .unwrap();
-        conn.execute(
-            "INSERT INTO research_project_paper (project_id, paper_id, role, added_at)
-             VALUES (?1, ?2, 'related', ?3)",
-            params![&proj_id, &paper_id, now],
-        )
-        .unwrap();
-
-        let paper_sess = tutor_session_create(
-            &conn,
-            CreateTutorSessionInput {
-                scope_type: Some("paper".to_string()),
-                scope_id: Some(paper_id.clone()),
-                paper_project_id: Some(proj_id.clone()),
-                material_id: None,
-                kp_id: None,
-                mistake_id: None,
-                artifact_id: None,
-                title: None,
-                provider_id: None,
-                model_id: None,
-            },
-        )
-        .unwrap();
-        insert_message(
-            &conn,
-            InsertTutorMessageParams {
-                id: "m_p1",
-                session_id: &paper_sess.id,
-                role: "assistant",
-                content: "ReAct interleaves reasoning and acting.",
-                citations_json: None,
-                context_snippet: None,
-                created_at: "2026-01-01T00:00:01.000Z",
-            },
-        )
-        .unwrap();
-
-        let paper_note = save_tutor_to_note(
-            &conn,
-            TutorSaveToNoteInput {
-                session_id: paper_sess.id,
-                message_ids: None,
-                title: Some("ReAct Tutor Note".to_string()),
-            },
-        )
-        .unwrap();
-        assert_eq!(paper_note.summary.stage, "research");
-        let meta: serde_json::Value = serde_json::from_str(&paper_note.metadata_json).unwrap();
-        assert_eq!(meta["paperId"].as_str(), Some(paper_id.as_str()));
-        assert_eq!(meta["researchProjectId"].as_str(), Some(proj_id.as_str()));
-
-        let proj_sess = tutor_session_create(
-            &conn,
-            CreateTutorSessionInput {
-                scope_type: Some("research_project".to_string()),
-                scope_id: Some(proj_id.clone()),
-                paper_project_id: None,
-                material_id: None,
-                kp_id: None,
-                mistake_id: None,
-                artifact_id: None,
-                title: None,
-                provider_id: None,
-                model_id: None,
-            },
-        )
-        .unwrap();
-        insert_message(
-            &conn,
-            InsertTutorMessageParams {
-                id: "m_r1",
-                session_id: &proj_sess.id,
-                role: "assistant",
-                content: "Project synthesis note.",
-                citations_json: None,
-                context_snippet: None,
-                created_at: "2026-01-01T00:00:02.000Z",
-            },
-        )
-        .unwrap();
-
-        let proj_note = save_tutor_to_note(
-            &conn,
-            TutorSaveToNoteInput {
-                session_id: proj_sess.id,
-                message_ids: None,
-                title: Some("Project Tutor Note".to_string()),
-            },
-        )
-        .unwrap();
-        assert_eq!(proj_note.summary.stage, "research");
-        let proj_meta: serde_json::Value = serde_json::from_str(&proj_note.metadata_json).unwrap();
-        assert_eq!(proj_meta["researchProjectId"].as_str(), Some(proj_id.as_str()));
-
-        // Research artifacts list surfaces saved research tutor notes cleanly
-        let listed = crate::tasks::research_artifacts_list(&conn, Some(&proj_id), None).unwrap();
-        assert!(listed.iter().any(|a| a.id == paper_note.summary.id));
-        assert!(listed.iter().any(|a| a.id == proj_note.summary.id));
     }
 }

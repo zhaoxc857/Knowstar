@@ -6,7 +6,7 @@ use tempfile::tempdir;
 use tokio::process::Command;
 
 use crate::error::{AppError, AppResult};
-use crate::research::bibtex::AcademicBibliography;
+use crate::export::bibliography::AcademicBibliography;
 use crate::settings::AppSettings;
 use crate::tasks::ResolvedChunk;
 

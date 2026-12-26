@@ -1,7 +1,7 @@
 {
   "app": {
-    "tagline": "AI 学习与科研工作台",
-    "shortTagline": "AI 学习与科研"
+    "tagline": "AI 学习工作台",
+    "shortTagline": "AI 学习"
   },
   "nav": {
     "home": "首页",
@@ -9,14 +9,12 @@
     "files": "单文件资料",
     "reviewStudio": "复习文档",
     "plans": "学习计划",
-    "research": "科研论文",
     "skills": "Skills",
     "playground": "模型试运行",
     "settings": "设置",
     "spaces": {
       "home": "首页",
       "learningHub": "学习中心",
-      "research": "科研论文",
       "aiAssistant": "AI 助手",
       "extensions": "扩展",
       "toggleLearningSubnav": "展开或收起学习中心子导航"
@@ -98,21 +96,19 @@
     },
     "hero": {
       "greetingMorning": "上午好，今天想学点什么？",
-      "greetingAfternoon": "下午好，接着研究什么？",
+      "greetingAfternoon": "下午好，接着学些什么？",
       "greetingEvening": "晚上好，想回顾些什么？",
       "pills": {
         "importCourseware": "导入课件",
         "reviewStudio": "复习工作台",
         "quickClip": "网页剪藏",
-        "newPlan": "新建计划",
-        "researchLibrary": "文献与 Zotero"
+        "newPlan": "新建计划"
       },
       "tryLabel": "更多灵感",
       "starters": {
         "reviewGuide": "把课件整理成复习提纲",
         "clipArticle": "收藏一篇文章",
-        "examSprint": "安排考前一周的复习",
-        "paperScout": "查找 arXiv 论文"
+        "examSprint": "安排考前一周的复习"
       },
       "contextCourses": "{{count}} 门课程",
       "contextToday": "今日任务 {{done}}/{{total}}",
@@ -304,10 +300,7 @@
       "sprint7dGoal": "聚焦核心公式、高频考点速记单与薄弱错题变式演练，7天完成全覆盖冲刺。",
       "chapter14dTitle": "章节循序精学",
       "chapter14dPlanName": "14天章节循序精学计划",
-      "chapter14dGoal": "按章节完成课前导读、知识点提取、分层练习与 FSRS 间隔闪卡巩固。",
-      "literature14dTitle": "文献专题攻坚",
-      "literature14dPlanName": "14天文献与专题深度精读计划",
-      "literature14dGoal": "系统梳理专题核心资料与方法脉络，提炼关键结论并完成结构化综述笔记。"
+      "chapter14dGoal": "按章节完成课前导读、知识点提取、分层练习与 FSRS 间隔闪卡巩固。"
     },
     "filters": {
       "all": "全部计划",
@@ -469,8 +462,7 @@
     },
     "notFound": "找不到该资料",
     "tabs": {
-      "search": "检索与引用",
-      "notes": "科研笔记"
+      "search": "检索与引用"
     },
     "totalPagesSlash": "/ {{total}} 页",
     "activeCitation": "已跳转到引用位置（第 {{start}}–{{end}} 页）：{{title}}",
@@ -482,16 +474,6 @@
       "quiz": "出一道题",
       "followUp": "追问助教",
       "addFlashcard": "加入闪卡",
-      "translateAcademic": "学术翻译",
-      "explainFormula": "拆解公式",
-      "saveResearchNote": "记科研笔记",
-      "noteModalTitle": "添加论文页码笔记",
-      "noteKindLabel": "笔记类型",
-      "notePageLabel": "页码",
-      "noteQuoteLabel": "引用原文片段（可选）",
-      "noteContentLabel": "笔记内容（支持 Markdown / KaTeX）",
-      "noteContentPlaceholder": "记录核心思路、方法细节、公式推导或批判性思考…",
-      "saveNoteAction": "保存笔记",
       "flashcardTitle": "快速创建记忆闪卡",
       "front": "正面（问题 / 概念）",
       "back": "背面（解答 / 解析）",
@@ -602,7 +584,6 @@
     "customBadge": "自定义",
     "importedBadge": "SKILL.md",
     "builtinBadge": "内置",
-    "researchBadge": "科研内置",
     "communityBadge": "社区精选",
     "searchPlaceholder": "搜索 Skill ID、名称、仓库或描述…",
     "allStages": "全部阶段",
@@ -610,7 +591,6 @@
     "sources": {
       "all": "全部",
       "builtin": "内置",
-      "research": "科研内置",
       "community": "社区精选",
       "custom": "自定义 / 导入",
       "customShort": "自定义"
@@ -624,8 +604,6 @@
     "categories": {
       "notes": "笔记规范",
       "writing-polish": "写作润色",
-      "academic": "学术写作",
-      "research": "科研综述",
       "critical-thinking": "批判性思维",
       "diagrams": "图表绘制",
       "reflection": "思辨追问",
@@ -667,7 +645,6 @@
       "practice": "课后练习",
       "mistakes": "错题集",
       "review": "复习",
-      "research": "科研工作台",
       "any": "通用"
     },
     "scopes": {
@@ -675,16 +652,13 @@
       "material": "单份资料",
       "course": "课程",
       "plan": "学习计划",
-      "mistake": "错题",
-      "paper": "单篇论文",
-      "research_project": "科研课题"
+      "mistake": "错题"
     },
     "enabled": "已启用",
     "disabled": "已禁用",
     "toggleAria": "切换 {{name}} 启用状态",
     "selectPrompt": "从左侧选择一个 Skill 查看详情、步骤管线与 Prompt 模板。",
     "readonlyBuiltinHint": "内置 Skill 不可直接覆盖或删除；你可以禁用它或复制为自定义 Skill 后再修改。",
-    "readonlyResearchHint": "科研内置 Skill 为系统科研工作流，不可直接修改或删除；你可以启用/禁用或复制为自定义 Skill 后再修改。",
     "readonlyCommunityHint": "社区精选 Skill 来源于 GitHub 开源项目，默认关闭且不可直接修改或删除；你可以按需启用、作为叠加 Skill 使用，或复制为自定义 Skill 二次编辑。",
     "actions": {
       "duplicate": "复制为自定义",
@@ -798,9 +772,7 @@
       "material": "单份资料",
       "kp": "知识点",
       "mistake": "错题",
-      "artifact": "学习文档",
-      "paper": "论文",
-      "research_project": "科研课题"
+      "artifact": "学习文档"
     },
     "coaches": {
       "title": "AI 学习教练",
@@ -889,14 +861,12 @@
       "exportToolsDownloadBtn": "一键下载缺失导出组件",
       "exportToolsDownloading": "正在下载 {{tool}}（{{percent}}%）…",
       "exportToolsReadyHint": "已安装于应用数据目录或已在系统中检测到",
-      "ecosystemTitle": "外部知识库与学术生态联动",
-      "ecosystemDesc": "配置本机 Obsidian Vault 与 Zotero 数据目录，实现笔记一键推送、增量双向同步与文献馆藏直连。",
+      "ecosystemTitle": "Obsidian 笔记同步",
+      "ecosystemDesc": "选择本机 Obsidian 仓库和附件目录，推送学习笔记并同步更新。",
       "obsidianVaultPath": "Obsidian Vault 默认目录",
       "obsidianVaultPlaceholder": "选择 Obsidian 笔记库根目录（含 .obsidian）…",
       "obsidianAssetsDir": "Obsidian 附件子目录",
-      "obsidianAssetsPlaceholder": "例如：assets 或 attachments",
-      "zoteroDataDir": "Zotero 本地数据目录",
-      "zoteroDataDirPlaceholder": "留空自动探测 ~/Zotero（含 zotero.sqlite）"
+      "obsidianAssetsPlaceholder": "例如：assets 或 attachments"
     },
     "models": {
       "providers": "模型服务商",
@@ -978,7 +948,7 @@
         "main": "讲义、题目、问答等大部分生成任务",
         "reasoner": "批改、事实核查等复杂任务（可选）",
         "vision": "课件图片、公式、拍照错题识别（可选）",
-        "fast": "快速摘要、文献初筛与轻量提取等任务（可选）"
+        "fast": "快速摘要与知识点提取等任务（可选）"
       },
       "modelId": "模型 ID",
       "testOk": "连接成功：{{latency}} ms，{{count}} 个模型",
@@ -1077,7 +1047,7 @@
         },
         "warm-parchment": {
           "title": "暖阳羊皮纸",
-          "desc": "固定浅色模式，柔和护眼学术纸感"
+          "desc": "固定浅色模式，柔和的暖色纸感"
         },
         "ocean-glass": {
           "title": "碧海澄澈",
@@ -1316,16 +1286,9 @@
     "sandbox_invalid": "交互式 HTML 包含不安全或不支持的脚本引用",
     "repair_limit_exceeded": "已达到自动修复最大轮次限制（2 轮）",
     "package_invalid": "Skill 安装包格式无效或存在安全限制",
-    "research_project_not_found": "找不到该科研课题",
-    "paper_not_found": "找不到该论文",
-    "paper_note_not_found": "找不到该论文笔记",
     "ssrf_blocked": "已拦截不安全或内网 URL 地址",
     "download_too_large": "下载文件超出大小限制（最大 100 MB）",
     "invalid_pdf": "下载内容不是有效的 PDF 文件",
-    "bibtex_parse_failed": "参考文献格式解析失败",
-    "zotero_import_failed": "Zotero 导入失败",
-    "dataset_spec_frozen": "该数据集规格处于冻结保护状态，需先人工确认解冻后方可修改",
-    "dataset_spec_conflict": "数据集规格已变更或名称已被占用，请刷新后检查名称并重试",
     "unknown": "未知错误",
     "tutor_busy": "当前对话正在回复，请稍后再发送。"
   },
@@ -1446,7 +1409,6 @@
       "resume": "继续恢复",
       "retryFailed": "重试失败步骤",
       "openArtifact": "打开生成文档",
-      "openApproval": "前往课题审批",
       "approve": "批准并继续"
     },
     "checkpointHint": "请核对以下内容。批准后，任务会继续执行。"
@@ -1487,40 +1449,21 @@
       "markdown_zip": "Markdown 资源包 (.zip)",
       "docx": "Word 文档 (.docx)",
       "pdf": "PDF 文档 (.pdf)",
-      "html": "独立 HTML (.html)",
-      "latex_zip": "LaTeX + BibTeX 源码包 (.zip)"
+      "html": "独立 HTML (.html)"
     },
     "formatDesc": {
       "markdown": "纯文本 Markdown，引用转为可读页码与文末参考表",
       "markdown_zip": "包含 Markdown 与关联图片的压缩包",
       "docx": "通过 Pandoc 生成原生 Word 数学公式与样式提示框",
-      "pdf": "学术论文简约排版（三线表、智能列宽、TeX 数学公式与 Mermaid 图表矢量/高清渲染）",
-      "html": "离线交互式单文件 HTML（KaTeX 公式、Mermaid 缩放拖拽、目录导航、全文搜索、多主题与表格筛选）",
-      "latex_zip": "计算机顶会 LaTeX 模板（NeurIPS / ICLR / ACL / IEEE）与去重 references.bib 压缩包"
+      "pdf": "适合阅读和打印学习笔记，支持表格、TeX 数学公式与 Mermaid 图表。",
+      "html": "离线交互式单文件 HTML（KaTeX 公式、Mermaid 缩放拖拽、目录导航、全文搜索、多主题与表格筛选）"
     },
     "filters": {
       "markdown": "Markdown 文件",
       "markdownZip": "Markdown 压缩包",
       "docx": "Word 文档",
       "pdf": "PDF 文档",
-      "html": "HTML 网页文件",
-      "latexZip": "LaTeX + BibTeX 压缩包"
-    },
-    "venueLabel": "顶会 / 学术模板",
-    "venueDesc": "选择目标 CS 顶会或通用学术版式（自动适配 LaTeX 模板、引用宏与参考文献样式）",
-    "venues": {
-      "neurips": "NeurIPS",
-      "iclr": "ICLR",
-      "acl": "ACL / EMNLP",
-      "ieee": "IEEE (IEEEtran)",
-      "generic": "通用模板"
-    },
-    "venueHints": {
-      "neurips": "单栏预印本版式 · natbib 著者-年份引用 · 内置 NeurIPS Paper Checklist 模板",
-      "iclr": "单栏会议版式 · natbib 引用 · 内置 Ethics 与 Reproducibility 声明节",
-      "acl": "双栏会议版式 · natbib 引用 · 内置 ACL/EMNLP 必填 Limitations 节",
-      "ieee": "IEEEtran 双栏版式 · 数字编号 \\cite{} · 内置 IEEEkeywords",
-      "generic": "通用单栏 article 版式 · natbib 引用 · 独立可编译，零外部宏包依赖"
+      "html": "HTML 网页文件"
     },
     "includeCitations": "包含引用来源与文末参考表",
     "includeCitationsDesc": "将 [[cite:...]] 转换为可读页码标注并在文末生成出处对照表；取消勾选则输出纯正文。",
@@ -1621,6 +1564,47 @@
     }
   },
   "practice": {
+    "insight": {
+      "title": "学习策略",
+      "first": "首答正确",
+      "latest": "最近一次正确",
+      "observation": "近 {{days}} 天，{{method}}后间隔 12 小时到 7 天，{{level}}新题首答正确 {{correct}}/{{total}}。这组记录只能反映相关性。",
+      "methods": {
+        "practice": "练习新题",
+        "guided": "完成无提示引导练习",
+        "hints": "使用分步提示",
+        "teachback": "用自己的话复述",
+        "transfer": "做迁移练习",
+        "review": "间隔复习"
+      },
+      "guidance": {
+        "diagnose": "还没有作答记录，先做一道短题，了解自己的起点。",
+        "contrast": "近 14 天最近 {{sampled}} 道不同题目中，有 {{missed}} 道最后一次没答对。对比两个只差一个条件的例子，再试一道变式。",
+        "fade_hints": "上次练习用了 {{hints}} 次提示。这次先独立写出第一步，卡住时再看提示。",
+        "repair": "还有未解决的错题。先找出哪一步出了错，再用同一知识点的新题验证。",
+        "retry": "最近一题没答对，换一道同类短题再试。",
+        "recall": "有复习卡到期了。先回忆关键条件，再对照原文。",
+        "verify": "换个情境独立做一道题，检查能否用上之前学过的方法。",
+        "practice": "尝试说明关键一步的依据，再改变一个条件，看看方法是否仍然适用。"
+      },
+      "goals": {
+        "foundation": "核对先修条件",
+        "repair": "辨析易错条件",
+        "independent_step": "独立起步",
+        "recall": "闭卷回忆",
+        "consolidate": "巩固方法",
+        "transfer": "迁移应用"
+      },
+      "plan": "建议练习 {{count}} 道{{level}}题",
+      "start": "练习题库中的 {{count}} 道题",
+      "apply": "填入出题建议",
+      "select": "设为出题知识点",
+      "draft": "建议草稿 · {{topics}}",
+      "unavailable": "所选知识点已不可用，请恢复手动设置后重新选择。",
+      "allTopics": "全部知识点",
+      "restore": "恢复手动设置",
+      "noItems": "没有匹配的题目。可调整筛选条件，或导入相关练习。"
+    },
     "tools": {
       "bank": "练习题库",
       "generate": "生成练习",
@@ -2061,324 +2045,6 @@
       "laterHint": "也可稍后在「设置 → 通用」中随时下载。"
     }
   },
-  "research": {
-    "title": "科研论文工作台",
-    "desc": "多源检索学术文献、管理本地论文库与科研课题、运行精读/对比/综述/审稿 Skills 并探索引文图谱。",
-    "tabs": {
-      "search": "论文检索",
-      "library": "文献库",
-      "projects": "科研课题"
-    },
-    "search": {
-      "queryPlaceholder": "输入论文标题、关键词、DOI（如 10.1145/...）或 arXiv ID（如 1706.03762）…",
-      "submit": "检索文献",
-      "searching": "正在检索…",
-      "providersLabel": "检索数据源",
-      "yearFrom": "起始年份",
-      "yearTo": "截止年份",
-      "openAccessOnly": "仅看 OA 全文",
-      "sortOptions": {
-        "relevance": "相关度",
-        "citations": "引用数",
-        "year": "发表年份"
-      },
-      "s2KeyBtn": "S2 API Key",
-      "s2KeyConfigured": "已配置",
-      "s2KeyUnconfigured": "可选",
-      "s2KeyTitle": "Semantic Scholar API Key（可选）",
-      "s2KeyDesc": "配置后可获得更高的 Semantic Scholar 并发配额；密钥仅保存在本机系统钥匙串中。",
-      "s2KeyPlaceholder": "输入 Semantic Scholar API Key…",
-      "s2KeyClear": "清除 Key",
-      "s2KeySaved": "Semantic Scholar API Key 已保存",
-      "s2KeyCleared": "Semantic Scholar API Key 已清除",
-      "empty": "未检索到匹配的论文，可尝试更换关键词或放宽年份/OA 条件。",
-      "citationsCount": "引用 {{count}}",
-      "referencesCount": "参考 {{count}}",
-      "openAccessBadge": "Open Access",
-      "inLibraryBadge": "已在文献库",
-      "bookmark": "收藏到文献库",
-      "bookmarked": "已收藏",
-      "ingestPdf": "下载并解析 PDF",
-      "ingesting": "正在导入 PDF…",
-      "downloadingProgress": "正在下载 {{pct}}%",
-      "downloadingBytes": "已下载 {{kb}} KB",
-      "importingStage": "{{stage}} ({{done}}/{{total}})",
-      "openReader": "打开阅读器",
-      "openExternal": "打开原文链接",
-      "providerOk": "{{provider}} ({{count}})",
-      "providerFailed": "{{provider}} 不可用"
-    },
-    "library": {
-      "importBtn": "导入文献",
-      "exportCitations": "导出引用 ({{count}})",
-      "viewCard": "卡片视图",
-      "viewList": "列表视图",
-      "searchPlaceholder": "搜索标题、作者、摘要、DOI 或 arXiv ID…",
-      "allProjects": "全部课题",
-      "allStatuses": "全部阅读状态",
-      "tagPlaceholder": "按标签筛选…",
-      "hasPdfOnly": "仅看已入库 PDF",
-      "totalCount": "共 {{count}} 篇文献",
-      "showingRange": "第 {{start}}–{{end}} 条，共 {{total}} 篇",
-      "pageOf": "第 {{current}} / {{total}} 页",
-      "prevPage": "上一页",
-      "nextPage": "下一页",
-      "selectAll": "全选当前页",
-      "deselectAll": "取消全选",
-      "empty": "文献库暂无论文",
-      "emptyDesc": "前往“论文检索”搜索收藏论文，或点击上方“导入文献”导入 DOI / arXiv / BibTeX / RIS / Zotero / 本地 PDF。",
-      "readStatusLabel": "阅读状态",
-      "readStatuses": {
-        "unread": "未读",
-        "skimming": "略读",
-        "reading": "精读中",
-        "finished": "已读完",
-        "revisit": "待重温"
-      },
-      "ratingAria": "评分 {{stars}} 星",
-      "notesCount": "{{count}} 条笔记",
-      "hasPdfBadge": "PDF 就绪",
-      "parseStatusBadge": "解析：{{status}}",
-      "metadataOnlyBadge": "仅元数据",
-      "attachLocalPdf": "关联本地 PDF",
-      "deleteConfirm": "确定从文献库删除论文“{{title}}”？关联笔记与科研课题链接也将移除。",
-      "exportModalTitle": "批量导出文献引用",
-      "exportModalDesc": "已选择 {{count}} 篇论文，请选择目标引文格式。",
-      "exportFormatLabel": "引文格式",
-      "exportFormats": {
-        "bibtex": "BibTeX (.bib)",
-        "ris": "RIS (.ris)",
-        "apa": "APA 7th",
-        "gbt7714": "GB/T 7714-2015"
-      },
-      "copyCitations": "复制引用文本",
-      "copiedCitations": "已复制",
-      "saveCitationsFile": "保存为文件",
-      "citationsSaved": "已保存引文文件：{{path}}",
-      "includeNotes": "附带标签、TL;DR 与阅读批注（BibTeX annote / RIS N1）",
-      "pushZoteroBtn": "推送至 Zotero",
-      "pushingZotero": "推送中…",
-      "pushZoteroSuccess": "已通过本地 Connector 推送 {{count}} 篇文献至 Zotero Desktop。",
-      "pushZoteroOffline": "未检测到运行中的 Zotero Desktop（127.0.0.1:23119），可一键保存兼容 .ris 文件导入：",
-      "saveFallbackRisBtn": "保存 .ris 文件"
-    },
-    "importModal": {
-      "title": "导入学术文献",
-      "tabs": {
-        "identifier": "DOI / arXiv",
-        "bib": "BibTeX / RIS",
-        "zotero": "Zotero 库",
-        "localPdf": "本地 PDF"
-      },
-      "targetProject": "归入科研课题（可选）",
-      "noProject": "仅加入全局文献库",
-      "identifierLabel": "DOI 或 arXiv 标识符",
-      "identifierPlaceholder": "例如 10.1145/3292500.3330919 或 1706.03762 或 https://arxiv.org/abs/1706.03762",
-      "downloadOaPdf": "若存在 Open Access PDF，自动下载并解析全文",
-      "identifierSubmit": "识别并导入",
-      "bibFileBtn": "选择 .bib / .ris 文件",
-      "bibContentLabel": "粘贴 BibTeX 或 RIS 内容",
-      "bibPlaceholder": "@article{vaswani2017attention,\n  title={Attention Is All You Need},\n  author={Vaswani, Ashish and others},\n  year={2017}\n}",
-      "bibFormatHint": "格式提示",
-      "bibFormats": {
-        "auto": "自动识别",
-        "bibtex": "BibTeX",
-        "ris": "RIS"
-      },
-      "bibImportPdfs": "同时导入 Better BibTeX / file 字段附带的本地 PDF",
-      "bibBaseDir": "附件基准目录（相对路径时使用，可选）",
-      "bibBaseDirPlaceholder": "例如 D:\\Papers\\Zotero",
-      "chooseDir": "选择目录",
-      "bibSubmit": "解析并批量导入",
-      "zoteroDirLabel": "Zotero 数据目录（包含 zotero.sqlite）",
-      "zoteroDirPlaceholder": "例如 C:\\Users\\name\\Zotero",
-      "zoteroDetectedBadge": "已自动检测到本地 Zotero 目录",
-      "zoteroInvalidHint": "该目录下未检测到 zotero.sqlite",
-      "zoteroCollectionSelectLabel": "选择分类（含子分类）",
-      "zoteroAllCollections": "全部文库（不限分类）",
-      "zoteroCollectionCount": "{{path}} ({{count}})",
-      "zoteroCollection": "指定 Collection 名称（可选，留空导入全部）",
-      "zoteroCollectionPlaceholder": "例如 Transformer Survey",
-      "zoteroImportPdfs": "同时导入 Zotero storage 中的本地 PDF 附件",
-      "zoteroImportNotes": "同步导入条目笔记与 PDF 高亮批注",
-      "zoteroNotice": "KnowStar 会先创建只读数据库快照，不会锁定或修改正在运行的 Zotero。",
-      "zoteroSubmit": "扫描并导入 Zotero",
-      "localPdfLabel": "选择本地论文 PDF 文件",
-      "localPdfPlaceholder": "点击右侧选择本地 .pdf 文件…",
-      "choosePdf": "选择 PDF",
-      "localPdfSubmit": "导入并解析 PDF",
-      "importing": "正在导入…",
-      "summaryTitle": "批量导入完成",
-      "summaryStats": "新增 {{imported}} 篇 · 去重合并 {{deduplicated}} 篇 · 导入 PDF {{pdfs}} 份 · 跳过 {{skipped}} 篇",
-      "warningsTitle": "导入警告（{{count}}）"
-    },
-    "projects": {
-      "create": "新建科研课题",
-      "edit": "编辑科研课题",
-      "empty": "还没有科研课题",
-      "emptyDesc": "创建一个科研课题，围绕同一研究主题组织核心论文、对比矩阵、文献综述与引文图谱。",
-      "titleLabel": "课题名称",
-      "titlePlaceholder": "例如：大模型推理加速与 Speculative Decoding",
-      "fieldLabel": "研究领域（可选）",
-      "fieldPlaceholder": "例如：Natural Language Processing / Systems",
-      "descLabel": "课题描述与研究问题（可选）",
-      "descPlaceholder": "记录核心研究问题、基线关注点或调研范围…",
-      "tagsLabel": "标签（逗号分隔，可选）",
-      "tagsPlaceholder": "例如：LLM, Inference, Survey",
-      "statusLabel": "课题状态",
-      "statuses": {
-        "active": "进行中",
-        "completed": "已完成",
-        "archived": "已归档"
-      },
-      "paperProgress": "{{finished}} / {{total}} 篇已读完",
-      "openProject": "进入课题工作台",
-      "deleteConfirm": "确定删除科研课题“{{title}}”？文献库中的论文与笔记会保留。",
-      "backToHub": "返回科研工作台",
-      "notFound": "找不到该科研课题",
-      "statsPapers": "收录论文 {{count}} 篇",
-      "statsFinished": "已读完 {{count}} 篇",
-      "statsPdfs": "已入库 PDF {{count}} 份"
-    },
-    "workspace": {
-      "tabs": {
-        "papers": "课题论文",
-        "reading": "深度精读",
-        "synthesis": "对比与综述",
-        "review": "审稿 / 复现 / Idea",
-        "graph": "引文图谱"
-      },
-      "addPaper": "添加文献库论文",
-      "selectLibraryPaper": "从文献库选择论文加入本课题…",
-      "addRole": "论文角色",
-      "addAction": "加入课题",
-      "removeFromProject": "移出课题",
-      "noPapers": "该课题还没有论文",
-      "noPapersDesc": "从上方导入新论文，或从全局文献库添加已有论文到本课题。",
-      "roles": {
-        "core": "核心论文",
-        "baseline": "基线对比",
-        "survey": "综述参考",
-        "related": "相关工作"
-      },
-      "reading": {
-        "selectPaper": "选择要精读的论文",
-        "noSelection": "请先在课题中添加至少一篇论文。",
-        "quickCardBtn": "生成论文速读卡",
-        "threePassBtn": "运行 Keshav 三遍精读",
-        "bilingualBtn": "生成双语精读与公式拆解",
-        "detailLabel": "精读详细度",
-        "tldrTitle": "结构化论文速读卡 (TL;DR)",
-        "tldrEmpty": "尚未生成速读卡，点击“生成论文速读卡”即可自动提炼并持久化保存。",
-        "tldrFields": {
-          "researchQuestion": "研究问题",
-          "coreHypothesis": "核心假设",
-          "methodology": "方法框架",
-          "datasetsAndBaselines": "数据集与基线",
-          "keyFindings": "核心结论",
-          "novelty": "主要创新点",
-          "limitations": "局限性",
-          "codeAndDataLinks": "代码与数据链接"
-        },
-        "artifactsTitle": "已生成科研文档（{{count}}）",
-        "noArtifacts": "暂无科研文档，运行上方任意科研 Skill 后将在此展示。"
-      },
-      "synthesis": {
-        "selectPapersTitle": "选择参与对比 / 综述的论文（当前已选 {{count}} 篇）",
-        "selectAll": "全选",
-        "clearSelection": "清空",
-        "compareHint": "横向对比矩阵需选择 2–50 篇论文。",
-        "runCompare": "生成横向对比矩阵",
-        "citationStyleLabel": "综述参考文献格式",
-        "runReview": "生成主题式文献综述",
-        "compareTableTitle": "可交互对比矩阵",
-        "exportCsv": "导出 CSV",
-        "exportDoc": "导出 MD / DOCX / PDF / LaTeX",
-        "csvExported": "对比矩阵 CSV 已导出：{{path}}",
-        "switchBibPreview": "动态切换并导出选中论文参考文献"
-      },
-      "review": {
-        "selectPaper": "选择目标论文",
-        "peerReviewBtn": "生成顶会审稿报告",
-        "reproBtn": "运行实验复现性审计",
-        "ideaSparkBtn": "生成研究空白与 Idea",
-        "ideaScopeLabel": "Idea 衍生范围",
-        "ideaScopeProject": "基于整个课题（{{count}} 篇）",
-        "ideaScopePaper": "基于当前单篇论文",
-        "simulateRebuttal": "模拟 Rebuttal（AI 助教）",
-        "rebuttalPrompt": "请你扮演顶会审稿人 Reviewer #2 与 Rebuttal 策略顾问，结合当前审稿报告与论文原文，协助我逐条回应审稿意见并打磨 Rebuttal 回复。",
-        "reproTitle": "实验复现性核查清单",
-        "reproProgress": "已完成 {{done}} / {{total}} 项（{{pct}}%）",
-        "reproEmpty": "尚未生成复现性核查清单，点击“运行实验复现性审计”自动提取 8 大维度条目。",
-        "reproStatuses": {
-          "present": "已提供",
-          "partial": "部分缺失",
-          "missing": "缺失"
-        }
-      }
-    },
-    "notes": {
-      "addBtn": "新建页码笔记",
-      "exportMd": "导出笔记 (.md)",
-      "exportSuccess": "已导出科研笔记：{{path}}",
-      "allKinds": "全部类型",
-      "kinds": {
-        "insight": "核心洞见",
-        "method": "方法细节",
-        "question": "疑问待查",
-        "critique": "批判思考",
-        "equation": "公式推导",
-        "todo": "后续实验"
-      },
-      "empty": "暂无科研笔记",
-      "emptyDesc": "在阅读器中划词选择“记科研笔记”，或点击上方按钮记录页码级笔记。",
-      "pageLabel": "第 {{page}} 页",
-      "jumpToPage": "跳转到第 {{page}} 页",
-      "deleteConfirm": "确定删除这条科研笔记？",
-      "generateTldr": "生成速读卡",
-      "tldrSummary": "TL;DR 速读卡"
-    },
-    "graph": {
-      "title": "引文关系图谱",
-      "desc": "可视化课题或论文的参考文献（Cites）与施引文献（Cited By），快速发现并导入关键前序与后续工作。",
-      "fetchBtn": "联网获取 / 刷新引文",
-      "fetching": "正在获取引文…",
-      "cachedAt": "缓存时间：{{time}}",
-      "empty": "暂无引文图谱数据",
-      "emptyDesc": "点击右上角“联网获取 / 刷新引文”，基于 OpenAlex / Semantic Scholar 构建本地可离线浏览的引文网络。",
-      "statuses": {
-        "finished": "已读完",
-        "in_library_pdf": "库中已有 PDF",
-        "metadata_only": "库中仅元数据",
-        "recommended": "推荐外部论文"
-      },
-      "edgeKinds": {
-        "all": "全部关系",
-        "cites": "引用 (Cites)",
-        "cited_by": "被引用 (Cited By)"
-      },
-      "hops": {
-        "all": "全部层级",
-        "one": "仅 1-hop"
-      },
-      "yearMin": "最早年份",
-      "yearMax": "最晚年份",
-      "minCitations": "最少引用数",
-      "bookmarkToProject": "收藏到本课题",
-      "downloadAndIngest": "下载 OA PDF 并解析",
-      "openInLibrary": "已在文献库中"
-    },
-    "stepper": {
-      "progressLabel": "阶段进度：已完成 {{completed}} / {{total}}",
-      "completed": "已完成",
-      "inProgress": "进行中",
-      "notStarted": "待开始",
-      "activeStageTabs": "第 {{stage}} 阶段视图",
-      "allViewsShow": "展开全部视图 (+{{count}})",
-      "allViewsHide": "收起其他视图",
-      "otherStageViews": "其他阶段视图"
-    }
-  },
   "agentsLearning": {
     "socraticHintTrigger": "苏格拉底引导",
     "feynmanTeachBackTrigger": "费曼复述检验",
@@ -2415,167 +2081,6 @@
     "youLabel": "你",
     "turnCount": "第 {{count}} 轮"
   },
-  "researchWorkbench": {
-    "tabs": {
-      "scout": "文献侦察与初筛",
-      "datasets": "数据集规格台账",
-      "results": "实验事实台账",
-      "experiments": "实验矩阵与归因",
-      "manuscript": "手稿与论断审计"
-    },
-    "scout": {
-      "charterTitle": "研究章程与筛选规范",
-      "charterDesc": "定义核心研究问题（RQ）、纳入/排除标准与目标 CS 顶会，用于指导学术文献侦察员与手稿检查器。",
-      "targetVenue": "目标顶会",
-      "charterStatus": "章程状态",
-      "statusDraft": "草稿",
-      "statusLocked": "已锁定",
-      "saveCharter": "保存章程",
-      "charterSaved": "研究章程已保存。",
-      "rqLabel": "核心研究问题 (RQ)",
-      "rqPlaceholder": "例如：块稀疏注意力算子如何在不损失精度的前提下降低长上下文解码延迟？",
-      "inclusionLabel": "纳入标准 (Inclusion)",
-      "inclusionPlaceholder": "例如：2022–2026 年发表、在长上下文基准上给出实证延迟与精度数据的论文",
-      "exclusionLabel": "排除标准 (Exclusion)",
-      "exclusionPlaceholder": "例如：无实证实验的纯观点短评、非相关领域文献",
-      "subQuestionsLabel": "子问题（每行一条）",
-      "subQuestionsPlaceholder": "RQ1：显存带宽与计算吞吐权衡\nRQ2：硬件算子融合效率",
-      "scopeInLabel": "研究边界（包含）",
-      "scopeOutLabel": "研究边界（排除）",
-      "hypothesesLabel": "可检验假设（每行一条或 JSON）",
-      "hypothesesPlaceholder": "H1：块稀疏路由在 128k 预填充阶段降低延迟 >=30%，精度损失 <0.5%",
-      "protocolLabel": "实验协议（JSON 或要点说明）",
-      "protocolPlaceholder": "{\"datasets\": [\"LongBench\"], \"baselines\": [\"FlashAttention-3\"], \"ablations\": [\"random-routing\"]}",
-      "invalidHypothesesJson": "假设 (Hypotheses) 字段的 JSON 语法无效。",
-      "invalidProtocolJson": "实验协议 (Protocol) 必须是合法的 JSON 对象。",
-      "prismaTitle": "学术文献侦察员与 PRISMA 初筛",
-      "prismaDesc": "多源自适应检索 + 引文滚雪球，在人工审批检查点（HITL）暂停等待研究者最终裁决。",
-      "scoutPromptPlaceholder": "可选：补充检索方向或关键词要求…",
-      "runScoutBtn": "运行学术文献侦察员",
-      "scoutPausedNotice": "文献侦察员已记录 {{count}} 条候选文献，并暂停在 HITL PRISMA 检查点等待您审批。",
-      "hitlBannerTitle": "等待人工审批 PRISMA 文献筛选提案",
-      "awaitingApprovalBadge": "待审批",
-      "approvalNotePlaceholder": "可选审批备注…",
-      "approvePrismaBtn": "批准并落库 PRISMA 裁决",
-      "cancelCheckpointBtn": "取消检查点",
-      "checkpointApprovedNotice": "已以人工身份确认 {{count}} 条筛选裁决，并自动初始化 {{seeded}} 条证据矩阵记录。",
-      "checkpointCancelledNotice": "已取消文献侦察审批检查点。",
-      "filterAll": "全部",
-      "stages": {
-        "candidate": "候选",
-        "ta_in": "初筛纳入",
-        "ta_out": "初筛排除",
-        "ft_in": "全文纳入",
-        "ft_out": "全文排除"
-      },
-      "noScreeningCandidates": "暂无筛选候选记录。点击上方“运行学术文献侦察员”自动检索并生成 PRISMA 初筛提案。",
-      "colPaper": "论文",
-      "colProvenance": "检索来源",
-      "colStage": "PRISMA 阶段",
-      "colReason": "筛选理由",
-      "colActions": "操作",
-      "evidenceTitle": "结构化论文证据矩阵",
-      "evidenceDesc": "跨已纳入论文结构化对比研究问题、方法、数据集、基线、局限性与偏倚风险。",
-      "addEvidenceBtn": "新增证据行",
-      "editingEvidenceFor": "正在编辑证据",
-      "verifiedByHuman": "已由研究者人工复核",
-      "verifiedBadge": "已人工复核",
-      "noEvidenceRows": "暂无结构化证据记录。批准 PRISMA 候选文献或手动添加即可建立证据矩阵。",
-      "colProblem": "研究问题",
-      "colMethod": "核心方法",
-      "colDatasets": "数据集",
-      "colBaselines": "基线对比",
-      "colLimitations": "局限性",
-      "colAssumptions": "前提假设",
-      "colRiskOfBias": "偏倚风险"
-    },
-    "results": {
-      "title": "确定性实验结果事实台账",
-      "desc": "基于 SHA-256 校验的数值注册表（`{{fact:N###}}`），彻底杜绝模型编造指标与表格/正文数值漂移。",
-      "importFileBtn": "导入 CSV / JSON 文件",
-      "pasteImportBtn": "粘贴 CSV / JSON",
-      "addFactBtn": "手动添加事实",
-      "pasteModalTitle": "从 CSV / TSV / JSON 文本导入实验结果事实",
-      "sourceFilePlaceholder": "来源文件名（如 eval_main.csv）",
-      "pastePlaceholder": "metric,value,uncertainty,unit,condition,status\nTop-1 Accuracy,94.2,±0.3,%,ImageNet-1K,observed",
-      "importSubmitBtn": "确定性解析并计算 SHA-256 入库",
-      "importSuccess": "已从 {{source}} 成功导入 {{count}} 条实验事实",
-      "filterAll": "全部",
-      "statuses": {
-        "observed": "实测 (Observed)",
-        "null": "空值 (Null)",
-        "pending": "待测 (Pending)"
-      },
-      "searchPlaceholder": "按编号、指标、实验条件筛选…",
-      "empty": "暂无实验结果事实。点击上方导入 CSV/JSON 实验结果或手动添加。",
-      "colCode": "事实占位符",
-      "colMetric": "指标",
-      "colValue": "数值",
-      "colCondition": "条件 / 分割",
-      "colStatus": "状态",
-      "colProvenance": "来源与 SHA-256",
-      "colActions": "编辑",
-      "uncertaintyLabel": "不确定度",
-      "unitLabel": "单位",
-      "copyTokenTitle": "点击复制占位符"
-    },
-    "manuscript": {
-      "runLinterBtn": "运行零 Token Rust 手稿检查器",
-      "runAuditorBtn": "运行独立论断与引用审计官",
-      "forceRecheck": "强制复检未变动论断",
-      "exportVenueBtn": "导出 {{venue}} LaTeX / PDF",
-      "sectionsTitle": "手稿章节树",
-      "newSectionBtn": "新建章节",
-      "noSections": "暂无手稿章节。",
-      "blockingClaimsHint": "包含未支持或冲突论断",
-      "creatingSection": "新建手稿章节",
-      "selectOrCreateSection": "选择或创建章节",
-      "editorHint": "使用 {{fact:N###}} 绑定实测数据，[claim:C1] 标注显式论断，\\cite{key} 或 [[cite:chunkId|p.N]] 插入引用。",
-      "saveSectionBtn": "保存章节",
-      "sectionSaved": "章节已保存（版本 v{{version}}）。",
-      "deleteConfirm": "确定删除手稿章节「{{title}}」吗？该操作不可撤销。",
-      "discardConfirmTitle": "放弃未保存的手稿修改？",
-      "discardConfirmDesc": "当前章节存在未保存的编辑内容，切换或新建章节将丢失这些修改。",
-      "createFirstSection": "创建第一个章节",
-      "titleLabel": "章节标题",
-      "slugLabel": "标识 (Slug)",
-      "statusLabel": "状态",
-      "parentLabel": "父章节",
-      "topLevel": "顶层章节",
-      "orderLabel": "排序",
-      "statuses": {
-        "outline": "大纲",
-        "draft": "草稿",
-        "audited": "已审计",
-        "locked": "已锁定"
-      },
-      "insertFactChips": "一键插入已验证实验事实",
-      "draftMdLabel": "Markdown / LaTeX 正文",
-      "draftPlaceholder": "[claim:C1] 我们的方法在 ImageNet-1K 上达到了 {{fact:N001}} 的准确率 \\cite{vaswani2017attention}。",
-      "glossaryLabel": "本节术语表 / 缩写定义（每行一条 `缩写: 全称`）",
-      "lintReportTitle": "确定性 Rust 手稿检查报告",
-      "lintZeroTokenDesc": "零 LLM 消耗检查断链引用、未绑定数值、表格/正文漂移、未定义缩写及顶会 Checklist。",
-      "lintErrors": "错误",
-      "lintWarnings": "警告",
-      "lintInfo": "提示",
-      "lintClean": "所有确定性手稿规则检查均已通过！",
-      "auditsTitle": "独立论断与引用审计台账",
-      "auditsDesc": "严格只读对抗式核验结果（零正文修改权限）。",
-      "deltaStats": "提取 {{extracted}} 条 · 本次核验 {{delta}} 条 · 跳过未变动 {{skipped}} 条",
-      "auditorCompleteNotice": "论断与引用审计官已完成：核验 {{delta}} 条变更论断（跳过 {{skipped}} 条未变动论断）。",
-      "auditorSkippedAllNotice": "全部 {{skipped}} 条论断均已命中已校验 SHA-256 缓存（消耗 0 LLM Token）。",
-      "noAudits": "暂无论断审计记录。点击上方“运行独立论断与引用审计官”发起对抗式核验。",
-      "verdicts": {
-        "supported": "证据充分",
-        "overclaimed": "表述过度",
-        "unsupported": "缺乏支持",
-        "contradicted": "与证据冲突",
-        "unverified": "尚未核验"
-      },
-      "updatedWhileEditing": "已保存新版本，保留了你的后续编辑。请核对后再保存。",
-      "compareSaved": "查看已保存版本"
-    }
-  },
   "p2Learning": {
     "diagnosticianBadge": "错因深度诊治师",
     "deepDiagnoseBtn": "错因深度诊治",
@@ -2600,75 +2105,6 @@
     "inputPlaceholderDiagnostician": "请说说当时为什么这样想，或用修复后的不变规律做一步验证……",
     "transferDefenseBadge": "迁移答辩模式",
     "inputPlaceholderDefense": "请陈述跨知识点综合思路、指出推导漏洞所在步骤并给出反例……"
-  },
-  "p2Research": {
-    "drafter": {
-      "focusPlaceholder": "可选起草重点（如：结合 N001 对比 BSR 与 FlashAttention-3 的延迟收益）…",
-      "draftSectionBtn": "实证起草本节",
-      "drafting": "正在实证起草…",
-      "draftSuccessNotice": "实证草稿已落库（v{{version}}），{{claims}} 条论断已严格重置为 unverified 待独立审计。",
-      "summaryTitle": "实证起草摘要",
-      "unverifiedResetHint": "{{claims}} 条 [claim:C#] 标记已重置为未核验，请运行独立论断与引用审计官核验。",
-      "lockedSectionHint": "当前章节已锁定（Locked）。如需 AI 起草或润色，请先切换状态并保存解锁。"
-    },
-    "polish": {
-      "polishSectionBtn": "守恒校验润色",
-      "polishing": "正在去 AI 味润色与守恒校验…",
-      "passedBadge": "守恒校验通过",
-      "passedNotice": "守恒校验润色已应用（v{{version}}）：所有引用、事实、论断、公式与实验数字均原样保留。",
-      "passedCounts": "完整守恒：{{cites}} 分块引用 · {{bibs}} 文献键 · {{facts}} 实验事实 · {{claims}} 论断 · {{math}} 公式 · {{nums}} 数值",
-      "retriesLabel": "自动修复重试：{{count}} 次",
-      "rejectedTitle": "守恒校验润色已强拦截（原草稿未覆盖）",
-      "rejectedDesc": "经自动修复重试后仍有 {{count}} 项守恒标记或数值丢失/篡改，系统已物理拒绝覆盖原章节。",
-      "candidatePreviewToggle": "查看被拦截的候选润色文本",
-      "violationFormat": "[{{category}}] {{message}}"
-    },
-    "designAdvisor": {
-      "title": "研究设计顾问：RQ 聚焦 / 红队协议审查",
-      "desc": "预注入研究章程、文献证据基线/局限与精读笔记。RQ 聚焦使用 Main 模型；红队协议审查升级为 Reasoner 模型。",
-      "modeScoping": "RQ 聚焦（苏格拉底 · Main）",
-      "modeRedTeam": "红队协议审查（Reasoner）",
-      "promptPlaceholder": "输入研究聚焦问题，或指定要攻击检查的基线、消融实验与数据泄露风险…",
-      "runBtn": "运行研究设计顾问",
-      "running": "正在审查研究设计…",
-      "roleBadge": "模型角色：{{role}}",
-      "patchAppliedBadge": "章程补丁已应用",
-      "charterLockedBadge": "章程已锁定（仅作建议）",
-      "noPatchBadge": "仅顾问建议（无补丁）",
-      "critiqueTitle": "研究设计审查与在先文献笔记",
-      "proposedPatchTitle": "结构化章程修改提案",
-      "appliedNotice": "研究设计顾问已完成（{{mode}}），已更新草稿状态的研究章程。",
-      "lockedNotice": "研究设计顾问已完成（{{mode}}）。研究章程已锁定，修改提案仅以非写入建议返回。",
-      "completedNotice": "研究设计顾问已完成（{{mode}}）。"
-    }
-  },
-  "p2Providers": {
-    "names": {
-      "arxiv": "arXiv",
-      "dblp": "DBLP",
-      "openalex": "OpenAlex",
-      "semantic_scholar": "Semantic Scholar",
-      "crossref": "Crossref",
-      "pubmed": "PubMed",
-      "biorxiv": "bioRxiv"
-    },
-    "presets": {
-      "csDefault": "CS 顶会默认",
-      "toggleBiomed": "+ 生物医学",
-      "biomedActive": "已启生物医学"
-    },
-    "idleHint": "输入关键词或研究主题，同时在 arXiv、DBLP、OpenAlex、Semantic Scholar、Crossref、PubMed 与 bioRxiv 检索并自动去重。",
-    "yearFilterHint": "OpenAlex、Semantic Scholar、PubMed 与 bioRxiv 支持服务端年份筛选；arXiv、DBLP、Crossref 自动本地过滤。",
-    "importModal": {
-      "tabSearch": "多源检索",
-      "queryPlaceholder": "跨 DBLP、arXiv、OpenAlex、PubMed、bioRxiv 检索论文…",
-      "searchBtn": "检索",
-      "searching": "检索中…",
-      "importBtn": "导入",
-      "importedBadge": "已导入",
-      "emptyHint": "所选数据源中未检索到匹配的论文。",
-      "idleHint": "直接跨学术数据源检索并将选中的论文一键导入文献库或当前课题。"
-    }
   },
   "quickAppearance": {
     "triggerLabel": "外观",
@@ -2702,8 +2138,6 @@
       "courses": "课程",
       "materials": "学习资料（直达阅读器）",
       "rag": "全文与语义片段（直达页码）",
-      "papers": "学术论文",
-      "researchProjects": "科研课题",
       "artifacts": "生成文档与笔记",
       "mistakes": "错题本",
       "skills": "技能与工作流"
@@ -2712,7 +2146,7 @@
       "searching": "正在全库语义检索…",
       "pageBadge": "第 {{page}} 页",
       "pageRangeBadge": "第 {{start}}-{{end}} 页",
-      "hint": "输入至少 2 个字符可检索全库语义片段、论文、文档与错题"
+      "hint": "输入至少 2 个字符可检索学习资料、笔记与错题"
     },
     "actions": {
       "quickClip": "打开快速剪藏（Markdown / 网页链接）",
@@ -2728,18 +2162,15 @@
   "agentMemory": {
     "triggerBtn": "智能体记忆",
     "modalTitle": "跨会话分层智能体记忆账本",
-    "modalSubtitle": "持久化保存已确认研究假设、数据集规范、薄弱知识画像与个人偏好，跨会话自动注入 KV 稳定后缀。",
+    "modalSubtitle": "记录薄弱知识点、学习心得和个人偏好，方便助教在后续会话中提供有针对性的帮助。",
     "scopes": {
       "global": "全局记忆",
-      "course": "课程记忆",
-      "research_project": "课题记忆"
+      "course": "课程记忆"
     },
     "categories": {
       "all": "全部分类",
-      "hypothesis": "研究假设",
-      "dataset_spec": "数据集规范",
       "weakness_profile": "薄弱点画像",
-      "finding": "实证发现",
+      "finding": "学习心得",
       "preference": "习惯偏好",
       "constraint": "边界约束"
     },
@@ -2754,17 +2185,17 @@
     "savedNotice": "智能体记忆已保存。",
     "deletedNotice": "该条记忆已删除。",
     "emptyTitle": "暂无智能体记忆条目",
-    "emptyDesc": "智能体在诊断薄弱规则、聚焦研究假设或固化数据集规范后会自动沉淀记忆，你也可以手动新增。",
+    "emptyDesc": "助教会记录需要巩固的知识点和学习偏好，你也可以手动添加。",
     "formTitleCreate": "新增分层智能体记忆",
     "formTitleEdit": "编辑智能体记忆",
     "scopeLabel": "作用域",
     "scopeIdLabel": "作用域 ID",
-    "scopeIdPlaceholder": "例如课题 ID 或课程 ID（全局留空）",
+    "scopeIdPlaceholder": "课程 ID（全局留空）",
     "categoryLabel": "记忆分类",
     "keyLabel": "记忆唯一键 (Key)",
     "keyPlaceholder": "例如：h1_sparse_routing_latency",
     "contentLabel": "记忆内容",
-    "contentPlaceholder": "填写跨会话需要持续遵循的假设结论、数据集约束或学习盲区规则…",
+    "contentPlaceholder": "填写需要助教记住的学习难点、习惯或偏好…",
     "confidenceLabel": "置信度 ({{pct}}%)",
     "pinLabel": "置顶优先注入",
     "pinnedBadge": "已置顶",
@@ -2774,172 +2205,10 @@
     "accessCount": "召回 {{count}} 次"
   },
   "epistemic": {
-    "explorationShort": "发散探索轨",
-    "groundedShort": "证据强约束轨",
-    "explorationDesc": "鼓励跨学科类比与大胆猜想，未证实推论自动标记 [待验证假设]，同时物理拦截伪造 DOI 与虚假引用 ID。",
-    "groundedDesc": "零容忍溯源核验：所有文献引述必须绑定真实文献块/DOI，所有实验指标必须绑定 observed 实验事实 {{fact:N###}}。",
-    "inspectorBtn": "防幻觉校验器",
-    "inspectorTitle": "双轨认知防幻觉契约核验",
-    "quickCheckPlaceholder": "粘贴待校验的科研段落（含 [[cite:...]]、DOI 或 {{fact:N###}}）以执行确定性核验…",
-    "validateBtn": "立即核验",
-    "validating": "核验中…",
-    "passedBadge": "契约校验通过",
-    "blockedBadge": "发现 {{errors}} 项违规",
-    "warningsBadge": "{{warnings}} 项提醒",
-    "noViolations": "未检测到伪造标识符、断链引用或未绑定实测指标。",
-    "sanitizedPreviewLabel": "清洗/标注后安全文本"
-  },
-  "researchStages": {
-    "navAriaLabel": "五阶段科研推进导航",
-    "stage1": {
-      "num": "①",
-      "title": "选题与文献",
-      "short": "① 选题与文献",
-      "desc": "多源检索、文献池纳管、精读卡片、对比矩阵与引文网络"
-    },
-    "stage2": {
-      "num": "②",
-      "title": "定方向（宪章）",
-      "short": "② 定方向（宪章）",
-      "desc": "锁定核心研究问题 RQ、可证伪假设、PRISMA 筛选与红队协议审查"
-    },
-    "stage3": {
-      "num": "③",
-      "title": "数据集构建",
-      "short": "③ 数据集构建",
-      "desc": "数据源溯源、标注 Schema、分层防泄漏划分与偏倚质量审计"
-    },
-    "stage4": {
-      "num": "④",
-      "title": "实验与事实",
-      "short": "④ 实验与事实",
-      "desc": "SHA-256 确定性事实台账、算力公平基线/消融矩阵与统计显著性归因"
-    },
-    "stage5": {
-      "num": "⑤",
-      "title": "写作与审计",
-      "short": "⑤ 写作与审计",
-      "desc": "章节实证起草、零 Token Linter、守恒润色与隔离式论断引文审计"
-    },
-    "subViewsLabel": "当前阶段视图",
-    "kpiPapers": "文献 {{total}} · 全文 {{pdfs}}",
-    "kpiCharterLocked": "宪章已锁定",
-    "kpiCharterDraft": "宪章草稿",
-    "kpiDatasets": "数据集 {{validated}}/{{total}} 已校验",
-    "kpiFacts": "实测事实 {{observed}} · 实验方案 {{plans}}",
-    "kpiClaims": "已核验论断 {{supported}}/{{total}}",
-    "launchScoutCta": "一键文献侦察",
-    "launchAdvisorCta": "一键方案顾问",
-    "launchDatasetCta": "运行数据集架构师",
-    "launchExperimentCta": "运行实验分析师",
-    "launchAuditorCta": "运行引文审计官"
-  },
-  "researchDataset": {
-    "title": "数据集架构与策展规格台账",
-    "desc": "结构化管理基准与自建数据集的溯源许可、字段 Schema、防泄漏划分策略与偏倚审计；冻结（Frozen）状态受物理写保护。",
-    "architectCardTitle": "数据集架构师智能体 (Dataset Architect)",
-    "architectCardDesc": "结合研究宪章与已纳入论文证据，设计数据采集/标注规范、分层防污染切分与去重核查清单，自动写入下方台账。",
-    "focusPlaceholder": "输入数据集设计目标（如：构建 128K 长上下文代码推理评测集，设计时间截断与 n-gram 去污染方案）…",
-    "runArchitectBtn": "运行数据集架构师",
-    "runningArchitect": "正在规划数据集架构…",
-    "architectDoneNotice": "数据集架构师已完成运行，当前共维护 {{count}} 份数据集规格。",
-    "architectSummaryTitle": "数据集架构师分析与策展报告",
-    "newSpecBtn": "新建数据集规格",
-    "emptyTitle": "暂无数据集规格记录",
-    "emptyDesc": "点击“运行数据集架构师”自动生成，或点击“新建数据集规格”手动登记基准/自建语料规范。",
-    "roles": {
-      "primary": "主训练/核心集",
-      "benchmark": "公开基准集",
-      "synthetic": "合成增强集",
-      "evaluation": "独立评测集"
-    },
-    "statuses": {
-      "draft": "草稿 (Draft)",
-      "validated": "已校验 (Validated)",
-      "frozen": "已冻结锁定 (Frozen)"
-    },
-    "frozenGuardHint": "已冻结规格受确定性防篡改保护：普通保存与智能体均无法改写，需先人工确认单独解冻为已校验后方可另行编辑。",
-    "unfreezeBtn": "解冻为已校验",
-    "freezeBtn": "冻结锁定规格",
-    "unfrozenNotice": "数据集规格“{{name}}”已解冻为已校验状态，现在可以另行编辑字段。",
-    "unfreezeConfirmTitle": "解冻数据集规格",
-    "unfreezeConfirmDesc": "确定将数据集规格“{{name}}”解冻为已校验（Validated）吗？解冻操作仅变更锁定状态，任何字段修改均须在解冻后另行提交。",
-    "formCreateTitle": "新建数据集规格",
-    "formEditTitle": "编辑数据集规格",
-    "nameLabel": "数据集名称",
-    "namePlaceholder": "例如：LongCodeBench-128K",
-    "roleLabel": "数据集角色",
-    "statusLabel": "生命周期状态",
-    "provenanceLabel": "数据来源与采集溯源",
-    "provenancePlaceholder": "例如：GitHub 2025-Q4 宽松许可仓库提交记录（排除 Star > 500 常见训练库）",
-    "sampleSizeLabel": "目标样本规模",
-    "sampleSizePlaceholder": "例如：12,500 条样本（评测集 1,500 条）",
-    "licenseLabel": "开源协议 / 授权许可",
-    "licensePlaceholder": "例如：Apache-2.0 / CC-BY-4.0",
-    "schemaLabel": "字段 Schema (JSON)",
-    "schemaPlaceholder": "{\"input_context\": \"string (<=128k tokens)\", \"reference_patch\": \"diff\", \"unit_tests\": \"string[]\"}",
-    "splitLabel": "划分与分组防泄漏策略 (JSON)",
-    "splitPlaceholder": "{\"train\": 0.8, \"val\": 0.1, \"test\": 0.1, \"groupBy\": \"repo_owner\", \"temporalCutoff\": \"2025-10-01\"}",
-    "leakageLabel": "防污染与泄漏检查清单（每行一项或 JSON 数组）",
-    "leakagePlaceholder": "13-gram 精确去重与 MinHash 近似去重\n按仓库与作者隔离训练/测试集\n剔除评测基准题干重叠样本",
-    "qualityRubricLabel": "标注与质量评分准则",
-    "qualityRubricPlaceholder": "例如：双盲可运行单元测试通过 + Cohen's κ >= 0.82",
-    "biasNotesLabel": "选择偏倚与伦理局限说明",
-    "biasNotesPlaceholder": "例如：以 Python/Rust 为主，低资源语言覆盖率有限",
-    "invalidJsonError": "Schema 或划分策略的 JSON 格式无效，请检查括号与引号。",
-    "savedNotice": "数据集规格“{{name}}”已保存。",
-    "deletedNotice": "数据集规格已删除。",
-    "deleteConfirmTitle": "删除数据集规格",
-    "deleteConfirmDesc": "确定删除数据集规格“{{name}}”吗？此操作不可撤销。"
-  },
-  "researchExperiment": {
-    "title": "实验矩阵、显著性方案与实证归因台账",
-    "desc": "对齐研究宪章假设，规划算力公平基线与组件消融矩阵，强制绑定 SHA-256 实验事实编号 {{fact:N###}}，杜绝编造 p 值与指标增幅。",
-    "analystCardTitle": "实验矩阵与实证分析师 (Experiment Analyst · Reasoner)",
-    "analystCardDesc": "交叉核验数据集规格与 SHA-256 实验事实台账，设计多随机种子统计检验协议，并对实测异常或负向结果进行归因分析。",
-    "focusPlaceholder": "输入实验设计或实证归因重点（如：围绕 H1 设计块大小消融实验，并结合 N001/N002 分析长序列吞吐拐点）…",
-    "runAnalystBtn": "运行实验分析师",
-    "runningAnalyst": "正在推演实验矩阵与核验事实…",
-    "analystDoneNotice": "实验分析师已完成运行，当前共维护 {{count}} 份实验方案与实证报告。",
-    "analystSummaryTitle": "实验分析师推演摘要",
-    "newPlanBtn": "新建实验方案",
-    "emptyTitle": "暂无实验矩阵与实证方案",
-    "emptyDesc": "点击“运行实验分析师”基于宪章与事实台账生成，或手动创建基线/消融实验矩阵。",
-    "statuses": {
-      "planned": "已规划 (Planned)",
-      "running": "运行中 (Running)",
-      "analyzed": "已分析 (Analyzed)",
-      "verified": "已核验 (Verified)"
-    },
-    "formCreateTitle": "新建实验矩阵与实证方案",
-    "formEditTitle": "编辑实验矩阵与实证方案",
-    "titleLabel": "实验方案标题",
-    "titlePlaceholder": "例如：主对比实验与块大小稀疏消融 (H1/H2)",
-    "hypothesisRefLabel": "关联宪章假设",
-    "hypothesisRefPlaceholder": "例如：H1（128K 预填充延迟降低 >=30%，精度损失 <0.5%）",
-    "statusLabel": "实验状态",
-    "baselinesLabel": "对比基线列表（每行一项或 JSON 数组）",
-    "baselinesPlaceholder": "FlashAttention-3 (FP16, 同算力预算)\nRingAttention\nMInference 1.0",
-    "ablationsLabel": "组件消融矩阵（每行一项或 JSON 数组）",
-    "ablationsPlaceholder": "w/o 动态路由门控（退化为均匀局部块）\n块大小 B ∈ {32, 64, 128} 敏感性扫描",
-    "metricsLabel": "评估指标（每行一项或 JSON 数组）",
-    "metricsPlaceholder": "TTFT 预填充延迟 (ms)\nPass@1 准确率 (%)\n峰值显存占用 (GiB)",
-    "statsLabel": "统计显著性与多种子协议 (JSON)",
-    "statsPlaceholder": "{\"seeds\": [42, 1337, 2026], \"test\": \"Paired bootstrap (n=10000)\", \"alpha\": 0.05}",
-    "boundFactsLabel": "绑定 SHA-256 实验事实编号",
-    "noFactsHint": "事实台账中暂无记录，可切换到“实验事实台账”子视图导入 CSV/JSON 实验结果。",
-    "interpretationLabel": "实证解读（Markdown，引用 {{fact:N###}}）",
-    "interpretationPlaceholder": "实测表明在 128K 序列下我们的方法达到 {{fact:N001}}，较基线显著提升；待测项标记为 [待实测]。",
-    "anomalyNotesLabel": "异常现象与失败模式归因",
-    "anomalyNotesPlaceholder": "例如：当序列 <4K 时路由索引开销占主导，无显著加速收益",
-    "invalidStatsJsonError": "统计检验协议必须是合法的 JSON 对象。",
-    "savedNotice": "实验方案“{{title}}”已保存。",
-    "deletedNotice": "实验方案已删除。",
-    "deleteConfirmTitle": "删除实验方案",
-    "deleteConfirmDesc": "确定删除实验方案“{{title}}”吗？此操作不可撤销。",
-    "baselinesBadge": "基线 {{count}}",
-    "ablationsBadge": "消融 {{count}}",
-    "boundFactsBadge": "绑定事实 {{count}}"
+    "explorationShort": "发散探索",
+    "groundedShort": "依据资料",
+    "explorationDesc": "用类比和例子拓展思路，并标注需要进一步验证的推断。",
+    "groundedDesc": "围绕已有学习资料作答，说明依据，在信息不足时指出缺口。"
   },
   "reviewStudio": {
     "title": "复习文档工作台",
@@ -2983,49 +2252,6 @@
     "thinkingCollapse": "收起",
     "liveToolsLabel": "实时工具调用",
     "toolRunning": "执行中…",
-    "toolDone": "已完成",
-    "toolError": "失败",
-    "toolDenied": "已拦截",
-    "liveOutputLabel": "实时输出",
     "waitingForTokens": "正在等待模型响应…"
-  },
-  "researchFlow": {
-    "shortcuts": {
-      "importSubmitHint": "Ctrl/⌘+Enter 快速导入",
-      "importKeyBadge": "Ctrl/⌘+Enter",
-      "scoutLegendLabel": "键盘速筛",
-      "scoutNavigate": "↑/↓ 或 J/K 切换条目",
-      "scoutTaIn": "1 / I 题摘纳入",
-      "scoutTaOut": "2 / E 题摘排除",
-      "scoutFtIn": "3 / F 全文纳入",
-      "scoutFtOut": "4 / X 全文排除",
-      "manuscriptSaveHint": "保存章节 (Ctrl/⌘+S)",
-      "manuscriptSaveKeyBadge": "Ctrl/⌘+S",
-      "manuscriptLintHint": "运行确定性检查 (Ctrl/⌘+Shift+L)",
-      "manuscriptLintKeyBadge": "Ctrl/⌘+Shift+L"
-    },
-    "handoffs": {
-      "deepReadInProject": "进入精读",
-      "peerReviewInProject": "同行审稿",
-      "viewInPapersPool": "课题文献池",
-      "openProjectWorkspace": "在课题中打开",
-      "jumpToSection": "定位到章节",
-      "jumpToSectionLine": "跳至第 {{line}} 行",
-      "locateClaimInDraft": "在草稿中定位",
-      "openFactInResults": "核查事实 {{code}}",
-      "openResultsLedger": "打开事实台账",
-      "openCharterInScout": "打开研究章程",
-      "bindInExperiments": "绑定到实验方案",
-      "focusedFactBanner": "已通过跨阶段深链聚焦事实 {{code}}",
-      "clearFocus": "取消高亮"
-    },
-    "stepper": {
-      "synthesisDocsBadge": "综述/矩阵 {{count}}",
-      "reviewDocsBadge": "审稿/灵感 {{count}}",
-      "awaitingTriageBadge": "待筛 {{count}}",
-      "evidenceRowsBadge": "证据卡 {{count}}",
-      "frozenDatasetsBadge": "已冻结 {{count}}",
-      "manuscriptSectionsBadge": "章节 {{count}}"
-    }
   }
 }

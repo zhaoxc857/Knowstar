@@ -297,7 +297,7 @@ fn load_mistake_kp_ids(
              WHERE {kp_filter}
                AND kp.id IN ({placeholders})
                AND kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
+               AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)"
         );
         let mut stmt = conn.prepare(&sql)?;
@@ -392,7 +392,7 @@ pub(crate) const MISTAKE_MATERIAL_SQL: &str = "COALESCE(
 fn mistake_scope_sql(filter: &MistakeListFilter) -> AppResult<(String, Vec<SqlValue>)> {
     let mut clauses = vec![
         "m.deleted_at IS NULL".to_string(),
-        "c.deleted_at IS NULL".to_string(),
+        "c.deleted_at IS NULL AND c.is_implicit <> 2".to_string(),
         "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
         "(q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)".to_string(),
         "(kp.id IS NOT NULL OR q_raw.material_id IS NOT NULL OR m.question_id IS NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = m.question_id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = m.question_id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))".to_string(),
@@ -733,7 +733,7 @@ pub(crate) async fn mistake_create_from_image_scoped(
     }
     if course_id == crate::db::RESEARCH_LIBRARY_COURSE_ID {
         return Err(AppError::invalid_input(
-            "Cannot create study mistakes in system Research Library container",
+            "Select a study course to record mistakes",
         ));
     }
     let image_input = req.image_path.trim().to_string();
@@ -767,7 +767,7 @@ pub(crate) async fn mistake_create_from_image_scoped(
             None => return Err(AppError::course_not_found(&course_id)),
             Some(2) => {
                 return Err(AppError::invalid_input(
-                    "Cannot create study mistakes in system Research Library container",
+                    "Select a study course to record mistakes",
                 ));
             }
             Some(_) => {}
@@ -1753,18 +1753,6 @@ pub(crate) async fn mistake_export_scoped(
             &mistakes,
             &citation_map,
             req.include_citations,
-            &out_lang,
-            &output_path,
-            1,
-            Some(&state.data_dir),
-        ),
-        ExportFormat::LatexZip => crate::export::latex::export_latex_zip(
-            &doc_title,
-            &mistakes,
-            &citation_map,
-            None,
-            req.include_citations,
-            crate::export::AcademicVenue::Generic,
             &out_lang,
             &output_path,
             1,

@@ -21,9 +21,7 @@ export function toAddonSelectorScopeKind(
   if (
     scopeType === "course" ||
     scopeType === "plan" ||
-    scopeType === "material" ||
-    scopeType === "paper" ||
-    scopeType === "research_project"
+    scopeType === "material"
   ) {
     return scopeType;
   }

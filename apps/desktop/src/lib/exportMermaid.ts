@@ -249,7 +249,7 @@ async function rasterizeSvgToPng(
 
 /**
  * Render all unique Mermaid diagrams found across the provided Markdown documents
- * using a minimalist monochrome/slate academic paper theme.
+ * using a monochrome/slate theme for printing.
  * Returns a map: normalizedMermaidSource -> data:image/(png|svg+xml);base64,...
  */
 export async function renderMermaidDiagramsForExport(

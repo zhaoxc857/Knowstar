@@ -17,13 +17,10 @@ import { invalidateAfterArtifactMutation } from "@/lib/learningCacheSync";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
 const MAX_REPAIR_ROUNDS = 2;
-const RESEARCH_LIBRARY_COURSE_ID = "__research_library__";
 
 function parseArtifactMetadata(metadataJson: string): {
   repairRounds: number;
   templateSlug: string | null;
-  researchProjectId: string | null;
-  paperId: string | null;
 } {
   try {
     const parsed = JSON.parse(metadataJson) as Record<string, unknown>;
@@ -35,30 +32,15 @@ function parseArtifactMetadata(metadataJson: string): {
       typeof parsed.templateSlug === "string" && parsed.templateSlug.trim()
         ? parsed.templateSlug.trim()
         : null;
-    const researchProjectId =
-      typeof parsed.researchProjectId === "string" && parsed.researchProjectId.trim()
-        ? parsed.researchProjectId.trim()
-        : null;
-    const paperId =
-      typeof parsed.paperId === "string" && parsed.paperId.trim()
-        ? parsed.paperId.trim()
-        : null;
-    return { repairRounds: rounds, templateSlug, researchProjectId, paperId };
+    return { repairRounds: rounds, templateSlug };
   } catch {
-    return { repairRounds: 0, templateSlug: null, researchProjectId: null, paperId: null };
+    return { repairRounds: 0, templateSlug: null };
   }
 }
 
 function resolveArtifactFallbackRoute(
   summary: { planId: string | null; courseId: string | null } | undefined,
-  meta: { researchProjectId: string | null; paperId: string | null },
 ): string {
-  if (meta.researchProjectId) {
-    return `/research/${meta.researchProjectId}`;
-  }
-  if (meta.paperId || summary?.courseId === RESEARCH_LIBRARY_COURSE_ID) {
-    return "/research";
-  }
   if (summary?.planId) {
     return `/plans/${summary.planId}?tab=artifacts`;
   }
@@ -118,10 +100,9 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
     mutationFn: () => api.artifactDelete(artifactId!),
     onMutate: () => setActionError(null),
     onSuccess: async () => {
-      await invalidateAfterArtifactMutation(qc, { includeResearch: true });
+      await invalidateAfterArtifactMutation(qc);
       const data = artifactQuery.data;
-      const meta = parseArtifactMetadata(data?.metadataJson ?? "{}");
-      handleBack(resolveArtifactFallbackRoute(data?.summary, meta));
+      handleBack(resolveArtifactFallbackRoute(data?.summary));
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -205,21 +186,21 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
   const { summary, contentMd, citations } = artifactQuery.data;
   const isInteractive = summary.outputType === "interactive_html";
   const isTransferChallenge = summary.skillId === "ks.practice.transfer-challenge";
-  const defenseScopeKind = summary.planId
+  const learningScopeKind = summary.planId
     ? "plan"
-    : summary.courseId && summary.courseId !== RESEARCH_LIBRARY_COURSE_ID
+    : summary.courseId
       ? "course"
       : summary.materialId
         ? "material"
         : "global";
-  const defenseScopeId = summary.planId
+  const learningScopeId = summary.planId
     ? summary.planId
-    : summary.courseId && summary.courseId !== RESEARCH_LIBRARY_COURSE_ID
+    : summary.courseId
       ? summary.courseId
       : (summary.materialId ?? null);
   const repairRound = repairRoundOverride ?? parsedMeta.repairRounds;
   const repairExhausted = repairRound >= MAX_REPAIR_ROUNDS;
-  const fallbackRoute = resolveArtifactFallbackRoute(summary, parsedMeta);
+  const fallbackRoute = resolveArtifactFallbackRoute(summary);
   const citationCount = Object.keys(citations ?? {}).length;
   const dateFmt = new Intl.DateTimeFormat(i18n.language, {
     dateStyle: "medium",
@@ -272,30 +253,9 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
             size="sm"
             data-testid="artifact-ask-tutor-btn"
             onClick={() => {
-              const scopeType = parsedMeta.paperId
-                ? "paper"
-                : parsedMeta.researchProjectId
-                  ? "research_project"
-                  : summary.planId
-                    ? "plan"
-                    : summary.courseId && summary.courseId !== RESEARCH_LIBRARY_COURSE_ID
-                      ? "course"
-                      : summary.materialId
-                        ? "material"
-                        : "global";
-              const scopeId = parsedMeta.paperId
-                ? parsedMeta.paperId
-                : parsedMeta.researchProjectId
-                  ? parsedMeta.researchProjectId
-                  : summary.planId
-                    ? summary.planId
-                    : summary.courseId && summary.courseId !== RESEARCH_LIBRARY_COURSE_ID
-                      ? summary.courseId
-                      : (summary.materialId ?? null);
               openTutor({
-                scopeType,
-                scopeId,
-                paperProjectId: parsedMeta.paperId ? parsedMeta.researchProjectId : null,
+                scopeType: learningScopeKind,
+                scopeId: learningScopeId,
                 materialId: summary.materialId,
                 artifactId: summary.id,
                 label: summary.title,
@@ -463,8 +423,6 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
                 materialId: summary.materialId,
                 planId: summary.planId,
                 artifactId: summary.id,
-                paperId: parsedMeta.paperId,
-                researchProjectId: parsedMeta.researchProjectId,
                 label: summary.title,
               }}
             />
@@ -585,8 +543,8 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
           onClose={() => setDefenseOpen(false)}
           agentId="feynman-examiner"
           title={summary.title}
-          scopeKind={defenseScopeKind}
-          scopeId={defenseScopeId}
+          scopeKind={learningScopeKind}
+          scopeId={learningScopeId}
           defenseMode
           transferContext={contentMd.slice(0, 2400)}
         />

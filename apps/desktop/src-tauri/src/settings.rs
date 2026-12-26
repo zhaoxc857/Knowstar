@@ -102,8 +102,6 @@ pub struct AppSettings {
     #[serde(default)]
     pub obsidian_assets_dir: Option<String>,
     #[serde(default)]
-    pub zotero_data_dir: Option<String>,
-    #[serde(default)]
     pub role_fallbacks: HashMap<String, ModelRef>,
     #[serde(default)]
     pub monthly_budget_cny: Option<f64>,
@@ -123,7 +121,6 @@ impl Default for AppSettings {
             onboarding_completed: false,
             obsidian_vault_path: None,
             obsidian_assets_dir: None,
-            zotero_data_dir: None,
             role_fallbacks: HashMap::new(),
             monthly_budget_cny: None,
             budget_hard_stop: false,
@@ -248,8 +245,6 @@ pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> 
     )?;
     let obsidian_assets_dir =
         validate_obsidian_assets_dir(settings.obsidian_assets_dir.as_deref())?;
-    let zotero_data_dir =
-        validate_optional_path_field("zoteroDataDir", settings.zotero_data_dir.as_deref())?;
 
     if let Some(budget) = settings.monthly_budget_cny
         && (!budget.is_finite() || budget < 0.0)
@@ -285,7 +280,6 @@ pub fn set_settings(conn: &Connection, settings: &AppSettings) -> AppResult<()> 
         onboarding_completed: settings.onboarding_completed,
         obsidian_vault_path,
         obsidian_assets_dir,
-        zotero_data_dir,
         role_fallbacks: normalized_fallbacks,
         monthly_budget_cny: settings.monthly_budget_cny,
         budget_hard_stop: settings.budget_hard_stop,
@@ -377,7 +371,6 @@ mod tests {
             onboarding_completed: true,
             obsidian_vault_path: Some("  /vault/notes  ".to_string()),
             obsidian_assets_dir: Some("  attachments ".to_string()),
-            zotero_data_dir: Some("  /home/user/Zotero ".to_string()),
             role_fallbacks: role_fallbacks.clone(),
             monthly_budget_cny: Some(120.5),
             budget_hard_stop: true,
@@ -394,7 +387,6 @@ mod tests {
         assert!(reloaded.onboarding_completed);
         assert_eq!(reloaded.obsidian_vault_path.as_deref(), Some("/vault/notes"));
         assert_eq!(reloaded.obsidian_assets_dir.as_deref(), Some("attachments"));
-        assert_eq!(reloaded.zotero_data_dir.as_deref(), Some("/home/user/Zotero"));
         assert_eq!(reloaded.role_fallbacks, role_fallbacks);
         assert_eq!(reloaded.monthly_budget_cny, Some(120.5));
         assert!(reloaded.budget_hard_stop);
@@ -531,10 +523,6 @@ mod tests {
                 },
                 AppSettings {
                     obsidian_assets_dir: Some(bad_ctrl.to_string()),
-                    ..AppSettings::default()
-                },
-                AppSettings {
-                    zotero_data_dir: Some(bad_ctrl.to_string()),
                     ..AppSettings::default()
                 },
             ] {

@@ -77,7 +77,7 @@ export function TutorComposer({
     staleTime: 30_000,
   });
   const candidates = useMemo(() => (list.data ?? []).filter((item) =>
-    item.source !== "builtin" && item.source !== "research"
+    item.source !== "builtin"
     && (item.stage === "any" || item.stage === "tutor")
     && (!scope || item.scope.includes(scope)),
   ).sort((a, b) => Number(b.enabled) - Number(a.enabled)), [list.data, scope]);

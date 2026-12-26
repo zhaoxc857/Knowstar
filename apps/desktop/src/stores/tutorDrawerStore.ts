@@ -4,7 +4,6 @@ import type { TutorScopeType } from "@/lib/ipc";
 export interface TutorContext {
   scopeType: TutorScopeType;
   scopeId?: string | null;
-  paperProjectId?: string | null;
   materialId?: string | null;
   kpId?: string | null;
   mistakeId?: string | null;
@@ -114,7 +113,6 @@ function isSameScope(a: TutorContext, b: TutorContext): boolean {
   return (
     a.scopeType === b.scopeType &&
     (a.scopeId ?? null) === (b.scopeId ?? null) &&
-    (a.paperProjectId ?? null) === (b.paperProjectId ?? null) &&
     (a.materialId ?? null) === (b.materialId ?? null) &&
     (a.kpId ?? null) === (b.kpId ?? null) &&
     (a.mistakeId ?? null) === (b.mistakeId ?? null) &&

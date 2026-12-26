@@ -18,9 +18,7 @@ import {
   Eye,
   FileText,
   FlaskConical,
-  FolderKanban,
   Globe,
-  GraduationCap,
   Home,
   LayoutGrid,
   ListChecks,
@@ -45,8 +43,6 @@ import {
   type Course,
   type Material,
   type MistakeView,
-  type PaperView,
-  type ResearchProjectView,
   type SearchHit,
   type SkillView,
 } from "@/lib/ipc";
@@ -70,8 +66,6 @@ type SpotlightGroupKey =
   | "courses"
   | "materials"
   | "rag"
-  | "papers"
-  | "researchProjects"
   | "artifacts"
   | "mistakes"
   | "skills";
@@ -94,8 +88,6 @@ const GROUP_ORDER: readonly SpotlightGroupKey[] = [
   "courses",
   "materials",
   "rag",
-  "papers",
-  "researchProjects",
   "artifacts",
   "mistakes",
   "skills",
@@ -112,12 +104,6 @@ const ROUTE_ENTRIES = [
     keywords: "review studio exam guide summary",
   },
   { key: "plans", to: "/plans", icon: CalendarCheck, keywords: "study plans schedule deadline" },
-  {
-    key: "research",
-    to: "/research",
-    icon: GraduationCap,
-    keywords: "research papers arxiv zotero literature",
-  },
   { key: "skills", to: "/skills", icon: Puzzle, keywords: "skills workflow custom prompt" },
   {
     key: "playground",
@@ -264,35 +250,6 @@ export function SpotlightCommandPalette({
     retry: false,
   });
 
-  const papersQuery = useQuery({
-    queryKey: ["spotlight", "papers", debouncedQuery],
-    queryFn: async () => {
-      try {
-        const res = await api.researchPaperList({ search: debouncedQuery, limit: 8 });
-        return res?.items ?? [];
-      } catch {
-        return [];
-      }
-    },
-    enabled: deepSearchEnabled,
-    staleTime: 30_000,
-    retry: false,
-  });
-
-  const researchProjectsQuery = useQuery({
-    queryKey: ["spotlight", "researchProjects"],
-    queryFn: async () => {
-      try {
-        return (await api.researchProjectList()) ?? [];
-      } catch {
-        return [];
-      }
-    },
-    enabled: deepSearchEnabled,
-    staleTime: 60_000,
-    retry: false,
-  });
-
   const artifactsQuery = useQuery({
     queryKey: ["spotlight", "artifacts"],
     queryFn: async () => {
@@ -364,21 +321,6 @@ export function SpotlightCommandPalette({
     [deepSearchEnabled, ragQuery.data],
   );
 
-  const matchedPapers = useMemo<PaperView[]>(
-    () => (deepSearchEnabled ? (papersQuery.data ?? []).slice(0, 8) : []),
-    [deepSearchEnabled, papersQuery.data],
-  );
-
-  const matchedResearchProjects = useMemo<ResearchProjectView[]>(() => {
-    if (!deepSearchEnabled) return [];
-    return (researchProjectsQuery.data ?? [])
-      .filter((project) => {
-        const hay = `${project.title} ${project.description ?? ""} ${project.field ?? ""} ${(project.tags ?? []).join(" ")}`.toLowerCase();
-        return hay.includes(normalizedDebounced);
-      })
-      .slice(0, 6);
-  }, [deepSearchEnabled, normalizedDebounced, researchProjectsQuery.data]);
-
   const matchedArtifacts = useMemo<ArtifactSummary[]>(() => {
     if (!deepSearchEnabled) return [];
     return (artifactsQuery.data ?? [])
@@ -411,8 +353,7 @@ export function SpotlightCommandPalette({
       .slice(0, 6);
   }, [deepSearchEnabled, normalizedDebounced, skillsQuery.data]);
 
-  const isDeepSearching =
-    deepSearchEnabled && (ragQuery.isFetching || papersQuery.isFetching);
+  const isDeepSearching = deepSearchEnabled && ragQuery.isFetching;
 
   const launchQuickClip = useCallback(
     (prefillUrl?: string) => {
@@ -643,47 +584,6 @@ export function SpotlightCommandPalette({
       });
     }
 
-    for (const paper of matchedPapers) {
-      const metaParts = [
-        paper.year ? String(paper.year) : null,
-        paper.venue || null,
-        paper.authors.length > 0 ? paper.authors.slice(0, 2).join(", ") : null,
-      ].filter(Boolean);
-      result.push({
-        id: `paper-${paper.id}`,
-        testId: `spotlight-paper-${paper.id}`,
-        group: "papers",
-        label: paper.title,
-        subtitle: metaParts.join(" · ") || undefined,
-        keywords: `${paper.title} ${paper.venue ?? ""}`,
-        icon: GraduationCap,
-        onSelect: () => {
-          setOpen(false);
-          if (paper.materialId) {
-            navigate(`/reader/${paper.materialId}`);
-          } else {
-            navigate(`/research?tab=library&paperId=${encodeURIComponent(paper.id)}`);
-          }
-        },
-      });
-    }
-
-    for (const project of matchedResearchProjects) {
-      result.push({
-        id: `research-project-${project.id}`,
-        testId: `spotlight-research-project-${project.id}`,
-        group: "researchProjects",
-        label: project.title,
-        subtitle: project.field || project.description || undefined,
-        keywords: project.title,
-        icon: FolderKanban,
-        onSelect: () => {
-          setOpen(false);
-          navigate(`/research/${project.id}`);
-        },
-      });
-    }
-
     for (const art of matchedArtifacts) {
       result.push({
         id: `artifact-${art.id}`,
@@ -746,8 +646,6 @@ export function SpotlightCommandPalette({
     launchQuickClip,
     matchedArtifacts,
     matchedMistakes,
-    matchedPapers,
-    matchedResearchProjects,
     matchedSkills,
     navigate,
     normalizedQuery,

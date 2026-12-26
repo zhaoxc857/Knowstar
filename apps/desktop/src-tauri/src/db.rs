@@ -9,6 +9,7 @@ use crate::error::{AppError, AppResult};
 pub const LATEST_SCHEMA_VERSION: i32 = 17;
 pub const RESEARCH_LIBRARY_COURSE_ID: &str = "__research_library__";
 
+#[cfg(test)]
 pub fn ensure_research_library_course(conn: &Connection) -> AppResult<()> {
     let now = now_millis();
     conn.execute(

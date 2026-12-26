@@ -462,7 +462,7 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(screen.getByTitle("切换主题")).toBeInTheDocument();
   });
 
-  it("consolidates sidebar into 5 primary spaces with collapsible Learning Hub sub-links and active route tracking", async () => {
+  it("consolidates sidebar into 4 primary spaces with collapsible Learning Hub sub-links and active route tracking", async () => {
     mockIPC((cmd) => {
       if (cmd === "settings_get") {
         return {
@@ -482,10 +482,9 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
 
     renderWithProviders(<AppShell />, { route: "/plans", path: "/plans" });
 
-    // 5 clear top-level spaces
     expect(screen.getByTestId("nav-space-home")).toHaveTextContent("首页");
     expect(screen.getByTestId("nav-space-learning")).toHaveTextContent("学习中心");
-    expect(screen.getByTestId("nav-space-research")).toHaveTextContent("科研论文");
+    expect(screen.getAllByTestId(/^nav-space-/)).toHaveLength(4);
     expect(screen.getByTestId("nav-space-assistant")).toHaveTextContent("AI 助手");
     expect(screen.getByTestId("nav-space-extensions")).toHaveTextContent("扩展");
 

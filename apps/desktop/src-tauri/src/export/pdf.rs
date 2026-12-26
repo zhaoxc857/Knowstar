@@ -6,7 +6,7 @@ use tempfile::tempdir;
 use tokio::process::Command;
 
 use crate::error::{AppError, AppResult};
-use crate::research::bibtex::AcademicBibliography;
+use crate::export::bibliography::AcademicBibliography;
 use crate::settings::AppSettings;
 use crate::tasks::ResolvedChunk;
 
@@ -17,7 +17,7 @@ use super::preprocess::{
     PreprocessTarget, materialize_data_uri_images_for_pandoc,
     preprocess_knowstar_doc_with_options,
 };
-use super::{AcademicVenue, ExportFormat, ExportResult, atomic_copy_file};
+use super::{ExportFormat, ExportResult, atomic_copy_file};
 
 const KNOWSTAR_TYP: &str = include_str!("../../assets/typst/knowstar.typ");
 const KNOWSTAR_TYPST_LUA: &str = include_str!("../../assets/pandoc/knowstar-typst.lua");
@@ -462,7 +462,6 @@ pub async fn export_pdf(
         content_md,
         citations,
         None,
-        None,
         include_citations,
         out_lang,
         output_path,
@@ -480,7 +479,6 @@ pub async fn export_pdf_with_bibliography(
     content_md: &str,
     citations: &HashMap<String, ResolvedChunk>,
     bibliography: Option<&AcademicBibliography>,
-    venue: Option<AcademicVenue>,
     include_citations: bool,
     out_lang: &str,
     output_path: &Path,
@@ -494,7 +492,6 @@ pub async fn export_pdf_with_bibliography(
         content_md,
         citations,
         bibliography,
-        venue,
         include_citations,
         out_lang,
         output_path,
@@ -513,7 +510,6 @@ pub async fn export_pdf_with_options(
     content_md: &str,
     citations: &HashMap<String, ResolvedChunk>,
     bibliography: Option<&AcademicBibliography>,
-    venue: Option<AcademicVenue>,
     include_citations: bool,
     out_lang: &str,
     output_path: &Path,
@@ -667,7 +663,7 @@ pub async fn export_pdf_with_options(
         .map_err(|e| AppError::export_failed(format!("Failed to write sanitized body.typ: {e}")))?;
 
     let bib_footer = if use_academic_bib {
-        let style = venue.unwrap_or_default().typst_bib_style(out_lang);
+        let style = "ieee";
         format!("\n#bibliography(\"references.bib\", style: \"{style}\")\n")
     } else {
         String::new()
@@ -1485,88 +1481,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn export_pdf_renders_academic_bib_citations_and_preserves_non_citation_at_tokens() {
-        use crate::research::bibtex::build_academic_bibliography;
-        use crate::research::types::PaperCreateInput;
-
-        let settings = AppSettings::default();
-        if resolve_pandoc(&settings, None).is_err() || resolve_typst(&settings, None).is_err() {
-            if std::env::var_os("CI").is_some() {
-                return;
-            }
-            panic!("both pandoc and typst must be available locally to run real PDF export test");
-        }
-
-        let conn = crate::db::open_memory().unwrap();
-        let mut p1 = crate::research::research_paper_create(
-            &conn,
-            PaperCreateInput {
-                title: "Attention Is All You Need".to_string(),
-                authors: Some(vec![
-                    "Ashish Vaswani".to_string(),
-                    "Noam Shazeer".to_string(),
-                ]),
-                year: Some(2017),
-                venue: Some("NeurIPS".to_string()),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        p1.material_id = Some("mat_tr_1".to_string());
-        let bib = build_academic_bibliography(&[p1]);
-
-        let mut citations = HashMap::new();
-        citations.insert(
-            "ck_tr_1".to_string(),
-            ResolvedChunk {
-                chunk_id: "ck_tr_1".to_string(),
-                material_id: "mat_tr_1".to_string(),
-                material_title: "Attention Is All You Need".to_string(),
-                section_id: "sec_1".to_string(),
-                section_title: "Architecture".to_string(),
-                page_start: 3,
-                page_end: 3,
-                bbox_json: None,
-                snippet: "Scaled dot-product attention.".to_string(),
-            },
-        );
-
-        let md = concat!(
-            "# Transformer 综述\n\n",
-            "核心架构提出自注意力机制 [[cite:ck_tr_1|p.3]]，且如[@vaswani2017attention]所述与@vaswani2017attention提出了多头机制。\n\n",
-            "同时保留非引用标识符 @dataclass、[@todo] 以及邮箱 support@example.com。\n",
-        );
-
-        let dir = tempdir().unwrap();
-        let out_pdf = dir.path().join("academic_citations.pdf");
-        let res = export_pdf_with_bibliography(
-            "Transformer 综述",
-            md,
-            &citations,
-            Some(&bib),
-            Some(AcademicVenue::Neurips),
-            true,
-            "zh-CN",
-            &out_pdf,
-            1,
-            &settings,
-            None,
-            None,
-        )
-        .await
-        .expect("export_pdf_with_bibliography must compile academic citations + CJK + unrelated @tokens cleanly");
-
-        assert_eq!(res.format, ExportFormat::Pdf);
-        assert_eq!(res.missing_citations, 0);
-        assert!(res.bytes_written > 2000);
-        let bytes = std::fs::read(&out_pdf).unwrap();
-        assert!(bytes.starts_with(b"%PDF-"));
-        assert!(
-            String::from_utf8_lossy(&bytes[bytes.len().saturating_sub(64)..]).contains("%%EOF")
-        );
-    }
-
     #[test]
     fn sanitize_typst_math_body_separates_script_letter_digit_tokens_outside_raw_and_strings() {
         let src = concat!(
@@ -1730,7 +1644,6 @@ mod tests {
             &md,
             &HashMap::new(),
             None,
-            None,
             false,
             "zh-CN",
             &out_pdf,
@@ -1769,7 +1682,6 @@ mod tests {
             "脉络图",
             &md_clean,
             &HashMap::new(),
-            None,
             None,
             false,
             "zh-CN",

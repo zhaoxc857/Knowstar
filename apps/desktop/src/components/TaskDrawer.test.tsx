@@ -1,14 +1,13 @@
 import { QueryClient } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route } from "react-router";
 import i18n from "@/i18n";
-import { dispatchAgentStreamEvent } from "@/lib/agentIpc";
 import type { TaskDetailView, TaskView } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
-import { applyTaskEventToCache, resetTaskAgentStreams, TaskDrawer } from "./TaskDrawer";
+import { applyTaskEventToCache, TaskDrawer } from "./TaskDrawer";
 
 const TASKS: TaskView[] = [
   {
@@ -97,7 +96,6 @@ describe("TaskDrawer", () => {
   afterEach(async () => {
     cleanup();
     clearMocks();
-    resetTaskAgentStreams();
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
     await i18n.changeLanguage("zh-CN");
   });
@@ -224,40 +222,11 @@ describe("TaskDrawer", () => {
     await waitFor(() => expect(cancelledIds).toContain("t_failed"));
   });
 
-  it("invalidates researchArtifacts and researchPapers caches when a task completes", () => {
+  it("refreshes notes, usage and balance without refreshing unrelated practice data", () => {
     const qc = new QueryClient();
     const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
 
-    applyTaskEventToCache(qc, {
-      type: "completed",
-      task: {
-        ...TASKS[1],
-        id: "t_research",
-        skillId: "ks.research.quick-card",
-        scopeKind: "paper",
-        scopeId: "paper_1",
-        status: "completed",
-        artifactId: "art_r1",
-      },
-      artifactId: "art_r1",
-    });
-
-    const invalidatedKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
-    expect(invalidatedKeys).toContainEqual(["researchArtifacts"]);
-    expect(invalidatedKeys).toContainEqual(["researchPapers"]);
-    expect(invalidatedKeys).toContainEqual(["researchPaper"]);
-    expect(invalidatedKeys).toContainEqual(["researchPaperByMaterial"]);
-    expect(invalidatedKeys).toContainEqual(["usageSummary"]);
-    expect(invalidatedKeys).toContainEqual(["providerBalance"]);
-    expect(invalidatedKeys).not.toContainEqual(["knowledgePoints"]);
-    expect(invalidatedKeys).not.toContainEqual(["flashcards"]);
-  });
-
-  it("scopes invalidation by skillId, kind, and scopeKind while preserving usage/balance and agent charter", () => {
-    const qc = new QueryClient();
-    const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
-
-    // 1. Learning lecture-notes skill should NOT invalidate research or practice/flashcards
+    // Lecture notes should not invalidate practice or flashcards.
     applyTaskEventToCache(qc, {
       type: "completed",
       task: {
@@ -276,35 +245,9 @@ describe("TaskDrawer", () => {
     expect(notesKeys).toContainEqual(["artifacts"]);
     expect(notesKeys).toContainEqual(["usageSummary"]);
     expect(notesKeys).toContainEqual(["providerBalance"]);
-    expect(notesKeys).not.toContainEqual(["researchPapers"]);
     expect(notesKeys).not.toContainEqual(["questions"]);
     expect(notesKeys).not.toContainEqual(["flashcards"]);
     expect(notesKeys).not.toContainEqual(["knowledgePoints"]);
-
-    spy.mockClear();
-
-    // 2. Research-project agent task maps to researchArtifacts + researchCharter + usageSummary + providerBalance
-    applyTaskEventToCache(qc, {
-      type: "completed",
-      task: {
-        ...TASKS[3],
-        id: "t_agent_proj",
-        kind: "agent",
-        skillId: "topic-explorer",
-        scopeKind: "research_project",
-        scopeId: "proj_1",
-        status: "completed",
-      },
-      artifactId: "art_topic",
-    });
-
-    const agentKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
-    expect(agentKeys).toContainEqual(["researchArtifacts"]);
-    expect(agentKeys).toContainEqual(["researchCharter"]);
-    expect(agentKeys).toContainEqual(["usageSummary"]);
-    expect(agentKeys).toContainEqual(["providerBalance"]);
-    expect(agentKeys).not.toContainEqual(["knowledgePoints"]);
-    expect(agentKeys).not.toContainEqual(["flashcards"]);
   });
 
   it("shows the exact skill checkpoint before approving the displayed step", async () => {
@@ -331,7 +274,6 @@ describe("TaskDrawer", () => {
     useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: task.id });
     renderWithProviders(<TaskDrawer />);
     await screen.findByText(/Check this summary/);
-    expect(screen.queryByTestId("task-open-approval-btn")).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "Approve and continue" }));
     await waitFor(() => expect(approve).toHaveBeenCalledWith(
       expect.objectContaining({ taskId: task.id, stepId: "review-1" }),
@@ -342,10 +284,10 @@ describe("TaskDrawer", () => {
     const awaitingTask: TaskView = {
       id: "t_awaiting",
       kind: "skill",
-      skillId: "ks.research.literature-scout",
-      scopeKind: "research_project",
-      scopeId: "proj_1",
-      title: "Literature Scout Checkpoint",
+      skillId: "ks.learn.lecture-notes",
+      scopeKind: "course",
+      scopeId: "c1",
+      title: "Notes checkpoint",
       status: "awaiting_approval",
       totalSteps: 3,
       completedSteps: 2,
@@ -378,8 +320,8 @@ describe("TaskDrawer", () => {
     useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: "t_awaiting" });
 
     renderWithProviders(<TaskDrawer />, {
-      route: "/research/proj_1",
-      path: "/research/:projectId",
+      route: "/courses/c1",
+      path: "/courses/:courseId",
     });
 
     await screen.findByTestId("task-drawer");
@@ -395,240 +337,6 @@ describe("TaskDrawer", () => {
       expect(called).toContainEqual({ cmd: "task_cancel", taskId: "t_awaiting" }),
     );
     expect(called.some((c) => c.cmd === "task_resume")).toBe(false);
-  });
-
-  it("sets aria-modal=true, navigates to research project for awaiting_approval tasks, and invalidates scoped research agent caches", async () => {
-    const qc = new QueryClient();
-    const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
-
-    const expectedByAgent: Record<string, ReadonlyArray<readonly unknown[]>> = {
-      "literature-scout": [
-        ["researchScreening", "proj_9"],
-        ["researchScoutTasks", "proj_9"],
-        ["researchEvidence", "proj_9"],
-        ["researchPapers"],
-        ["researchProjects"],
-        ["citationGraph"],
-        ["synthesisBibPreview"],
-      ],
-      "research-design-advisor": [
-        ["researchCharter", "proj_9"],
-        ["researchManuscriptLint", "proj_9"],
-      ],
-      "dataset-architect": [["researchDatasetSpecs", "proj_9"]],
-      "experiment-analyst": [
-        ["researchExperimentPlans", "proj_9"],
-        ["researchResultFacts", "proj_9"],
-      ],
-      "manuscript-drafter": [
-        ["researchManuscript", "proj_9"],
-        ["researchClaimAudits", "proj_9"],
-        ["researchManuscriptLint", "proj_9"],
-      ],
-      "claim-citation-auditor": [
-        ["researchClaimAudits", "proj_9"],
-        ["researchManuscript", "proj_9"],
-        ["researchManuscriptLint", "proj_9"],
-      ],
-    };
-
-    for (const [agentId, expectedKeys] of Object.entries(expectedByAgent)) {
-      spy.mockClear();
-      applyTaskEventToCache(qc, {
-        type: "completed",
-        task: {
-          ...TASKS[3],
-          id: `t_${agentId}`,
-          kind: "agent",
-          skillId: agentId,
-          scopeKind: "research_project",
-          scopeId: "proj_9",
-          status: "completed",
-        },
-        artifactId: null,
-      });
-
-      const keys = spy.mock.calls.map((c) => c[0]?.queryKey);
-      for (const expectedKey of expectedKeys) {
-        expect(keys).toContainEqual(expectedKey);
-      }
-      expect(keys).toContainEqual(["homeDashboardSummary"]);
-      expect(keys).toContainEqual(["usageSummary"]);
-      expect(keys).toContainEqual(["providerBalance"]);
-      expect(keys).not.toContainEqual(["knowledgePoints"]);
-      expect(keys).not.toContainEqual(["flashcards"]);
-    }
-
-    const awaitingTask: TaskView = {
-      ...TASKS[0],
-      id: "t_hitl_jump",
-      kind: "agent",
-      skillId: "literature-scout",
-      scopeKind: "research_project",
-      scopeId: "proj_hitl_42",
-      status: "awaiting_approval",
-      errorCode: null,
-    };
-
-    mockIPC((cmd) => {
-      if (cmd === "task_list") return [awaitingTask];
-      if (cmd === "task_get") return { task: awaitingTask, steps: [] } satisfies TaskDetailView;
-      return undefined;
-    });
-
-    useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: "t_hitl_jump" });
-    renderWithProviders(<TaskDrawer />, {
-      route: "/courses",
-      path: "/courses",
-      extraRoutes: [
-        <Route
-          key="researchProj"
-          path="/research/:projectId"
-          element={<div data-testid="research-project-approval-dest" />}
-        />,
-      ],
-    });
-
-    const dialog = await screen.findByTestId("task-drawer");
-    expect(dialog).toHaveAttribute("aria-modal", "true");
-    fireEvent.click(await screen.findByTestId("task-open-approval-btn"));
-    expect(await screen.findByTestId("research-project-approval-dest")).toBeInTheDocument();
-    expect(useTaskDrawerStore.getState().isOpen).toBe(false);
-  });
-
-  it("renders live research agent streaming text, collapsible thinking trace, and tool pills, clearing on completion", async () => {
-    const scoutTask: TaskView = {
-      ...TASKS[1],
-      id: "t_scout_live",
-      kind: "agent",
-      skillId: "literature-scout",
-      scopeKind: "research_project",
-      scopeId: "proj_live",
-      title: "Literature Scout · Sparse Attention",
-      status: "running",
-    };
-
-    mockIPC((cmd) => {
-      if (cmd === "task_list") return [scoutTask];
-      if (cmd === "task_get") {
-        return {
-          task: scoutTask,
-          steps: [
-            {
-              id: "step_scout_1",
-              taskId: "t_scout_live",
-              stepKey: "literature_scout",
-              ord: 0,
-              title: "Literature Scout",
-              stepKind: "agent_loop",
-              status: "running",
-              promptTokens: 0,
-              completionTokens: 0,
-              attempts: 1,
-              errorCode: null,
-              errorMessage: null,
-              createdAt: 1000,
-              updatedAt: 2000,
-            },
-          ],
-        } satisfies TaskDetailView;
-      }
-      return undefined;
-    });
-
-    useTaskDrawerStore.setState({ isOpen: true, selectedTaskId: "t_scout_live" });
-    renderWithProviders(<TaskDrawer />, {
-      route: "/research/proj_live",
-      path: "/research/:projectId",
-    });
-
-    await screen.findByTestId("task-drawer");
-
-    act(() => {
-      dispatchAgentStreamEvent({
-        taskId: "t_scout_live",
-        stepId: "step_scout_1",
-        agentId: "literature-scout",
-        event: { kind: "turn_started", turn: 1 },
-      });
-      dispatchAgentStreamEvent({
-        taskId: "t_scout_live",
-        stepId: "step_scout_1",
-        agentId: "literature-scout",
-        event: { kind: "reasoning_delta", turn: 1, delta: "Querying arXiv and OpenAlex in parallel." },
-      });
-      dispatchAgentStreamEvent({
-        taskId: "t_scout_live",
-        stepId: "step_scout_1",
-        agentId: "literature-scout",
-        event: {
-          kind: "tool_started",
-          turn: 1,
-          callId: "call_search_1",
-          toolName: "search_academic_providers",
-          argsPreview: '{"query":"sparse attention"}',
-        },
-      });
-    });
-
-    expect(await screen.findByTestId("task-live-agent-stream")).toBeInTheDocument();
-    expect(screen.getByTestId("task-live-tool-call_search_1")).toHaveAttribute(
-      "data-status",
-      "running",
-    );
-
-    // Collapsible thinking trace opens on click
-    expect(screen.queryByTestId("task-live-thinking-content")).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("task-live-thinking-toggle"));
-    expect(screen.getByTestId("task-live-thinking-content")).toHaveTextContent(
-      "Querying arXiv and OpenAlex in parallel.",
-    );
-
-    // Tool completes + live output streams
-    act(() => {
-      dispatchAgentStreamEvent({
-        taskId: "t_scout_live",
-        stepId: "step_scout_1",
-        agentId: "literature-scout",
-        event: {
-          kind: "tool_finished",
-          turn: 1,
-          callId: "call_search_1",
-          toolName: "search_academic_providers",
-          isError: false,
-          denied: false,
-          outputPreview: "Found 12 candidate papers",
-        },
-      });
-      dispatchAgentStreamEvent({
-        taskId: "t_scout_live",
-        stepId: "step_scout_1",
-        agentId: "literature-scout",
-        event: { kind: "text_delta", turn: 1, delta: "Synthesizing 12 candidate papers." },
-      });
-    });
-
-    expect(screen.getByTestId("task-live-tool-call_search_1")).toHaveAttribute(
-      "data-status",
-      "done",
-    );
-    expect(screen.getByTestId("task-live-text")).toHaveTextContent(
-      "Synthesizing 12 candidate papers.",
-    );
-
-    // Completing task clears live streaming panel cleanly
-    const qc = new QueryClient();
-    act(() => {
-      applyTaskEventToCache(qc, {
-        type: "completed",
-        task: { ...scoutTask, status: "completed" },
-        artifactId: null,
-      });
-    });
-
-    await waitFor(() =>
-      expect(screen.queryByTestId("task-live-agent-stream")).not.toBeInTheDocument(),
-    );
   });
 
   it("invalidates homeDashboardSummary across lifecycle events and closes 6-stage learning skill cache gaps while keeping lecture-notes strictly scoped", () => {
@@ -717,7 +425,7 @@ describe("TaskDrawer", () => {
     expect(clsKeys).toContainEqual(["artifacts"]);
     expect(clsKeys).toContainEqual(["homeDashboardSummary"]);
 
-    // 5. ks.learn.lecture-notes remains strictly scoped (never invalidates questions, flashcards, knowledgePoints, or researchPapers)
+    // Lecture notes refresh artifacts without refreshing unrelated learning data.
     spy.mockClear();
     applyTaskEventToCache(qc, {
       type: "completed",
@@ -732,145 +440,8 @@ describe("TaskDrawer", () => {
     const strictNotesKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
     expect(strictNotesKeys).toContainEqual(["artifacts"]);
     expect(strictNotesKeys).toContainEqual(["homeDashboardSummary"]);
-    expect(strictNotesKeys).not.toContainEqual(["researchPapers"]);
     expect(strictNotesKeys).not.toContainEqual(["questions"]);
     expect(strictNotesKeys).not.toContainEqual(["flashcards"]);
     expect(strictNotesKeys).not.toContainEqual(["knowledgePoints"]);
-  });
-
-  it("invalidates literature-scout awaiting_approval HITL checkpoint once per (taskId, status) and syncs claim-citation-auditor, manuscript-drafter, and ks.research.* skills", async () => {
-    const qc = new QueryClient();
-    const spy = vi.spyOn(qc, "invalidateQueries").mockResolvedValue();
-
-    const scoutTask: TaskView = {
-      ...TASKS[1],
-      id: "t_scout_hitl_dedup",
-      kind: "agent",
-      skillId: "literature-scout",
-      scopeKind: "research_project",
-      scopeId: "proj_hitl",
-      title: "Literature Scout Run",
-      status: "running",
-    };
-
-    // 1. Start running task -> seeds ["tasks"] cache
-    applyTaskEventToCache(qc, {
-      type: "started",
-      task: scoutTask,
-    });
-    spy.mockClear();
-
-    // 2. HITL checkpoint step_started transitions task to awaiting_approval and invalidates screening + citationGraph
-    applyTaskEventToCache(qc, {
-      type: "step_started",
-      taskId: scoutTask.id,
-      stepId: "step_hitl",
-      stepKey: "hitl_screening_approval",
-      title: "PRISMA Screening Approval",
-      completedSteps: 1,
-      totalSteps: 2,
-    });
-
-    const hitlKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
-    expect(hitlKeys).toContainEqual(["researchScreening", "proj_hitl"]);
-    expect(hitlKeys).toContainEqual(["researchScoutTasks", "proj_hitl"]);
-    expect(hitlKeys).toContainEqual(["researchEvidence", "proj_hitl"]);
-    expect(hitlKeys).toContainEqual(["citationGraph"]);
-    expect(hitlKeys).toContainEqual(["researchProjects"]);
-    expect(
-      qc.getQueryData<TaskView[]>(["tasks"])?.find((t) => t.id === scoutTask.id)?.status,
-    ).toBe("awaiting_approval");
-
-    // 3. Duplicate (taskId, "awaiting_approval") notification MUST NOT double-fire research invalidations
-    spy.mockClear();
-    applyTaskEventToCache(qc, {
-      type: "step_started",
-      taskId: scoutTask.id,
-      stepId: "step_hitl",
-      stepKey: "hitl_screening_approval",
-      title: "PRISMA Screening Approval",
-      completedSteps: 1,
-      totalSteps: 2,
-    });
-    const dupHitlKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
-    expect(dupHitlKeys).not.toContainEqual(["researchScreening", "proj_hitl"]);
-    expect(dupHitlKeys).not.toContainEqual(["citationGraph"]);
-
-    // 4. Transitioning (taskId, "awaiting_approval") -> (taskId, "completed") fires once for completed, then deduplicates
-    spy.mockClear();
-    applyTaskEventToCache(qc, {
-      type: "completed",
-      task: { ...scoutTask, status: "completed" },
-      artifactId: null,
-    });
-    const completedScoutKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
-    expect(completedScoutKeys).toContainEqual(["researchScreening", "proj_hitl"]);
-    expect(completedScoutKeys).toContainEqual(["citationGraph"]);
-
-    spy.mockClear();
-    applyTaskEventToCache(qc, {
-      type: "completed",
-      task: { ...scoutTask, status: "completed" },
-      artifactId: null,
-    });
-    expect(spy.mock.calls.map((c) => c[0]?.queryKey)).not.toContainEqual([
-      "researchScreening",
-      "proj_hitl",
-    ]);
-
-    // 5. claim-citation-auditor & manuscript-drafter invalidate claim audits, manuscript, and manuscript lint
-    for (const agentId of ["claim-citation-auditor", "manuscript-drafter"] as const) {
-      spy.mockClear();
-      applyTaskEventToCache(qc, {
-        type: "completed",
-        task: {
-          ...TASKS[3],
-          id: `t_verify_${agentId}`,
-          kind: "agent",
-          skillId: agentId,
-          scopeKind: "research_project",
-          scopeId: "proj_ms_1",
-          status: "completed",
-        },
-        artifactId: null,
-      });
-      const agentKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
-      expect(agentKeys).toContainEqual(["researchClaimAudits", "proj_ms_1"]);
-      expect(agentKeys).toContainEqual(["researchManuscript", "proj_ms_1"]);
-      expect(agentKeys).toContainEqual(["researchManuscriptLint", "proj_ms_1"]);
-      expect(agentKeys).not.toContainEqual(["flashcards"]);
-    }
-
-    // 6. ks.research.* skills invalidate synthesisBibPreview, researchProjects, artifact detail, and paper caches
-    for (const skillId of [
-      "ks.research.compare-matrix",
-      "ks.research.literature-review",
-      "ks.research.peer-review",
-      "ks.research.repro-checklist",
-    ] as const) {
-      spy.mockClear();
-      applyTaskEventToCache(qc, {
-        type: "completed",
-        task: {
-          ...TASKS[3],
-          id: `t_skill_${skillId}`,
-          kind: "skill",
-          skillId,
-          scopeKind: "paper",
-          scopeId: "paper_77",
-          status: "completed",
-          artifactId: "art_77",
-        },
-        artifactId: "art_77",
-      });
-      const skillKeys = spy.mock.calls.map((c) => c[0]?.queryKey);
-      expect(skillKeys).toContainEqual(["researchArtifacts"]);
-      expect(skillKeys).toContainEqual(["artifacts"]);
-      expect(skillKeys).toContainEqual(["artifact", "art_77"]);
-      expect(skillKeys).toContainEqual(["researchPaper", "paper_77"]);
-      expect(skillKeys).toContainEqual(["researchProjects"]);
-      expect(skillKeys).toContainEqual(["synthesisBibPreview"]);
-      expect(skillKeys).not.toContainEqual(["questions"]);
-    }
   });
 });

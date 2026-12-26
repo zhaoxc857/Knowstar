@@ -4,7 +4,6 @@ pub mod loader;
 pub mod package;
 pub mod recommend;
 pub mod registry;
-pub mod research_registry;
 pub mod template;
 
 pub use loader::{
@@ -13,7 +12,7 @@ pub use loader::{
     SkillImportMdOptions, SkillOutputDef, SkillParamDef, SkillStepDef, SkillStepOutput, SkillView,
     StepKind, extract_addon_ids_from_extra_params, get_skill_bundle, normalize_addon_skill_ids,
     parse_and_validate_skill_yaml, resolve_addon_skill_guidance, seed_builtin_skills,
-    seed_community_skills, seed_research_skills, skill_delete_custom, skill_get, skill_import_md,
+    seed_community_skills, skill_delete_custom, skill_get, skill_import_md,
     skill_import_md_with_options, skill_list, skill_save_custom, skill_toggle,
     validate_skill_templates,
 };

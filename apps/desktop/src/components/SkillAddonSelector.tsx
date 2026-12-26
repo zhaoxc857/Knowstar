@@ -16,12 +16,11 @@ export type AddonStage =
   | "practice"
   | "mistakes"
   | "review"
-  | "research"
   | "tutor";
 
 export interface SkillAddonSelectorProps {
   stage: AddonStage;
-  scopeKind?: "course" | "plan" | "material" | "paper" | "research_project";
+  scopeKind?: "course" | "plan" | "material";
   excludeSkillId?: string | null;
   selectedIds: string[];
   onChange: (ids: string[]) => void;
@@ -87,7 +86,7 @@ export function SkillAddonSelector({
   const candidates = useMemo(() => {
     const list = skillsQuery.data ?? [];
     return list.filter((s) => {
-      if (s.source === "builtin" || s.source === "research") return false;
+      if (s.source === "builtin") return false;
       if (excludeSkillId && s.id === excludeSkillId) return false;
       const stageMatch = s.stage === "any" || s.stage === stage;
       if (!stageMatch) return false;

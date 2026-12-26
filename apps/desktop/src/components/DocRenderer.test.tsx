@@ -679,7 +679,7 @@ describe("DocRenderer", () => {
     expect(isAllowedDocImageSrc("//tracker.evil.example/pixel.png")).toBe(false);
 
     const md = [
-      "[Paper](https://arxiv.org/abs/1706.03762)",
+      "[Course](https://example.org/course)",
       "[Jump](#sec-target)",
       "[XSS](javascript:alert(1))",
       "![External Fig](https://tracker.evil.example/pixel.png)",
@@ -697,7 +697,7 @@ describe("DocRenderer", () => {
     const clickEv = new MouseEvent("click", { bubbles: true, cancelable: true });
     extLink.dispatchEvent(clickEv);
     expect(clickEv.defaultPrevented).toBe(true);
-    await waitFor(() => expect(openedUrls).toEqual(["https://arxiv.org/abs/1706.03762"]));
+    await waitFor(() => expect(openedUrls).toEqual(["https://example.org/course"]));
 
     const unsafe = screen.getByTestId("doc-unsafe-link");
     expect(unsafe.tagName.toLowerCase()).toBe("span");

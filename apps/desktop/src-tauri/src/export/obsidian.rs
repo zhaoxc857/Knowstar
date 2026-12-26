@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use crate::error::{AppError, AppResult};
 use crate::export::image_util::read_bounded_local_image;
 use crate::export::preprocess::{PreprocessTarget, preprocess_knowstar_doc_with_bib};
-use crate::export::{atomic_write_bytes, collect_linked_academic_bibliography};
+use crate::export::atomic_write_bytes;
 use crate::settings::get_settings;
 use crate::state::AppState;
 use crate::tasks::{ArtifactDetail, artifact_get};
@@ -34,8 +34,6 @@ pub struct ObsidianPushRequest {
     pub use_wikilink_embeds: Option<bool>,
     #[serde(default)]
     pub tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub project_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -442,7 +440,6 @@ fn build_obsidian_frontmatter_document(
     artifact: &ArtifactDetail,
     body_markdown: &str,
     course_title: Option<&str>,
-    project_title: Option<&str>,
     extra_tags: &[String],
 ) -> String {
     let (existing_fm, clean_body) = split_existing_frontmatter(body_markdown);
@@ -477,15 +474,6 @@ fn build_obsidian_frontmatter_document(
         map.insert(
             serde_yaml_ng::Value::String("course".to_string()),
             serde_yaml_ng::Value::String(ct),
-        );
-    }
-    if let Some(pt) = project_title
-        .map(sanitize_frontmatter_scalar)
-        .filter(|s| !s.is_empty())
-    {
-        map.insert(
-            serde_yaml_ng::Value::String("research_project".to_string()),
-            serde_yaml_ng::Value::String(pt),
         );
     }
     map.insert(
@@ -549,12 +537,11 @@ pub fn obsidian_push_artifacts(
     let use_wikilink_embeds = req.use_wikilink_embeds.unwrap_or(true);
     let extra_tags = req.tags.unwrap_or_default();
 
-    let (settings, artifacts, course_titles, project_titles, academic_bib) = {
+    let (settings, artifacts, course_titles) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let settings = get_settings(&conn)?;
         let mut loaded = Vec::with_capacity(req.artifact_ids.len());
         let mut c_titles: HashMap<String, String> = HashMap::new();
-        let mut p_titles: HashMap<String, String> = HashMap::new();
 
         for id in &req.artifact_ids {
             let art = artifact_get(&conn, id)?;
@@ -575,42 +562,10 @@ pub fn obsidian_push_artifacts(
             {
                 c_titles.insert(cid.clone(), title);
             }
-            if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&art.metadata_json)
-                && let Some(pid) = meta.get("researchProjectId").and_then(|v| v.as_str())
-                && !p_titles.contains_key(pid)
-                && let Ok(Some(title)) = conn
-                    .query_row(
-                        "SELECT title FROM research_project WHERE id = ?1 AND deleted_at IS NULL",
-                        [pid],
-                        |r| r.get::<_, String>(0),
-                    )
-                    .optional()
-            {
-                p_titles.insert(pid.to_string(), title);
-            }
             loaded.push(art);
         }
 
-        if let Some(ref pid) = req.project_id
-            && !p_titles.contains_key(pid)
-            && let Ok(Some(title)) = conn
-                .query_row(
-                    "SELECT title FROM research_project WHERE id = ?1 AND deleted_at IS NULL",
-                    [pid],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-        {
-            p_titles.insert(pid.clone(), title);
-        }
-
-        let bib = collect_linked_academic_bibliography(
-            &conn,
-            &loaded,
-            req.project_id.as_deref(),
-            include_citations,
-        )?;
-        (settings, loaded, c_titles, p_titles, bib)
+        (settings, loaded, c_titles)
     };
 
     let raw_vault = req
@@ -668,7 +623,7 @@ pub fn obsidian_push_artifacts(
         let preprocessed = preprocess_knowstar_doc_with_bib(
             &art.content_md,
             &art.citations,
-            academic_bib.as_ref(),
+            None,
             include_citations,
             out_lang,
             PreprocessTarget::ObsidianMarkdown,
@@ -719,21 +674,11 @@ pub fn obsidian_push_artifacts(
             .as_deref()
             .and_then(|cid| course_titles.get(cid))
             .map(String::as_str);
-        let project_title = serde_json::from_str::<serde_json::Value>(&art.metadata_json)
-            .ok()
-            .and_then(|m| {
-                m.get("researchProjectId")
-                    .and_then(|v| v.as_str())
-                    .map(ToOwned::to_owned)
-            })
-            .or_else(|| req.project_id.clone())
-            .and_then(|pid| project_titles.get(&pid).cloned());
 
         let final_doc = build_obsidian_frontmatter_document(
             art,
             &body_rewritten,
             course_title,
-            project_title.as_deref(),
             &extra_tags,
         );
 
@@ -859,7 +804,7 @@ mod tests {
                 include_citations: Some(true),
                 use_wikilink_embeds: Some(true),
                 tags: Some(vec!["math".to_string()]),
-                project_id: None,
+
             },
         )
         .unwrap();
@@ -894,7 +839,7 @@ mod tests {
                 include_citations: Some(true),
                 use_wikilink_embeds: Some(true),
                 tags: None,
-                project_id: None,
+
             },
         )
         .unwrap();
