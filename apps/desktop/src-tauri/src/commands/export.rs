@@ -8,7 +8,7 @@ use crate::binaries::export_tools::{
     ExportToolDownloadProgress, ExportToolKind, download_export_tools,
 };
 use crate::binaries::{JOB_EXPORT_TOOLS, cancel_download_job, register_download_job};
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::export::anki::{ExportAnkiRequest, ExportAnkiResult};
 use crate::export::discovery::{
     probe_version, resolve_pandoc_with_data_dir, resolve_typst_with_data_dir,
@@ -24,6 +24,7 @@ pub async fn export_artifact(
     req: crate::export::ExportArtifactRequest,
     mermaid_images: Option<HashMap<String, String>>,
 ) -> AppResult<crate::export::ExportResult> {
+    let _lease = state.begin_workspace_lease()?;
     crate::export::export_artifact_with_mermaid(state.inner(), req, mermaid_images.as_ref()).await
 }
 
@@ -59,10 +60,7 @@ pub async fn export_download_tools_inner(
         requested
     } else {
         let settings = {
-            let conn = state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             get_settings(&conn)?
         };
         let mut missing = Vec::with_capacity(requested.len());
@@ -132,6 +130,7 @@ pub fn obsidian_push_artifacts(
     state: State<'_, Arc<AppState>>,
     req: ObsidianPushRequest,
 ) -> AppResult<ObsidianPushResult> {
+    let _lease = state.begin_workspace_lease()?;
     crate::export::obsidian::obsidian_push_artifacts(state.inner(), req)
 }
 
@@ -140,6 +139,7 @@ pub async fn export_anki(
     state: State<'_, Arc<AppState>>,
     req: ExportAnkiRequest,
 ) -> AppResult<ExportAnkiResult> {
+    let _lease = state.begin_workspace_lease()?;
     crate::export::anki::export_anki(state.inner(), req).await
 }
 
@@ -149,5 +149,6 @@ pub fn export_mindmap(
     req: ExportMindmapRequest,
     locale: Option<String>,
 ) -> AppResult<ExportMindmapResult> {
+    let _lease = state.begin_workspace_lease()?;
     crate::export::mindmap::export_mindmap_with_locale(state.inner(), req, locale.as_deref())
 }

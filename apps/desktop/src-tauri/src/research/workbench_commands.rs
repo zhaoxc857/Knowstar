@@ -467,10 +467,7 @@ pub fn research_charter_upsert(
     state: State<'_, Arc<AppState>>,
     input: ResearchCharterUpsertInput,
 ) -> AppResult<ResearchCharter> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     upsert_charter(&conn, input)
 }
 
@@ -490,10 +487,7 @@ pub fn research_screening_decide(
     state: State<'_, Arc<AppState>>,
     input: ScreeningDecideInput,
 ) -> AppResult<Vec<ResearchScreening>> {
-    let mut conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     batch_decide_screening(&mut conn, &input.project_id, &input.decisions)
 }
 
@@ -536,10 +530,7 @@ pub fn research_evidence_upsert(
     state: State<'_, Arc<AppState>>,
     input: PaperEvidenceUpsertInput,
 ) -> AppResult<PaperEvidence> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     upsert_paper_evidence(&conn, input)
 }
 
@@ -559,10 +550,7 @@ pub fn research_result_facts_upsert(
     state: State<'_, Arc<AppState>>,
     input: ResultFactUpsertInput,
 ) -> AppResult<ResultFact> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     upsert_result_fact(&conn, input)
 }
 
@@ -572,10 +560,7 @@ pub fn research_result_facts_import_file(
     input: ImportResultFactsFileInput,
 ) -> AppResult<ResultFactImportReport> {
     let path = PathBuf::from(input.file_path.trim());
-    let mut conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     import_result_facts_from_file(&mut conn, &input.project_id, &path)
 }
 
@@ -608,10 +593,7 @@ pub fn research_result_facts_import_text(
             }
         });
 
-    let mut conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     if is_json {
         import_result_facts_from_json(&mut conn, &input.project_id, &source_file, trimmed.as_bytes())
     } else {
@@ -635,10 +617,7 @@ pub fn research_manuscript_upsert(
     state: State<'_, Arc<AppState>>,
     input: ManuscriptSectionUpsertInput,
 ) -> AppResult<ManuscriptSection> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     upsert_manuscript_section(&conn, input)
 }
 
@@ -648,10 +627,7 @@ pub fn research_manuscript_delete(
     project_id: String,
     section_id: String,
 ) -> AppResult<DeleteSectionResult> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     let deleted = delete_manuscript_section(&conn, &project_id, &section_id)?;
     Ok(DeleteSectionResult { deleted })
 }
@@ -690,10 +666,7 @@ pub fn research_manuscript_compile_artifact(
     state: State<'_, Arc<AppState>>,
     input: CompileManuscriptInput,
 ) -> AppResult<ArtifactDetail> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     compile_manuscript_to_artifact(&conn, input)
 }
 
@@ -715,6 +688,7 @@ pub async fn research_polish_manuscript_section(
     state: State<'_, Arc<AppState>>,
     input: PolishManuscriptSectionInput,
 ) -> AppResult<PolishManuscriptSectionResult> {
+    let _lease = state.begin_workspace_lease()?;
     let state_arc = Arc::clone(state.inner());
     polish_manuscript_section_guarded(&state_arc, input).await
 }
@@ -746,10 +720,7 @@ pub fn research_dataset_spec_upsert(
     state: State<'_, Arc<AppState>>,
     input: ResearchDatasetSpecUpsertInput,
 ) -> AppResult<ResearchDatasetSpec> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     upsert_dataset_spec(&conn, input)
 }
 
@@ -759,10 +730,7 @@ pub fn research_dataset_spec_delete(
     project_id: String,
     id: String,
 ) -> AppResult<bool> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     delete_dataset_spec(&conn, &project_id, &id)
 }
 
@@ -813,10 +781,7 @@ pub fn research_experiment_plan_upsert(
     state: State<'_, Arc<AppState>>,
     input: ResearchExperimentPlanUpsertInput,
 ) -> AppResult<ResearchExperimentPlan> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     upsert_experiment_plan(&conn, input)
 }
 
@@ -826,10 +791,7 @@ pub fn research_experiment_plan_delete(
     project_id: String,
     id: String,
 ) -> AppResult<bool> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     delete_experiment_plan(&conn, &project_id, &id)
 }
 

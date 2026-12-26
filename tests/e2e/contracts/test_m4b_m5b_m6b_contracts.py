@@ -320,6 +320,25 @@ def test_m4b_m5b_m6b_migration_ipc_and_dto_parity() -> None:
 @pytest.mark.baseline
 @pytest.mark.contracts
 @pytest.mark.tier1
+def test_workspace_commands_use_restore_aware_database_guards() -> None:
+    """Raw command locks do not register with the active workspace generation."""
+    src = REPO_ROOT / "apps" / "desktop" / "src-tauri" / "src"
+    offenders = []
+    checked = set()
+    for path in src.rglob("*.rs"):
+        code = path.read_text(encoding="utf-8")
+        for command in re.finditer(
+            r"#\[tauri::command[^\]]*\]\s*(?:#\[[^\]]+\]\s*)*pub (?:async )?fn (\w+)\(.*?\n\}",
+            code,
+            re.DOTALL,
+        ):
+            checked.add(command[1])
+            if re.search(r"\.db\s*\.lock\(", command.group()):
+                offenders.append(command[1])
+    assert checked == _extract_rust_registered_commands((src / "lib.rs").read_text(encoding="utf-8"))
+    assert not offenders, f"Use db_write() or db_read() in {sorted(offenders)}"
+
+
 def test_v061_p0_rejection_codes_and_signed_updater_security_baseline() -> None:
     """Verify W0.3-A security baseline: all 3 P0 rejection error codes, unfreeze command boundary, and zero unsigned auto-installer promises."""
     error_rs = (SRC_TAURI / "src" / "error.rs").read_text(encoding="utf-8")

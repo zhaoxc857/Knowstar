@@ -4,7 +4,7 @@ use serde::Deserialize;
 use tauri::{Emitter, State};
 use tauri::ipc::Channel;
 
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::skills::{
     self, SaveCustomSkillInput, SkillBatchBackupResult, SkillDetail, SkillImportMdOptions,
     SkillPackageExportResult, SkillPackageImportResult, SkillView,
@@ -35,7 +35,7 @@ pub fn skill_toggle(
     slug: String,
     enabled: bool,
 ) -> AppResult<SkillView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     skills::skill_toggle(&conn, &slug, enabled)
 }
 
@@ -44,7 +44,7 @@ pub fn skill_save_custom(
     state: State<'_, Arc<AppState>>,
     input: SaveCustomSkillInput,
 ) -> AppResult<SkillDetail> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     skills::skill_save_custom(&conn, input)
 }
 
@@ -55,13 +55,13 @@ pub fn skill_import_md(
     filename: Option<String>,
     options: Option<SkillImportMdOptions>,
 ) -> AppResult<SkillDetail> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     skills::skill_import_md_with_options(&conn, &markdown, filename.as_deref(), options)
 }
 
 #[tauri::command]
 pub fn skill_delete_custom(state: State<'_, Arc<AppState>>, slug: String) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     skills::skill_delete_custom(&conn, &slug)
 }
 
@@ -269,7 +269,7 @@ pub fn artifact_get(
 
 #[tauri::command]
 pub fn artifact_delete(state: State<'_, Arc<AppState>>, artifact_id: String) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     tasks::artifact_delete(&conn, &artifact_id)
 }
 
@@ -290,6 +290,7 @@ pub fn skill_export_ksskill(
     slug: String,
     output_path: String,
 ) -> AppResult<SkillPackageExportResult> {
+    let _lease = state.begin_workspace_lease()?;
     skills::export_ksskill(state.inner(), &slug, &output_path)
 }
 
@@ -299,6 +300,7 @@ pub fn skill_import_ksskill(
     archive_path: String,
     overwrite: Option<bool>,
 ) -> AppResult<SkillPackageImportResult> {
+    let _lease = state.begin_workspace_lease()?;
     skills::import_ksskill_with_options(state.inner(), &archive_path, overwrite.unwrap_or(false))
 }
 
@@ -308,6 +310,7 @@ pub fn skill_import_folder(
     folder_path: String,
     overwrite: Option<bool>,
 ) -> AppResult<SkillPackageImportResult> {
+    let _lease = state.begin_workspace_lease()?;
     skills::import_skill_folder(state.inner(), &folder_path, overwrite.unwrap_or(false))
 }
 
@@ -317,6 +320,7 @@ pub async fn skill_import_from_url(
     url: String,
     options: Option<SkillImportMdOptions>,
 ) -> AppResult<SkillPackageImportResult> {
+    let _lease = state.begin_workspace_lease()?;
     skills::import_skill_from_url(state.inner(), &url, options).await
 }
 
@@ -325,5 +329,6 @@ pub fn skill_export_custom_bundle(
     state: State<'_, Arc<AppState>>,
     output_path: String,
 ) -> AppResult<SkillBatchBackupResult> {
+    let _lease = state.begin_workspace_lease()?;
     skills::export_custom_skills_bundle(state.inner(), &output_path)
 }

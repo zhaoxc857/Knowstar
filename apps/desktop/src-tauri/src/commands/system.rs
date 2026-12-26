@@ -114,7 +114,7 @@ pub fn settings_get(state: State<'_, Arc<AppState>>) -> AppResult<AppSettings> {
 
 #[tauri::command]
 pub fn settings_set(state: State<'_, Arc<AppState>>, settings: AppSettings) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     settings::set_settings(&conn, &settings)
 }
 
@@ -129,16 +129,19 @@ pub fn appearance_set(
     state: State<'_, Arc<AppState>>,
     appearance: AppearanceSettings,
 ) -> AppResult<AppearanceSettings> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     appearance::set_appearance(&conn, &appearance)
 }
 
 #[tauri::command]
 pub async fn wallpaper_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<WallpaperRecord>> {
+    let lease = state.begin_workspace_lease()?;
     let st = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || appearance::wallpaper_list_from_state(&st))
-        .await
-        .map_err(|e| AppError::unknown(format!("Wallpaper list task failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        lease.scope_sync(|| appearance::wallpaper_list_from_state(&st))
+    })
+    .await
+    .map_err(|e| AppError::unknown(format!("Wallpaper list task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -146,18 +149,24 @@ pub async fn wallpaper_import(
     state: State<'_, Arc<AppState>>,
     path: String,
 ) -> AppResult<WallpaperRecord> {
+    let lease = state.begin_workspace_lease()?;
     let st = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || appearance::wallpaper_import_from_state(&st, &path))
-        .await
-        .map_err(|e| AppError::unknown(format!("Wallpaper import task failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        lease.scope_sync(|| appearance::wallpaper_import_from_state(&st, &path))
+    })
+    .await
+    .map_err(|e| AppError::unknown(format!("Wallpaper import task failed: {e}")))?
 }
 
 #[tauri::command]
 pub async fn wallpaper_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let lease = state.begin_workspace_lease()?;
     let st = Arc::clone(state.inner());
-    tokio::task::spawn_blocking(move || appearance::wallpaper_delete_from_state(&st, &id))
-        .await
-        .map_err(|e| AppError::unknown(format!("Wallpaper delete task failed: {e}")))?
+    tokio::task::spawn_blocking(move || {
+        lease.scope_sync(|| appearance::wallpaper_delete_from_state(&st, &id))
+    })
+    .await
+    .map_err(|e| AppError::unknown(format!("Wallpaper delete task failed: {e}")))?
 }
 
 #[tauri::command]
@@ -165,10 +174,13 @@ pub async fn wallpaper_read_bytes(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<tauri::ipc::Response> {
+    let lease = state.begin_workspace_lease()?;
     let st = Arc::clone(state.inner());
-    let bytes = tokio::task::spawn_blocking(move || appearance::wallpaper_read_bytes_from_state(&st, &id))
-        .await
-        .map_err(|e| AppError::unknown(format!("Wallpaper read task failed: {e}")))??;
+    let bytes = tokio::task::spawn_blocking(move || {
+        lease.scope_sync(|| appearance::wallpaper_read_bytes_from_state(&st, &id))
+    })
+    .await
+    .map_err(|e| AppError::unknown(format!("Wallpaper read task failed: {e}")))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -177,9 +189,10 @@ pub async fn wallpaper_engine_scan(
     state: State<'_, Arc<AppState>>,
     custom_dir: Option<String>,
 ) -> AppResult<WallpaperEngineScanResult> {
+    let lease = state.begin_workspace_lease()?;
     let st = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        appearance::wallpaper_engine_scan_from_state(&st, custom_dir.as_deref())
+        lease.scope_sync(|| appearance::wallpaper_engine_scan_from_state(&st, custom_dir.as_deref()))
     })
     .await
     .map_err(|e| AppError::unknown(format!("Wallpaper Engine scan task failed: {e}")))?
@@ -196,7 +209,7 @@ pub fn provider_upsert(
     state: State<'_, Arc<AppState>>,
     input: ProviderInput,
 ) -> AppResult<ProviderView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     providers::upsert_provider(&conn, state.secrets.as_ref(), input)
 }
 
@@ -206,6 +219,7 @@ pub async fn chatgpt_sign_in(
     state: State<'_, Arc<AppState>>,
     id: Option<String>,
 ) -> AppResult<ProviderView> {
+    let _lease = state.begin_workspace_lease()?;
     crate::chatgpt::sign_in(&app, state.inner(), id).await
 }
 
@@ -216,6 +230,7 @@ pub fn chatgpt_cancel_login() -> AppResult<()> {
 
 #[tauri::command]
 pub async fn chatgpt_sign_out(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let _lease = state.begin_workspace_lease()?;
     crate::chatgpt::disconnect(state.inner(), &id, false).await
 }
 
@@ -227,6 +242,7 @@ pub fn chatgpt_manage_usage(app: tauri::AppHandle) -> AppResult<()> {
 
 #[tauri::command]
 pub async fn provider_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
+    let _lease = state.begin_workspace_lease()?;
     let subscription = {
         let conn = state.db_read()?;
         providers::is_chatgpt(&conn, &id)?
@@ -234,7 +250,7 @@ pub async fn provider_delete(state: State<'_, Arc<AppState>>, id: String) -> App
     if subscription {
         return crate::chatgpt::disconnect(state.inner(), &id, true).await;
     }
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     providers::delete_provider(&conn, state.secrets.as_ref(), &id)
 }
 
@@ -260,6 +276,7 @@ pub async fn provider_fetch_models(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<Vec<ModelInfo>> {
+    let _lease = state.begin_workspace_lease()?;
     let subscription = {
         let conn = state.db_read()?;
         providers::is_chatgpt(&conn, &id)?
@@ -276,7 +293,7 @@ pub async fn provider_fetch_models(
     let provider = state.llm.provider_for(&cfg, caps);
     let models = provider.list_models().await?;
     let model_ids: Vec<String> = models.into_iter().map(|m| m.id).collect();
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     providers::save_fetched_models(&mut conn, &id, &model_ids)
 }
 
@@ -287,7 +304,7 @@ pub fn provider_set_model_caps(
     model_id: String,
     caps: ModelCaps,
 ) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     providers::set_model_caps(&conn, &provider_id, &model_id, &caps)
 }
 

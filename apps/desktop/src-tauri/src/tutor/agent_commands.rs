@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tauri::State;
 
 use crate::commands::make_agent_stream_emitter;
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::state::AppState;
 use crate::tutor::agent_session::{
     self, AgentSessionSendInput, AgentSessionSnapshot, AgentSessionStartInput,
@@ -56,6 +56,7 @@ pub fn agent_memory_upsert(
     state: State<'_, Arc<AppState>>,
     input: AgentMemoryUpsertInput,
 ) -> AppResult<AgentMemoryRecord> {
+    let lease = state.begin_workspace_lease()?;
     let saved = {
         let conn = state.db_write()?;
         memory::upsert_agent_memory(&conn, input)?
@@ -63,14 +64,16 @@ pub fn agent_memory_upsert(
     let pending = saved.clone();
     let app = Arc::clone(state.inner());
     tauri::async_runtime::spawn(async move {
-        memory::sync_memory_embedding_best_effort(&app, &pending).await;
+        lease
+            .scope(memory::sync_memory_embedding_best_effort(&app, &pending))
+            .await;
     });
     Ok(saved)
 }
 
 #[tauri::command]
 pub fn agent_memory_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<bool> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     memory::delete_agent_memory(&conn, &id)
 }
 
@@ -81,7 +84,7 @@ pub fn agent_memories_clear(
     scope_id: Option<String>,
     keep_pinned: Option<bool>,
 ) -> AppResult<usize> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     memory::clear_agent_memories(
         &conn,
         &scope_kind,

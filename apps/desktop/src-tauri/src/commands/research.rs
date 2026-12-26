@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tauri::State;
 use tauri::ipc::Channel;
 
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::research::{
     self, BatchPaperImportResult, BibImportInput, CitationExportInput, CitationExportResult,
     CitationGraphFetchInput, CitationGraphViewData, PaperCreateInput, PaperIngestEvent,
@@ -27,13 +27,13 @@ pub fn research_project_upsert(
     state: State<'_, Arc<AppState>>,
     input: ResearchProjectInput,
 ) -> AppResult<ResearchProjectView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     research::research_project_upsert(&conn, input)
 }
 
 #[tauri::command]
 pub fn research_project_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     research::research_project_delete(&mut conn, &id)
 }
 
@@ -44,7 +44,7 @@ pub fn research_project_add_paper(
     paper_id: String,
     role: Option<String>,
 ) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     research::research_project_add_paper(&conn, &project_id, &paper_id, role.as_deref())
 }
 
@@ -54,7 +54,7 @@ pub fn research_project_remove_paper(
     project_id: String,
     paper_id: String,
 ) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     research::research_project_remove_paper(&conn, &project_id, &paper_id)
 }
 
@@ -87,7 +87,7 @@ pub fn research_paper_create(
     state: State<'_, Arc<AppState>>,
     input: PaperCreateInput,
 ) -> AppResult<PaperView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     research::research_paper_create(&conn, input)
 }
 
@@ -96,13 +96,13 @@ pub fn research_paper_update(
     state: State<'_, Arc<AppState>>,
     input: PaperUpdateInput,
 ) -> AppResult<PaperView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     research::research_paper_update(&conn, input)
 }
 
 #[tauri::command]
 pub fn research_paper_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     research::research_paper_delete(&mut conn, &id)
 }
 
@@ -122,6 +122,7 @@ pub async fn research_paper_ingest_pdf(
     enable_vision: Option<bool>,
     on_event: Channel<PaperIngestEvent>,
 ) -> AppResult<PaperView> {
+    let _lease = state.begin_workspace_lease()?;
     research::research_paper_ingest_pdf(
         state.inner(),
         &paper_id,
@@ -143,6 +144,7 @@ pub async fn research_paper_import_local_pdf(
     enable_vision: Option<bool>,
     on_event: Channel<PaperIngestEvent>,
 ) -> AppResult<PaperView> {
+    let _lease = state.begin_workspace_lease()?;
     research::research_paper_import_local_pdf(
         state.inner(),
         &path,
@@ -164,6 +166,7 @@ pub async fn research_paper_import_by_identifier(
     download_pdf: Option<bool>,
     on_event: Channel<PaperIngestEvent>,
 ) -> AppResult<PaperView> {
+    let _lease = state.begin_workspace_lease()?;
     research::research_paper_import_by_identifier(
         state.inner(),
         &identifier,
@@ -181,6 +184,7 @@ pub async fn research_paper_import_bib(
     state: State<'_, Arc<AppState>>,
     input: BibImportInput,
 ) -> AppResult<BatchPaperImportResult> {
+    let _lease = state.begin_workspace_lease()?;
     research::research_paper_import_bib(state.inner(), input).await
 }
 
@@ -197,6 +201,7 @@ pub async fn research_zotero_scan_import(
     state: State<'_, Arc<AppState>>,
     input: ZoteroScanInput,
 ) -> AppResult<BatchPaperImportResult> {
+    let _lease = state.begin_workspace_lease()?;
     research::research_zotero_scan_import(state.inner(), input).await
 }
 
@@ -205,6 +210,7 @@ pub async fn research_zotero_push_papers(
     state: State<'_, Arc<AppState>>,
     input: ZoteroPushInput,
 ) -> AppResult<ZoteroPushResult> {
+    let _lease = state.begin_workspace_lease()?;
     research::research_zotero_push_papers(state.inner(), input).await
 }
 
@@ -232,13 +238,13 @@ pub fn research_note_upsert(
     state: State<'_, Arc<AppState>>,
     input: PaperNoteUpsertInput,
 ) -> AppResult<PaperNoteView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     research::research_note_upsert(&conn, input)
 }
 
 #[tauri::command]
 pub fn research_note_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     research::research_note_delete(&conn, &id)
 }
 
@@ -267,6 +273,7 @@ pub async fn research_citation_graph_fetch(
     state: State<'_, Arc<AppState>>,
     input: CitationGraphFetchInput,
 ) -> AppResult<CitationGraphViewData> {
+    let _lease = state.begin_workspace_lease()?;
     research::research_citation_graph_fetch(state.inner(), input).await
 }
 
