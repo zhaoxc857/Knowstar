@@ -14,7 +14,7 @@
   <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
   <a href="#9-specialized-agents--dual-track-anti-hallucination"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
-  <a href="#system-architecture"><img src="https://img.shields.io/badge/SQLite_v16-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
+  <a href="#system-architecture"><img src="https://img.shields.io/badge/SQLite_Schema_v17-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
   <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_PDF-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-34A853" alt="License: AGPL-3.0"></a>
 </p>
@@ -86,17 +86,19 @@ Starts Vite HMR, the Tauri 2 Rust core, and the Python compute sidecar together.
 </td>
 <td width="50%" valign="top">
 
-**Download prebuilt desktop installers** (v0.6.1 provides Lite installers with the Python sidecar)
+**Download KnowStar v0.7.0 Lite**
 
-Download directly from [**GitHub Releases**](https://github.com/zhaoxc857/Knowstar/releases/latest):
+Choose the installer for your system on [GitHub Releases](https://github.com/zhaoxc857/Knowstar/releases/tag/v0.7.0). You can verify the download against `SHA256SUMS.txt` on the same page.
 
-- Windows 10 / 11: NSIS `KnowStar_0.6.1_x64-setup.exe`
-- macOS 12+: `.dmg` (Apple Silicon `aarch64` &amp; Intel `x64`)
-- Linux x86_64: `KnowStar_0.6.1_amd64.deb`
+- Windows 10 / 11 x64 — `KnowStar_0.7.0_x64-setup.exe` (NSIS)
+- macOS 12+ — `KnowStar_0.7.0_aarch64.dmg` for Apple Silicon or `KnowStar_0.7.0_x64.dmg` for Intel
+- Debian / Ubuntu x86_64 — `KnowStar_0.7.0_amd64.deb`
 
-Lite installers do not bundle the `bge-m3` model or Pandoc / Typst export tools. These are downloaded on demand when needed; the first download requires an internet connection.
+Lite includes the Python sidecar. It downloads the `bge-m3` model and the Pandoc and Typst export tools on demand. The first download requires an internet connection.
 
-**Upgrade note:** v0.6.1 migrates the local database on first launch. Export a `.ksbackup` file outside your workspace before upgrading. To roll back, restore that backup into an empty workspace with the older app. See the [release notes in Chinese](docs/releases/v0.6.1.md).
+**Keep a v1 backup before upgrading.** In v0.6.1, open Settings → Backup &amp; Sync and export a `.ksbackup` file outside your workspace. v0.7.0 exports local snapshots in v2 and reads both v1 and v2. WebDAV and S3 uploads still use v1. To roll back, restore the v1 backup into an empty workspace in v0.6.1, which cannot open v2 files.
+
+Allow space for an unencrypted ZIP in the system temporary directory, a database copy during export, and staging and rollback files during restore. See the [release notes in Chinese](docs/releases/v0.7.0.md).
 
 Multi-platform releases are triggered by a `v*` version tag or by manually dispatching the Release workflow. You can also initiate a release with `pnpm release`.
 
@@ -121,13 +123,13 @@ Multi-platform releases are triggered by a `v*` version tag or by manually dispa
 ## System Architecture
 
 <p align="center">
-  <img src="docs/brand/assets/readme-architecture.svg" alt="KnowStar 3-Layer Local-First Architecture: Layer 1 React 19 + TypeScript Liquid Glass UI, Learning Studio, 5-Stage Research Workbench, and isolated ks-sandbox micro-widgets; Layer 2 Tauri 2 Rust Core with 9 RBAC specialized agents, dual-track epistemic guard, checkpointed TaskRunner, hybrid RAG engine, and 7-provider academic gateway; Layer 3 local SQLite v16 WAL database, Python 3.12 ONNX Sidecar, and native OS Keychain." width="100%">
+  <img src="docs/brand/assets/readme-architecture.svg" alt="KnowStar 3-Layer Local-First Architecture: Layer 1 React 19 + TypeScript Liquid Glass UI, Learning Studio, 5-Stage Research Workbench, and isolated ks-sandbox micro-widgets; Layer 2 Tauri 2 Rust Core with 9 RBAC specialized agents, dual-track epistemic guard, checkpointed TaskRunner, hybrid RAG engine, and 7-provider academic gateway; Layer 3 local SQLite database (schema v17, WAL mode), Python 3.12 ONNX Sidecar, and native OS Keychain." width="100%">
 </p>
 
 KnowStar is structured as a three-layer local-first desktop system:
 
 1. **React 19 Presentation & Workspace Layer (`apps/desktop/src`)** — Delivers the 3-tier translucent Liquid Glass UI, distraction-free Study Plans Home, dual-pane PDF/slide reader with clickable page citations, 5-stage Course learning workspace, 5-stage Research Workbench, and zero-IPC `ks-sandbox://` interactive micro-widgets.
-2. **Rust Deterministic Core (`apps/desktop/src-tauri`)** — Manages SQLite `v16` WAL transactions, checkpointed multi-step `TaskRunner` & skill execution, `FTS5 + Cosine` hybrid RAG with material-fingerprint cache invalidation, the 9-agent RBAC `agent_loop`, dual-track epistemic validation (`epistemic.rs`), single-flight 7-provider academic search, and CS top-venue LaTeX / Typst / Pandoc / XMind exporters.
+2. **Rust Deterministic Core (`apps/desktop/src-tauri`)** — Manages SQLite transactions (schema v17, WAL mode), checkpointed multi-step `TaskRunner` & skill execution, `FTS5 + Cosine` hybrid RAG with material-fingerprint cache invalidation, the 9-agent RBAC `agent_loop`, dual-track epistemic validation (`epistemic.rs`), single-flight 7-provider academic search, and CS top-venue LaTeX / Typst / Pandoc / XMind exporters.
 3. **Python 3.12 Compute Sidecar (`sidecar/ks_sidecar`)** handles PDF parsing and local embeddings over stdio JSON-RPC. Rust handles other document formats, OCR routing and Anki exports.
 
 <a id="9-specialized-agents--dual-track-anti-hallucination"></a>
@@ -207,7 +209,7 @@ Each of KnowStar's **9 specialized agents** runs from an explicit `agent.yaml` s
 | **Route &amp; Vendor Code-Splitting** | 13/14 routes lazy-loaded with `preloadRouteForPathname` + async `pdfjs-dist` / `mermaid` / `katex` chunks, shrinking main entry JS from `2,292.08 kB` to **`461.29 kB` (`128.67 kB` gzip, `−79.9%`)** |
 | **Sidecar SHA-256 Content-Hash Caches** | Thread-safe SHA-256 LRU caches across document parsing (with on-disk slide/image verification), vision scaling (`363.8×`), and length-sorted `bge-m3` ONNX batches (`248.5×`), cutting digital PDF cache hits from `711.5 ms` to **`0.25 ms` (`2,800.7×`)** |
 | **SQLite WAL &amp; 60fps Stream Batching** | SQLite tuned with `WAL + synchronous=NORMAL + temp_store=MEMORY + 256MB mmap` and hot composite indexes; LLM token streaming flushes the first chunk in `0ms` and batches subsequent tokens into `16ms` frames |
-| **Full-Stack Verification Matrix** | Verified across **`477` Rust unit tests** (`cargo clippy --all-targets -- -D warnings` zero warnings), **`236` Vitest unit tests**, **`51` Sidecar tests**, **`38` cross-stack 3-way contract tests**, **`168` offline frontend E2E tests (8/8 suites green)**, and **`597` milestone E2E cases** |
+| **Automated tests and contracts** | [CI](.github/workflows/ci.yml) covers Rust, frontend, Python sidecar, offline end-to-end and cross-stack contract tests. The [v0.7.0 development notes in Chinese](docs/v0.7.0-development.md) describe how to measure local backup memory use and interpret the results. |
 
 <a id="multi-model-routing--security-boundaries"></a>
 ## Multi-Model Routing &amp; Security Boundaries
@@ -258,7 +260,7 @@ knowstar/
 ├── apps/desktop/
 │   ├── public/                  # Master KnowStar vector emblem (logo.svg) & static assets
 │   ├── src/                     # React 19 + TypeScript UI (14 routes, Liquid Glass, Learning & Research studios)
-│   └── src-tauri/               # Rust core (SQLite v16 migrations, agent_loop, epistemic guard, custom protocols)
+│   └── src-tauri/               # Rust core (SQLite schema v17, agent_loop, epistemic guard, custom protocols)
 ├── docs/brand/assets/           # Brand banner & system architecture vector diagrams
 ├── packages/interactive-templates/ # Sandboxed KP-scoped interactive micro-widget templates
 ├── scripts/                     # Export binary fetcher (fetch-export-bins.py) & 4x-supersampled desktop icon generator (generate_icons.py)
@@ -269,7 +271,8 @@ knowstar/
 
 ```bash
 # Run full static checks, unit suites, and cross-stack contract verification
-pnpm --dir apps/desktop lint && pnpm --dir apps/desktop typecheck && pnpm --dir apps/desktop test
+pnpm ipc:check
+pnpm lint && pnpm typecheck && pnpm test
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 uv --directory sidecar run pytest -v
@@ -279,7 +282,7 @@ uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contra
 | Extension Goal | Entry Point |
 |---|---|
 | Add or modify a specialized agent | Author `agents/<id>/agent.yaml` + bilingual prompts, register in `apps/desktop/src-tauri/src/agents/registry.rs`, and sync `tests/e2e/contracts/test_contracts.py` |
-| Add a blackboard table or Tauri command | Add SQLite migration in `apps/desktop/src-tauri/migrations/` and maintain 3-way parity across `#[tauri::command]`, `lib.rs`, and `apps/desktop/src/lib/*.ts` |
+| Add a blackboard table or Tauri command | Add migrations in `apps/desktop/src-tauri/migrations/`. After changing a Rust command or input type, run `pnpm ipc:sync`, review the generated registry, then run `pnpm ipc:check` to verify the frontend arguments. |
 | Author or import a skill | Add `skill.yaml` / `SKILL.md` under `skills/{builtin,research,community}/`, or create &amp; export `.ksskill` bundles visually in the Skills Manager |
 | Regenerate desktop app icons | Install the frontend dependencies, update `apps/desktop/public/logo.svg` and run `uv run --with pillow python scripts/generate_icons.py`. Add `--verify` to check existing files only. |
 

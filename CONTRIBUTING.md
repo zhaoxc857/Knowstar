@@ -5,7 +5,7 @@
 ```text
 agents/                         9 specialized agent manifests (agent.yaml + zh-CN/en-US prompts)
 apps/desktop/                   React 19 + TS frontend (14 routes)
-apps/desktop/src-tauri/         Rust core (Tauri 2, SQLite v16 migrations)
+apps/desktop/src-tauri/         Rust core (Tauri 2, SQLite schema v17)
 packages/interactive-templates/ Sandboxed KP-scoped interactive micro-widget templates
 scripts/                        Export binary fetcher (fetch-export-bins.py) & desktop icon pipeline (generate_icons.py)
 sidecar/                        Python 3.12 worker for PDF parsing and bge-m3 embeddings over JSON-RPC

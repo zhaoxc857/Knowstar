@@ -14,7 +14,7 @@
   <a href="https://github.com/zhaoxc857/Knowstar/releases"><img src="https://img.shields.io/badge/Tauri_2-Rust_Core-24C8DB?logo=tauri&logoColor=white" alt="Tauri 2"></a>
   <a href="https://react.dev/"><img src="https://img.shields.io/badge/React_19-Liquid_Glass_UI-61DAFB?logo=react&logoColor=111827" alt="React 19"></a>
   <a href="#9-大专职智能体与双轨防幻觉机制"><img src="https://img.shields.io/badge/Specialized_Agents-9_RBAC-6366F1" alt="9 Specialized Agents"></a>
-  <a href="#系统架构"><img src="https://img.shields.io/badge/SQLite_v16-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
+  <a href="#系统架构"><img src="https://img.shields.io/badge/SQLite_Schema_v17-WAL_%2B_FTS5-003B57?logo=sqlite&logoColor=white" alt="SQLite WAL"></a>
   <a href="sidecar/pyproject.toml"><img src="https://img.shields.io/badge/Python_3.12-bge--m3_%2B_PDF-3776AB?logo=python&logoColor=white" alt="Python 3.12 Sidecar"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-AGPL--3.0-34A853" alt="License: AGPL-3.0"></a>
 </p>
@@ -85,17 +85,19 @@ pnpm dev
 </td>
 <td width="50%" valign="top">
 
-**下载预编译桌面安装包**（v0.6.1 提供 Lite 版，内置 Python Sidecar）
+**下载 v0.7.0 Lite 桌面安装包**
 
-前往 [**GitHub Releases**](https://github.com/zhaoxc857/Knowstar/releases/latest) 直接下载对应平台安装包：
+在 [GitHub Releases](https://github.com/zhaoxc857/Knowstar/releases/tag/v0.7.0) 选择对应系统的文件，下载后可用同页的 `SHA256SUMS.txt` 核对校验值。
 
-- Windows 10 / 11：NSIS `KnowStar_0.6.1_x64-setup.exe`（中英双语安装器）
-- macOS 12+：`.dmg`（Apple Silicon `aarch64` & Intel `x64`）
-- Linux x86_64：`KnowStar_0.6.1_amd64.deb`
+- Windows 10 / 11 x64 选 `KnowStar_0.7.0_x64-setup.exe`（中英双语 NSIS 安装器）
+- macOS 12+ 的 Apple Silicon 机型选 `KnowStar_0.7.0_aarch64.dmg`，Intel 机型选 `KnowStar_0.7.0_x64.dmg`
+- Debian / Ubuntu x86_64 选 `KnowStar_0.7.0_amd64.deb`
 
-Lite 安装包不内置 `bge-m3` 模型及 Pandoc / Typst 导出工具，使用相关功能时按需下载，首次下载需要联网。
+Lite 版内置 Python Sidecar。`bge-m3` 模型和 Pandoc、Typst 导出工具按需下载，首次下载需要联网。
 
-**升级提示：** v0.6.1 首次启动会迁移本地数据库。升级前请单独备份现有工作区。如需回退旧版，请在空工作区恢复升级前的备份。详见[升级与回退步骤](docs/releases/v0.6.1.md)。
+**升级前请保留 v1 备份。** 在 v0.6.1 的「设置 → 备份与同步」中导出 `.ksbackup`，保存在工作区外。v0.7.0 本地导出改用 v2，可读取 v1 和 v2。WebDAV 和 S3 仍上传 v1。如需回退到 v0.6.1，请在空工作区恢复 v1 备份，旧版无法读取 v2。
+
+系统临时目录需要容纳未加密的 ZIP 和导出时的数据库副本，恢复时还要为解压和回滚预留空间。详见[升级与回退步骤](docs/releases/v0.7.0.md)。
 
 多端发布由 `v*` 版本标签或手动触发 Release 工作流启动，也可以通过 `pnpm release` 发起发布。
 
@@ -119,7 +121,7 @@ Lite 安装包不内置 `bge-m3` 模型及 Pandoc / Typst 导出工具，使用�
 ## 系统架构
 
 <p align="center">
-  <img src="docs/brand/assets/readme-architecture.svg" alt="智星三层本地优先架构：顶层为 React 19 + TypeScript + Tailwind CSS 4 构建的液态毛玻璃界面、学习舱、五阶段科研台与 ks-sandbox 隔离微组件；中层为 Tauri 2 Rust 核心，包含 9 大专职智能体循环、双轨认识论防幻觉守卫、TaskRunner 断点续跑、混合 RAG 检索引擎与 7 源学术网关；底层为本地 SQLite v16 WAL 数据库、Python 3.12 ONNX Sidecar 与系统原生钥匙串。" width="100%">
+  <img src="docs/brand/assets/readme-architecture.svg" alt="智星三层本地优先架构：顶层为 React 19 + TypeScript + Tailwind CSS 4 构建的液态毛玻璃界面、学习舱、五阶段科研台与 ks-sandbox 隔离微组件；中层为 Tauri 2 Rust 核心，包含 9 大专职智能体循环、双轨认识论防幻觉守卫、TaskRunner 断点续跑、混合 RAG 检索引擎与 7 源学术网关；底层为本地 SQLite 数据库（架构 v17，WAL 模式）、Python 3.12 ONNX Sidecar 与系统原生钥匙串。" width="100%">
 </p>
 
 智星采用职责清晰的**三进程/三层本地优先桌面架构**：
@@ -202,7 +204,7 @@ Lite 安装包不内置 `bge-m3` 模型及 Pandoc / Typst 导出工具，使用�
 | **前端按需路由分包** | 除首页外 **13/14 条路由全部按需懒加载**（含 `preloadRouteForPathname` 预热），剥离 `pdfjs-dist` / `mermaid` / `katex` 异步 Chunk，主入口 JS 由 `2,292.08 kB` 降至 **`461.29 kB`（Gzip `128.67 kB`，缩减 `79.9%`）** |
 | **Sidecar SHA-256 多级缓存** | 文档解析（自动核验关联幻灯片/图片产物落盘完整性）、视觉图像缩放与 `bge-m3` 向量化全链路引入线程安全 SHA-256 LRU 缓存与长度排序动态批处理，数字 PDF 重复解析由 `711.5 ms` 降至 **`0.25 ms`（`2,800.7×`）** |
 | **SQLite 与流式 IPC 调优** | SQLite 开启 `WAL + synchronous=NORMAL + temp_store=MEMORY + 256MB mmap` 与复合热点索引；LLM 流式响应采用 **首包 0ms 直通 + 后续 16ms（~60fps）帧合并**，兼顾极低首字延迟与丝滑渲染 |
-| **全栈自动化测试与契约审计** | 持续通过 **`477` 项 Rust 单元测试**（`cargo clippy --all-targets -- -D warnings` 零警告）、**`236` 项前端 Vitest 单测**、**`51` 项 Python Sidecar 测试**、**`38` 项跨栈三方契约审计**、**`168` 项前端离线 E2E 测试（8/8 套件全绿）** 与 **`597` 项里程碑 E2E 规范用例** |
+| **自动化测试与契约检查** | [CI](.github/workflows/ci.yml) 覆盖 Rust、前端、Python Sidecar、离线端到端测试和跨栈契约检查。[v0.7.0 开发说明](docs/v0.7.0-development.md) 记录了本地备份的内存测试方法与适用范围。 |
 
 ## 多模型路由与安全边界
 
@@ -251,7 +253,7 @@ knowstar/
 ├── apps/desktop/
 │   ├── public/                  # 智星 KnowStar 矢量主图标 (logo.svg) 与静态资产
 │   ├── src/                     # React 19 + TypeScript 前端 (14 条路由、液态毛玻璃组件、学习与科研工作台)
-│   └── src-tauri/               # Rust 核心引擎 (SQLite v16 迁移、agent_loop、epistemic 守卫、自定义协议与导出)
+│   └── src-tauri/               # Rust 核心引擎 (SQLite 数据库架构 v17、agent_loop、epistemic 守卫、自定义协议与导出)
 ├── docs/brand/assets/           # 品牌横幅与架构说明矢量图资产
 ├── packages/interactive-templates/ # 知识点级交互式微组件沙箱模板
 ├── scripts/                     # 导出二进制拉取 (fetch-export-bins.py) 与 4x 超采样桌面图标生成校验管线 (generate_icons.py)
@@ -262,7 +264,8 @@ knowstar/
 
 ```bash
 # 运行全套静态检查、单元测试与跨栈契约校验
-pnpm --dir apps/desktop lint && pnpm --dir apps/desktop typecheck && pnpm --dir apps/desktop test
+pnpm ipc:check
+pnpm lint && pnpm typecheck && pnpm test
 cargo clippy --manifest-path apps/desktop/src-tauri/Cargo.toml --all-targets -- -D warnings
 cargo test --manifest-path apps/desktop/src-tauri/Cargo.toml
 uv --directory sidecar run pytest -v
@@ -272,7 +275,7 @@ uv --directory sidecar run pytest -c ../tests/e2e/pytest.ini ../tests/e2e/contra
 | 扩展方向 | 入口位置 |
 |---|---|
 | 新增或调整专职智能体 | 在 `agents/<id>/` 编写 `agent.yaml` 与双语提示词，挂载至 `apps/desktop/src-tauri/src/agents/registry.rs` 并同步 `tests/e2e/contracts/test_contracts.py` |
-| 新增黑板表或 Tauri IPC | SQLite 迁移位于 `apps/desktop/src-tauri/migrations/`；新增命令须保持 Rust `#[tauri::command]`、`lib.rs` 与 `apps/desktop/src/lib/*.ts` 三方一致 |
+| 新增黑板表或 Tauri IPC | SQLite 迁移位于 `apps/desktop/src-tauri/migrations/`。修改 Rust 命令或输入类型后，运行 `pnpm ipc:sync` 并检查生成结果，再用 `pnpm ipc:check` 校验命令与前端参数。 |
 | 编写或导入新 Skill | 在 `skills/{builtin,research,community}/` 添加 `skill.yaml` / `SKILL.md`，或直接在应用内「Skills 管理器」创建并导出 `.ksskill` |
 | 重新生成桌面应用图标 | 安装前端依赖后，编辑 `apps/desktop/public/logo.svg` 并执行 `uv run --with pillow python scripts/generate_icons.py`，仅校验时加 `--verify` |
 
