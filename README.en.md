@@ -11,7 +11,9 @@ KnowStar is a local-first desktop application for studying course materials. Wor
 3. Solve practice problems. Keep mistakes, try variations and apply the same ideas to unfamiliar problems.
 4. Review due cards and revisit weak topics. KnowStar uses your learning history to guide future sessions.
 
-Three tutors support Socratic questioning, teach-back and misconception diagnosis. The app includes 14 learning skills and nine optional community skills. Export notes as Markdown, PDF or Word and take flashcards to Anki.
+The **Contextual AI Tutor** answers questions using the material you are reading. Choose a tutor for Socratic questioning, teach-back or misconception diagnosis.
+
+Open the **Skills Manager** to browse 14 learning skills and nine optional community skills. Each skill includes a `SKILL.md` file with instructions. Export notes as Markdown, PDF or Word and take flashcards to Anki.
 
 ## Install and upgrade
 
