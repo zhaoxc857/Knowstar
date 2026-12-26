@@ -1260,6 +1260,7 @@ describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
     const doc1Page1Deferred = new Promise<void>((_, reject) => {
       rejectDoc1Page1Render = reject;
     });
+    const renderPage1 = vi.fn(() => Promise.resolve()).mockReturnValueOnce(doc1Page1Deferred);
     const doc1Page1CancelSpy = vi.fn();
 
     let rejectDoc1Page2GetPage!: (err: Error) => void;
@@ -1281,7 +1282,7 @@ describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
             height: 800 * scale,
           }),
           render: () => ({
-            promise: num === 1 ? doc1Page1Deferred : Promise.resolve(),
+            promise: num === 1 ? renderPage1() : Promise.resolve(),
             cancel: num === 1 ? doc1Page1CancelSpy : vi.fn(),
           }),
         });
@@ -1363,8 +1364,20 @@ describe("W2-S8 Reader Viewers & PaperNotesPanel Regressions", () => {
     expect(screen.queryByText(/Stale page 1 render failure/)).not.toBeInTheDocument();
     expect(screen.getByTestId("pdf-canvas")).toBeInTheDocument();
 
+    // A retained page whose background render failed must recover on activation.
+    expect(renderPage1).toHaveBeenCalledTimes(1);
+    rerender(
+      <PdfViewer materialId="m_stale_doc1" page={1} totalPages={6} onPageChange={vi.fn()} />,
+    );
+    await waitFor(() => expect(renderPage1).toHaveBeenCalledTimes(2));
+    rerender(
+      <PdfViewer materialId="m_stale_doc1" page={2} totalPages={6} onPageChange={vi.fn()} />,
+    );
+    expect(doc1.getPage.mock.calls.filter(([p]) => p === 2)).toHaveLength(1);
+
     // Zoom triggers a fresh getPage(2) on doc1 that hangs, then user switches to doc2 page 2 before doc1 rejects
     holdDoc1Page2 = true;
+    doc1.getPage.mockClear();
     fireEvent.click(screen.getByLabelText("Zoom in"));
     await waitFor(() => expect(doc1.getPage).toHaveBeenCalledWith(2));
 

@@ -263,6 +263,7 @@ const PdfPageView = memo(function PdfPageView({
 }: PdfPageViewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
+  const retryFailedRender = useRef<(() => void) | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number } | null>(null);
 
   const reportMeasuredBaseSize = useEffectEvent(
@@ -287,7 +288,7 @@ const PdfPageView = memo(function PdfPageView({
     const textLayerEl = textLayerRef.current;
     textLayerEl?.replaceChildren();
 
-    pdfDoc
+    const render = () => pdfDoc
       .getPage(pageNumber)
       .then(async (pdfPage) => {
         if (cancelled) return;
@@ -352,17 +353,28 @@ const PdfPageView = memo(function PdfPageView({
         }
         textLayerRef.current?.replaceChildren();
         setViewportSize(null);
+        retryFailedRender.current = render;
         const msg = err instanceof Error ? err.message : String(err);
         reportPageRenderError(pdfDoc, pageNumber, msg);
       });
 
+    void render();
     return () => {
       cancelled = true;
+      retryFailedRender.current = null;
       renderTask?.cancel();
       textLayer?.cancel();
       textLayerEl?.replaceChildren();
     };
   }, [pageNumber, pdfDoc, scale]);
+
+  // Background errors are hidden while reading another page. Retry only a
+  // failed render on return, leaving successful and in-flight pages alone.
+  useEffect(() => {
+    if (!isActivePage) return;
+    retryFailedRender.current?.();
+    retryFailedRender.current = null;
+  }, [isActivePage]);
 
   const citationRects = useMemo(() => {
     if (!activeCitation || !viewportSize) return [];
