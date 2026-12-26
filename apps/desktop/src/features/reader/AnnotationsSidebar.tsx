@@ -23,6 +23,7 @@ import { Badge } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/form";
 import {
   ANNOTATION_COLORS,
+  isCustomColor,
   normalizeAnnotationColor,
   type AnnotationColor,
   type AnnotationKind,
@@ -31,7 +32,8 @@ import {
   type MaterialAnnotationUpdateInput,
 } from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
-import { markupFor, type PageMarkup } from "./pageMarkup";
+import { AnnotationColorPicker } from "./AnnotationColorPicker";
+import { annotationInk, markupFor, type PageMarkup } from "./pageMarkup";
 
 type KindFilter = AnnotationKind | "all" | "drawings";
 
@@ -55,20 +57,6 @@ const KIND_FILTERS: readonly KindFilter[] = [
   "drawings",
   "bookmark",
 ];
-
-const COLOR_BORDER_CLASSES: Record<AnnotationColor, string> = {
-  amber: "border-amber-500/70",
-  emerald: "border-emerald-500/70",
-  sky: "border-sky-500/70",
-  rose: "border-rose-500/70",
-};
-
-const COLOR_DOT_CLASSES: Record<AnnotationColor, string> = {
-  amber: "bg-amber-400 border-amber-600",
-  emerald: "bg-emerald-400 border-emerald-600",
-  sky: "bg-sky-400 border-sky-600",
-  rose: "bg-rose-400 border-rose-600",
-};
 
 export interface AnnotationsSidebarProps {
   materialId: string;
@@ -130,6 +118,15 @@ export function AnnotationsSidebar({
     const label = tool ? t(`reader.markup.${tool}`) : t(`reader.annotations.kinds.${ann.kind}`);
     return { ann, tool, kind, label };
   }), [annotations, t]);
+
+  const colors = useMemo(() => Array.from(new Set<AnnotationColor>([
+    ...ANNOTATION_COLORS, ...annotations.map(a => normalizeAnnotationColor(a.color)),
+  ])), [annotations]);
+  const colorLabel = (value: AnnotationColor) =>
+    isCustomColor(value) ? value : t(`reader.annotations.colors.${value}`);
+  useEffect(() => {
+    if (colorFilter !== "all" && !colors.includes(colorFilter)) setColorFilter("all");
+  }, [colorFilter, colors]);
 
   const filtered = useMemo(() => {
     const kw = searchQuery.trim().toLowerCase();
@@ -315,7 +312,7 @@ export function AnnotationsSidebar({
           ))}
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex max-h-20 flex-wrap items-center gap-1.5 overflow-y-auto p-1">
           <button
             type="button"
             data-testid="annotations-color-filter-all"
@@ -332,18 +329,18 @@ export function AnnotationsSidebar({
           >
             {t("reader.annotations.filterAll")}
           </button>
-          {ANNOTATION_COLORS.map((color) => (
+          {colors.map((color) => (
             <button
               key={color}
               type="button"
               data-testid={`annotations-color-filter-${color}`}
               aria-pressed={colorFilter === color}
-              aria-label={t(`reader.annotations.colors.${color}`)}
-              title={t(`reader.annotations.colors.${color}`)}
+              aria-label={colorLabel(color)}
+              title={colorLabel(color)}
               onClick={() => setColorFilter((prev) => (prev === color ? "all" : color))}
+              style={{ backgroundColor: annotationInk(color) }}
               className={cn(
-                "size-4 rounded-full border-2 transition-transform",
-                COLOR_DOT_CLASSES[color],
+                "size-4 rounded-full border border-foreground/15 transition-transform",
                 colorFilter === color && "scale-110 ring-2 ring-primary ring-offset-1",
               )}
             />
@@ -357,7 +354,7 @@ export function AnnotationsSidebar({
           data-testid="annotations-create-form"
           className="ks-glass-surface space-y-2 rounded-xl border border-primary/40 p-2.5 text-xs"
         >
-          <div className="flex items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-1.5">
               <Label className="text-[11px]">{t("reader.annotations.pageInputLabel")}</Label>
               <Input
@@ -369,21 +366,7 @@ export function AnnotationsSidebar({
                 className="h-7 w-16 text-xs"
               />
             </div>
-            <div className="flex items-center gap-1">
-              {ANNOTATION_COLORS.map((c) => (
-                <button
-                  key={c}
-                  type="button"
-                  aria-label={t(`reader.annotations.colors.${c}`)}
-                  onClick={() => setDraftColor(c)}
-                  className={cn(
-                    "size-4 rounded-full border-2",
-                    COLOR_DOT_CLASSES[c],
-                    draftColor === c && "ring-2 ring-primary ring-offset-1",
-                  )}
-                />
-              ))}
-            </div>
+            <AnnotationColorPicker id="annotation-create-color" value={draftColor} onChange={setDraftColor} />
           </div>
 
           <div className="space-y-1">
@@ -471,9 +454,10 @@ export function AnnotationsSidebar({
                   <div className="flex items-center gap-1.5">
                     <span
                       role="img"
-                      aria-label={t(`reader.annotations.colors.${color}`)}
-                      title={t(`reader.annotations.colors.${color}`)}
-                      className={cn("inline-block size-2.5 rounded-full border", COLOR_DOT_CLASSES[color])}
+                      aria-label={colorLabel(color)}
+                      title={colorLabel(color)}
+                      style={{ backgroundColor: annotationInk(color) }}
+                      className="inline-block size-2.5 rounded-full border border-foreground/15"
                     />
                     <button
                       type="button"
@@ -518,10 +502,8 @@ export function AnnotationsSidebar({
 
                 {ann.quoteText && (
                   <blockquote
-                    className={cn(
-                      "border-l-2 pl-2 text-[11px] italic text-muted-foreground",
-                      COLOR_BORDER_CLASSES[color],
-                    )}
+                    className="border-l-2 pl-2 text-[11px] italic text-muted-foreground"
+                    style={{ borderLeftColor: annotationInk(color) }}
                   >
                     {ann.quoteText}
                   </blockquote>
@@ -539,21 +521,7 @@ export function AnnotationsSidebar({
                       <span className="text-[10px] text-muted-foreground">
                         {t("reader.annotations.colorInputLabel")}:
                       </span>
-                      {ANNOTATION_COLORS.map((c) => (
-                        <button
-                          key={c}
-                          type="button"
-                          data-testid={`annotation-edit-color-${c}`}
-                          aria-pressed={editColor === c}
-                          aria-label={t(`reader.annotations.colors.${c}`)}
-                          onClick={() => setEditColor(c)}
-                          className={cn(
-                            "size-4 rounded-full border-2",
-                            COLOR_DOT_CLASSES[c],
-                            editColor === c && "ring-2 ring-primary ring-offset-1",
-                          )}
-                        />
-                      ))}
+                      <AnnotationColorPicker id="annotation-edit-color" value={editColor} onChange={setEditColor} />
                     </div>
                     <Textarea
                       rows={2}

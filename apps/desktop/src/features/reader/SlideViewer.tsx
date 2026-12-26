@@ -228,11 +228,11 @@ export function SlideViewer({
 
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="slide-viewer">
-      <div className="ks-glass-dense flex items-center justify-between border-b px-4 py-2">
+      <div className="flex shrink-0 items-center justify-between border-b border-foreground/8 bg-background/90 px-3 py-1.5 [&_button]:px-2">
         <div className="flex items-center gap-2">
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
             aria-label={t("reader.prevPage")}
             disabled={currentIdx <= 0}
@@ -245,7 +245,7 @@ export function SlideViewer({
           </span>
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
             aria-label={t("reader.nextPage")}
             disabled={currentIdx >= sortedSlides.length - 1}
@@ -262,8 +262,8 @@ export function SlideViewer({
         <div className="mx-auto flex max-w-4xl flex-col gap-4">
           <div
             className={cn(
-              "ks-glass-chrome flex min-h-64 items-center justify-center overflow-hidden rounded-2xl border p-3 transition-shadow",
-              isCitedSlide ? "border-amber-500 ring-2 ring-amber-500/70" : "",
+              "flex min-h-48 items-center justify-center rounded-sm transition-shadow",
+              isCitedSlide ? "ring-2 ring-amber-500/70" : "",
             )}
           >
             {mainImageQuery.isLoading && (
@@ -276,6 +276,7 @@ export function SlideViewer({
               <div className="relative inline-block min-w-0">
                 <img
                   data-testid="slide-main-image"
+                  data-note-surface={activeSlide.page}
                   src={mainImageQuery.data}
                   onLoad={({ currentTarget: image }) => {
                     if (image.naturalHeight) setImageRatio(image.naturalWidth / image.naturalHeight);
@@ -331,7 +332,8 @@ export function SlideViewer({
 
           <div
             data-testid="slide-speaker-notes"
-            className="ks-glass-surface rounded-2xl border p-4"
+            data-note-page={activeSlide.page}
+            className="px-1 py-2"
           >
             <div className="mb-1.5 flex items-center gap-2 text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               <StickyNote className="size-3.5" />
@@ -344,7 +346,7 @@ export function SlideViewer({
         </div>
       </div>
 
-      <div ref={stripRef} className="ks-glass-dense flex gap-2 overflow-x-auto border-t p-3">
+      <div ref={stripRef} className="flex gap-2 overflow-x-auto border-t border-foreground/8 bg-background/90 p-3">
         {sortedSlides.map((slide) => (
           <SlideThumbnail
             key={slide.page}

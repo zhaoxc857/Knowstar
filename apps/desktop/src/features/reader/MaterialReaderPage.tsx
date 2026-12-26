@@ -12,15 +12,16 @@ import {
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { FlashcardQuickModal } from "@/components/FlashcardQuickModal";
+import { ReaderQuickNotes, type AddQuote } from "@/features/quickNotes/ReaderQuickNotes";
 import { LegacyFormatBanner, VisionSkippedBanner } from "@/components/MaterialWarnings";
 import { SearchPanel } from "@/components/SearchPanel";
 import { SelectionActionMenu, type SelectionActionType } from "@/components/SelectionActionMenu";
-import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
   type ImportEvent,
+  type MaterialDetail,
   type SearchHit,
   type SectionNode,
 } from "@/lib/ipc";
@@ -31,7 +32,7 @@ import {
   type MaterialAnnotationUpdateInput,
 } from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
-import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import { useTutorDrawerStore, type TutorContext } from "@/stores/tutorDrawerStore";
 import { AnnotationsSidebar } from "./AnnotationsSidebar";
 import { findDeepestSection, OutlineSidebar } from "./OutlineSidebar";
 import { PdfViewer, type PdfHighlightCreatePayload } from "./PdfViewer";
@@ -107,6 +108,22 @@ function parsePageParam(raw: string | null): { hasParam: boolean; valid: boolean
   return { hasParam: true, valid: true, page: parsed };
 }
 
+function readerTutorContext(
+  { material, sections }: MaterialDetail,
+  page: number,
+  selectionText: string | null = null,
+): TutorContext {
+  return {
+    scopeType: "material",
+    scopeId: material.id,
+    materialId: material.id,
+    page,
+    sectionTitle: findDeepestSection(sections, page)?.title ?? null,
+    selectionText,
+    label: material.title,
+  };
+}
+
 function buildReaderSelectionPrompt(
   action: Exclude<SelectionActionType, "addFlashcard">,
   selectedText: string,
@@ -168,7 +185,8 @@ export function MaterialReaderPage() {
   useEffect(() => {
     if (!overlay) return;
     const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('[role="dialog"]')) return;
+      if (event.target instanceof Element && event.target.closest("[data-quick-note-window]")) return;
+      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('[role="dialog"],[data-quick-note-capture]')) return;
       event.preventDefault();
       setOverlay(null);
     };
@@ -229,7 +247,10 @@ function ReaderBody({
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
+  const setReaderContext = useTutorDrawerStore((s) => s.setReaderContext);
   const readerRegionRef = useRef<HTMLDivElement | null>(null);
+  const addQuote = useRef<AddQuote>(null);
+  const handleQuote = useCallback<AddQuote>((text, pages) => addQuote.current?.(text, pages), []);
   const [flashcardSeed, setFlashcardSeed] = useState<{ front: string; back: string } | null>(null);
   const [rightTab, setRightTab] = useState<"search" | "annotations">("search");
   const [focusedAnnotationId, setFocusedAnnotationId] = useState<string | null>(null);
@@ -274,6 +295,21 @@ function ReaderBody({
       return false;
     },
   });
+
+  // All navigation paths converge on currentPage, including continuous PDF scrolling.
+  const detail = detailQuery.data;
+  useLayoutEffect(() => {
+    if (detail) {
+      setReaderContext(readerTutorContext(detail, currentPage));
+    } else if (materialId && detailQuery.isLoading) {
+      // The title bar is already interactive while the outline is loading.
+      setReaderContext({ scopeType: "material", scopeId: materialId, materialId, page: currentPage });
+    } else {
+      setReaderContext(null);
+    }
+  }, [currentPage, detail, detailQuery.isLoading, materialId, setReaderContext]);
+
+  useLayoutEffect(() => () => setReaderContext(null), [setReaderContext]);
 
   const coursesQuery = useQuery({
     queryKey: ["courses", { includeImplicit: false }],
@@ -379,35 +415,15 @@ function ReaderBody({
 
   const handleAnnotationToTutor = useCallback(
     (ann: MaterialAnnotation) => {
-      const mat = detailQuery.data?.material;
-      const secs = detailQuery.data?.sections ?? [];
-      if (!mat) return;
-      const deepest = findDeepestSection(secs, ann.page);
+      if (!detail) return;
       onDismissOverlay();
       const excerpt = ann.quoteText.trim() || ann.noteText.trim();
       const draftPrompt = excerpt
         ? buildReaderSelectionPrompt("explain", excerpt, i18n.language)
         : "";
-      openTutor(
-        {
-          scopeType: "material",
-          scopeId: mat.id,
-          materialId: mat.id,
-          page: ann.page,
-          sectionTitle: deepest?.title ?? null,
-          selectionText: excerpt || null,
-          label: mat.title,
-        },
-        { draftPrompt },
-      );
+      openTutor(readerTutorContext(detail, ann.page, excerpt || null), { draftPrompt });
     },
-    [
-      detailQuery.data?.material,
-      detailQuery.data?.sections,
-      i18n.language,
-      onDismissOverlay,
-      openTutor,
-    ],
+    [detail, i18n.language, onDismissOverlay, openTutor],
   );
 
   const handleBack = () => {
@@ -689,30 +705,13 @@ function ReaderBody({
         setFlashcardSeed({ front: selectedText, back: "" });
         return;
       }
-      const mat = detailQuery.data?.material;
-      const secs = detailQuery.data?.sections ?? [];
-      if (!mat) return;
-      const deepest = findDeepestSection(secs, currentPage);
+      if (!detail) return;
       openTutor(
-        {
-          scopeType: "material",
-          scopeId: mat.id,
-          materialId: mat.id,
-          page: currentPage,
-          sectionTitle: deepest?.title ?? null,
-          selectionText: selectedText,
-          label: mat.title,
-        },
+        readerTutorContext(detail, currentPage, selectedText),
         { draftPrompt: buildReaderSelectionPrompt(action, selectedText, i18n.language) },
       );
     },
-    [
-      currentPage,
-      detailQuery.data?.material,
-      detailQuery.data?.sections,
-      i18n.language,
-      openTutor,
-    ],
+    [currentPage, detail, i18n.language, openTutor],
   );
 
   if (detailQuery.isLoading) {
@@ -723,7 +722,7 @@ function ReaderBody({
     );
   }
 
-  if (detailQuery.error || !detailQuery.data) {
+  if (detailQuery.error || !detail) {
     return (
       <div className="space-y-4 p-8">
         <Button type="button" variant="ghost" size="sm" onClick={handleBack} aria-label={t("reader.back")}>
@@ -740,7 +739,7 @@ function ReaderBody({
     );
   }
 
-  const { material, sections, slideImages, textContent } = detailQuery.data;
+  const { material, sections, slideImages, textContent } = detail;
   const totalPages = Math.max(1, pdfNumPages ?? material.pageCount, slideImages.length);
 
   const hasVisionFailureWarning = material.warnings.some((w) =>
@@ -776,8 +775,8 @@ function ReaderBody({
 
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="material-reader-page" data-layout={layout}>
-      <header className="ks-glass-dense flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
-        <div className="flex min-w-0 items-center gap-2.5">
+      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-foreground/8 bg-background/90 px-3 py-1.5 [&_button]:px-2">
+        <div className="flex min-w-0 items-center gap-2">
           <Button
             type="button"
             variant="ghost"
@@ -788,34 +787,27 @@ function ReaderBody({
             <ArrowLeft className="size-4" />
             <span className="hidden @min-[800px]/reader:inline">{t("reader.back")}</span>
           </Button>
-          <h1 title={material.title} className="truncate text-base font-semibold">{material.title}</h1>
-          <Badge className="hidden uppercase @min-[720px]/reader:inline-flex">{material.kind}</Badge>
-          <Badge className="hidden bg-muted @min-[720px]/reader:inline-flex">{t("common.pages", { count: totalPages })}</Badge>
+          <h1 title={material.title} className="truncate text-[15px] font-semibold">{material.title}</h1>
+          <span className="hidden shrink-0 items-center gap-1.5 text-xs text-muted-foreground @min-[720px]/reader:inline-flex">
+            <span className="uppercase">{material.kind}</span>
+            <span aria-hidden>·</span>
+            <span>{t("common.pages", { count: totalPages })}</span>
+          </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-2">
+        <div className="flex shrink-0 items-center gap-1 text-[13px] [&_button]:text-[13px]">
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
             data-testid="reader-ask-tutor-btn"
             aria-label={t("tutor.askAction")}
             title={t("tutor.askAction")}
             onClick={() => {
-              const selectedText =
-                (typeof window !== "undefined"
-                  ? window.getSelection()?.toString().trim()
-                  : "") || null;
-              const deepest = findDeepestSection(sections, currentPage);
-              openTutor({
-                scopeType: "material",
-                scopeId: material.id,
-                materialId: material.id,
-                page: currentPage,
-                sectionTitle: deepest?.title ?? null,
-                selectionText: selectedText || activeCitation?.snippet || null,
-                label: material.title,
-              });
+              const selection = window.getSelection();
+              const selectedText = selection?.rangeCount && readerRegionRef.current?.contains(selection.getRangeAt(0).commonAncestorContainer)
+                ? selection.toString().trim() : null;
+              openTutor(readerTutorContext(detail, currentPage, selectedText || activeCitation?.snippet || null));
             }}
           >
             <Sparkles className="size-4 text-primary" />
@@ -823,7 +815,7 @@ function ReaderBody({
           </Button>
           <Button
             type="button"
-            variant={showOutline ? "secondary" : "outline"}
+            variant={showOutline ? "secondary" : "ghost"}
             size="sm"
             data-testid="reader-toggle-outline"
             aria-label={t("reader.outline")}
@@ -836,7 +828,7 @@ function ReaderBody({
           </Button>
           <Button
             type="button"
-            variant={showSearch ? "secondary" : "outline"}
+            variant={showSearch ? "secondary" : "ghost"}
             size="sm"
             data-testid="reader-toggle-search"
             aria-label={t("reader.search")}
@@ -847,6 +839,14 @@ function ReaderBody({
             <Search className="size-4" />
             <span className="hidden @min-[840px]/reader:inline">{t("reader.search")}</span>
           </Button>
+          <ReaderQuickNotes
+            key={material.id}
+            reader={{ materialId: material.id, title: material.title, page: currentPage, pageCount: totalPages,
+              slides: material.kind === "pptx" || material.kind === "ppt", jump: jumpToPage }}
+            region={readerRegionRef}
+            addQuote={addQuote}
+            canCapture={material.parseStatus !== "failed" && ((material.kind === "pdf" && !!pdfNumPages && !pdfLoadFailed) || slideImages.length > 0)}
+          />
         </div>
       </header>
 
@@ -1096,6 +1096,7 @@ function ReaderBody({
           )}
           <SelectionActionMenu
             containerRef={readerRegionRef}
+            onAddQuote={handleQuote}
             scopeKind="material"
             scopeId={material.id}
             onAction={handleSelectionAction}
@@ -1120,7 +1121,7 @@ function ReaderBody({
             <div
               role="tablist"
               data-testid="reader-right-tabs"
-              className="mb-3 grid shrink-0 grid-cols-2 rounded-lg border border-border bg-muted/40 p-0.5 text-xs"
+              className="mb-3 grid shrink-0 grid-cols-2 gap-1 border-b border-foreground/8 pb-2 text-xs"
             >
               <button
                 type="button"
@@ -1131,7 +1132,7 @@ function ReaderBody({
                 className={cn(
                   "truncate rounded-md px-2 py-1 font-medium transition-colors",
                   rightTab === "search"
-                    ? "ks-glass-pill border text-foreground"
+                    ? "bg-foreground/8 text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -1146,7 +1147,7 @@ function ReaderBody({
                 className={cn(
                   "inline-flex items-center justify-center gap-1 truncate rounded-md px-2 py-1 font-medium transition-colors",
                   rightTab === "annotations"
-                    ? "ks-glass-pill border text-foreground"
+                    ? "bg-foreground/8 text-foreground"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >

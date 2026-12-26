@@ -4,13 +4,14 @@ import {
   BookOpenCheck,
   CalendarCheck,
   FileText,
+  NotebookPen,
 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { preloadRouteForPathname } from "@/app/router";
 import { cn } from "@/lib/utils";
 
-export type LearningSpaceTabId = "courses" | "files" | "reviewStudio" | "plans";
+export type LearningSpaceTabId = "courses" | "files" | "notes" | "reviewStudio" | "plans";
 
 export interface LearningSpaceTabDef {
   id: LearningSpaceTabId;
@@ -33,6 +34,12 @@ const LEARNING_SPACE_TABS: readonly LearningSpaceTabDef[] = [
     icon: FileText,
   },
   {
+    id: "notes",
+    to: "/notes",
+    labelKey: "learningSpace.tabs.notes",
+    icon: NotebookPen,
+  },
+  {
     id: "reviewStudio",
     to: "/review-studio",
     labelKey: "learningSpace.tabs.reviewStudio",
@@ -47,6 +54,7 @@ const LEARNING_SPACE_TABS: readonly LearningSpaceTabDef[] = [
 ] as const;
 
 export function resolveLearningSpaceTab(pathname: string): LearningSpaceTabId {
+  if (pathname.startsWith("/notes")) return "notes";
   if (pathname.startsWith("/files") || pathname.startsWith("/reader") || pathname.startsWith("/artifacts")) {
     return "files";
   }

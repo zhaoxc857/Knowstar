@@ -83,6 +83,7 @@ describe("TutorDrawer", () => {
       isOpen: false,
       panelWidth: DEFAULT_TUTOR_PANEL_WIDTH,
       selectedSessionId: null,
+      readerContext: null,
       draftPrompt: "",
       smartSkillMode: false,
       context: {
@@ -98,6 +99,207 @@ describe("TutorDrawer", () => {
         label: null,
       },
     });
+  });
+
+  async function openHistory(turns: Array<Partial<TutorMessage>> = []) {
+    const session: TutorSession = {
+      id: "history", title: "History", scopeType: "material", scopeId: "m_la", materialId: "m_la",
+      kpId: null, mistakeId: null, artifactId: null, providerId: null, modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z", updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    const other = { ...session, id: "other", title: "Other" };
+    const messages = turns.map((turn, i): TutorMessage => ({
+      id: "m" + i, sessionId: session.id, role: "user", content: "Question " + i,
+      citations: [], citationsJson: null, contextSnippet: null,
+      createdAt: session.createdAt, tokenIn: 0, tokenOut: 0, ...turn,
+    }));
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockImplementation(async () => [{ ...session }, other]);
+    vi.spyOn(api, "tutorSessionGet").mockImplementation(async id => id === session.id
+      ? { session: { ...session }, messages: messages.slice() } : { session: other, messages: [] });
+    const send = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "stream", userMessageId: "new-question", assistantMessageId: "new-reply",
+    });
+    const recall = vi.spyOn(api, "tutorTurnRecall").mockResolvedValue({ session, messages: [] });
+    useTutorDrawerStore.getState().openTutor({
+      scopeType: "material", scopeId: "m_la", materialId: "m_la", page: 9, selectionText: "different text",
+    }, { sessionId: session.id });
+    renderWithProviders(<TutorDrawer />);
+    await screen.findByText("deepseek-chat");
+    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    return { input, session, messages, send, recall };
+  }
+
+  it("recalls an uncommitted send failure locally, leaving the draft editable", async () => {
+    const { input, send, recall } = await openHistory();
+    send.mockRejectedValueOnce({ code: "invalid_input", message: "Bad model" });
+    fireEvent.change(input, { target: { value: "Question before validation" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await screen.findByRole("button", { name: /重试|Retry/ });
+    fireEvent.click(screen.getByRole("button", { name: /撤回|Recall/ }));
+    expect(recall).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("tutor-turn-user")).toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(input).toHaveValue("Question before validation");
+    fireEvent.change(input, { target: { value: "Corrected question" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1][0]).not.toHaveProperty("replaceFromMessageId");
+  });
+
+  it("keeps a repeatedly rejected edit recoverable and unlocks the composer", async () => {
+    const { input, send } = await openHistory();
+    send.mockRejectedValue({ code: "invalid_input", message: "Invalid configuration" });
+    fireEvent.change(input, { target: { value: "First attempt" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await screen.findByRole("button", { name: /重试|Retry/ });
+    fireEvent.click(screen.getByRole("button", { name: /编辑问题|Edit question/ }));
+    const editor = screen.getByRole("textbox", { name: /编辑问题|Edit question/ });
+    fireEvent.change(editor, { target: { value: "Corrected attempt" } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    await screen.findByText("Corrected attempt");
+    const retry = await screen.findByRole("button", { name: /重试|Retry/ });
+    await waitFor(() => expect(retry).toBeEnabled());
+    expect(screen.getByTestId("tutor-send-btn")).toBeEnabled();
+  });
+
+  it("copies message source text and acknowledges success", async () => {
+    await openHistory([{}]);
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText } });
+    try {
+      fireEvent.click(await screen.findByRole("button", { name: /复制|Copy/ }));
+      await screen.findByRole("button", { name: /已复制|Copied/ });
+      expect(writeText).toHaveBeenCalledWith("Question 0");
+    } finally {
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
+  it("retries a failed persisted question with the real question ID, ignoring a removed placeholder", async () => {
+    const { input, send } = await openHistory();
+    fireEvent.change(input, { target: { value: "Try again" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(input).toHaveValue(""));
+    emitTauriEvent("llm:error", {
+      streamId: "stream", sessionId: "history", messageId: "new-reply",
+      code: "network_error", message: "Offline",
+    });
+    fireEvent.change(input, { target: { value: "Other unsent draft" } });
+    fireEvent.click(await screen.findByRole("button", { name: /重试|Retry/ }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1][0]).toMatchObject({
+      content: "Try again", replaceFromMessageId: "new-question", expectedLastMessageId: "new-question",
+      contextSnippet: send.mock.calls[0][0].contextSnippet,
+    });
+    expect(input).toHaveValue("Other unsent draft");
+  });
+
+  it("recalls a reloaded stopped question and sends with its original page and snippet", async () => {
+    const { input, send, recall } = await openHistory([
+      { finishReason: "stopped", contextSnippet: "original selection", targetPage: 4 },
+    ]);
+    await screen.findByText(/已停止生成|Generation stopped/);
+    fireEvent.change(input, { target: { value: "unsaved" } });
+    fireEvent.click(screen.getByRole("button", { name: /撤回|Recall/ }));
+    expect(recall).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("confirm-modal-confirm"));
+    await waitFor(() => expect(input).toHaveValue("Question 0"));
+    expect(recall).toHaveBeenCalledWith("history", "m0", "m0");
+    expect(screen.queryByTestId("tutor-turn-user")).toBeNull();
+    fireEvent.change(input, { target: { value: "More detail please" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      content: "More detail please", targetPage: 4, contextSnippet: "original selection",
+    })));
+  });
+
+  it("confirms edits to prior history, keeps failed edits and does not merge a new selection", async () => {
+    const { send, recall } = await openHistory([
+      {}, { role: "assistant", content: "First reply" }, { finishReason: "failed" },
+    ]);
+    fireEvent.click((await screen.findAllByRole("button", { name: /撤回|Recall/ }))[0]);
+    fireEvent.click(screen.getByTestId("confirm-modal-cancel"));
+    expect(recall).not.toHaveBeenCalled();
+    fireEvent.click(screen.getAllByRole("button", { name: /编辑问题|Edit question/ })[0]);
+    const editor = screen.getByRole("textbox", { name: /编辑问题|Edit question/ });
+    fireEvent.change(editor, { target: { value: "Edited first question" } });
+    fireEvent.keyDown(editor, { key: "Enter" });
+    expect(send).not.toHaveBeenCalled();
+    send.mockRejectedValueOnce({ code: "tutor_history_changed", message: "Changed" });
+    fireEvent.click(screen.getByTestId("confirm-modal-confirm"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(/会话内容有更新|conversation has changed/);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      content: "Edited first question", replaceFromMessageId: "m0", expectedLastMessageId: "m2",
+      contextSnippet: null,
+    }));
+    expect(editor).toHaveValue("Edited first question");
+    expect(screen.getByText("First reply")).toBeInTheDocument();
+  });
+
+  it("tags selectable answers and regenerates without appending a duplicate user question", async () => {
+    const { send, messages } = await openHistory([
+      { targetPage: 3 }, { role: "assistant", content: "My reply", citations: [SAMPLE_CHUNK] },
+    ]);
+    const answer = (await screen.findByText("My reply")).closest("[data-quick-note-answer]");
+    expect(answer).toHaveAttribute("data-quick-note-answer", "m1");
+    expect(answer).toHaveAttribute("data-conversation-id", "history");
+    expect(answer).toHaveAttribute("data-citations", JSON.stringify([SAMPLE_CHUNK]));
+    fireEvent.click(screen.getByRole("button", { name: /重新生成|Regenerate/ }));
+    expect(send).not.toHaveBeenCalled();
+    messages.length = 0;
+    fireEvent.click(screen.getByTestId("confirm-modal-confirm"));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      content: "Question 0", replaceFromMessageId: "m0", expectedLastMessageId: "m1", targetPage: 3,
+    })));
+    await waitFor(() => expect(screen.queryByText("My reply")).toBeNull());
+    expect(screen.getAllByTestId("tutor-turn-user")).toHaveLength(1);
+  });
+
+  it("never fills a newer session with the result of a late recall", async () => {
+    const { session, input, recall, send } = await openHistory([
+      { finishReason: "failed", targetPage: 16, contextSnippet: "Original excerpt" },
+    ]);
+    let finish!: () => void;
+    recall.mockImplementation(() => new Promise(resolve => {
+      finish = () => resolve({ session, messages: [] });
+    }));
+    fireEvent.click(await screen.findByRole("button", { name: /撤回|Recall/ }));
+    fireEvent.change(screen.getByTestId("tutor-session-select"), { target: { value: "other" } });
+    fireEvent.change(input, { target: { value: "Only in other session" } });
+    await act(async () => finish());
+    expect(input).toHaveValue("Only in other session");
+    expect(screen.queryByText("Question 0")).toBeNull();
+    expect(screen.getByTestId("tutor-send-btn")).toBeEnabled();
+    fireEvent.change(screen.getByTestId("tutor-session-select"), { target: { value: "history" } });
+    expect(input).toHaveValue("Question 0");
+    fireEvent.change(input, { target: { value: "Edited question" } });
+    act(() => useTutorDrawerStore.getState().closeTutor());
+    act(() => useTutorDrawerStore.getState().toggleTutor());
+    expect(screen.getByRole("textbox")).toHaveValue("Edited question");
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: "history", targetPage: 16, contextSnippet: "Original excerpt", content: "Edited question",
+    })));
+  });
+
+  it("renames the selected conversation using trimmed, nonempty text", async () => {
+    const { session } = await openHistory();
+    const rename = vi.spyOn(api, "tutorSessionRename").mockImplementation(async (_, title) => {
+      session.title = title;
+      return { ...session };
+    });
+    fireEvent.click(screen.getByRole("button", { name: /重命名会话|Rename conversation/ }));
+    const field = screen.getByRole("textbox", { name: /重命名会话|Rename conversation/ });
+    fireEvent.change(field, { target: { value: "  " } });
+    const save = screen.getByRole("button", { name: /^(保存|Save)$/ });
+    expect(save).toBeDisabled();
+    fireEvent.change(field, { target: { value: "  New title " } });
+    fireEvent.click(save);
+    await waitFor(() => expect(rename).toHaveBeenCalledWith("history", "New title"));
+    expect(await screen.findByRole("option", { name: "New title" })).toBeInTheDocument();
   });
 
   it("clears a deleted conversation in the other pane without resetting a newer selection", async () => {
@@ -179,6 +381,47 @@ describe("TutorDrawer", () => {
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
     await waitFor(() => expect(screen.getByTestId("tutor-send-btn")).toBeEnabled());
     expect(next).toHaveValue("retry me");
+  });
+
+  it("keeps an explicit excerpt until the reader moves, even across a re-open or an outline refresh", () => {
+    const store = useTutorDrawerStore.getState();
+    const page = { scopeType: "material", scopeId: "m1", materialId: "m1", page: 2 } as const;
+    store.setReaderContext(page);
+    store.openTutor({ ...page, selectionText: "Selected text" });
+    store.closeTutor();
+    store.toggleTutor();
+    expect(useTutorDrawerStore.getState().context.selectionText).toBe("Selected text");
+    store.openTutor({ ...page, page: 4, selectionText: "Annotation from page 4" });
+    store.setReaderContext({ ...page, sectionTitle: "Updated outline" });
+    expect(useTutorDrawerStore.getState().context).toMatchObject({
+      page: 4, selectionText: "Annotation from page 4",
+    });
+    store.setReaderContext({ ...page, page: 3 });
+    expect(useTutorDrawerStore.getState().context).toMatchObject({ page: 3, selectionText: null });
+  });
+
+  it("sends the page captured at submit even if the reader moves during session creation", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    const scope = { scopeType: "material", scopeId: "m_la", materialId: "m_la" } as const;
+    const session = { ...scope, id: "first", title: "Linear Algebra" } as TutorSession;
+    let resolve!: (session: TutorSession) => void;
+    vi.spyOn(api, "tutorSessionCreate").mockImplementation(() => new Promise(done => { resolve = done; }));
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session, messages: [] });
+    const send = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "stream", userMessageId: "user", assistantMessageId: "assistant",
+    });
+    const store = useTutorDrawerStore.getState();
+    store.openTutor({ ...scope, page: 14, sectionTitle: "Vectors" });
+    renderWithProviders(<TutorDrawer />);
+    await screen.findByText("deepseek-chat");
+    fireEvent.click(screen.getByRole("button", { name: /Summarize the key ideas on this page|总结这一页/ }));
+    act(() => store.setReaderContext({ ...scope, page: 15, sectionTitle: "Matrices" }));
+    await act(async () => resolve(session));
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: "first", targetPage: 14, contextSnippet: expect.stringContaining("14 页 · Vectors"),
+    }));
+    expect(screen.getByText(/15 页/)).toBeInTheDocument();
   });
 
   it("keeps the selected session when a refresh puts a newer session first", async () => {

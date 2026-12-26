@@ -180,6 +180,75 @@ describe("MaterialReaderPage", () => {
     await waitFor(() => expect(mockGetPage).toHaveBeenCalledWith(4));
   });
 
+  it("uses the current material when the top bar opens before the reader finishes loading", async () => {
+    let resolve!: (detail: MaterialDetail) => void;
+    const pending = new Promise<MaterialDetail>(done => { resolve = done; });
+    mockIPC(cmd => cmd === "material_get" ? pending : []);
+    const store = useTutorDrawerStore;
+    const previous = store.getState();
+    try {
+      previous.openTutor({ scopeType: "course", scopeId: "other" }, { sessionId: "other-chat" });
+      const { unmount } = renderWithProviders(<MaterialReaderPage />, {
+        route: "/reader/m1?page=3", path: "/reader/:materialId",
+      });
+      expect(store.getState().context.scopeType).toBe("course");
+      expect(store.getState().selectedSessionId).toBe("other-chat");
+      act(() => {
+        previous.closeTutor();
+        previous.toggleTutor();
+      });
+      expect(store.getState().context).toMatchObject({ scopeType: "material", materialId: "m1", page: 3 });
+      expect(store.getState().selectedSessionId).toBeNull();
+      resolve({
+        material: makeMaterial({ kind: "txt" }), sections: [], slideImages: [], textContent: "Text",
+      });
+      await screen.findByTestId("material-reader-page");
+      expect(store.getState().context).toMatchObject({ page: 3, label: "Linear Algebra Notes" });
+      unmount();
+      expect(store.getState().readerContext).toBeNull();
+    } finally {
+      store.setState(previous);
+    }
+  });
+
+  it.each([
+    { scenario: "immediately after a page jump", clientHeight: 900, scrollTop: 1680, expectedPage: 4 },
+    { scenario: "at the bottom of a landscape deck", clientHeight: 900, scrollTop: 1900, expectedPage: 5 },
+    { scenario: "back to the top when zoomed out", clientHeight: 1750, scrollTop: 0, expectedPage: 1 },
+  ])("tracks PDF scrolling $scenario", async ({ clientHeight, scrollTop, expectedPage }) => {
+    mockIPC((cmd) => {
+      if (cmd === "material_get") {
+        return { material: makeMaterial(), sections: [], textContent: null, slideImages: [] };
+      }
+      if (cmd === "material_read_bytes") return [37, 80, 68, 70];
+      return [];
+    });
+    renderWithProviders(<MaterialReaderPage />, { route: "/reader/m1", path: "/reader/:materialId" });
+    await screen.findByTestId("pdf-canvas");
+    const scroll = screen.getByTestId("pdf-scroll-container");
+    Object.defineProperties(scroll, {
+      clientHeight: { value: clientHeight },
+      scrollHeight: { value: 2800 },
+    });
+    for (let page = 1; page <= 5; page++) {
+      const wrapper = screen.getByTestId(`pdf-page-${page}`);
+      Object.defineProperties(wrapper, {
+        offsetTop: { value: (page - 1) * 560 },
+        offsetHeight: { value: 540 },
+      });
+      wrapper.scrollIntoView = () => { scroll.scrollTop = wrapper.offsetTop; };
+    }
+    const pageInput = screen.getByLabelText("跳转到页");
+    fireEvent.click(screen.getByLabelText("下一页"));
+    expect(pageInput).toHaveValue(2);
+    expect(scroll.scrollTop).toBe(560);
+    fireEvent.scroll(scroll);
+    expect(pageInput).toHaveValue(2);
+    fireEvent.scroll(scroll, { target: { scrollTop } });
+    expect(pageInput).toHaveValue(expectedPage);
+    expect(useTutorDrawerStore.getState().readerContext?.page).toBe(expectedPage);
+  });
+
   it("renders PPTX SlideViewer with thumbnails, speaker notes, and keyboard navigation", async () => {
     const detail: MaterialDetail = {
       material: makeMaterial({ id: "m_ppt", kind: "pptx", title: "Deck 1", pageCount: 2 }),
@@ -1157,6 +1226,20 @@ describe("MaterialReaderPage", () => {
     fireEvent.click(newHighlightOverlay);
     await screen.findByTestId("annotations-sidebar");
     expect(screen.getByTestId("annotation-card-ann_new_2")).toBeInTheDocument();
+    expect(newHighlightOverlay.className).not.toMatch(/\b(?:ring|border-b)-/);
+
+    sel.addRange(range);
+    fireEvent.mouseUp(screen.getByTestId("pdf-scroll-container"));
+    const picker = await screen.findByTestId("pdf-highlight-swatch-custom");
+    fireEvent.change(picker, { target: { value: "#653aaa" } });
+    sel.removeAllRanges();
+    fireEvent(document, new Event("selectionchange"));
+    fireEvent.change(picker, { target: { value: "#6633cc" } });
+    expect(annotationsStore.find(a => a.id === "ann_new_3")).toBeUndefined();
+    fireEvent.click(screen.getByTestId("pdf-highlight-apply"));
+    const custom = await screen.findByTestId("pdf-annotation-highlight-ann_new_3");
+    expect(custom).toHaveStyle({ backgroundColor: "#6633cc" });
+    expect(annotationsStore.find(a => a.id === "ann_new_3")?.quoteText).toBe(span.textContent);
 
     // 4. Filter by highlight, edit note + color, verify update persists
     fireEvent.click(screen.getByTestId("annotations-filter-highlight"));

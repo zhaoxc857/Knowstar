@@ -16,6 +16,7 @@ import {
   ListChecks,
   Loader2,
   Moon,
+  NotebookPen,
   PanelLeftClose,
   Menu,
   Pin,
@@ -87,6 +88,7 @@ function isLearningHubPath(pathname: string): boolean {
   return (
     pathname.startsWith("/courses") ||
     pathname.startsWith("/files") ||
+    pathname.startsWith("/notes") ||
     pathname.startsWith("/review-studio") ||
     pathname.startsWith("/plans") ||
     pathname.startsWith("/reader") ||
@@ -97,6 +99,7 @@ function isLearningHubPath(pathname: string): boolean {
 const LEARNING_SUBLINKS = [
   { to: "/courses", key: "courses", icon: BookOpen },
   { to: "/files", key: "files", icon: FileText },
+  { to: "/notes", key: "notes", icon: NotebookPen },
   { to: "/review-studio", key: "reviewStudio", icon: BookOpenCheck },
   { to: "/plans", key: "plans", icon: CalendarCheck },
 ] as const;
@@ -107,7 +110,7 @@ const PRIMARY_SPACES: ReadonlyArray<{
   key: TopSpaceId;
   to: string;
   labelKey: `nav.spaces.${"home" | "learningHub" | "aiAssistant" | "extensions"}`;
-  ariaLabelKey?: "nav.playground" | "nav.skills";
+  ariaLabelKey?: "nav.skills";
   icon: typeof Home;
   end?: boolean;
 }> = [
@@ -117,7 +120,6 @@ const PRIMARY_SPACES: ReadonlyArray<{
     key: "assistant",
     to: "/playground",
     labelKey: "nav.spaces.aiAssistant",
-    ariaLabelKey: "nav.playground",
     icon: Sparkles,
   },
   {
@@ -144,6 +146,11 @@ export function AppShell() {
   const uiStyle = useUiStyleStore();
   const pomodoroCountdown = usePomodoroCountdown();
   const isReader = Boolean(useMatch("/reader/*"));
+  const isAssistant = location.pathname === "/playground";
+  const fullWidth = isReader || isAssistant;
+  useEffect(() => {
+    if (isAssistant) useTutorDrawerStore.getState().closeTutor();
+  }, [isAssistant]);
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
   const taskDrawerOpen = useTaskDrawerStore((s) => s.isOpen);
   const tutorDrawerOpen = useTutorDrawerStore((s) => s.isOpen);
@@ -315,6 +322,9 @@ export function AppShell() {
     if (p.startsWith("/files") || p.startsWith("/reader") || p.startsWith("/artifacts")) {
       return { label: t("nav.spaces.learningHub"), subLabel: t("nav.files"), icon: FileText };
     }
+    if (p.startsWith("/notes")) {
+      return { label: t("nav.spaces.learningHub"), subLabel: t("nav.notes"), icon: NotebookPen };
+    }
     if (p.startsWith("/review-studio")) {
       return {
         label: t("nav.spaces.learningHub"),
@@ -342,10 +352,10 @@ export function AppShell() {
   const sidebarFocus = "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
   const navItem = ({ isActive }: { isActive: boolean }) =>
     cn(
-      "flex h-10 shrink-0 items-center gap-3 rounded-full px-3.5 text-sm whitespace-nowrap transition-colors",
+      "flex h-10 shrink-0 items-center gap-3 rounded-xl px-3.5 text-sm whitespace-nowrap transition-colors",
       sidebarFocus,
       isActive
-        ? "bg-primary/12 font-medium text-primary-text"
+        ? "bg-foreground/9 font-medium text-foreground"
         : "text-foreground/80 hover:bg-foreground/6 hover:text-foreground",
     );
 
@@ -408,7 +418,7 @@ export function AppShell() {
               aria-pressed={!rail}
               title={sidebarAction}
               onClick={toggleCollapsed}
-              className="mx-1 size-10 shrink-0 rounded-full text-foreground/80 hover:bg-foreground/6"
+              className="mx-1 size-10 shrink-0 rounded-xl text-foreground/80 hover:bg-foreground/6"
             >
               {!rail ? <PanelLeftClose /> : collapsed ? <Menu className="size-5" /> : <Pin />}
             </Button>
@@ -649,7 +659,7 @@ export function AppShell() {
               aria-label={t("spotlight.triggerLabel")}
               title={t("spotlight.triggerLabel")}
               onClick={() => setSpotlightOpen(true)}
-              className="inline-flex h-8 items-center gap-2 rounded-full px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/6 hover:text-foreground"
+              className="inline-flex h-8 items-center gap-2 rounded-lg px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/6 hover:text-foreground"
             >
               <Search className="size-3.5" />
               <span className="hidden @min-[860px]/workspace:inline">{t("spotlight.triggerLabel")}</span>
@@ -705,9 +715,9 @@ export function AppShell() {
               }
               onClick={() => toggleZenPeek()}
               className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors",
+                "inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors",
                 zenPeek
-                  ? "bg-primary/10 text-primary-text"
+                  ? "bg-foreground/7 text-foreground"
                   : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
               )}
             >
@@ -723,9 +733,9 @@ export function AppShell() {
               title={tutorDrawerOpen ? t("tutor.collapsePanel") : t("tutor.expandPanel")}
               onClick={() => toggleTutor()}
               className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors",
+                "inline-flex h-8 items-center gap-1.5 rounded-lg px-2.5 text-xs font-medium transition-colors",
                 tutorDrawerOpen
-                  ? "bg-primary/10 text-primary-text"
+                  ? "bg-foreground/7 text-foreground"
                   : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
               )}
             >
@@ -743,13 +753,14 @@ export function AppShell() {
 
         <main
           data-testid="app-main"
+          data-quick-note-workspace
           className={cn(
             "relative min-w-0 flex-1 transition-opacity duration-300",
-            isReader ? "overflow-hidden" : "ks-scroll-stable ks-scroll-stable-both overflow-y-auto",
+            fullWidth ? "overflow-hidden" : "ks-scroll-stable ks-scroll-stable-both overflow-y-auto",
             zenPeek && "pointer-events-none select-none opacity-0",
           )}
         >
-          {isReader ? (
+          {fullWidth ? (
             <div className="h-full overflow-hidden">
               <Outlet />
             </div>
@@ -757,7 +768,7 @@ export function AppShell() {
             <div
               className={cn(
                 "mx-auto w-full min-w-0 max-w-6xl px-4 py-6",
-                location.pathname === "/playground" && "h-full",
+                location.pathname === "/notes" && "h-full",
               )}
             >
               <Outlet />
@@ -767,6 +778,7 @@ export function AppShell() {
       </div>
 
       <TutorDrawer maxWidth={tutorMaxWidth} />
+      {!tutorDrawerOpen && isReader && <div data-quick-note-rail className="h-full shrink-0 empty:hidden" />}
 
       {zenPeek && (
         <div className="pointer-events-none fixed inset-x-0 bottom-6 z-40 flex justify-center px-4">

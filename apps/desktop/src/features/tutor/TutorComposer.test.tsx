@@ -49,6 +49,26 @@ function mount(items = [helper], hasModel = true) {
 describe("Tutor slash commands", () => {
   afterEach(() => { vi.restoreAllMocks(); });
 
+  it("opens commands from the plus button without changing a selected draft or sending it", async () => {
+    const { type, field, send, press } = mount();
+    type("如何理解虚地？");
+    (field as HTMLTextAreaElement).setSelectionRange(4, 6);
+    const plus = screen.getByTestId("tutor-commands-btn");
+    fireEvent.click(plus);
+    expect(plus).toHaveAttribute("aria-expanded", "true");
+    expect(field).toHaveFocus();
+    fireEvent.click(await screen.findByTestId("tutor-skill-" + helper.id));
+    expect(field).toHaveValue("如何理解虚地？");
+    expect((field as HTMLTextAreaElement).selectionStart).toBe(4);
+    expect((field as HTMLTextAreaElement).selectionEnd).toBe(6);
+    expect(plus).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(plus);
+    press("Escape");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+    expect(screen.getByTestId("tutor-send-btn")).toHaveAccessibleName();
+  });
+
   it("opens the model picker without sending or altering other lines, even before model setup", () => {
     const { field, type, press, openModel, send, list } = mount([], false);
     expect(screen.queryByTestId("smart-skill-toggle")).toBeNull();

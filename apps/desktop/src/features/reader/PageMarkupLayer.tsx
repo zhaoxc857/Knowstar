@@ -1,11 +1,13 @@
-import { memo, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import {
   normalizeAnnotationColor, type AnnotationColor, type MaterialAnnotation,
 } from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
-import { extendStroke, MARKUP_COLORS, pagePoint, markupFor, type PageMarkup } from "./pageMarkup";
+import {
+  annotationInk, canStraighten, extendStroke, pagePoint, markupFor, straightStroke, type PageMarkup,
+} from "./pageMarkup";
 import { usePageMarkup } from "./usePageMarkup";
 
 const PAGE_WIDTH = 1000;
@@ -42,7 +44,7 @@ interface MarkProps {
 }
 
 const Mark = memo(function Mark({ mark, height, color, text, interactive }: MarkProps) {
-  const ink = MARKUP_COLORS[color];
+  const ink = annotationInk(color);
   if (mark.tool === "text") {
     const [x, y] = mark.points[0];
     const fromRight = x > 0.65;
@@ -57,7 +59,7 @@ const Mark = memo(function Mark({ mark, height, color, text, interactive }: Mark
             maxHeight: `${(fromBottom ? y : 1 - y) * 100}%`,
             maxWidth: `${Math.min(42, (fromRight ? x : 1 - x) * 100)}%`,
             pointerEvents: interactive ? "auto" : "none",
-            color: `color-mix(in srgb, ${ink} ${color === "amber" ? 56 : 82}%, black)`,
+            color: color.startsWith("#") ? ink : `color-mix(in srgb, ${ink} ${color === "amber" ? 56 : 82}%, black)`,
             fontSize: [14, 19, 26][mark.width - 1],
           }}
         >{text}</div>
@@ -140,6 +142,15 @@ interface PageMarkupLayerProps {
   focusedAnnotationId?: string | null;
 }
 
+interface ActiveStroke {
+  id: number;
+  mark: PageMarkup;
+  straight: boolean;
+  anchorX: number;
+  anchorY: number;
+  timer?: number;
+}
+
 export function PageMarkupLayer({ page, aspectRatio, annotations, focusedAnnotationId }: PageMarkupLayerProps) {
   const controls = usePageMarkup();
   const { t } = useTranslation();
@@ -148,7 +159,13 @@ export function PageMarkupLayer({ page, aspectRatio, annotations, focusedAnnotat
     return mark ? [{ item, mark }] : [];
   }), [annotations]);
   const [draft, setDraft] = useState<PageMarkup | null>(null);
-  const pointer = useRef<number | null>(null);
+  const pointer = useRef<ActiveStroke | null>(null);
+  const cancel = useCallback(() => {
+    window.clearTimeout(pointer.current?.timer);
+    pointer.current = null;
+    setDraft(null);
+  }, []);
+  useEffect(() => cancel, [cancel, controls?.open, controls?.tool, page]);
   if (!controls) return null;
   const { open, tool, width, color, add, erase, inspect } = controls;
   const pending = controls.pending.filter(item => item.page === page);
@@ -156,8 +173,6 @@ export function PageMarkupLayer({ page, aspectRatio, annotations, focusedAnnotat
   const height = PAGE_WIDTH / aspectRatio;
   const drawing = open && tool !== "select" && tool !== "eraser";
   const erasing = open && tool === "eraser";
-  const point = (e: PointerEvent<SVGSVGElement>) =>
-    pagePoint(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
 
   function begin(e: PointerEvent<SVGSVGElement>) {
     if (!drawing || e.button !== 0 ||
@@ -165,25 +180,42 @@ export function PageMarkupLayer({ page, aspectRatio, annotations, focusedAnnotat
     if (draft?.tool === "text") return;
     e.preventDefault();
     window.getSelection()?.removeAllRanges();
-    const start = point(e);
+    const start = pagePoint(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
+    const mark: PageMarkup = { v: 1, tool, width, points: [start] };
     if (tool !== "text") {
-      pointer.current = e.pointerId;
+      pointer.current = { id: e.pointerId, mark, straight: false, anchorX: e.clientX, anchorY: e.clientY };
       e.currentTarget.setPointerCapture(e.pointerId);
     }
-    setDraft({ v: 1, tool, width, points: [start] });
+    setDraft(mark);
   }
 
-  const cancel = () => {
-    pointer.current = null;
-    setDraft(null);
-  };
-
-  function finish(e: PointerEvent<SVGSVGElement>) {
-    if (!draft || pointer.current !== e.pointerId) return;
-    const mark = extendStroke(draft, point(e));
-    cancel();
-    if (mark.points.length === 1 && mark.tool !== "pen" && mark.tool !== "marker") return;
-    add({ page, mark, color, text: "" });
+  function draw(e: PointerEvent<SVGSVGElement>, finish: boolean) {
+    const stroke = pointer.current;
+    if (!stroke || stroke.id !== e.pointerId) return;
+    const bounds = e.currentTarget.getBoundingClientRect();
+    const end = pagePoint(e.clientX, e.clientY, bounds);
+    const mark = stroke.straight ? straightStroke(stroke.mark, end, bounds) : extendStroke(stroke.mark, end);
+    const freehand = mark.tool === "pen" || mark.tool === "marker";
+    if (finish) {
+      cancel();
+      if (freehand || mark.points.length > 1) add({ page, mark, color, text: "" });
+      return;
+    }
+    stroke.mark = mark;
+    setDraft(mark);
+    if (!freehand || stroke.straight) return;
+    // Measure against the last resting position so slow movement still resets the hold.
+    if (Math.hypot(e.clientX - stroke.anchorX, e.clientY - stroke.anchorY) <= 4) return;
+    stroke.anchorX = e.clientX;
+    stroke.anchorY = e.clientY;
+    window.clearTimeout(stroke.timer);
+    stroke.timer = window.setTimeout(() => {
+      // Check the path before the hold, excluding accumulated jitter at the tip.
+      if (pointer.current !== stroke || !canStraighten(mark.points, bounds)) return;
+      stroke.straight = true;
+      stroke.mark = straightStroke(mark, stroke.mark.points.at(-1)!, bounds);
+      setDraft(stroke.mark);
+    }, 400);
   }
 
   return (
@@ -193,14 +225,10 @@ export function PageMarkupLayer({ page, aspectRatio, annotations, focusedAnnotat
         viewBox={`0 0 ${PAGE_WIDTH} ${height}`}
         className={cn("block size-full overflow-hidden", drawing && "pointer-events-auto cursor-crosshair touch-none")}
         onPointerDown={begin}
-        onPointerMove={e => {
-          if (pointer.current !== e.pointerId) return;
-          const end = point(e);
-          setDraft(last => last && extendStroke(last, end));
-        }}
-        onPointerUp={finish}
+        onPointerMove={e => draw(e, false)}
+        onPointerUp={e => draw(e, true)}
         onPointerCancel={cancel}
-        onLostPointerCapture={e => { if (pointer.current === e.pointerId) cancel(); }}
+        onLostPointerCapture={e => { if (pointer.current?.id === e.pointerId) cancel(); }}
       >
         {marks.map(({ item, mark }) => (
           <g
@@ -208,7 +236,7 @@ export function PageMarkupLayer({ page, aspectRatio, annotations, focusedAnnotat
             data-mark-id={item.id}
             data-mark-tool={mark.tool}
             className={cn(erasing ? "cursor-cell hover:opacity-50" : "cursor-pointer",
-              focusedAnnotationId === item.id && "drop-shadow-[0_0_3px_var(--primary)]")}
+              mark.tool !== "marker" && focusedAnnotationId === item.id && "drop-shadow-[0_0_3px_var(--primary)]")}
             onClick={e => {
               e.stopPropagation();
               if (erasing) erase(item);

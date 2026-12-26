@@ -222,6 +222,16 @@ describe("PlaygroundPage", () => {
     expect(await screen.findByText("Question from session 1")).toBeInTheDocument();
     expect(screen.getByText("First Session").closest("button")).toHaveAttribute("aria-current", "true");
 
+    const filter = screen.getByRole("searchbox");
+    fireEvent.change(filter, { target: { value: "  second " } });
+    expect(screen.queryByTestId("playground-session-item-s1")).toBeNull();
+    expect(screen.getByText("Question from session 1")).toBeInTheDocument();
+    fireEvent.change(filter, { target: { value: "no matching conversation" } });
+    expect(screen.queryByTestId("playground-session-item-s2")).toBeNull();
+    fireEvent.keyDown(filter, { key: "Escape" });
+    expect(filter).toHaveValue("");
+    expect(screen.getByText("First Session")).toBeInTheDocument();
+
     fireEvent.click(screen.getByText("Second Session"));
     expect(await screen.findByText("Question from session 2")).toBeInTheDocument();
 
@@ -236,7 +246,7 @@ describe("PlaygroundPage", () => {
     );
   });
 
-  it("scopes new session to selected course, batches 50ms deltas with self-start avatar, cancels zombies on New chat, and flushes citations on done", async () => {
+  it("scopes chat to the course, right-aligns questions, batches deltas, cancels on New chat and flushes citations", async () => {
     vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
     const scrollIntoViewMock = vi.fn();
     Element.prototype.scrollIntoView = scrollIntoViewMock;
@@ -294,8 +304,9 @@ describe("PlaygroundPage", () => {
     );
 
     const userBubble = await screen.findByText("Explain eigenvalues");
-    const row = userBubble.closest("div.flex.gap-3");
-    expect(row?.firstElementChild).toHaveClass("self-start");
+    const row = screen.getByTestId("tutor-turn-user");
+    expect(row.firstElementChild).toContainElement(userBubble);
+    expect(row.firstElementChild).toHaveClass("ml-auto", "w-fit");
 
     await waitFor(() => expect(screen.getByTestId("tutor-stop-btn")).toBeInTheDocument());
 

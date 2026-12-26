@@ -677,6 +677,10 @@ export const api = {
     invoke<TutorSessionDetail>("tutor_session_get", { sessionId }),
   tutorSessionDelete: (sessionId: string) =>
     invoke<void>("tutor_session_delete", { sessionId }),
+  tutorSessionRename: (sessionId: string, title: string) =>
+    invoke<TutorSession>("tutor_session_rename", { sessionId, title }),
+  tutorTurnRecall: (sessionId: string, userMessageId: string, expectedLastMessageId: string) =>
+    invoke<TutorSessionDetail>("tutor_turn_recall", { sessionId, userMessageId, expectedLastMessageId }),
   tutorSend: (input: TutorSendInput) => invoke<TutorSendResult>("tutor_send", { input }),
   tutorCancel: (streamId: string) => invoke<void>("tutor_cancel", { streamId }),
 
@@ -1716,6 +1720,8 @@ export interface TutorMessage {
   citations: ResolvedChunk[];
   citationsJson: string | null;
   contextSnippet: string | null;
+  targetPage?: number | null;
+  finishReason?: "failed" | "stopped" | null;
   tokenIn: number;
   tokenOut: number;
   createdAt: string;
@@ -1742,6 +1748,8 @@ export interface TutorSessionDetail {
 export interface TutorSendInput {
   sessionId: string;
   content: string;
+  replaceFromMessageId?: string;
+  expectedLastMessageId?: string;
   targetPage?: number;
   contextSnippet?: string | null;
   outLang?: string | null;

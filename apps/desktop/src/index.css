@@ -77,6 +77,48 @@
   --card: var(--ks-glass-surface-bg);
 }
 
+/* The default workspace uses neutral paper and charcoal. Derive its
+   translucent surfaces from the same colours as the reading area. */
+:root:where([data-theme-preset="ios26-frost"]) {
+  --background: #fff;
+  --foreground: #262626;
+  --sidebar: #f7f7f7;
+  --muted: #f3f3f3;
+  --muted-foreground: #676767;
+  --accent: #eaeaea;
+  --accent-foreground: var(--foreground);
+  --secondary: #e9e9e9;
+  --primary: #335fbc;
+  --ring: #5a7fca;
+  --border: #e6e6e6;
+  --input: #d9d9d9;
+  --ks-glass-bg: rgb(from var(--background) r g b / var(--ks-glass-chrome-alpha));
+  --ks-glass-surface-bg: rgb(from var(--background) r g b / var(--ks-glass-surface-alpha));
+  --ks-glass-dense-bg: rgb(from var(--background) r g b / var(--ks-glass-dense-alpha));
+  --ks-glass-field-bg: rgb(from var(--background) r g b / var(--ks-glass-dense-alpha));
+  --ks-glass-sidebar-bg: rgb(from var(--sidebar) r g b / var(--ks-glass-chrome-alpha));
+  --ks-glass-border: color-mix(in srgb, var(--foreground) 10%, transparent);
+  --ks-glass-specular-top: transparent;
+  --ks-glass-rim-inner: transparent;
+  --ks-glass-shadow: 0 1px 3px rgb(0 0 0 / 4%);
+  --ks-glass-dense-shadow: 0 4px 18px rgb(0 0 0 / 8%);
+}
+
+.dark:where([data-theme-preset="ios26-frost"]) {
+  --background: #202020;
+  --foreground: #ededed;
+  --sidebar: #191919;
+  --muted: #2b2b2b;
+  --muted-foreground: #a9a9a9;
+  --accent: #373737;
+  --secondary: #383838;
+  --primary: #91baff;
+  --ring: #90b8f1;
+  --border: #383838;
+  --input: #444;
+  --ks-glass-dense-shadow: 0 6px 22px rgb(0 0 0 / 20%);
+}
+
 :root[data-high-contrast="true"] {
   --foreground: oklch(0.235 0.028 264);
   --muted-foreground: oklch(0.425 0.026 264);
@@ -87,6 +129,18 @@
   --foreground: oklch(0.97 0.005 270);
   --muted-foreground: oklch(0.8 0.02 270);
   --border: oklch(0.38 0.022 270);
+}
+
+:root[data-theme-preset="ios26-frost"][data-high-contrast="true"] {
+  --foreground: #1b1b1b;
+  --muted-foreground: #575757;
+  --border: #d9d9d9;
+}
+
+.dark[data-theme-preset="ios26-frost"][data-high-contrast="true"] {
+  --foreground: #f4f4f4;
+  --muted-foreground: #bdbdbd;
+  --border: #474747;
 }
 
 :root[data-reduced-transparency="true"] {
@@ -294,6 +348,29 @@ body {
   }
 }
 
+/* Home search, chat and inline edits share the same writing surface. */
+.ks-composer {
+  background-color: color-mix(in srgb, var(--background) 98%, var(--foreground));
+  border-color: color-mix(in srgb, var(--foreground) 15%, transparent);
+  box-shadow: 0 2px 6px rgb(0 0 0 / 4%), 0 1px 2px rgb(0 0 0 / 3%);
+}
+
+.dark .ks-composer {
+  background-color: color-mix(in srgb, var(--background) 94%, var(--foreground));
+}
+
+[data-high-contrast="true"] .ks-composer {
+  border-color: color-mix(in srgb, var(--foreground) 20%, transparent);
+}
+
+.ks-composer:focus-within {
+  border-color: color-mix(in srgb, var(--foreground) 32%, transparent);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ks-composer { transition: border-color 150ms ease; }
+}
+
 /* R1: Stable Scrollbar Gutter & Sleek 8px Liquid Glass Scrollbars */
 .ks-scroll-stable {
   scrollbar-gutter: stable;
@@ -493,8 +570,8 @@ html:not([data-zen-peek="true"], [data-reduced-transparency="true"]) .ks-atmosph
   background-color: color-mix(in srgb, var(--background) 55%, transparent);
 }
 
-html:not(.dark, [data-zen-peek="true"], [data-reduced-transparency="true"])[data-theme-preset="ios26-frost"] .ks-atmospheric-scrim[data-source="builtin"] {
-  background-color: color-mix(in srgb, var(--background) 74%, transparent);
+html:not([data-zen-peek="true"])[data-theme-preset="ios26-frost"] .ks-atmospheric-scrim[data-source="builtin"] {
+  background: color-mix(in srgb, var(--background) 96%, transparent);
 }
 
 html:not([data-zen-peek="true"], [data-reduced-transparency="true"]) .ks-atmospheric-scrim[data-source="media"] {

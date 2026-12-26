@@ -78,6 +78,7 @@ interface TutorDrawerState {
   isOpen: boolean;
   panelWidth: number;
   context: TutorContext;
+  readerContext: TutorContext | null;
   selectedSessionId: string | null;
   draftPrompt: string;
   smartSkillMode: boolean;
@@ -90,6 +91,7 @@ interface TutorDrawerState {
   setPanelWidth: (width: number) => void;
   resetPanelWidth: () => void;
   setContext: (ctx: TutorContext) => void;
+  setReaderContext: (ctx: TutorContext | null) => void;
   selectSession: (sessionId: string | null) => void;
   setDraftPrompt: (prompt: string) => void;
   setSmartSkillMode: (enabled: boolean) => void;
@@ -109,7 +111,7 @@ const DEFAULT_CONTEXT: TutorContext = {
   label: null,
 };
 
-function isSameScope(a: TutorContext, b: TutorContext): boolean {
+export function isSameTutorScope(a: TutorContext, b: TutorContext): boolean {
   return (
     a.scopeType === b.scopeType &&
     (a.scopeId ?? null) === (b.scopeId ?? null) &&
@@ -124,13 +126,14 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
   isOpen: false,
   panelWidth: readPersistedPanelWidth(),
   context: DEFAULT_CONTEXT,
+  readerContext: null,
   selectedSessionId: null,
   draftPrompt: "",
   smartSkillMode: readPersistedSmartSkillMode(),
   openTutor: (ctx, opts) =>
     set((state) => {
       const nextContext = ctx ?? state.context;
-      const scopeChanged = ctx ? !isSameScope(state.context, ctx) : false;
+      const scopeChanged = !isSameTutorScope(state.context, nextContext);
       const nextSessionId =
         opts?.sessionId !== undefined
           ? opts.sessionId
@@ -151,11 +154,13 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
       if (state.isOpen) {
         return { isOpen: false };
       }
-      const nextContext = ctx ?? state.context;
-      const scopeChanged = ctx ? !isSameScope(state.context, ctx) : false;
+      // The title bar has no explicit context. Prefer the mounted reader's page.
+      const nextContext = ctx ?? state.readerContext ?? state.context;
+      const scopeChanged = !isSameTutorScope(state.context, nextContext);
+      const samePage = !scopeChanged && state.context.page === nextContext.page;
       return {
         isOpen: true,
-        context: nextContext,
+        context: !ctx && samePage ? state.context : nextContext,
         selectedSessionId: scopeChanged ? null : state.selectedSessionId,
         smartSkillMode: readPersistedSmartSkillMode(state.smartSkillMode),
       };
@@ -170,6 +175,26 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
     set({ panelWidth: DEFAULT_TUTOR_PANEL_WIDTH });
   },
   setContext: (context) => set({ context }),
+  setReaderContext: (readerContext) =>
+    set((state) => {
+      // Scrolling must not open the drawer or replace a conversation in another scope.
+      if (!readerContext || !isSameTutorScope(state.context, readerContext)) {
+        return { readerContext };
+      }
+      // Refreshing the outline is not a page turn. Keep an explicitly opened
+      // annotation from another page until the user actually moves.
+      const samePage = state.context.page === readerContext.page;
+      if (!samePage && state.readerContext?.page === readerContext.page && state.context.selectionText) {
+        return { readerContext };
+      }
+      return {
+        readerContext,
+        context: {
+          ...readerContext,
+          selectionText: samePage ? state.context.selectionText : null,
+        },
+      };
+    }),
   selectSession: (selectedSessionId) => set({ selectedSessionId }),
   setDraftPrompt: (draftPrompt) => set({ draftPrompt }),
   setSmartSkillMode: (enabled) => {

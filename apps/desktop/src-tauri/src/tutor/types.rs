@@ -47,6 +47,10 @@ pub struct TutorMessage {
     pub citations: Vec<ResolvedChunk>,
     pub citations_json: Option<String>,
     pub context_snippet: Option<String>,
+    /// The original page-summary request and any interruption belong to the
+    /// question, which survives even when there was no assistant text.
+    pub target_page: Option<i32>,
+    pub finish_reason: Option<String>,
     pub token_in: u64,
     pub token_out: u64,
     pub created_at: String,
@@ -66,6 +70,9 @@ pub struct TutorSessionDetail {
 pub struct TutorSendInput {
     pub session_id: String,
     pub content: String,
+    /// An edit/retry replaces the visible conversation from this question onwards.
+    pub replace_from_message_id: Option<String>,
+    pub expected_last_message_id: Option<String>,
     /// One-based page for the reader's explicit page summary action only.
     pub target_page: Option<i32>,
     pub context_snippet: Option<String>,

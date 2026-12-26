@@ -191,6 +191,10 @@ const reviewStudioRoute = createLazyRoute(
   () => import("@/features/review/ReviewStudioPage"),
   "ReviewStudioPage",
 );
+const notesRoute = createLazyRoute(
+  () => import("@/features/quickNotes/NotesPage"),
+  "NotesPage",
+);
 const plansRoute = createLazyRoute(
   () => import("@/features/plans/PlansPage"),
   "PlansPage",
@@ -224,6 +228,7 @@ const PRELOAD_BY_PATH: Record<string, () => Promise<unknown>> = {
   courses: coursesRoute.preload,
   "courses/:courseId": courseDetailRoute.preload,
   files: singleFileRoute.preload,
+  notes: notesRoute.preload,
   "review-studio": reviewStudioRoute.preload,
   plans: plansRoute.preload,
   "plans/:planId": planDetailRoute.preload,
@@ -244,6 +249,7 @@ const routes: RouteObject[] = [
       { path: "courses", element: coursesRoute.element },
       { path: "courses/:courseId", element: courseDetailRoute.element },
       { path: "files", element: singleFileRoute.element },
+      { path: "notes", element: notesRoute.element },
       { path: "review-studio", element: reviewStudioRoute.element },
       { path: "plans", element: plansRoute.element },
       { path: "plans/:planId", element: planDetailRoute.element },

@@ -1,10 +1,8 @@
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Cpu, LoaderCircle, Puzzle, Send, Sparkles, Square, X } from "lucide-react";
+import { ArrowUp, Check, Cpu, LoaderCircle, Plus, Puzzle, Sparkles, Square, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { MAX_ADDON_SKILLS, type SkillAddonSelectorProps } from "@/components/SkillAddonSelector";
-import { Button } from "@/components/ui/button";
-import { Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type SkillView } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -26,6 +24,7 @@ interface ComposerProps {
   onSend: () => void;
   onCancel: () => void;
   saveNote?: ReactNode;
+  modelPicker?: ReactNode;
 }
 
 interface Command {
@@ -50,7 +49,7 @@ function localized(field: Record<string, string>, lang: string, fallback = "") {
 
 export function TutorComposer({
   field, input, onInput, placeholder, skills, smart, onSmartChange, onModelCommand,
-  hasModel, streaming, submitting, onSend, onCancel, saveNote,
+  hasModel, streaming, submitting, onSend, onCancel, saveNote, modelPicker,
 }: ComposerProps) {
   const { t, i18n } = useTranslation();
   const qc = useQueryClient();
@@ -63,7 +62,8 @@ export function TutorComposer({
   const [enabling, setEnabling] = useState<string | null>(null);
   const [error, setError] = useState("");
   const revision = useRef(0);
-  const open = range?.value === input && !!(onModelCommand || onSmartChange || skills);
+  const hasCommands = !!(onModelCommand || onSmartChange || skills);
+  const open = range?.value === input && hasCommands;
   const selected = skills?.selectedIds;
   const scope = skills?.scopeKind;
   const list = useQuery({
@@ -145,6 +145,19 @@ export function TutorComposer({
     setError("");
   }
 
+  function toggleCommands() {
+    if (open) return close();
+    const el = field.current;
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    // A zero-length range opens commands without inserting a slash or
+    // replacing selected text. Typed slash commands always have a length.
+    revision.current += 1;
+    setRange({ value: input, start: el.selectionEnd, end: el.selectionEnd, query: "" });
+    setHighlight(0);
+    setError("");
+  }
+
   async function choose(command: Command) {
     if (!range || enabling) return;
     const item = command.skill;
@@ -173,8 +186,10 @@ export function TutorComposer({
     } else if (command.id === "smart") {
       onSmartChange?.(!smart);
     }
-    if (command.id !== "model") restoreCaret.current = range.start;
-    onInput(input.slice(0, range.start) + input.slice(range.end));
+    if (range.start !== range.end) {
+      if (command.id !== "model") restoreCaret.current = range.start;
+      onInput(input.slice(0, range.start) + input.slice(range.end));
+    }
     close();
     if (command.id === "model") onModelCommand?.();
   }
@@ -203,11 +218,12 @@ export function TutorComposer({
     }
   }
 
-  const chip = "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg border border-primary/20 bg-primary/10 px-2 py-1 text-xs font-medium text-primary hover:bg-primary/15 focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-3.5 [&_svg]:shrink-0";
+  const chip = "inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-lg bg-foreground/6 px-2 py-1 text-xs font-medium text-foreground/80 hover:bg-foreground/10 focus-visible:ring-2 focus-visible:ring-ring [&_svg]:size-3.5 [&_svg]:shrink-0";
+  const sendButton = "inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-foreground text-background transition-colors hover:bg-foreground/85 focus-visible:ring-2 focus-visible:ring-ring disabled:pointer-events-none disabled:bg-foreground/15 disabled:text-foreground/55";
   return (
-    <>
-      {(smart || selected?.length || saveNote) ? (
-        <div className="mb-2 flex min-w-0 flex-wrap items-center gap-1.5">
+    <div className="ks-composer ks-tutor-input relative min-w-0 rounded-[20px] border px-2.5 pb-2 pt-3">
+      {(smart || selected?.length) ? (
+        <div className="mb-2 flex max-h-20 min-w-0 flex-wrap items-center gap-1.5 overflow-y-auto px-1">
           {smart && onSmartChange && (
             <button type="button" className={chip} data-testid="smart-skill-chip"
               aria-label={t("tutor.slash.turnOff")} title={t("tutor.slash.turnOff")} onClick={() => onSmartChange(false)}>
@@ -226,16 +242,15 @@ export function TutorComposer({
               </button>
             );
           })}
-          {saveNote && <div className="ml-auto">{saveNote}</div>}
         </div>
       ) : null}
-      <div className="relative flex min-w-0 items-end gap-2">
+      <div className="min-w-0">
         {open && (
           <div
             id={menuId}
             role="listbox"
             aria-label={t("tutor.slash.label")}
-            className="bg-background text-foreground absolute bottom-full left-0 z-30 mb-2 max-h-[min(18rem,38vh)] w-full max-w-md overflow-y-auto overscroll-contain rounded-xl border border-border p-1.5 shadow-xl"
+            className="bg-background text-foreground absolute bottom-full left-0 z-30 mb-2 max-h-[min(18rem,38vh,var(--ks-menu-room,100vh))] w-full max-w-md overflow-y-auto overscroll-contain rounded-xl border border-border p-1.5 shadow-xl"
             onMouseDown={(e) => e.preventDefault()}
           >
             {commands.map((item, index) => {
@@ -282,17 +297,17 @@ export function TutorComposer({
             )}
           </div>
         )}
-        <Textarea
+        <textarea
           ref={field}
           rows={2}
-          className="min-w-0 flex-1 leading-relaxed"
+          className="block max-h-[min(13rem,28vh)] min-h-[2.8rem] w-full resize-none bg-transparent px-1.5 text-sm leading-[1.55] outline-none placeholder:text-muted-foreground [field-sizing:content]"
           title={t("tutor.inputHint")}
           aria-label={placeholder}
           aria-controls={open ? menuId : undefined}
           aria-activedescendant={activeId}
           value={input}
           disabled={!hasModel && !onModelCommand}
-          placeholder={placeholder + "  " + t("tutor.slash.hint")}
+          placeholder={placeholder}
           onChange={(e) => {
             onInput(e.currentTarget.value);
             if (!composing.current) updateRange(e.currentTarget);
@@ -301,21 +316,36 @@ export function TutorComposer({
           onCompositionEnd={(e) => { composing.current = false; updateRange(e.currentTarget); }}
           onBlur={close}
           onSelect={(e) => {
-            if (open && range && (e.currentTarget.selectionStart !== range.end || e.currentTarget.selectionEnd !== range.end)) close();
+            if (open && range && range.start !== range.end &&
+              (e.currentTarget.selectionStart !== range.end || e.currentTarget.selectionEnd !== range.end)) close();
           }}
           onKeyDown={handleKeyDown}
         />
+      </div>
+      <div className="mt-2 flex min-w-0 items-center gap-1 text-xs text-muted-foreground">
+        {hasCommands && (
+          <button type="button" data-testid="tutor-commands-btn" aria-label={t("tutor.slash.label")}
+            aria-haspopup="listbox" aria-expanded={open} aria-controls={open ? menuId : undefined}
+            title={t("tutor.slash.hint")} onMouseDown={e => e.preventDefault()} onClick={toggleCommands}
+            className={cn("inline-flex size-8 shrink-0 items-center justify-center rounded-full text-foreground/80 hover:bg-foreground/8", open && "bg-foreground/10")}>
+            <Plus className={cn("size-[19px] motion-safe:transition-transform", open && "rotate-45")} />
+          </button>
+        )}
+        {modelPicker}
+        <div className="ml-auto shrink-0">{saveNote}</div>
         {streaming ? (
-          <Button type="button" variant="destructive" data-testid="tutor-stop-btn" onClick={onCancel}>
-            <Square /> {t("common.stop")}
-          </Button>
+          <button type="button" className={sendButton} data-testid="tutor-stop-btn" onClick={onCancel}
+            aria-label={t("common.stop")} title={t("common.stop")}>
+            <Square className="size-3.5 fill-current" />
+          </button>
         ) : (
-          <Button type="button" data-testid="tutor-send-btn"
+          <button type="button" className={sendButton} data-testid="tutor-send-btn"
+            aria-label={t("common.send")} title={t("common.send") + " (Enter)"}
             disabled={open || !hasModel || !input.trim() || submitting} onClick={onSend}>
-            <Send /> {t("common.send")}
-          </Button>
+            <ArrowUp className="size-[19px]" strokeWidth={2.3} />
+          </button>
         )}
       </div>
-    </>
+    </div>
   );
 }

@@ -1245,6 +1245,16 @@ async fn streaming_persistence_cancellation_and_errors() {
     ));
     assert!(state.streams.lock().unwrap().is_empty());
     let detail_after_err = tutor_session_get(&state.db.lock().unwrap(), &s_global.id).unwrap();
+    assert_eq!(
+        detail_after_err.messages.iter().find(|m| m.id == ack3.user_message_id)
+            .unwrap().finish_reason.as_deref(),
+        Some("failed")
+    );
+    assert_eq!(
+        detail_after_err.messages.iter().find(|m| m.id == ack2.user_message_id)
+            .unwrap().finish_reason.as_deref(),
+        Some("stopped")
+    );
     assert!(
         !detail_after_err
             .messages
@@ -1252,6 +1262,68 @@ async fn streaming_persistence_cancellation_and_errors() {
             .any(|m| m.id == ack3.assistant_message_id),
         "empty assistant placeholder should be removed on error"
     );
+
+    // A failed preflight must not truncate existing history. A valid retry
+    // should include only the surviving exchanges in the provider prompt.
+    let edited = || TutorSendInput {
+        session_id: s_global.id.clone(),
+        content: "Revised follow-up".into(),
+        context_snippet: Some("Original passage".into()),
+        replace_from_message_id: Some(ack2.user_message_id.clone()),
+        expected_last_message_id: Some(ack3.user_message_id.clone()),
+        ..Default::default()
+    };
+    let invalid = tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput { target_page: Some(5), ..edited() },
+        Arc::new(|_| {}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(invalid.code, "invalid_input");
+    assert_eq!(
+        tutor_session_get(&state.db.lock().unwrap(), &s_global.id).unwrap(),
+        detail_after_err
+    );
+
+    server.reset().await;
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(sse_body),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let done = Arc::new(Notify::new());
+    let notify = Arc::clone(&done);
+    let replacement = tutor_send_with_emitter(
+        Arc::clone(&state),
+        edited(),
+        Arc::new(move |ev| {
+            if matches!(ev, TutorStreamEvent::Done(_)) {
+                notify.notify_one();
+            }
+        }),
+    )
+    .await
+    .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), done.notified()).await.unwrap();
+    let detail = tutor_session_get(&state.db.lock().unwrap(), &s_global.id).unwrap();
+    assert_eq!(detail.messages.len(), 4);
+    assert_eq!(&detail.messages[..2], &detail_after_err.messages[..2]);
+    assert_eq!(detail.messages[2].id, replacement.user_message_id);
+    assert_eq!(detail.messages[3].id, replacement.assistant_message_id);
+    let requests = server.received_requests().await.unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let prompt = body["messages"].to_string();
+    assert!(prompt.contains("Explain eigenvalues briefly"));
+    assert!(prompt.contains("Original passage"));
+    assert!(prompt.contains("Revised follow-up"));
+    assert!(!prompt.contains("Trigger error"));
+    assert!(!prompt.contains("Cancel this turn"));
 }
 
 #[test]

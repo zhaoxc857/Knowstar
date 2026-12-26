@@ -352,6 +352,8 @@ fn map_message(r: &rusqlite::Row<'_>) -> rusqlite::Result<TutorMessage> {
         citations,
         citations_json,
         context_snippet: r.get(5)?,
+        target_page: r.get(10)?,
+        finish_reason: r.get(11)?,
         token_in: token_in.max(0) as u64,
         token_out: token_out.max(0) as u64,
         created_at: r.get(8)?,
@@ -457,7 +459,7 @@ pub fn tutor_session_get(conn: &Connection, session_id: &str) -> AppResult<Tutor
     let session = get_session(conn, session_id)?;
     let mut stmt = conn.prepare(
         "SELECT id, session_id, role, content, citations_json, context_snippet,
-                token_in, token_out, created_at, auto_selected_skills_json
+                token_in, token_out, created_at, auto_selected_skills_json, target_page, finish_reason
          FROM tutor_message
          WHERE session_id = ?1
            AND visibility = 'visible'
@@ -471,7 +473,83 @@ pub fn tutor_session_get(conn: &Connection, session_id: &str) -> AppResult<Tutor
     Ok(TutorSessionDetail { session, messages })
 }
 
+pub(super) fn lock_turn(session_id: &str) -> AppResult<tokio::sync::OwnedMutexGuard<()>> {
+    super::agent_session::acquire_session_turn_mutex(session_id)
+        .try_lock_owned()
+        .map_err(|_| AppError::new("tutor_busy", "This conversation is already generating a reply"))
+}
+
+pub fn tutor_session_rename(
+    conn: &Connection,
+    session_id: &str,
+    title: &str,
+) -> AppResult<TutorSession> {
+    let title = title.trim();
+    if title.is_empty() || title.chars().count() > 120 || title.contains(['\r', '\n']) {
+        return Err(AppError::invalid_input("Expected a title of 1–120 characters"));
+    }
+    let changed = conn.execute(
+        &format!("UPDATE tutor_session SET title = ?1, updated_at = ?2
+                  WHERE id = ?3 AND agent_id = 'general_tutor' AND {LEARNING_SESSION}"),
+        params![title, now_iso(), session_id.trim()],
+    )?;
+    if changed == 0 {
+        return Err(AppError::tutor_session_not_found(session_id));
+    }
+    get_session(conn, session_id)
+}
+
+// Both the standalone recall and the atomic resend use the same ordering as
+// tutor_session_get. Never delete tool records, internal prompts or write receipts.
+pub(super) fn truncate_visible_turns(
+    tx: &rusqlite::Transaction<'_>,
+    session_id: &str,
+    user_message_id: &str,
+    expected_last_message_id: &str,
+) -> AppResult<()> {
+    let row = agent_session_get_row(tx, session_id)?;
+    if row.agent_id != "general_tutor" {
+        return Err(AppError::invalid_input("Expected a general tutor conversation"));
+    }
+    let changed = tx.execute(
+        "DELETE FROM tutor_message
+         WHERE session_id = ?1 AND visibility = 'visible' AND role IN ('user', 'assistant')
+           AND (created_at, id) >= (
+             SELECT created_at, id FROM tutor_message
+             WHERE session_id = ?1 AND id = ?2 AND role = 'user' AND visibility = 'visible'
+           )
+           AND ?3 = (
+             SELECT id FROM tutor_message
+             WHERE session_id = ?1 AND visibility = 'visible'
+               AND (role = 'user' OR (role = 'assistant' AND trim(content) != ''))
+             ORDER BY created_at DESC, id DESC LIMIT 1
+           )",
+        params![row.session.id, user_message_id, expected_last_message_id],
+    )?;
+    if changed == 0 {
+        return Err(AppError::new("tutor_history_changed", "Conversation changed"));
+    }
+    Ok(())
+}
+
+pub fn tutor_turn_recall(
+    conn: &Connection,
+    session_id: &str,
+    user_message_id: &str,
+    expected_last_message_id: &str,
+) -> AppResult<TutorSessionDetail> {
+    let session_id = session_id.trim();
+    let _turn = lock_turn(session_id)?;
+    let tx = conn.unchecked_transaction()?;
+    truncate_visible_turns(&tx, session_id, user_message_id, expected_last_message_id)?;
+    touch_session_updated(&tx, session_id, &now_iso())?;
+    let detail = tutor_session_get(&tx, session_id)?;
+    tx.commit()?;
+    Ok(detail)
+}
+
 pub fn tutor_session_delete(conn: &Connection, session_id: &str) -> AppResult<()> {
+    let _turn = lock_turn(session_id)?;
     let trimmed = session_id.trim();
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("sessionId cannot be empty"));
@@ -584,11 +662,18 @@ pub fn load_prior_messages(
     exclude_ids: &[&str],
 ) -> AppResult<Vec<TutorMessage>> {
     let detail = tutor_session_get(conn, session_id)?;
+    // A failed request can leave a question without an answer, or a partial
+    // answer. Neither should become instructions for an unrelated next turn.
+    let mut failed = false;
     Ok(detail
         .messages
         .into_iter()
         .filter(|m| {
-            !exclude_ids.contains(&m.id.as_str())
+            if m.role == "user" {
+                failed = m.finish_reason.as_deref() == Some("failed");
+            }
+            !failed
+                && !exclude_ids.contains(&m.id.as_str())
                 && matches!(m.role.as_str(), "user" | "assistant")
                 && !m.content.trim().is_empty()
         })
@@ -929,6 +1014,8 @@ fn map_agent_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgentM
             citations,
             citations_json,
             context_snippet: r.get(5)?,
+            target_page: r.get(13)?,
+            finish_reason: r.get(14)?,
             token_in: token_in.max(0) as u64,
             token_out: token_out.max(0) as u64,
             created_at: r.get(8)?,
@@ -1095,7 +1182,7 @@ pub fn agent_messages_list_visible(
 ) -> AppResult<Vec<TutorMessage>> {
     let mut stmt = conn.prepare(
         "SELECT id, session_id, role, content, citations_json, context_snippet,
-                token_in, token_out, created_at, auto_selected_skills_json
+                token_in, token_out, created_at, auto_selected_skills_json, target_page, finish_reason
          FROM tutor_message
          WHERE session_id = ?1
            AND visibility = 'visible'
@@ -1117,7 +1204,7 @@ pub fn agent_messages_list_all(
     let mut stmt = conn.prepare(
         "SELECT id, session_id, role, content, citations_json, context_snippet,
                 token_in, token_out, created_at, auto_selected_skills_json,
-                tool_calls_json, tool_call_id, visibility
+                tool_calls_json, tool_call_id, visibility, target_page, finish_reason
          FROM tutor_message
          WHERE session_id = ?1
          ORDER BY created_at ASC, id ASC",
@@ -1150,6 +1237,56 @@ mod tests {
             .unwrap();
         }
         conn
+    }
+
+    #[test]
+    fn recall_is_scoped_ordered_and_preserves_internal_records() {
+        let conn = open_memory().unwrap();
+        let s = tutor_session_create(&conn, Default::default()).unwrap();
+        let other = tutor_session_create(&conn, Default::default()).unwrap();
+        conn.execute(
+            "INSERT INTO tutor_message (id, session_id, role, content, created_at, visibility) VALUES
+               ('a', ?1, 'user', 'intro', '1', 'visible'),
+               ('b', ?1, 'assistant', 'first answer', '1', 'visible'),
+               ('c', ?1, 'user', 'second question', '1', 'visible'),
+               ('d', ?1, 'assistant', 'partial', '1', 'visible'),
+               ('e', ?1, 'user', 'follow-up', '2', 'visible'),
+               ('f', ?1, 'tool', 'internal tool result', '2', 'internal'),
+               ('g', ?2, 'user', 'unrelated', '3', 'visible')",
+            params![s.id, other.id],
+        ).unwrap();
+        conn.execute("INSERT INTO tutor_write_receipt VALUES (?1, 'saved', '{}')", [&s.id]).unwrap();
+        conn.execute("UPDATE tutor_message SET target_page=5, finish_reason='failed' WHERE id='c'", []).unwrap();
+        let before = tutor_session_get(&conn, &s.id).unwrap();
+        assert_eq!(before.messages[2].target_page, Some(5));
+        let prior = load_prior_messages(&conn, &s.id, &[]).unwrap();
+        assert_eq!(prior.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(), ["a", "b", "e"]);
+        for (start, last) in [("c", "d"), ("b", "e"), ("g", "e")] {
+            assert_eq!(tutor_turn_recall(&conn, &s.id, start, last).unwrap_err().code, "tutor_history_changed");
+        }
+        let busy = lock_turn(&s.id).unwrap();
+        assert_eq!(tutor_turn_recall(&conn, &s.id, "c", "e").unwrap_err().code, "tutor_busy");
+        assert_eq!(tutor_session_delete(&conn, &s.id).unwrap_err().code, "tutor_busy");
+        drop(busy);
+        assert_eq!(tutor_session_get(&conn, &s.id).unwrap(), before);
+        let result = tutor_turn_recall(&conn, &s.id, "c", "e").unwrap();
+        assert_eq!(result.messages, before.messages[..2]);
+        assert_eq!(tutor_session_get(&conn, &other.id).unwrap().messages.len(), 1);
+        assert_eq!(agent_messages_list_all(&conn, &s.id).unwrap().len(), 3);
+        assert_eq!(conn.query_row("SELECT COUNT(*) FROM tutor_write_receipt", [], |r| r.get::<_, i64>(0)).unwrap(), 1);
+    }
+
+    #[test]
+    fn rename_and_recall_only_change_general_tutor_sessions() {
+        let conn = open_memory().unwrap();
+        let s = tutor_session_create(&conn, Default::default()).unwrap();
+        assert!(tutor_session_rename(&conn, &s.id, "   ").is_err());
+        assert!(tutor_session_rename(&conn, &s.id, &"x".repeat(121)).is_err());
+        tutor_session_rename(&conn, &s.id, "  原理与应用  ").unwrap();
+        assert_eq!(get_session(&conn, &s.id).unwrap().title, "原理与应用");
+        conn.execute("UPDATE tutor_session SET agent_id='socratic-coach' WHERE id=?1", [&s.id]).unwrap();
+        assert!(tutor_session_rename(&conn, &s.id, "no").is_err());
+        assert!(tutor_turn_recall(&conn, &s.id, "a", "z").is_err());
     }
 
     #[test]

@@ -6,10 +6,12 @@ import {
   HelpCircle,
   Lightbulb,
   MessageSquare,
+  NotebookPen,
   Sparkles,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
+import { selectedPages } from "@/features/quickNotes/noteSources";
 import { cn } from "@/lib/utils";
 
 export type SelectionActionType =
@@ -26,10 +28,12 @@ export interface SelectionActionMenuProps {
   scopeId?: string | null;
   onAction: (action: SelectionActionType, selectedText: string) => void;
   onGuidedWalkthrough?: (selectedText: string) => void;
+  onAddQuote?: (text: string, range: ReturnType<typeof selectedPages>) => void;
   className?: string;
 }
 
 interface MenuState {
+  pages: ReturnType<typeof selectedPages>;
   text: string;
   top: number;
   left: number;
@@ -47,6 +51,7 @@ export function SelectionActionMenu({
   scopeId,
   onAction,
   onGuidedWalkthrough,
+  onAddQuote,
   className,
 }: SelectionActionMenuProps) {
   const { t } = useTranslation();
@@ -93,15 +98,17 @@ export function SelectionActionMenu({
 
     const maxWidth = typeof window !== "undefined" ? window.innerWidth : 1024;
     const maxHeight = typeof window !== "undefined" ? window.innerHeight : 768;
-    const clampedLeft = Math.min(Math.max(180, anchorLeft), Math.max(180, maxWidth - 180));
+    const halfWidth = Math.min(maxWidth / 2, onAddQuote ? 320 : 270);
+    const clampedLeft = Math.min(Math.max(halfWidth, anchorLeft), maxWidth - halfWidth);
     const top = anchorTop > 64 ? anchorTop - 48 : Math.min(maxHeight - 56, (hasRect ? rect.bottom : anchorTop) + 8);
 
     setMenu({
+      pages: selectedPages(selection),
       text,
       top,
       left: clampedLeft,
     });
-  }, [containerRef, disabled]);
+  }, [containerRef, disabled, onAddQuote]);
 
   useEffect(() => {
     if (disabled) {
@@ -178,7 +185,7 @@ export function SelectionActionMenu({
             transform: "translateX(-50%)",
           }}
           className={cn(
-            "ks-glass-dense fixed z-50 flex flex-wrap items-center gap-1 rounded-xl border p-1",
+            "ks-glass-dense fixed z-50 flex w-max max-w-[98vw] flex-wrap items-center gap-1 rounded-xl border p-1",
             className,
           )}
           onMouseDown={(e) => e.preventDefault()}
@@ -238,6 +245,13 @@ export function SelectionActionMenu({
             <BookmarkPlus className="size-3.5" />
             {t("reader.selection.addFlashcard")}
           </button>
+          {onAddQuote && (
+            <button type="button" data-testid="selection-add-note"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-primary-text hover:bg-primary/10"
+              onClick={() => { onAddQuote(menu.text, menu.pages); setMenu(null); }}>
+              <NotebookPen className="size-3.5" />{t("quickNotes.add")}
+            </button>
+          )}
         </div>
       )}
 

@@ -20,6 +20,7 @@ describe("LearningSpaceTabs", () => {
     expect(resolveLearningSpaceTab("/courses")).toBe("courses");
     expect(resolveLearningSpaceTab("/courses/c-123")).toBe("courses");
     expect(resolveLearningSpaceTab("/files")).toBe("files");
+    expect(resolveLearningSpaceTab("/notes")).toBe("notes");
     expect(resolveLearningSpaceTab("/reader/m-1")).toBe("files");
     expect(resolveLearningSpaceTab("/artifacts/a-1")).toBe("files");
     expect(resolveLearningSpaceTab("/review-studio")).toBe("reviewStudio");
@@ -27,7 +28,7 @@ describe("LearningSpaceTabs", () => {
     expect(resolveLearningSpaceTab("/plans/p-1")).toBe("plans");
   });
 
-  it("renders 4 accessible tabs without link-role collisions, preloads routes on hover/focus, and switches routes on click", () => {
+  it("renders accessible tabs without link-role collisions, preloads routes on hover/focus, and switches routes on click", () => {
     const preloadSpy = vi.spyOn(routerMod, "preloadRouteForPathname").mockResolvedValue();
 
     renderWithProviders(
@@ -74,7 +75,7 @@ describe("LearningSpaceTabs", () => {
     );
 
     expect(screen.getByRole("tablist")).toBeInTheDocument();
-    expect(screen.getAllByRole("tab")).toHaveLength(4);
+    expect(screen.getAllByRole("tab")).toHaveLength(5);
     expect(screen.queryAllByRole("link")).toHaveLength(0);
 
     const coursesTab = screen.getByTestId("learning-space-tab-courses");

@@ -1,25 +1,15 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import {
-  Brain,
-  ExternalLink,
-  GraduationCap,
-  MessageSquarePlus,
-  Sparkles,
-  Stethoscope,
-  Trash2,
-} from "lucide-react";
+import { ExternalLink, PanelLeft } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
-import { PageHeader } from "@/components/common";
+import { SessionSidebar } from "./SessionSidebar";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/card";
-import { Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
-import { TutorChatPane } from "@/features/tutor/TutorChatPane";
+import { TutorChatPane, type TutorResendContext } from "@/features/tutor/TutorChatPane";
 import { useTutorModel } from "@/features/tutor/useTutorModel";
 import {
   toAddonSelectorScopeKind,
@@ -52,31 +42,7 @@ function isDraftableScope(
   return sc === "global" || sc === "course" || sc === "plan" || sc === "material";
 }
 
-const COACH_LAUNCHERS: ReadonlyArray<{
-  id: LearningAgentId;
-  titleKey: `playground.coaches.${"socraticTitle" | "feynmanTitle" | "diagnosticianTitle"}`;
-  hintKey: `playground.coaches.${"socraticHint" | "feynmanHint" | "diagnosticianHint"}`;
-  icon: typeof Sparkles;
-}> = [
-  {
-    id: "socratic-coach",
-    titleKey: "playground.coaches.socraticTitle",
-    hintKey: "playground.coaches.socraticHint",
-    icon: Sparkles,
-  },
-  {
-    id: "feynman-examiner",
-    titleKey: "playground.coaches.feynmanTitle",
-    hintKey: "playground.coaches.feynmanHint",
-    icon: Brain,
-  },
-  {
-    id: "misconception-diagnostician",
-    titleKey: "playground.coaches.diagnosticianTitle",
-    hintKey: "playground.coaches.diagnosticianHint",
-    icon: Stethoscope,
-  },
-] as const;
+const selectClass = "h-8 min-w-0 max-w-full cursor-pointer rounded-lg bg-transparent px-1.5 text-[13px] hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-ring [field-sizing:content]";
 
 export function PlaygroundPage() {
   const { t } = useTranslation();
@@ -99,7 +65,29 @@ export function PlaygroundPage() {
   const { smartSkillMode, setSmartSkillMode } = useSmartSkillModeSync();
   const [activeCoach, setActiveCoach] = useState<LearningAgentId | null>(null);
 
+  const workspace = useRef<HTMLDivElement>(null);
+  const [compact, setCompact] = useState(false);
+  const [showHistory, setShowHistory] = useState(true);
+  const [overlayOpen, setOverlayOpen] = useState(false);
+  const historyOpen = compact ? overlayOpen : showHistory;
+  useEffect(() => {
+    if (!workspace.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(([entry]) => {
+      const narrow = entry.contentRect.width < 720;
+      setCompact(narrow);
+      if (!narrow) setOverlayOpen(false);
+    });
+    observer.observe(workspace.current);
+    return () => observer.disconnect();
+  }, []);
+
   const stream = useTutorStream();
+  const { resetStream } = stream;
+  useEffect(() => {
+    if (sessionIdParam && stream.pendingTurn && stream.pendingTurn.sessionId !== sessionIdParam) {
+      resetStream();
+    }
+  }, [sessionIdParam, stream.pendingTurn, resetStream]);
 
   const sessionsQuery = useQuery({
     queryKey: ["tutorSessions"],
@@ -245,6 +233,7 @@ export function PlaygroundPage() {
   }, [effectiveScopeKey, sessionIdParam]);
 
   function selectSession(sessionId: string | null) {
+    setOverlayOpen(false);
     selection.resetDraft();
     pendingCreation.current = null;
     stream.resetStream();
@@ -280,7 +269,7 @@ export function PlaygroundPage() {
     }
   }
 
-  async function handleSend(text: string) {
+  async function handleSend(text: string, targetPage?: number, resend?: TutorResendContext) {
     if (!modelRef) return false;
     setPageError(null);
 
@@ -325,6 +314,8 @@ export function PlaygroundPage() {
     const sent = await stream.sendMessage({
       sessionId: targetSessionId,
       content: text,
+      ...(targetPage ? { targetPage } : {}),
+      ...resend,
       role,
       providerId: modelRef.providerId,
       modelId: modelRef.model,
@@ -370,17 +361,41 @@ export function PlaygroundPage() {
   const hasSpecificContext = contextJumpPath !== "/courses";
 
   return (
-    <div className="@container/chat flex h-full min-h-[540px] flex-col">
-      <PageHeader
-        title={t("playground.title")}
-        description={t("playground.desc")}
-        actions={
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="text-sm text-muted-foreground">{t("playground.scopeLabel")}</span>
-            <Select
+    <div ref={workspace} className="@container/chat relative flex h-full min-h-0 overflow-hidden">
+      {compact && overlayOpen && (
+        <div aria-hidden className="absolute inset-0 z-10 bg-black/15" onClick={() => setOverlayOpen(false)} />
+      )}
+      {historyOpen && (
+        <SessionSidebar
+          sessions={sessions}
+          activeId={sessionIdParam}
+          streaming={stream.isStreaming}
+          onSelect={selectSession}
+          onDelete={setConfirmDeleteSession}
+          onCoach={setActiveCoach}
+          onDismiss={compact ? () => setOverlayOpen(false) : undefined}
+        />
+      )}
+      <div className="flex min-w-0 flex-1 flex-col" inert={compact && overlayOpen}>
+        <div className="flex flex-wrap items-center gap-1 px-3 py-2">
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            aria-label={t("playground.sessionsTitle")}
+            title={t("playground.sessionsTitle")}
+            aria-expanded={historyOpen}
+            onClick={() => compact ? setOverlayOpen(!overlayOpen) : setShowHistory(!showHistory)}
+            className="size-8 text-muted-foreground"
+          >
+            <PanelLeft />
+          </Button>
+          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
+            <select
               aria-label={t("playground.scopeLabel")}
               data-testid="playground-scope-type"
-              className="w-36"
+              title={t("playground.scopeLabel")}
+              className={selectClass}
               value={displayedScopeType}
               onChange={(e) => {
                 const val = e.target.value;
@@ -404,13 +419,14 @@ export function PlaygroundPage() {
                   {t(`playground.scopes.${sc}`)}
                 </option>
               ))}
-            </Select>
+            </select>
 
             {isDraftableScope(displayedScopeType) && displayedScopeType !== "global" && (
-              <Select
+              <select
                 aria-label={t("playground.scopeTargetPlaceholder")}
                 data-testid="playground-scope-target"
-                className="w-48"
+                className={cn(selectClass, "max-w-52 truncate")}
+                title={coachContextLabel ?? undefined}
                 value={effectiveTargetId ?? ""}
                 onChange={(e) => handleScopeTargetChange(e.target.value)}
               >
@@ -429,23 +445,24 @@ export function PlaygroundPage() {
                     </option>
                   ))
                 )}
-              </Select>
+              </select>
             )}
 
             {!isDraftableScope(displayedScopeType) && activeScopeDetailLabel && (
-              <Badge
+              <span
                 data-testid="playground-session-scope-detail"
-                className="max-w-52 truncate bg-muted text-xs text-foreground"
+                className="max-w-52 truncate text-sm text-foreground"
                 title={activeScopeDetailLabel}
               >
                 {activeScopeDetailLabel}
-              </Badge>
+              </span>
             )}
 
-            <span className="text-sm text-muted-foreground">{t("playground.role")}</span>
-            <Select
+            <span className="ml-1 h-4 w-px bg-border" aria-hidden />
+            <select
               aria-label={t("playground.role")}
-              className="w-36"
+              className={selectClass}
+              title={t("playground.role")}
               value={role}
               onChange={(e) => {
                 selection.choose(null);
@@ -457,155 +474,36 @@ export function PlaygroundPage() {
                   {t(`settings.models.role.${r}`)}
                 </option>
               ))}
-            </Select>
+            </select>
           </div>
-        }
-      />
-
-      {displayError && (
-        <div
-          role="alert"
-          data-testid="playground-error-banner"
-          className="mb-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-        >
-          {displayError}
-        </div>
-      )}
-
-      <div
-        data-testid="playground-coaches-strip"
-        className="mb-3 flex flex-wrap items-center justify-between gap-2"
-      >
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="inline-flex items-center gap-1.5 pr-1 text-xs font-semibold text-foreground">
-            <GraduationCap className="size-4 text-primary" />
-            <span>{t("playground.coaches.title")}</span>
-            <span className="hidden text-[11px] font-normal text-muted-foreground lg:inline">
-              · {t("playground.coaches.subtitle")}
+          <Button
+            type="button"
+            variant="ghost"
+            size="sm"
+            data-testid="playground-coaches-context-jump"
+            onClick={() => navigate(contextJumpPath)}
+            className="ml-auto gap-1.5 px-2 text-xs text-muted-foreground"
+            title={t(hasSpecificContext ? "playground.coaches.openContext" : "playground.coaches.browseCourses")}
+          >
+            <ExternalLink />
+            <span className="@max-[860px]/chat:sr-only">
+              {t(hasSpecificContext ? "playground.coaches.openContext" : "playground.coaches.browseCourses")}
             </span>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5">
-            {COACH_LAUNCHERS.map((coach) => {
-              const Icon = coach.icon;
-              return (
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  key={coach.id}
-                  type="button"
-                  data-testid={`playground-coach-${coach.id}`}
-                  title={t(coach.hintKey)}
-                  onClick={() => setActiveCoach(coach.id)}
-                  className="gap-1.5 px-2 text-xs text-foreground hover:bg-primary/6 hover:text-primary-text active:bg-primary/12"
-                >
-                  <Icon className="size-3.5 shrink-0 text-muted-foreground" />
-                  <span>{t(coach.titleKey)}</span>
-                  <span className="hidden text-[11px] font-normal text-muted-foreground xl:inline">
-                    {t(coach.hintKey)}
-                  </span>
-                </Button>
-              );
-            })}
-          </div>
+          </Button>
         </div>
-
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          data-testid="playground-coaches-context-jump"
-          onClick={() => navigate(contextJumpPath)}
-          className="h-7 shrink-0 px-2.5 text-xs text-muted-foreground hover:text-foreground"
-        >
-          <ExternalLink className="size-3.5" />
-          <span>
-            {hasSpecificContext
-              ? t("playground.coaches.openContext")
-              : t("playground.coaches.browseCourses")}
-          </span>
-        </Button>
-      </div>
-
-      <div className="flex min-h-0 flex-1 gap-4">
-        <aside
-          aria-label={t("playground.sessionsTitle")}
-          className="flex w-48 shrink-0 flex-col overflow-hidden border-r border-border/70 pr-3 @min-[860px]/chat:w-64"
-        >
-          <div className="flex items-center justify-between gap-2 py-2">
-            <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              {t("playground.sessionsTitle")}
-            </span>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              data-testid="playground-new-session-btn"
-              onClick={() => selectSession(null)}
-            >
-              <MessageSquarePlus className="size-3.5" />
-              {t("playground.newSession")}
-            </Button>
+        {displayError && (
+          <div role="alert" data-testid="playground-error-banner" className="px-5 py-2 text-sm text-destructive">
+            {displayError}
           </div>
-
-          <div className="min-h-0 flex-1 overflow-y-auto py-2">
-            {sessions.length === 0 ? (
-              <p className="ks-hint py-1 text-sm">
-                {t("playground.noSessions")}
-              </p>
-            ) : (
-              <div className="space-y-1">
-                {sessions.map((s) => {
-                  const isActive = s.id === sessionIdParam;
-                  return (
-                    <div
-                      key={s.id}
-                      data-testid={`playground-session-item-${s.id}`}
-                      className={cn(
-                        "group flex items-center justify-between gap-1 rounded-md px-2.5 py-2 text-xs transition-colors",
-                        isActive
-                          ? "bg-primary/10 font-medium text-foreground"
-                          : "text-muted-foreground hover:bg-accent hover:text-foreground",
-                      )}
-                    >
-                      <button
-                        type="button"
-                        aria-current={isActive ? "true" : undefined}
-                        className="min-w-0 flex-1 rounded-sm text-left focus-visible:outline-2 focus-visible:outline-ring"
-                        onClick={() => selectSession(s.id)}
-                      >
-                        <div className="truncate text-foreground">{s.title}</div>
-                        <div className="mt-1 text-[11px] text-muted-foreground">
-                          {t(`playground.scopes.${s.scopeType}`)}
-                        </div>
-                      </button>
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        aria-label={t("common.delete")}
-                        title={t("common.delete")}
-                        data-testid={`playground-delete-session-${s.id}`}
-                        onClick={() => setConfirmDeleteSession(s)}
-                      >
-                        <Trash2 className="size-3.5 text-destructive" />
-                      </Button>
-                    </div>
-                  );
-                })}
-              </div>
-            )}
-          </div>
-        </aside>
-
+        )}
         <TutorChatPane
-          className={cn(
-            "min-w-0 overflow-hidden rounded-2xl",
-            (messages.length > 0 || stream.pendingTurn) && "ks-glass-chrome border",
-          )}
+          className="ks-chat-main overflow-hidden"
+          emptyTitle={t("playground.title")}
           sessionId={sessionIdParam}
           messages={messages}
           pendingTurn={stream.pendingTurn}
+          streamError={stream.streamError}
+          onReset={stream.resetStream}
           isStreaming={stream.isStreaming}
           lastUsage={stream.lastUsage}
           hasModel={Boolean(modelRef)}

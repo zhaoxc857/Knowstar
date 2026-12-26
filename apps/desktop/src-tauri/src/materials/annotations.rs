@@ -11,7 +11,7 @@ use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::state::AppState;
 
-const ALLOWED_COLORS: &[&str] = &["amber", "emerald", "sky", "rose"];
+const NAMED_COLORS: &[&str] = &["amber", "emerald", "sky", "rose"];
 const MAX_ANNOTATION_TEXT_LEN: usize = 20_000;
 const MAX_RECTS_COUNT: usize = 256;
 const MAX_DRAWING_POINTS: usize = 4096;
@@ -115,16 +115,16 @@ pub struct MaterialAnnotationUpdateInput {
 }
 
 fn normalize_color(raw: Option<&str>) -> AppResult<String> {
-    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return Ok("amber".to_string());
-    };
-    let lower = trimmed.to_ascii_lowercase();
-    if ALLOWED_COLORS.contains(&lower.as_str()) {
+    let lower = raw.unwrap_or("amber").trim().to_ascii_lowercase();
+    let is_rgb = lower
+        .strip_prefix('#')
+        .is_some_and(|hex| hex.len() == 6 && hex.bytes().all(|b| b.is_ascii_hexdigit()));
+    if NAMED_COLORS.contains(&lower.as_str()) || is_rgb {
         Ok(lower)
     } else {
-        Err(AppError::invalid_input(format!(
-            "Unsupported annotation color '{trimmed}'; expected one of amber, emerald, sky, rose"
-        )))
+        Err(AppError::invalid_input(
+            "Unsupported annotation color; expected amber, emerald, sky, rose or #RRGGBB",
+        ))
     }
 }
 
@@ -1078,6 +1078,70 @@ mod tests {
             ],
         )
         .unwrap();
+    }
+
+    #[test]
+    fn annotation_color_persists_custom_rgb_on_create_and_update() {
+        let conn = open_memory().unwrap();
+        seed_material(&conn, "m1", Path::new("m1.pdf"), None);
+        let created = create_annotation(
+            &conn,
+            MaterialAnnotationCreateInput {
+                material_id: "m1".into(),
+                page: 1,
+                kind: AnnotationKind::Highlight,
+                color: Some(" #0aB9F2 ".into()),
+                quote_text: Some("Linear map".into()),
+                note_text: None,
+                rects_json: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(created.color, "#0ab9f2");
+
+        let edit = |color: Option<&str>| {
+            update_annotation(
+                &conn,
+                MaterialAnnotationUpdateInput {
+                    id: created.id.clone(),
+                    color: color.map(str::to_owned),
+                    quote_text: None,
+                    note_text: Some("Review".into()),
+                    rects_json: None,
+                    page: None,
+                },
+            )
+        };
+        assert_eq!(edit(None).unwrap().color, "#0ab9f2");
+        assert_eq!(edit(Some("ROSE")).unwrap().color, "rose");
+        assert_eq!(edit(Some("#ABC123")).unwrap().color, "#abc123");
+        assert_eq!(edit(Some("#ABCG23")).unwrap_err().code, "invalid_input");
+        assert_eq!(list_annotations(&conn, "m1").unwrap()[0].color, "#abc123");
+    }
+
+    #[test]
+    fn annotation_color_rejects_non_rgb_and_unknown_names() {
+        for invalid in [
+            "#abc",
+            "#abcd",
+            "#abcde",
+            "#11223344",
+            "112233",
+            "#12345g",
+            "#ab cd1",
+            "#+12345",
+            "rgb(1,2,3)",
+            "transparent",
+            "red",
+            "",
+            "  ",
+        ] {
+            assert_eq!(
+                normalize_color(Some(invalid)).unwrap_err().code,
+                "invalid_input",
+                "{invalid:?}"
+            );
+        }
     }
 
     #[test]

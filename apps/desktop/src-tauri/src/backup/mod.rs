@@ -462,7 +462,7 @@ pub async fn sync_pull_snapshot(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::Mutex;
 
@@ -500,7 +500,7 @@ mod tests {
         }
     }
 
-    fn make_file_backed_state(data_dir: &Path) -> Arc<AppState> {
+    pub(crate) fn make_file_backed_state(data_dir: &Path) -> Arc<AppState> {
         let db_path = data_dir.join("knowstar.db");
         let conn = open_db(&db_path).unwrap();
         let http = crate::http_client();
@@ -766,6 +766,7 @@ mod tests {
         }
         fs::create_dir_all(dir_a.path().join("materials")).unwrap();
         fs::write(dir_a.path().join("materials").join("raft.pdf"), b"%PDF-raft").unwrap();
+        let note = crate::quick_notes::tests::BackupNote::seed(&state_a);
 
         let push_res = push_snapshot_with_policy(&state_a, "sync-passphrase-123", false, policy)
             .await
@@ -820,6 +821,7 @@ mod tests {
         assert!(dry_res.safety_backup_path.is_none());
 
         // Dry run must NOT have mutated Device B's DB!
+        assert!(!dir_b.path().join("materials/quick-notes").exists());
         {
             let conn = state_b.db_read().unwrap();
             let count: i64 = conn
@@ -862,6 +864,7 @@ mod tests {
             fs::read(dir_b.path().join("materials").join("raft.pdf")).unwrap(),
             b"%PDF-raft"
         );
+        note.assert_restored(&state_b);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1007,6 +1010,7 @@ mod tests {
                 out_lang: Some("en-US".to_string()),
                 addon_skill_ids: None,
                 smart_skill_mode: Some(false),
+                ..Default::default()
             },
             Arc::new(|_| {}),
         )
@@ -1915,7 +1919,7 @@ mod tests {
     }
 
     #[test]
-    fn v16_workspace_backup_upgrades_to_v17_and_restores_pre_upgrade_v16_snapshot() {
+    fn v16_workspace_backup_upgrades_to_latest_and_restores_pre_upgrade_v16_snapshot() {
         use crate::db::{LATEST_SCHEMA_VERSION, open_db_at_schema_version};
         use crate::learning::review::{
             CreateFlashcardInput, create_flashcard, flashcards_list_scoped, review_due_cards_scoped,
@@ -1973,16 +1977,15 @@ mod tests {
         assert_eq!(inspected.schema_version, 16);
         assert_eq!(inspected.app_version, "0.6.0");
 
-        // 2. Open the v16 workspace with v0.6.1 AppState -> auto-upgrades in place from v16 to v17
+        // 2. Reopen the v16 workspace and apply all pending migrations.
         let state = make_file_backed_state(root);
         {
             let reader = state.db_read().unwrap();
             assert!(reader.is_pooled());
-            let ver_v17: i32 = reader
+            let version: i32 = reader
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver_v17, LATEST_SCHEMA_VERSION);
-            assert_eq!(ver_v17, 17);
+            assert_eq!(version, LATEST_SCHEMA_VERSION);
 
             // Legacy flashcard must NOT be guessed to either m_prob_1 or m_prob_2
             let legacy_mat: Option<String> = reader
@@ -2006,7 +2009,7 @@ mod tests {
             );
         }
 
-        // 3. Mutate the upgraded v17 workspace (add a v17 material-scoped flashcard + alter files)
+        // 3. Mutate the upgraded workspace (add a v17 material-scoped flashcard + alter files)
         let created_v17_id = {
             let mut writer = state.db_write().unwrap();
             let fc_new = create_flashcard(
@@ -2045,14 +2048,14 @@ mod tests {
         assert_eq!(restore_res.manifest.app_version, "0.6.0");
         assert!(Path::new(&restore_res.safety_backup_path).exists());
 
-        // 5. First post-restore pooled read sees clean v16 snapshot forward-migrated to v17
+        // 5. First post-restore pooled read sees the clean, migrated v16 snapshot.
         {
             let reader = state.db_read().unwrap();
             assert!(reader.is_pooled());
             let ver_after: i32 = reader
                 .query_row("PRAGMA user_version;", [], |r| r.get(0))
                 .unwrap();
-            assert_eq!(ver_after, 17);
+            assert_eq!(ver_after, LATEST_SCHEMA_VERSION);
 
             let fk_violations: i64 = reader
                 .prepare("PRAGMA foreign_key_check;")

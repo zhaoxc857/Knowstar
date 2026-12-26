@@ -307,9 +307,9 @@ export function HomeCommandHero({
             e.preventDefault();
             executeComposerSubmit();
           }}
-          className="@container/search relative z-10 mt-2 w-full max-w-2xl rounded-[1.25rem] border border-foreground/10 bg-card p-3.5 shadow-[0_3px_14px_rgb(15_23_42/0.035)] transition-[border-color,box-shadow] duration-200 focus-within:border-primary/45 focus-within:ring-2 focus-within:ring-primary/10 motion-reduce:transition-none"
+          className="ks-composer @container/search relative z-10 mt-2 w-full max-w-2xl rounded-[20px] border px-2.5 pb-2 pt-3"
         >
-          <div className="flex items-center gap-2 px-1">
+          <div className="flex items-center gap-2 px-1.5">
             <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
             <input
               type="text"
@@ -391,7 +391,7 @@ export function HomeCommandHero({
                 }
                 className="inline-flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/6 hover:text-foreground"
               >
-                <Plus className="size-3.5" />
+                <Plus className="size-[19px]" />
               </button>
 
               <select
@@ -405,7 +405,7 @@ export function HomeCommandHero({
                 aria-label={t("home.hero.composerAllCourses", {
                   defaultValue: "全部课程",
                 })}
-                className="h-8 max-w-[220px] min-w-0 truncate rounded-lg bg-transparent px-2 text-[13px] text-muted-foreground hover:bg-foreground/5 focus-visible:outline-primary"
+                className="h-8 max-w-[min(220px,100%)] min-w-0 truncate rounded-lg bg-transparent px-1.5 text-[13px] text-muted-foreground hover:bg-foreground/5 focus-visible:outline-primary [field-sizing:content]"
               >
                 <option value="">
                   {t("home.hero.composerAllCourses", {
@@ -426,9 +426,9 @@ export function HomeCommandHero({
               aria-label={t("home.hero.composerSubmitLabel", {
                 defaultValue: "执行或跳转",
               })}
-              className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors hover:bg-primary/90"
+              className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-foreground text-background transition-colors hover:bg-foreground/85"
             >
-              <ArrowUp className="size-4" />
+              <ArrowUp className="size-[19px]" strokeWidth={2.3} />
             </button>
           </div>
 

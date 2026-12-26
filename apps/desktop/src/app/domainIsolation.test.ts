@@ -8,7 +8,7 @@ describe("Learning workspace routes", () => {
     const spaces = children.flatMap((route) => route.path?.split("/")[0] ?? []);
     expect(children.filter((route) => route.index)).toHaveLength(1);
     expect(new Set(spaces)).toEqual(new Set([
-      "courses", "files", "review-studio", "plans", "artifacts", "reader",
+      "courses", "files", "notes", "review-studio", "plans", "artifacts", "reader",
       "skills", "playground", "settings", "*",
     ]));
   });

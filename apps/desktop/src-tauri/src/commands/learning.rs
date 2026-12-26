@@ -381,6 +381,27 @@ pub fn tutor_session_get(
 }
 
 #[tauri::command]
+pub fn tutor_session_rename(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    title: String,
+) -> AppResult<TutorSession> {
+    let conn = state.db_write()?;
+    tutor::repo::tutor_session_rename(&conn, &session_id, &title)
+}
+
+#[tauri::command]
+pub fn tutor_turn_recall(
+    state: State<'_, Arc<AppState>>,
+    session_id: String,
+    user_message_id: String,
+    expected_last_message_id: String,
+) -> AppResult<TutorSessionDetail> {
+    let conn = state.db_write()?;
+    tutor::repo::tutor_turn_recall(&conn, &session_id, &user_message_id, &expected_last_message_id)
+}
+
+#[tauri::command]
 pub fn tutor_session_delete(
     state: State<'_, Arc<AppState>>,
     session_id: String,

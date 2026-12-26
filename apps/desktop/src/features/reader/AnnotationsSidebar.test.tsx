@@ -1,6 +1,7 @@
 import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
+import { normalizeAnnotationColor } from "@/lib/materialAnnotationsIpc";
 import type { MaterialAnnotation } from "@/lib/materialAnnotationsIpc";
 import { AnnotationsSidebar } from "./AnnotationsSidebar";
 
@@ -55,6 +56,24 @@ const highlight = annotation("selection", {
 });
 
 describe("AnnotationsSidebar page markup", () => {
+  it("keeps only valid custom RGB colors and supports finding and changing a saved color", async () => {
+    expect(normalizeAnnotationColor(" #AA42eB ")).toBe("#aa42eb");
+    for (const raw of ["#ad1", "#12345600", "url(x)", "#12zabc"]) {
+      expect(normalizeAnnotationColor(raw)).toBe("amber");
+    }
+    const { props } = setup([{ ...markup("pen"), color: "#aa42eb" }, highlight]);
+    fireEvent.click(screen.getByTestId("annotations-color-filter-#aa42eb"));
+    expect(screen.queryByTestId("annotation-card-selection")).toBeNull();
+    fireEvent.click(screen.getByTestId("annotation-edit-pen"));
+    const picker = screen.getByTestId("annotation-edit-color-custom");
+    expect(picker).toHaveValue("#aa42eb");
+    fireEvent.change(picker, { target: { value: "#335577" } });
+    fireEvent.click(screen.getByTestId("annotation-edit-save-pen"));
+    await waitFor(() => expect(props.onUpdateAnnotation).toHaveBeenCalledWith({
+      id: "pen", color: "#335577", noteText: "",
+    }));
+  });
+
   it("distinguishes drawings from text notes, selections and bookmarks", () => {
     setup([
       ...drawingTools.map((tool) => markup(tool)),

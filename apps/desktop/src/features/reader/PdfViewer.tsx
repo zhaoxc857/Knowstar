@@ -35,7 +35,8 @@ import { Input } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api } from "@/lib/ipc";
 import {
-  ANNOTATION_COLORS,
+  isCustomColor,
+  type AnnotationPreset,
   getKsMaterialUrl,
   isTauriProtocolRuntime,
   normalizeAnnotationColor,
@@ -47,6 +48,7 @@ import {
 import { loadPdfDocument, type PdfDocumentProxy, type PdfRenderTask } from "@/lib/pdf";
 import { cn } from "@/lib/utils";
 import { bboxesToCssRects, parseChunkBboxes } from "./citationUtils";
+import { AnnotationColorPicker } from "./AnnotationColorPicker";
 import { MarkupToggle, MarkupToolbar } from "./MarkupToolbar";
 import { PageMarkupLayer } from "./PageMarkupLayer";
 import { usePageMarkup } from "./usePageMarkup";
@@ -82,7 +84,7 @@ interface PdfViewerProps {
 }
 
 type PdfViewMode = "continuous" | "single";
-type PdfFitMode = "custom" | "fit-width" | "fit-page";
+type PdfFitMode = "auto" | "custom" | "fit-width" | "fit-page";
 
 interface PdfFindMatch {
   id: string;
@@ -119,22 +121,27 @@ const MAX_ZOOM = 2.5;
 const ZOOM_STEP = 0.25;
 const VIRTUAL_BUFFER_PAGES = 2;
 const DEFAULT_PAGE_SIZE = { width: 600, height: 800 };
+const PAGE_INSET = 24;
+
+// Fit each sheet separately in mixed landscape/portrait decks. Measuring
+// against the active page alone can leave a wider neighbour overflowing.
+function autoScale(width: number, pageWidth: number) {
+  if (width <= PAGE_INSET * 2 || pageWidth <= 0) return 1;
+  return Math.min(1, (width - PAGE_INSET * 2) / pageWidth);
+}
 const EMPTY_ANNOTATIONS: MaterialAnnotation[] = [];
 const EMPTY_MATCHES: PdfFindMatch[] = [];
 
-const HIGHLIGHT_OVERLAY_CLASSES: Record<AnnotationColor, string> = {
-  amber: "bg-amber-300/35 hover:bg-amber-300/50 border-b border-amber-500/80",
-  emerald: "bg-emerald-300/35 hover:bg-emerald-300/50 border-b border-emerald-500/80",
-  sky: "bg-sky-300/35 hover:bg-sky-300/50 border-b border-sky-500/80",
-  rose: "bg-rose-300/35 hover:bg-rose-300/50 border-b border-rose-500/80",
+const HIGHLIGHT_OVERLAY_CLASSES: Record<AnnotationPreset, string> = {
+  amber: "bg-amber-300",
+  emerald: "bg-emerald-300",
+  sky: "bg-sky-300",
+  rose: "bg-rose-300",
 };
 
-const SWATCH_DOT_CLASSES: Record<AnnotationColor, string> = {
-  amber: "bg-amber-400 border-amber-600",
-  emerald: "bg-emerald-400 border-emerald-600",
-  sky: "bg-sky-400 border-sky-600",
-  rose: "bg-rose-400 border-rose-600",
-};
+function keepHighlightDraft(prev: PendingHighlightState | null) {
+  return prev && (prev.showNoteInput || isCustomColor(prev.selectedColor)) ? prev : null;
+}
 
 const PDF_TEXT_LAYER_CSS = `
 .ks-pdf-text-layer {
@@ -298,8 +305,8 @@ const PdfPageView = memo(function PdfPageView({
         const baseViewport = pdfPage.getViewport({ scale: 1 });
         if (baseViewport.width > 0 && baseViewport.height > 0) {
           reportMeasuredBaseSize(pageNumber, {
-            width: Math.floor(baseViewport.width),
-            height: Math.floor(baseViewport.height),
+            width: baseViewport.width,
+            height: baseViewport.height,
           });
         }
 
@@ -321,6 +328,7 @@ const PdfPageView = memo(function PdfPageView({
           transform,
         });
         await renderTask.promise;
+        if (!cancelled) canvas.dataset.noteSurface = String(pageNumber);
 
         if (!cancelled && typeof pdfPage.getTextContent === "function" && textLayerRef.current) {
           const textEl = textLayerRef.current;
@@ -365,6 +373,7 @@ const PdfPageView = memo(function PdfPageView({
     return () => {
       cancelled = true;
       retryFailedRender.current = null;
+      delete canvas.dataset.noteSurface;
       renderTask?.cancel();
       textLayer?.cancel();
       textLayerEl?.replaceChildren();
@@ -406,8 +415,10 @@ const PdfPageView = memo(function PdfPageView({
     [pageAnnotations],
   );
 
-  const boxWidth = viewportSize?.width ?? Math.floor(estimatedSize.width * scale);
-  const boxHeight = viewportSize?.height ?? Math.floor(estimatedSize.height * scale);
+  // Rendered pages and placeholders must resize in the same layout pass.
+  // viewportSize still describes the previous canvas while PDF.js repaints.
+  const boxWidth = Math.floor(estimatedSize.width * scale);
+  const boxHeight = Math.floor(estimatedSize.height * scale);
 
   return (
     <div
@@ -418,7 +429,7 @@ const PdfPageView = memo(function PdfPageView({
       <canvas
         ref={canvasRef}
         data-testid={isActivePage ? "pdf-canvas" : `pdf-canvas-${pageNumber}`}
-        className="block rounded border border-border bg-white shadow-sm"
+        className="block rounded-sm bg-white shadow-sm"
       />
       <div
         ref={textLayerRef}
@@ -460,11 +471,12 @@ const PdfPageView = memo(function PdfPageView({
                   onAnnotationClick?.(annotation);
                 }}
                 className={cn(
-                  "pointer-events-auto absolute cursor-pointer rounded-[2px] transition-colors",
-                  HIGHLIGHT_OVERLAY_CLASSES[color],
-                  focusedAnnotationId === annotation.id && "ring-2 ring-primary ring-offset-1",
+                  "pointer-events-auto absolute cursor-pointer rounded-[2px] border-0 shadow-none outline-none transition-opacity hover:opacity-50 focus-visible:opacity-60",
+                  !isCustomColor(color) && HIGHLIGHT_OVERLAY_CLASSES[color],
+                  focusedAnnotationId === annotation.id ? "opacity-50" : "opacity-35",
                 )}
                 style={{
+                  backgroundColor: isCustomColor(color) ? color : undefined,
                   left: `${rect.x * 100}%`,
                   top: `${rect.y * 100}%`,
                   width: `${rect.width * 100}%`,
@@ -574,11 +586,11 @@ export function PdfViewer({
   const findInputRef = useRef<HTMLInputElement | null>(null);
   const pageWrapperRefs = useRef<Map<number, HTMLDivElement>>(new Map());
   const pageTextCacheRef = useRef<Map<number, CachedPageText>>(new Map());
-  const programmaticScrollUntilRef = useRef(0);
+  const lastScrollTopRef = useRef<number | null>(null);
   const scrollTriggeredPageRef = useRef<number | null>(null);
 
   const [viewMode, setViewMode] = useState<PdfViewMode>("continuous");
-  const [fitMode, setFitMode] = useState<PdfFitMode>("custom");
+  const [fitMode, setFitMode] = useState<PdfFitMode>("auto");
   const [zoom, setZoom] = useState(1);
   const [pdfDoc, setPdfDoc] = useState<PdfDocumentProxy | null>(null);
   const [renderError, setRenderError] = useState<string | null>(null);
@@ -591,7 +603,6 @@ export function PdfViewer({
   >({});
   const [containerMetrics, setContainerMetrics] = useState({ width: 0, height: 0 });
   const [observedVisiblePages, setObservedVisiblePages] = useState<number[]>([]);
-  const [scrollCenterPage, setScrollCenterPage] = useState<number | null>(null);
 
   // In-PDF Ctrl+F search state
   const [findOpen, setFindOpen] = useState(false);
@@ -624,8 +635,11 @@ export function PdfViewer({
     setRenderError(null);
     setPageBaseSizes({});
     setDefaultBaseSize(DEFAULT_PAGE_SIZE);
+    setFitMode("auto");
+    setZoom(1);
     setObservedVisiblePages([]);
-    setScrollCenterPage(null);
+    lastScrollTopRef.current = null;
+    scrollTriggeredPageRef.current = null;
     setFindMatches([]);
     setFindActiveIndex(0);
     setPendingHighlight(null);
@@ -802,14 +816,15 @@ export function PdfViewer({
   const activeBaseSize = pageBaseSizes[safePage] ?? defaultBaseSize;
 
   const effectiveScale = useMemo(() => {
+    if (fitMode === "auto") return autoScale(containerMetrics.width, activeBaseSize.width);
     if (fitMode === "fit-width" && containerMetrics.width > 64) {
-      const fit = (containerMetrics.width - 48) / Math.max(1, activeBaseSize.width);
-      return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(fit.toFixed(2))));
+      const fit = (containerMetrics.width - PAGE_INSET * 2) / Math.max(1, activeBaseSize.width);
+      return Math.min(MAX_ZOOM, fit);
     }
     if (fitMode === "fit-page" && containerMetrics.width > 64 && containerMetrics.height > 64) {
-      const fitW = (containerMetrics.width - 48) / Math.max(1, activeBaseSize.width);
-      const fitH = (containerMetrics.height - 48) / Math.max(1, activeBaseSize.height);
-      return Math.max(MIN_ZOOM, Math.min(MAX_ZOOM, Number(Math.min(fitW, fitH).toFixed(2))));
+      const fitW = (containerMetrics.width - PAGE_INSET * 2) / Math.max(1, activeBaseSize.width);
+      const fitH = (containerMetrics.height - PAGE_INSET * 2) / Math.max(1, activeBaseSize.height);
+      return Math.min(MAX_ZOOM, fitW, fitH);
     }
     return zoom;
   }, [
@@ -873,30 +888,39 @@ export function PdfViewer({
     };
   }, [effectiveTotal, isLoading, loadError, pdfDoc, renderError, viewMode]);
 
-  // Programmatic scroll to target page in continuous mode (including deep-link initial load)
-  useEffect(() => {
+  const scrollPageIntoView = useCallback((targetPage: number, block: "start" | "center") => {
+    const el = pageWrapperRefs.current.get(targetPage);
+    if (typeof el?.scrollIntoView !== "function") return;
+    try {
+      el.scrollIntoView({ behavior: "auto", block });
+      // Ignore only the matching scroll event, never subsequent user movement.
+      lastScrollTopRef.current = scrollContainerRef.current?.scrollTop ?? null;
+    } catch {
+      // The wrapper may have detached during navigation.
+    }
+  }, []);
+
+  // Re-anchor after the first measured page replaces the 600 × 800 placeholders.
+  // Otherwise a landscape deck can display the wrong slide on a deep link.
+  useLayoutEffect(() => {
     if (viewMode !== "continuous" || isLoading || loadError || renderError || !pdfDoc) return;
     if (scrollTriggeredPageRef.current === safePage) {
       scrollTriggeredPageRef.current = null;
       return;
     }
-    const el = pageWrapperRefs.current.get(safePage);
-    if (el && typeof el.scrollIntoView === "function") {
-      programmaticScrollUntilRef.current = Date.now() + 350;
-      try {
-        el.scrollIntoView({ behavior: "auto", block: "start" });
-      } catch {
-        // jsdom / detached edge safety
-      }
-    }
-  }, [isLoading, loadError, pdfDoc, renderError, safePage, viewMode]);
+    scrollPageIntoView(safePage, "start");
+  }, [defaultBaseSize.height, effectiveScale, isLoading, loadError, pdfDoc, renderError, safePage, scrollPageIntoView, viewMode]);
 
   const handleContainerScroll = useCallback(() => {
     if (viewMode !== "continuous") return;
     const container = scrollContainerRef.current;
     if (!container || container.clientHeight <= 0) return;
 
-    const targetY = container.scrollTop + container.clientHeight * 0.35;
+    const { scrollTop, scrollHeight, clientHeight } = container;
+    if (scrollTop === lastScrollTopRef.current) return;
+    lastScrollTopRef.current = scrollTop;
+
+    const targetY = scrollTop + clientHeight * 0.35;
     let closestPage = safePage;
     let bestDist = Number.POSITIVE_INFINITY;
 
@@ -915,12 +939,16 @@ export function PdfViewer({
       }
     }
 
-    setScrollCenterPage(closestPage);
-    if (Date.now() >= programmaticScrollUntilRef.current && closestPage !== safePage) {
+    // At either end a short slide can be fully visible outside the reading position.
+    if (scrollTop <= 1) closestPage = 1;
+    else if (scrollHeight > clientHeight && scrollHeight - clientHeight - scrollTop <= 1) {
+      closestPage = effectiveTotal;
+    }
+    if (closestPage !== safePage) {
       scrollTriggeredPageRef.current = closestPage;
       onPageChange(closestPage);
     }
-  }, [defaultBaseSize.height, effectiveScale, onPageChange, safePage, viewMode]);
+  }, [defaultBaseSize.height, effectiveScale, effectiveTotal, onPageChange, safePage, viewMode]);
 
   const editingPage = usePageMarkup()?.editingPage;
   const renderedPageSet = useMemo(() => {
@@ -941,9 +969,8 @@ export function PdfViewer({
       return set;
     }
     if (containerMetrics.height > 0) {
-      const anchor = scrollCenterPage ?? safePage;
-      const start = Math.max(1, anchor - VIRTUAL_BUFFER_PAGES);
-      const end = Math.min(effectiveTotal, anchor + VIRTUAL_BUFFER_PAGES);
+      const start = Math.max(1, safePage - VIRTUAL_BUFFER_PAGES);
+      const end = Math.min(effectiveTotal, safePage + VIRTUAL_BUFFER_PAGES);
       for (let p = start; p <= end; p++) {
         set.add(p);
       }
@@ -956,7 +983,6 @@ export function PdfViewer({
     effectiveTotal,
     observedVisiblePages,
     safePage,
-    scrollCenterPage,
     viewMode,
   ]);
 
@@ -1066,18 +1092,10 @@ export function PdfViewer({
       const target = findMatches[nextIdx];
       if (target) {
         onPageChange(target.page);
-        const wrapper = pageWrapperRefs.current.get(target.page);
-        if (wrapper && typeof wrapper.scrollIntoView === "function") {
-          programmaticScrollUntilRef.current = Date.now() + 350;
-          try {
-            wrapper.scrollIntoView({ behavior: "auto", block: "center" });
-          } catch {
-            // ignore jsdom
-          }
-        }
+        scrollPageIntoView(target.page, "center");
       }
     },
-    [findActiveIndex, findMatches, onPageChange],
+    [findActiveIndex, findMatches, onPageChange, scrollPageIntoView],
   );
 
   // Detect text selection on PDF text layer to offer multi-color highlight swatches
@@ -1088,19 +1106,19 @@ export function PdfViewer({
     }
     const sel = window.getSelection();
     if (!sel || sel.rangeCount === 0 || sel.isCollapsed) {
-      setPendingHighlight((prev) => (prev?.showNoteInput ? prev : null));
+      setPendingHighlight(keepHighlightDraft);
       return;
     }
     const text = sel.toString().trim();
     if (!text) {
-      setPendingHighlight((prev) => (prev?.showNoteInput ? prev : null));
+      setPendingHighlight(keepHighlightDraft);
       return;
     }
 
     const layerEl =
       findAncestorTextLayerPage(sel.anchorNode) ?? findAncestorTextLayerPage(sel.focusNode);
     if (!layerEl) {
-      setPendingHighlight((prev) => (prev?.showNoteInput ? prev : null));
+      setPendingHighlight(keepHighlightDraft);
       return;
     }
 
@@ -1148,8 +1166,8 @@ export function PdfViewer({
       page: pageNum,
       quoteText: text,
       rects,
-      left: Math.min(Math.max(140, anchorLeft), Math.max(140, maxWidth - 140)),
-      top: Math.min(Math.max(64, anchorTop), Math.max(64, maxHeight - 72)),
+      left: Math.min(Math.max(180, anchorLeft), Math.max(180, maxWidth - 180)),
+      top: Math.min(Math.max(64, anchorTop), Math.max(64, maxHeight - 104)),
       showNoteInput: false,
       noteText: "",
       selectedColor: "amber",
@@ -1169,7 +1187,7 @@ export function PdfViewer({
     const handleSelectionChange = () => {
       const sel = window.getSelection();
       if (!sel || sel.isCollapsed || !sel.toString().trim()) {
-        setPendingHighlight((prev) => (prev?.showNoteInput ? prev : null));
+        setPendingHighlight(keepHighlightDraft);
       }
     };
 
@@ -1306,32 +1324,27 @@ export function PdfViewer({
           <span className="text-[11px] font-medium text-muted-foreground">
             {t("reader.annotations.highlightAction")}
           </span>
-          {ANNOTATION_COLORS.map((color) => (
-            <button
-              key={color}
-              type="button"
-              disabled={savingHighlight}
-              data-testid={`pdf-highlight-swatch-${color}`}
-              aria-label={t(`reader.annotations.colors.${color}`)}
-              title={t(`reader.annotations.colors.${color}`)}
-              onClick={() => {
-                if (pendingHighlight.showNoteInput) {
-                  setPendingHighlight((prev) =>
-                    prev ? { ...prev, selectedColor: color } : prev,
-                  );
-                } else {
-                  void handleSaveHighlight(color, "");
-                }
-              }}
-              className={cn(
-                "size-5 rounded-full border-2 transition-transform hover:scale-110",
-                SWATCH_DOT_CLASSES[color],
-                pendingHighlight.showNoteInput &&
-                  pendingHighlight.selectedColor === color &&
-                  "ring-2 ring-primary ring-offset-1",
-              )}
-            />
-          ))}
+          <AnnotationColorPicker
+            id="pdf-highlight-swatch"
+            value={pendingHighlight.selectedColor}
+            disabled={savingHighlight}
+            quickApply={!pendingHighlight.showNoteInput}
+            onChange={color => {
+              // A native color dialog emits intermediate values as the cursor moves.
+              if (pendingHighlight.showNoteInput || isCustomColor(color)) {
+                setPendingHighlight(prev => prev && { ...prev, selectedColor: color });
+              } else {
+                void handleSaveHighlight(color, "");
+              }
+            }}
+          />
+          {!pendingHighlight.showNoteInput && isCustomColor(pendingHighlight.selectedColor) && (
+            <Button type="button" size="sm" className="h-6 px-2 text-xs"
+              data-testid="pdf-highlight-apply" disabled={savingHighlight}
+              onClick={() => void handleSaveHighlight(pendingHighlight.selectedColor, "")}>
+              {t("reader.annotations.saveAction")}
+            </Button>
+          )}
           <div className="mx-0.5 h-4 w-px bg-border" />
           <button
             type="button"
@@ -1392,11 +1405,11 @@ export function PdfViewer({
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="pdf-viewer">
       <style>{PDF_TEXT_LAYER_CSS}</style>
-      <div className="ks-glass-dense flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2 @max-[820px]/document:px-2 @max-[820px]/document:[&_button]:px-1.5">
-        <div className="flex flex-wrap items-center gap-1.5 @max-[820px]/document:gap-1">
+      <div className="flex shrink-0 flex-wrap items-center justify-between gap-1 border-b border-foreground/8 bg-background/90 px-3 py-1.5 text-foreground/85 [&_button]:px-2 @max-[620px]/document:px-1.5 @max-[620px]/document:[&_button]:px-1.5">
+        <div className="flex flex-wrap items-center gap-1 @max-[620px]/document:gap-0.5">
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
             aria-label={t("reader.prevPage")}
             disabled={safePage <= 1}
@@ -1404,15 +1417,15 @@ export function PdfViewer({
           >
             <ChevronLeft className="size-4" />
           </Button>
-          <form onSubmit={handlePageJump} className="flex flex-wrap items-center gap-1.5 @max-[820px]/document:gap-1">
-            <Input
+          <form onSubmit={handlePageJump} className="flex flex-wrap items-center gap-1 @max-[620px]/document:gap-0.5">
+            <input
               type="number"
               min={1}
               max={effectiveTotal}
               value={pageInput}
               onChange={(e) => setPageInput(e.target.value)}
               aria-label={t("reader.pageInputLabel")}
-              className="h-8 w-16 text-center text-xs"
+              className="h-7 w-11 rounded-md bg-foreground/6 text-center text-[13px] tabular-nums outline-none focus:ring-1 focus:ring-ring [&::-webkit-inner-spin-button]:appearance-none"
             />
             <span className="text-xs text-muted-foreground">
               {t("reader.totalPagesSlash", { total: effectiveTotal })}
@@ -1420,7 +1433,7 @@ export function PdfViewer({
           </form>
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
             aria-label={t("reader.nextPage")}
             disabled={safePage >= effectiveTotal}
@@ -1433,7 +1446,7 @@ export function PdfViewer({
 
           <Button
             type="button"
-            variant={viewMode === "continuous" ? "secondary" : "outline"}
+            variant={viewMode === "continuous" ? "secondary" : "ghost"}
             size="sm"
             data-testid="pdf-view-mode-toggle"
             aria-label={
@@ -1472,7 +1485,7 @@ export function PdfViewer({
           {onToggleBookmark && (
             <Button
               type="button"
-              variant={isCurrentPageBookmarked ? "secondary" : "outline"}
+              variant={isCurrentPageBookmarked ? "secondary" : "ghost"}
               size="sm"
               data-testid="pdf-bookmark-toggle"
               aria-pressed={isCurrentPageBookmarked}
@@ -1498,10 +1511,10 @@ export function PdfViewer({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 @max-[820px]/document:gap-1">
+        <div className="flex flex-wrap items-center gap-1 @max-[620px]/document:gap-0.5">
           <Button
             type="button"
-            variant={findOpen ? "secondary" : "outline"}
+            variant={findOpen ? "secondary" : "ghost"}
             size="sm"
             data-testid="pdf-find-toggle"
             aria-label={t("reader.pdfControls.findInDoc")}
@@ -1525,7 +1538,7 @@ export function PdfViewer({
 
           <Button
             type="button"
-            variant={fitMode === "fit-width" ? "secondary" : "outline"}
+            variant={fitMode === "fit-width" ? "secondary" : "ghost"}
             size="sm"
             data-testid="pdf-fit-width-btn"
             aria-label={t("reader.pdfControls.fitWidth")}
@@ -1539,7 +1552,7 @@ export function PdfViewer({
           </Button>
           <Button
             type="button"
-            variant={fitMode === "fit-page" ? "secondary" : "outline"}
+            variant={fitMode === "fit-page" ? "secondary" : "ghost"}
             size="sm"
             data-testid="pdf-fit-page-btn"
             aria-label={t("reader.pdfControls.fitPage")}
@@ -1554,7 +1567,7 @@ export function PdfViewer({
 
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
             aria-label={t("reader.zoomOut")}
             disabled={effectiveScale <= MIN_ZOOM}
@@ -1562,12 +1575,12 @@ export function PdfViewer({
           >
             <ZoomOut className="size-4" />
           </Button>
-          <span className="min-w-12 text-center text-xs font-medium" data-testid="pdf-zoom-value">
+          <span className="min-w-10 text-center text-xs font-medium tabular-nums" data-testid="pdf-zoom-value">
             {Math.round(effectiveScale * 100)}%
           </span>
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
             aria-label={t("reader.zoomIn")}
             disabled={effectiveScale >= MAX_ZOOM}
@@ -1597,7 +1610,7 @@ export function PdfViewer({
         <div
           data-testid="pdf-find-bar"
           data-pdf-find-bar
-          className="ks-glass-dense flex flex-wrap items-center gap-2 border-b border-border px-4 py-1.5 text-xs"
+          className="flex flex-wrap items-center gap-2 border-b border-foreground/8 bg-background/90 px-4 py-1.5 text-xs"
         >
           <Search className="size-3.5 text-muted-foreground" />
           <Input
@@ -1632,7 +1645,7 @@ export function PdfViewer({
           </span>
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
             data-testid="pdf-find-prev"
             aria-label={t("reader.pdfControls.findPrev")}
@@ -1644,7 +1657,7 @@ export function PdfViewer({
           </Button>
           <Button
             type="button"
-            variant="outline"
+            variant="ghost"
             size="sm"
             data-testid="pdf-find-next"
             aria-label={t("reader.pdfControls.findNext")}
@@ -1676,7 +1689,8 @@ export function PdfViewer({
         onScroll={handleContainerScroll}
         data-testid="pdf-scroll-container"
         data-view-mode={viewMode}
-        className="flex-1 overflow-auto bg-muted/40 p-6"
+        className="relative flex-1 overflow-auto bg-muted/50"
+        style={{ padding: PAGE_INSET }}
       >
         {isLoading && (
           <div className="py-12 text-center text-sm text-muted-foreground">
@@ -1692,8 +1706,9 @@ export function PdfViewer({
           <div className="flex min-w-max flex-col items-center gap-5">
             {pageNumbers.map((p) => {
               const est = pageBaseSizes[p] ?? defaultBaseSize;
-              const estWidth = Math.floor(est.width * effectiveScale);
-              const estHeight = Math.floor(est.height * effectiveScale);
+              const pageScale = fitMode === "auto" ? autoScale(containerMetrics.width, est.width) : effectiveScale;
+              const estWidth = Math.floor(est.width * pageScale);
+              const estHeight = Math.floor(est.height * pageScale);
               const shouldRender = Boolean(pdfDoc) && renderedPageSet.has(p);
 
               return (
@@ -1715,7 +1730,7 @@ export function PdfViewer({
                       pdfDoc={pdfDoc}
                       pageNumber={p}
                       isActivePage={p === safePage}
-                      scale={effectiveScale}
+                      scale={pageScale}
                       estimatedSize={est}
                       activeCitation={activeCitation}
                       pageAnnotations={annotationsByPage.get(p) ?? EMPTY_ANNOTATIONS}

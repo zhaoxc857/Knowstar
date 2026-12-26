@@ -1,4 +1,4 @@
-import type { AnnotationColor, MaterialAnnotation } from "@/lib/materialAnnotationsIpc";
+import { isCustomColor, type AnnotationColor, type AnnotationPreset, type MaterialAnnotation } from "@/lib/materialAnnotationsIpc";
 
 const DRAWING_TOOLS = ["pen", "marker", "line", "arrow", "rect", "ellipse", "text"] as const;
 export type MarkupTool = (typeof DRAWING_TOOLS)[number] | "select" | "eraser";
@@ -13,12 +13,16 @@ export interface PageMarkup {
   points: PagePoint[];
 }
 
-export const MARKUP_COLORS: Record<AnnotationColor, string> = {
+const MARKUP_COLORS: Record<AnnotationPreset, string> = {
   amber: "#f59e0b",
   emerald: "#059669",
   sky: "#1676db",
   rose: "#e33353",
 };
+
+export function annotationInk(color: AnnotationColor) {
+  return isCustomColor(color) ? color : MARKUP_COLORS[color];
+}
 
 const MAX_POINTS = 4096;
 
@@ -62,4 +66,33 @@ export function extendStroke(mark: PageMarkup, end: PagePoint): PageMarkup {
   // Downsample an exceptionally long continuous stroke instead of dropping its tail.
   const path = points.length < MAX_POINTS ? points : points.filter((_, i) => i % 2 === 0);
   return { ...mark, points: [...path, end] };
+}
+
+// Judge distance and angle on the displayed page, since x and y have different scales.
+export function canStraighten(points: PagePoint[], bounds: DOMRect): boolean {
+  const distance = (a: PagePoint, b: PagePoint) =>
+    Math.hypot((a[0] - b[0]) * bounds.width, (a[1] - b[1]) * bounds.height);
+  const span = distance(points[0], points.at(-1)!);
+  if (span < 16) return false;
+  // Ignore small tremors, but preserve handwriting that loops or doubles back.
+  let previous = points[0];
+  let length = 0;
+  for (const point of points) {
+    const step = distance(previous, point);
+    if (step < 4) continue;
+    length += step;
+    if (length > span * 1.35) return false;
+    previous = point;
+  }
+  return true;
+}
+
+export function straightStroke(mark: PageMarkup, end: PagePoint, bounds: DOMRect): PageMarkup {
+  const start = mark.points[0];
+  const dx = Math.abs(start[0] - end[0]) * bounds.width;
+  const dy = Math.abs(start[1] - end[1]) * bounds.height;
+  // Snap within about five degrees of either axis.
+  const x = dx < dy * 0.085 ? start[0] : end[0];
+  const y = dy < dx * 0.085 ? start[1] : end[1];
+  return { ...mark, points: [start, [x, y]] };
 }

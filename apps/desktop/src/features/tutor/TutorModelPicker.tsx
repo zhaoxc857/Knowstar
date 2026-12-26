@@ -87,8 +87,8 @@ export function TutorModelPicker(props: PickerProps) {
         type="button"
         data-testid="tutor-model-trigger"
         className={cn(
-          "inline-flex max-w-full items-center gap-1 rounded-lg px-2 py-1.5 font-medium text-foreground hover:bg-muted",
-          (props.pinned || open) && "bg-primary/10 text-primary",
+          "inline-flex max-w-full items-center gap-1 rounded-lg px-1.5 py-1.5 text-[13px] font-medium text-foreground/80 hover:bg-foreground/6 hover:text-foreground",
+          (props.pinned || open) && "bg-foreground/6 text-foreground",
         )}
         title={[current?.name, label, "/model"].filter(Boolean).join(" · ")}
         aria-label={t("tutorModels.switch") + (triggerLabel ? " · " + triggerLabel : "")}
@@ -107,7 +107,7 @@ export function TutorModelPicker(props: PickerProps) {
         <div
           role="dialog"
           aria-label={t("tutorModels.switch")}
-          className="absolute bottom-full left-0 z-40 mb-1.5 w-full max-w-sm rounded-2xl border border-border/80 bg-background p-1.5 text-foreground shadow-xl"
+          className="absolute bottom-full left-0 z-40 mb-1.5 flex max-h-[var(--ks-menu-room,100vh)] w-full max-w-sm flex-col overflow-y-auto overscroll-contain rounded-2xl border border-border/80 bg-background p-1.5 text-foreground shadow-xl"
           onKeyDown={(e) => {
             if (e.key !== "Escape" || e.nativeEvent.isComposing) return;
             e.preventDefault();
@@ -141,7 +141,7 @@ export function TutorModelPicker(props: PickerProps) {
             />
             <kbd className="text-[11px] text-muted-foreground">/model</kbd>
           </div>
-          <div id={listId} role="listbox" aria-label={t("tutorModels.switch")} className="my-1 max-h-[min(29vh,16rem)] overflow-y-auto overscroll-contain">
+          <div id={listId} role="listbox" aria-label={t("tutorModels.switch")} className="my-1 min-h-12 max-h-[min(29vh,16rem)] overflow-y-auto overscroll-contain empty:hidden">
             {options.map(({ ref, name, source }, i) => {
               const selected = providerId === ref.providerId && model === ref.model;
               return (

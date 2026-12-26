@@ -1,5 +1,6 @@
 import { useEffect, useEffectEvent } from "react";
 import { saveTutorModel } from "./useTutorModel";
+import { dropTutorDraft } from "./tutorDrafts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { SkillAddonSelectorProps } from "@/components/SkillAddonSelector";
 import { useErrorText } from "@/lib/errors";
@@ -94,6 +95,7 @@ export function useDeleteTutorSessionMutation({
     },
     onSuccess: async (_void, deletedId) => {
       saveTutorModel(deletedId, null);
+      dropTutorDraft(qc, deletedId);
       window.dispatchEvent(new CustomEvent("knowstar:tutor-session-deleted", { detail: deletedId }));
       await qc.invalidateQueries({ queryKey: ["tutorSessions"] });
       qc.removeQueries({ queryKey: ["tutorSession", deletedId] });

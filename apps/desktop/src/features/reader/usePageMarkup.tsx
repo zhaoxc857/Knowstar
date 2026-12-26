@@ -129,9 +129,11 @@ function useMarkupController({ materialId, annotations, create, remove, inspect,
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.altKey || document.querySelector('[role="dialog"]')) return;
+      if (e.defaultPrevented || e.isComposing || e.altKey ||
+          document.querySelector('[role="dialog"], [data-quick-note-capture]')) return;
       if (e.target instanceof HTMLElement &&
-          (e.target.isContentEditable || e.target.matches("textarea, input, select"))) return;
+          (e.target.isContentEditable || e.target.matches("textarea, input, select") ||
+            e.target.closest("[data-quick-note-window]"))) return;
       if (e.key === "Escape") {
         if (document.querySelector("[data-pdf-find-bar]")) return;
         e.preventDefault();

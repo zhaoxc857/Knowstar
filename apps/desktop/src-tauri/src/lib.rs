@@ -20,6 +20,7 @@ pub mod materials;
 pub mod ocr;
 pub mod parsers;
 pub mod providers;
+pub mod quick_notes;
 pub mod rag;
 pub mod download;
 pub mod secrets;
@@ -302,6 +303,8 @@ pub fn run() {
             commands::tutor_session_create,
             commands::tutor_session_get,
             commands::tutor_session_delete,
+            commands::tutor_session_rename,
+            commands::tutor_turn_recall,
             commands::tutor_send,
             commands::tutor_cancel,
             commands::interactive_template_list,
@@ -335,6 +338,13 @@ pub fn run() {
             materials::annotations::material_annotation_create,
             materials::annotations::material_annotation_update,
             materials::annotations::material_annotation_delete,
+            quick_notes::quick_note_get,
+            quick_notes::quick_note_list,
+            quick_notes::quick_note_save,
+            quick_notes::quick_note_delete,
+            quick_notes::quick_note_restore,
+            quick_notes::quick_note_get_attachment,
+            quick_notes::quick_note_export,
             // === P1-4 Backup & Remote Sync ===
             backup::backup_export_snapshot,
             backup::backup_inspect_snapshot,

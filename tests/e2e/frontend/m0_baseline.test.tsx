@@ -34,14 +34,14 @@ describe("M0 Baseline Frontend E2E", () => {
     expect(screen.getByRole("link", { name: "课程" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "学习计划" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Skills" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "模型试运行" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "AI 助手" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "设置" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "设置" }));
     expect(await screen.findByText("界面语言")).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("link", { name: "模型试运行" }));
-    expect(await screen.findByText("验证模型配置、RAG 原文引用与持久化会话。")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("link", { name: "AI 助手" }));
+    expect(await screen.findByRole("searchbox", { name: "搜索对话" })).toBeInTheDocument();
   });
 
   it("T1-M0-03: Bilingual zh-CN <-> en-US toggle and light <-> dark theme toggle persist via IPC", async () => {
@@ -93,7 +93,7 @@ describe("M0 Baseline Frontend E2E", () => {
     expect(await screen.findByText(/Running: v0\.1\.0 \(Python 3\.12\.14\)/)).toBeInTheDocument();
 
     // Navigate to Playground and stream response
-    fireEvent.click(screen.getByRole("link", { name: "Model playground" }));
+    fireEvent.click(screen.getByRole("link", { name: "AI Assistant" }));
     const textarea = await screen.findByPlaceholderText(/Ask something/i);
     fireEvent.change(textarea, { target: { value: "Hello KnowStar" } });
     fireEvent.click(screen.getByRole("button", { name: "Send" }));

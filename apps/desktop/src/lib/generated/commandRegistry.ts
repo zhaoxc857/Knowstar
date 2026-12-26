@@ -97,6 +97,13 @@ export const TAURI_COMMANDS = [
   "question_get",
   "question_submit_attempt",
   "questions_list",
+  "quick_note_delete",
+  "quick_note_export",
+  "quick_note_get",
+  "quick_note_get_attachment",
+  "quick_note_list",
+  "quick_note_restore",
+  "quick_note_save",
   "rag_search",
   "review_due_cards",
   "review_submit_rating",
@@ -136,6 +143,8 @@ export const TAURI_COMMANDS = [
   "tutor_session_delete",
   "tutor_session_get",
   "tutor_session_list",
+  "tutor_session_rename",
+  "tutor_turn_recall",
   "usage_summary",
   "wallpaper_delete",
   "wallpaper_engine_scan",
@@ -427,6 +436,52 @@ type QuickClipInput = {
   courseId?: string | null;
 };
 
+type QuickNoteListInput = {
+  query?: string | null;
+  materialId?: string | null;
+  courseId?: string | null;
+  deleted?: boolean;
+  limit?: number | null;
+  offset?: number | null;
+};
+
+type QuickNoteRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+type QuickNoteRef = {
+  id: string;
+  kind: QuickNoteRefKind;
+  sourceMaterialId?: string | null;
+  sourceTitleSnapshot?: string | null;
+  pageStart?: number | null;
+  pageEnd?: number | null;
+  quoteSnapshot?: string | null;
+  conversationId?: string | null;
+  messageId?: string | null;
+  citationsJson?: string | null;
+  rect?: QuickNoteRect | null;
+  chunkId?: string | null;
+  attachmentId?: string | null;
+  pngBase64?: string | null;
+  sourceStatus?: QuickNoteSourceStatus | null;
+};
+
+type QuickNoteRefKind = "page" | "quote" | "image" | "tutor";
+
+type QuickNoteSaveInput = {
+  materialId: string;
+  expectedRevision: number;
+  title: string;
+  bodyMarkdown: string;
+  refs?: Array<QuickNoteRef>;
+};
+
+type QuickNoteSourceStatus = "available" | "missing" | "changed";
+
 type RemoteSyncConfigInput = {
   provider: RemoteSyncProvider;
   endpointUrl?: string;
@@ -531,6 +586,8 @@ type TutorSaveToNoteInput = {
 type TutorSendInput = {
   sessionId: string;
   content: string;
+  replaceFromMessageId?: string | null;
+  expectedLastMessageId?: string | null;
   targetPage?: number | null;
   contextSnippet?: string | null;
   outLang?: string | null;
@@ -648,6 +705,13 @@ export interface TauriCommandArgs {
   question_get: { questionId: string; };
   question_submit_attempt: { questionId: string; answerJson: string; };
   questions_list: { courseId?: string | null; materialId?: string | null; planId?: string | null; kpId?: string | null; difficulty?: string | null; kind?: string | null; source?: string | null; };
+  quick_note_delete: { id: string; expectedRevision: number; };
+  quick_note_export: { id: string; };
+  quick_note_get: { materialId: string; };
+  quick_note_get_attachment: { noteId: string; attachmentId: string; };
+  quick_note_list: { input: QuickNoteListInput; };
+  quick_note_restore: { id: string; expectedRevision: number; };
+  quick_note_save: { input: QuickNoteSaveInput; };
   rag_search: { query: string; courseId?: string | null; materialId?: string | null; planId?: string | null; limit?: number | null; };
   review_due_cards: { courseId?: string | null; planId?: string | null; materialId?: string | null; limit?: number | null; includeUpcoming?: boolean | null; };
   review_submit_rating: { cardId: string; rating: number; };
@@ -687,6 +751,8 @@ export interface TauriCommandArgs {
   tutor_session_delete: { sessionId: string; };
   tutor_session_get: { sessionId: string; };
   tutor_session_list: { scopeType?: string | null; scopeId?: string | null; };
+  tutor_session_rename: { sessionId: string; title: string; };
+  tutor_turn_recall: { sessionId: string; userMessageId: string; expectedLastMessageId: string; };
   usage_summary: { sinceMs?: number | null; };
   wallpaper_delete: { id: string; };
   wallpaper_engine_scan: { customDir?: string | null; };

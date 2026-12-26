@@ -593,6 +593,16 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(screen.getByTitle("切换主题")).toBeInTheDocument();
   });
 
+  it("starts the assistant workspace with one chat and allows reopening the tutor", () => {
+    useTutorDrawerStore.setState({ isOpen: true });
+    renderSidebar("/playground");
+    const toggle = screen.getByTestId("topbar-tutor-toggle");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByTestId("tutor-drawer")).toBeInTheDocument();
+  });
+
   it("consolidates sidebar into 4 primary spaces with collapsible Learning Hub sub-links and active route tracking", () => {
     renderSidebar("/plans");
 
@@ -616,8 +626,7 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(screen.getByRole("link", { name: "复习文档" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "学习计划" })).toBeInTheDocument();
 
-    // Backward-compatible accessible names for E2E suites
-    expect(screen.getByRole("link", { name: "模型试运行" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "AI 助手" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Skills" })).toBeInTheDocument();
 
     // Collapse Learning Hub sub-links -> persists false in localStorage

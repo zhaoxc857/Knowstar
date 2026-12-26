@@ -46,6 +46,7 @@ impl Drop for StreamCleanupGuard {
 #[derive(Clone, Copy)]
 struct TurnSources<'a> {
     ids: &'a [String],
+    user_id: &'a str,
     target_page: Option<i32>,
     out_lang: &'a str,
 }
@@ -53,6 +54,15 @@ struct TurnSources<'a> {
 enum TutorTurnOutcome {
     Done { cancelled: bool },
     Error { code: String, message: String },
+}
+
+fn mark_interrupted(conn: &rusqlite::Connection, user_id: &str, reason: &str) {
+    if let Err(err) = conn.execute(
+        "UPDATE tutor_message SET finish_reason = ?1 WHERE id = ?2 AND role = 'user'",
+        [reason, user_id],
+    ) {
+        log::warn!("Failed to save tutor turn status: {err}");
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -82,6 +92,11 @@ fn finalize_tutor_stream_turn(
     let mut resolved_citations = Vec::new();
 
     if let Ok(conn) = state.db_write_in_generation(generation) {
+        match outcome {
+            TutorTurnOutcome::Done { cancelled: true } => mark_interrupted(&conn, sources.user_id, "stopped"),
+            TutorTurnOutcome::Error { .. } => mark_interrupted(&conn, sources.user_id, "failed"),
+            TutorTurnOutcome::Done { cancelled: false } => {}
+        }
         if delete_if_empty && normalized.trim().is_empty() {
             let _ = delete_message(&conn, &assistant_msg_id);
         } else {
@@ -181,9 +196,7 @@ pub async fn tutor_send_with_emitter(
 
     // The drawer and the full chat page can submit to the same session. Reserve
     // the turn before persisting either message and hold it through finalization.
-    let turn = super::agent_session::acquire_session_turn_mutex(&input.session_id)
-        .try_lock_owned()
-        .map_err(|_| AppError::new("tutor_busy", "This conversation is already generating a reply"))?;
+    let turn = super::repo::lock_turn(&input.session_id)?;
     let role = input.role.unwrap_or(ModelRole::Main);
     let focus_material_id = normalize_opt(input.material_id.as_deref());
     let target_page = input.target_page;
@@ -324,9 +337,19 @@ pub async fn tutor_send_with_emitter(
                 )
             };
 
+        // Validate the provider, skills and requested page before replacing any
+        // history. A failed insert must leave the original conversation intact.
+        let tx = conn.unchecked_transaction()?;
+        match (&input.replace_from_message_id, &input.expected_last_message_id) {
+            (Some(from), Some(last)) => {
+                super::repo::truncate_visible_turns(&tx, &session.id, from, last)?;
+            }
+            (None, None) => {}
+            _ => return Err(AppError::invalid_input("Incomplete conversation edit")),
+        }
         let now_user = now_iso();
         insert_message(
-            &conn,
+            &tx,
             InsertTutorMessageParams {
                 id: &user_msg_id,
                 session_id: &session.id,
@@ -338,8 +361,11 @@ pub async fn tutor_send_with_emitter(
             },
         )?;
         let now_assistant = now_iso();
+        if let Some(page) = target_page {
+            tx.execute("UPDATE tutor_message SET target_page = ?1 WHERE id = ?2", rusqlite::params![page, user_msg_id])?;
+        }
         insert_message(
-            &conn,
+            &tx,
             InsertTutorMessageParams {
                 id: &assistant_msg_id,
                 session_id: &session.id,
@@ -350,7 +376,8 @@ pub async fn tutor_send_with_emitter(
                 created_at: &now_assistant,
             },
         )?;
-        maybe_auto_title_session(&conn, &session, trimmed_content, &now_assistant)?;
+        maybe_auto_title_session(&tx, &session, trimmed_content, &now_assistant)?;
+        tx.commit()?;
 
         (
             session,
@@ -404,6 +431,7 @@ pub async fn tutor_send_with_emitter(
                         biased;
                         _ = cancel.cancelled() => {
                             if let Ok(conn) = state.db_write_in_generation(generation) {
+                                mark_interrupted(&conn, &user_msg_id, "stopped");
                                 let _ = delete_message(&conn, &assistant_msg_id);
                                 let _ = touch_session_updated(&conn, &session.id, &now_iso());
                             }
@@ -451,6 +479,7 @@ pub async fn tutor_send_with_emitter(
                         Ok(_) => {}
                         Err(err) if err.code == "cancelled" => {
                             if let Ok(conn) = state.db_write_in_generation(generation) {
+                                mark_interrupted(&conn, &user_msg_id, "stopped");
                                 let _ = delete_message(&conn, &assistant_msg_id);
                                 let _ = touch_session_updated(&conn, &session.id, &now_iso());
                             }
@@ -477,6 +506,7 @@ pub async fn tutor_send_with_emitter(
                     biased;
                     _ = cancel.cancelled() => {
                         if let Ok(conn) = state.db_write_in_generation(generation) {
+                            mark_interrupted(&conn, &user_msg_id, "stopped");
                             let _ = delete_message(&conn, &assistant_msg_id);
                             let _ = touch_session_updated(&conn, &session.id, &now_iso());
                         }
@@ -516,6 +546,7 @@ pub async fn tutor_send_with_emitter(
                     Ok(p) => p,
                     Err(err) => {
                         if let Ok(conn) = state.db_write_in_generation(generation) {
+                            mark_interrupted(&conn, &user_msg_id, "failed");
                             let _ = delete_message(&conn, &assistant_msg_id);
                             let _ = touch_session_updated(&conn, &session.id, &now_iso());
                         }
@@ -532,6 +563,7 @@ pub async fn tutor_send_with_emitter(
 
                 let sources = TurnSources {
                     ids: &prompt.retrieved_chunk_ids,
+                    user_id: &user_msg_id,
                     target_page,
                     out_lang: &out_lang,
                 };

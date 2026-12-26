@@ -75,6 +75,7 @@ describe("Reader viewer regressions", () => {
     cleanup();
     clearMocks();
     vi.clearAllMocks();
+    vi.unstubAllGlobals();
     globalThis.IntersectionObserver = originalIntersectionObserver;
     await i18n.changeLanguage("en-US");
   });
@@ -433,6 +434,12 @@ describe("Reader viewer regressions", () => {
 
   it("PdfViewer supports Ctrl+F cross-page search navigation and Fit Width / Fit Page controls", async () => {
     await i18n.changeLanguage("en-US");
+    const resizes = new Map<Element, () => void>();
+    vi.stubGlobal("ResizeObserver", class {
+      constructor(private resize: () => void) {}
+      observe(el: Element) { resizes.set(el, this.resize); }
+      disconnect() { resizes.clear(); }
+    });
 
     const pageTexts: Record<number, string> = {
       1: "Vector spaces and linear maps",
@@ -505,13 +512,24 @@ describe("Reader viewer regressions", () => {
 
     // Test Fit Width and Fit Page zoom calculation with container dimensions
     const container = screen.getByTestId("pdf-scroll-container");
-    Object.defineProperty(container, "clientWidth", { value: 948, configurable: true });
+    const resize = (width: number) => {
+      Object.defineProperty(container, "clientWidth", { value: width, configurable: true });
+      act(() => resizes.get(container)!());
+    };
+    // Opening a tutor or note pane should fit the sheet, even below the manual zoom floor.
+    resize(498);
+    expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("75%");
+    resize(288);
+    expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("40%");
+    resize(948);
+    expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("100%");
     Object.defineProperty(container, "clientHeight", { value: 448, configurable: true });
     fireEvent.click(screen.getByTestId("pdf-fit-width-btn"));
     expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("150%");
     fireEvent.click(screen.getByTestId("pdf-fit-page-btn"));
     expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("50%");
     fireEvent.click(screen.getByLabelText("Reset zoom"));
+    resize(498);
     expect(screen.getByTestId("pdf-zoom-value")).toHaveTextContent("100%");
   });
 
@@ -600,9 +618,11 @@ describe("Reader viewer regressions", () => {
   it("PdfViewer scrolls target page wrapper into view once async PDF finishes loading on deep-link page > 1", async () => {
     await i18n.changeLanguage("en-US");
     const scrolledTargets: Element[] = [];
+    const targetHeights: string[] = [];
     const originalScrollIntoView = Element.prototype.scrollIntoView;
     Element.prototype.scrollIntoView = vi.fn(function (this: Element) {
       scrolledTargets.push(this);
+      targetHeights.push(this.querySelector<HTMLElement>("[data-pdf-page-box]")?.style.height ?? "");
     });
 
     try {
@@ -638,8 +658,8 @@ describe("Reader viewer regressions", () => {
           getPage: vi.fn(async (num: number) => ({
             pageNumber: num,
             getViewport: ({ scale }: { scale: number }) => ({
-              width: 600 * scale,
-              height: 800 * scale,
+              width: 960 * scale,
+              height: 540 * scale,
             }),
             render: () => ({ promise: Promise.resolve(), cancel: vi.fn() }),
           })),
@@ -650,6 +670,14 @@ describe("Reader viewer regressions", () => {
       await screen.findByTestId("pdf-canvas");
       const page15Wrapper = screen.getByTestId("pdf-page-15");
       await waitFor(() => expect(scrolledTargets).toContain(page15Wrapper));
+      await waitFor(() => expect(targetHeights.at(-1)).toBe("540px"));
+      // The scroll anchor must already see scaled page boxes, before the async canvas repaint.
+      fireEvent.click(screen.getByLabelText("Zoom in"));
+      await waitFor(() => expect(screen.getByTestId("pdf-canvas")).toHaveStyle({ height: "675px" }));
+      expect(targetHeights.at(-1)).toBe("675px");
+      fireEvent.click(screen.getByLabelText("Zoom out"));
+      await waitFor(() => expect(screen.getByTestId("pdf-canvas")).toHaveStyle({ height: "540px" }));
+      expect(targetHeights.at(-1)).toBe("540px");
     } finally {
       Element.prototype.scrollIntoView = originalScrollIntoView;
     }

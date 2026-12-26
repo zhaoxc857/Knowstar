@@ -38,6 +38,14 @@ async function renderApp(initialRoute = "/") {
   );
 }
 
+function readerSelection(text: string): Selection {
+  return {
+    rangeCount: 1,
+    getRangeAt: () => ({ commonAncestorContainer: screen.getByTestId("reader-region") }),
+    toString: () => text,
+  } as unknown as Selection;
+}
+
 function seedTutorBase(uiLang: "zh-CN" | "en-US" = "en-US") {
   const now = Date.now();
   const nowIso = "2026-12-03T10:00:00.000Z";
@@ -652,7 +660,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     await initI18n("en-US");
 
     const getSelectionSpy = vi.spyOn(window, "getSelection").mockImplementation(
-      () => ({ toString: () => "Orthogonal diagonalization proof" }) as unknown as Selection,
+      () => readerSelection("Orthogonal diagonalization proof"),
     );
 
     try {
@@ -684,6 +692,74 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     } finally {
       getSelectionSpy.mockRestore();
     }
+  });
+
+  it("keeps the tutor badge, section and next question on the visible PDF page while scrolling", async () => {
+    const { mat } = seedTutorBase();
+    mockState.details[mat.id].sections.push({
+      id: "sec-4", materialId: mat.id, parentId: "sec-m4-1", ord: 1, level: 2,
+      title: "Eigenvectors", pageStart: 4, pageEnd: 4,
+    });
+    await initI18n("en-US");
+    await renderApp(`/reader/${mat.id}?page=2`);
+    await screen.findByTestId("pdf-canvas");
+    const scroll = screen.getByTestId("pdf-scroll-container");
+    Object.defineProperty(scroll, "clientHeight", { value: 900 });
+    for (let page = 1; page <= 6; page++) {
+      Object.defineProperty(screen.getByTestId(`pdf-page-${page}`), "offsetTop", { value: (page - 1) * 820 });
+    }
+    const selection = vi.spyOn(window, "getSelection").mockReturnValue(readerSelection("Excerpt from page two"));
+    fireEvent.click(screen.getByTestId("reader-ask-tutor-btn"));
+    selection.mockRestore();
+    const drawer = within(await screen.findByTestId("tutor-drawer"));
+    expect(drawer.getByText("p. 2")).toBeInTheDocument();
+    expect(drawer.getByTestId("tutor-context-snippet")).toHaveTextContent("Excerpt from page two");
+    const input = drawer.getByRole("textbox");
+    fireEvent.change(input, { target: { value: "Explain this step" } });
+
+    fireEvent.scroll(scroll, { target: { scrollTop: 2460 } });
+    await waitFor(() => expect(screen.getByLabelText("Jump to page")).toHaveValue(4));
+    expect(drawer.getByText("p. 4")).toBeInTheDocument();
+    expect(drawer.getByText(/Eigenvectors/)).toBeInTheDocument();
+    expect(drawer.queryByTestId("tutor-context-snippet")).toBeNull();
+    expect(drawer.getByRole("textbox")).toHaveValue("Explain this step");
+    fireEvent.click(drawer.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("tutor_send", expect.objectContaining({
+      input: expect.objectContaining({ materialId: mat.id, contextSnippet: "p. 4 · Eigenvectors" }),
+    })));
+    await drawer.findByText("Mock response ready.");
+    const sessionId = mockState.tutorSessions[0].id;
+    fireEvent.click(screen.getByLabelText("Next page"));
+    expect(drawer.getByText("p. 5")).toBeInTheDocument();
+    expect(drawer.getByTestId("tutor-session-select")).toHaveValue(sessionId);
+    expect(drawer.getByText("Mock response ready.")).toBeInTheDocument();
+  });
+
+  it("opens the topbar tutor on the current slide and summarizes the new page after reopening", async () => {
+    const { mat } = seedTutorBase();
+    const detail = mockState.details[mat.id];
+    detail.material.kind = "pptx";
+    detail.material.pageCount = 3;
+    detail.slideImages = [1, 2, 3].map(page => ({ page, imagePath: `${page}.png`, notes: null }));
+    await initI18n("en-US");
+    await renderApp(`/reader/${mat.id}`);
+    await screen.findByTestId("slide-main-image");
+    const toggle = screen.getByTestId("topbar-tutor-toggle");
+    fireEvent.click(toggle);
+    const drawer = within(await screen.findByTestId("tutor-drawer"));
+    expect(drawer.getByText("p. 1")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("slide-thumb-2"));
+    expect(drawer.getByText("p. 2")).toBeInTheDocument();
+    fireEvent.click(toggle);
+    fireEvent.keyDown(window, { key: "ArrowRight" });
+    expect(screen.queryByTestId("tutor-drawer")).toBeNull();
+    fireEvent.click(toggle);
+    const reopened = within(await screen.findByTestId("tutor-drawer"));
+    expect(reopened.getByText("p. 3")).toBeInTheDocument();
+    fireEvent.click(await reopened.findByRole("button", { name: /Summarize the key ideas on this page/ }));
+    await waitFor(() => expect(mockInvoke).toHaveBeenCalledWith("tutor_send", expect.objectContaining({
+      input: expect.objectContaining({ materialId: mat.id, targetPage: 3, contextSnippet: "p. 3 · Spectral Theorem" }),
+    })));
   });
 
   it("T1-M4-03-2: Course, Plan, and Artifact ask-tutor buttons open scoped TutorDrawer", async () => {
@@ -955,7 +1031,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     await initI18n("en-US");
 
     const getSelectionSpy = vi.spyOn(window, "getSelection").mockImplementation(
-      () => ({ toString: () => "Transient excerpt text" }) as unknown as Selection,
+      () => readerSelection("Transient excerpt text"),
     );
 
     try {
@@ -1060,7 +1136,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     fireEvent.click(await screen.findByTestId(`mistake-ask-tutor-${mistake.id}`));
     let drawer = await screen.findByTestId("tutor-drawer");
     expect(within(drawer).getByText("AI 助教")).toBeInTheDocument();
-    expect(within(drawer).getByText("在试运行页全屏打开")).toBeInTheDocument();
+    expect(within(drawer).getByRole("button", { name: "在 AI 助手中打开" })).toBeInTheDocument();
     expect(
       within(drawer).getByRole("button", {
         name: "帮我分析这道错题为什么会做错，并给出同类题解题思路",
@@ -1074,7 +1150,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     fireEvent.click(await screen.findByTestId(`mistake-ask-tutor-${mistake.id}`));
     drawer = await screen.findByTestId("tutor-drawer");
     expect(within(drawer).getByText("AI Tutor")).toBeInTheDocument();
-    expect(within(drawer).getByText("Open in Playground")).toBeInTheDocument();
+    expect(within(drawer).getByRole("button", { name: "Open in AI Assistant" })).toBeInTheDocument();
     expect(
       within(drawer).getByRole("button", {
         name: "Explain why I missed this problem and how to solve similar ones",
@@ -1106,7 +1182,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     await renderApp("/playground");
 
     expect(
-      await screen.findByText("验证模型配置、RAG 原文引用与持久化会话。"),
+      await screen.findByRole("searchbox", { name: "搜索对话" }),
     ).toBeInTheDocument();
 
     // Switch language zh-CN -> en-US and theme light -> dark
@@ -1114,7 +1190,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     await waitFor(() => expect(langBtn).toBeEnabled());
     fireEvent.click(langBtn);
     expect(
-      await screen.findByText("Verify your model configuration, grounded RAG citations, and persisted sessions."),
+      await screen.findByRole("searchbox", { name: "Search chats" }),
     ).toBeInTheDocument();
 
     fireEvent.click(screen.getByTitle("Toggle theme"));

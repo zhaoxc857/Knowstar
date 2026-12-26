@@ -5,9 +5,8 @@ import {
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
-import { ANNOTATION_COLORS } from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
-import { MARKUP_COLORS } from "./pageMarkup";
+import { AnnotationColorPicker } from "./AnnotationColorPicker";
 import { usePageMarkup } from "./usePageMarkup";
 
 const tools = [
@@ -33,28 +32,26 @@ export function MarkupToggle() {
   return (
     <Button
       type="button"
-      variant="subtle"
+      variant={markup.open ? "secondary" : "ghost"}
       size="sm"
       data-testid="markup-toggle"
       title={label}
       aria-label={label}
       aria-expanded={markup.open}
       aria-pressed={markup.open}
-      className={cn(
-        "gap-1.5 px-2.5 text-xs",
-        markup.open && "bg-primary/15 ring-1 ring-primary/40 hover:bg-primary/20",
-      )}
+      className="gap-1.5 px-2 text-xs"
       onClick={() => markup.setOpen(!markup.open)}
     >
       <PenLine aria-hidden="true" />
-      {label}
+      <span className="hidden @min-[600px]/document:inline">{label}</span>
     </Button>
   );
 }
 
-function MarkupButton({ id, label, pressed, disabled, onClick, children }: {
+function MarkupButton({ id, label, hint, pressed, disabled, onClick, children }: {
   id: string;
   label: string;
+  hint?: string;
   pressed?: boolean;
   disabled?: boolean;
   onClick: () => void;
@@ -64,7 +61,7 @@ function MarkupButton({ id, label, pressed, disabled, onClick, children }: {
     <button
       type="button"
       data-testid={`markup-${id}`}
-      title={label}
+      title={hint ? `${label} · ${hint}` : label}
       aria-label={label}
       aria-pressed={pressed}
       tabIndex={pressed === false ? -1 : 0}
@@ -75,7 +72,7 @@ function MarkupButton({ id, label, pressed, disabled, onClick, children }: {
         "@min-[640px]/document:size-7 @min-[740px]/document:size-8 [&_svg]:size-4",
         "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring disabled:opacity-35",
         pressed
-          ? "bg-primary/14 text-primary-text ring-1 ring-primary/30 ring-inset"
+          ? "bg-primary/14 text-primary-text"
           : "text-foreground/80 enabled:hover:bg-foreground/7 enabled:hover:text-foreground",
       )}
     >
@@ -117,7 +114,7 @@ export function MarkupToolbar() {
       data-testid="markup-toolbar"
       aria-label={t("reader.markup.toolbar")}
       onKeyDown={navigateToolbar}
-      className="ks-glass-dense flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-border px-2 py-1 @min-[740px]/document:px-3"
+      className="flex shrink-0 flex-wrap items-center gap-x-2 gap-y-1 border-b border-foreground/8 bg-background/90 px-2 py-1 @min-[740px]/document:px-3"
     >
       <div className="flex flex-wrap items-center">
         {tools.map(([id, Icon]) => (
@@ -125,6 +122,7 @@ export function MarkupToolbar() {
             key={id}
             id={id}
             label={t(`reader.markup.${id}`)}
+            hint={id === "pen" || id === "marker" ? t("reader.markup.holdStraight") : undefined}
             pressed={tool === id}
             onClick={() => setTool(id)}
           >
@@ -133,24 +131,7 @@ export function MarkupToolbar() {
         ))}
       </div>
       <div className="flex items-center @min-[640px]/document:border-l @min-[640px]/document:pl-2">
-        {ANNOTATION_COLORS.map((choice) => (
-          <MarkupButton
-            key={choice}
-            id={`color-${choice}`}
-            label={t(`reader.annotations.colors.${choice}`)}
-            pressed={color === choice}
-            onClick={() => setColor(choice)}
-          >
-            <span
-              aria-hidden="true"
-              className={cn(
-                "size-3 rounded-full border border-foreground/15",
-                color === choice && "outline-1 outline-offset-2 outline-foreground",
-              )}
-              style={{ backgroundColor: MARKUP_COLORS[choice] }}
-            />
-          </MarkupButton>
-        ))}
+        <AnnotationColorPicker id="markup-color" value={color} onChange={setColor} toolbar />
       </div>
       <div className="flex items-center">
         {widths.map(([value, name]) => (

@@ -8,14 +8,18 @@ import { buildKsProtocolUrl, invokeCommand as invoke } from "@/lib/ipc";
 
 export type AnnotationKind = "highlight" | "note" | "bookmark";
 
-export type AnnotationColor = "amber" | "emerald" | "sky" | "rose";
-
-export const ANNOTATION_COLORS: readonly AnnotationColor[] = [
+export const ANNOTATION_COLORS = [
   "amber",
   "emerald",
   "sky",
   "rose",
 ] as const;
+export type AnnotationPreset = typeof ANNOTATION_COLORS[number];
+export type AnnotationColor = AnnotationPreset | `#${string}`;
+
+export function isCustomColor(value: string): value is `#${string}` {
+  return /^#[0-9a-f]{6}$/i.test(value);
+}
 
 export interface NormalizedRect {
   x: number;
@@ -58,6 +62,7 @@ export interface MaterialAnnotationUpdateInput {
 
 export function normalizeAnnotationColor(raw: string | null | undefined): AnnotationColor {
   const lower = (raw ?? "").trim().toLowerCase();
+  if (isCustomColor(lower)) return lower;
   if (lower === "emerald" || lower === "sky" || lower === "rose" || lower === "amber") {
     return lower;
   }

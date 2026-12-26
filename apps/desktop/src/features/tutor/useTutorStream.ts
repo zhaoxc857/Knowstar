@@ -15,6 +15,14 @@ import {
 } from "@/lib/ipc";
 
 const DELTA_FLUSH_MS = 16;
+const STOP_TIMEOUT_MS = 5000;
+
+interface PendingStop {
+  streamId?: string;
+  settled: Promise<void>;
+  release: () => void;
+  timer?: number;
+}
 
 export interface PendingTutorTurn {
   sessionId: string;
@@ -22,12 +30,20 @@ export interface PendingTutorTurn {
   assistantMessageId: string;
   userContent: string;
   contextSnippet: string | null;
+  targetPage?: number;
+  stopped?: boolean;
+  stopping?: boolean;
   assistantContent: string;
   reasoning: string;
   citations: ResolvedChunk[];
   autoSelectedSkillIds?: string[];
   error: string | null;
   done: boolean;
+}
+
+// Both tutor surfaces share React Query, but each has its own streaming overlay.
+export function notifyTutorHistoryChange(sessionId: string) {
+  window.dispatchEvent(new CustomEvent("knowstar:tutor-history-changed", { detail: sessionId }));
 }
 
 export function useTutorStream() {
@@ -56,7 +72,7 @@ export function useTutorStream() {
     >
   >(new Map());
   const cancelledStreamIdsRef = useRef<Set<string>>(new Set());
-  const cancelledInFlightEpochsRef = useRef<Set<number>>(new Set());
+  const stoppingRef = useRef<PendingStop | null>(null);
   const mountedRef = useRef(true);
   const activeSessionIdRef = useRef<string | null>(null);
   const pendingDeltaRef = useRef("");
@@ -107,12 +123,21 @@ export function useTutorStream() {
     }, DELTA_FLUSH_MS);
   }, [flushPendingDeltas]);
 
+  const releaseStop = useCallback((id?: string) => {
+    const stop = stoppingRef.current;
+    if (!stop || (id && stop.streamId !== id)) return;
+    stoppingRef.current = null;
+    window.clearTimeout(stop.timer);
+    stop.release();
+    if (id) setPendingTurn(prev => prev?.stopping ? { ...prev, stopping: false, stopped: true } : prev);
+  }, []);
+
   const resetStream = useCallback(() => {
     streamEpochRef.current += 1;
     inFlightSendEpochRef.current = null;
     bufferedEventsRef.current.clear();
     cancelledStreamIdsRef.current.clear();
-    cancelledInFlightEpochsRef.current.clear();
+    releaseStop();
     activeSessionIdRef.current = null;
     clearPendingDeltas();
     const activeId = activeStreamIdRef.current;
@@ -121,39 +146,78 @@ export function useTutorStream() {
     setIsStreaming(false);
     setPendingTurn(null);
     setStreamError(null);
+    setLastUsage(null);
     if (activeId) {
       void api.tutorCancel(activeId).catch(() => {});
     }
-  }, [clearPendingDeltas]);
+  }, [clearPendingDeltas, releaseStop]);
+
+  useEffect(() => {
+    const clearOverlay = (event: Event) => {
+      if (activeSessionIdRef.current !== (event as CustomEvent<string>).detail) return;
+      if (!activeStreamIdRef.current && inFlightSendEpochRef.current === null) {
+        releaseStop();
+        setPendingTurn(null);
+        setLastUsage(null);
+        setStreamError(null);
+        cancelledStreamIdsRef.current.clear();
+      }
+    };
+    window.addEventListener("knowstar:tutor-history-changed", clearOverlay);
+    return () => window.removeEventListener("knowstar:tutor-history-changed", clearOverlay);
+  }, [releaseStop]);
+
+  // tutor_cancel signals cancellation. The Rust session lock stays held until
+  // the final answer (or the removal of its placeholder) has been persisted.
+  const stopAcknowledgedStream = useCallback(async (id: string, userId?: string) => {
+    const stop = stoppingRef.current;
+    if (!stop) return;
+    stop.streamId = id;
+    cancelledStreamIdsRef.current.add(id);
+    const queryKey = ["tutorSession", activeSessionIdRef.current];
+    stop.timer = window.setTimeout(() => {
+      releaseStop(id);
+      void qc.invalidateQueries({ queryKey });
+    }, STOP_TIMEOUT_MS);
+    try {
+      await api.tutorCancel(id);
+    } catch (error) {
+      if (stoppingRef.current !== stop) return;
+      cancelledStreamIdsRef.current.delete(id);
+      activeStreamIdRef.current = id;
+      releaseStop();
+      setStreamId(id);
+      setIsStreaming(true);
+      setStreamError(errorTextRef.current(error));
+      setPendingTurn(prev => prev ? { ...prev, done: false, stopped: false, stopping: false } : prev);
+      return;
+    }
+    void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
+    void qc.invalidateQueries({ queryKey: ["usageSummary"] });
+    if (stoppingRef.current !== stop) return;
+    await qc.invalidateQueries({ queryKey });
+    // A refresh can beat the terminal event. The user is only last once the
+    // paired assistant placeholder has been deleted in the database.
+    const fresh = qc.getQueryState<TutorSessionDetail>(queryKey);
+    if (userId && !fresh?.isInvalidated && fresh?.data?.messages.at(-1)?.id === userId) {
+      releaseStop(id);
+    }
+  }, [qc, releaseStop]);
 
   const cancelStream = useCallback(async () => {
-    const inFlightEpoch = inFlightSendEpochRef.current;
-    streamEpochRef.current += 1;
-    inFlightSendEpochRef.current = null;
-    bufferedEventsRef.current.clear();
-    flushPendingDeltas();
     const activeId = activeStreamIdRef.current;
-    const sessionIdForCancel = activeSessionIdRef.current;
+    if (stoppingRef.current || (!activeId && inFlightSendEpochRef.current === null)) return;
+    let release!: () => void;
+    const settled = new Promise<void>(resolve => { release = resolve; });
+    stoppingRef.current = { settled, release };
+    flushPendingDeltas();
     activeStreamIdRef.current = null;
     setStreamId(null);
     setIsStreaming(false);
-    setPendingTurn((prev) => (prev ? { ...prev, done: true } : prev));
-    if (activeId) {
-      cancelledStreamIdsRef.current.add(activeId);
-      try {
-        await api.tutorCancel(activeId);
-        if (sessionIdForCancel) {
-          void qc.invalidateQueries({ queryKey: ["tutorSession", sessionIdForCancel] });
-        }
-        void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
-        void qc.invalidateQueries({ queryKey: ["usageSummary"] });
-      } catch {
-        // Ignore cancel failures for already-finished streams
-      }
-    } else if (inFlightEpoch !== null) {
-      cancelledInFlightEpochsRef.current.add(inFlightEpoch);
-    }
-  }, [flushPendingDeltas, qc]);
+    setStreamError(null);
+    setPendingTurn(prev => prev && !prev.done ? { ...prev, done: true, stopping: true } : prev);
+    if (activeId) await stopAcknowledgedStream(activeId, pendingTurn?.userMessageId);
+  }, [flushPendingDeltas, pendingTurn?.userMessageId, stopAcknowledgedStream]);
 
   const processDelta = useCallback(
     (payload: LlmDeltaPayload) => {
@@ -211,6 +275,7 @@ export function useTutorStream() {
 
       if (wasCancelled) {
         cancelledStreamIdsRef.current.delete(payload.streamId);
+        releaseStop(payload.streamId);
       }
       if (isActive) {
         flushPendingDeltas();
@@ -218,7 +283,7 @@ export function useTutorStream() {
         setStreamId(null);
         setIsStreaming(false);
       }
-      if (payload.usage) {
+      if (isActive && payload.usage) {
         setLastUsage(payload.usage);
       }
 
@@ -245,6 +310,7 @@ export function useTutorStream() {
           assistantContent: finalContent,
           citations: finalCitations,
           autoSelectedSkillIds,
+          stopped: payload.cancelled,
           done: true,
         };
       });
@@ -309,7 +375,7 @@ export function useTutorStream() {
       void qc.invalidateQueries({ queryKey: ["usageSummary"] });
       void qc.invalidateQueries({ queryKey: ["providerBalance"] });
     },
-    [flushPendingDeltas, qc],
+    [flushPendingDeltas, qc, releaseStop],
   );
 
   const processError = useCallback(
@@ -333,6 +399,7 @@ export function useTutorStream() {
 
       if (wasCancelled) {
         cancelledStreamIdsRef.current.delete(payload.streamId);
+        releaseStop(payload.streamId);
         void qc.invalidateQueries({ queryKey: ["tutorSession", payload.sessionId] });
         return;
       }
@@ -345,8 +412,9 @@ export function useTutorStream() {
       setStreamError(msg);
       setPendingTurn((prev) => (prev ? { ...prev, error: msg, done: true } : prev));
       void qc.invalidateQueries({ queryKey: ["tutorSession", payload.sessionId] });
+      void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
     },
-    [flushPendingDeltas, qc],
+    [flushPendingDeltas, qc, releaseStop],
   );
 
   useEffect(() => {
@@ -375,14 +443,13 @@ export function useTutorStream() {
     mountedRef.current = true;
     const bufferedEvents = bufferedEventsRef.current;
     const cancelledIds = cancelledStreamIdsRef.current;
-    const cancelledEpochs = cancelledInFlightEpochsRef.current;
     return () => {
       mountedRef.current = false;
       streamEpochRef.current += 1;
       inFlightSendEpochRef.current = null;
       bufferedEvents.clear();
       cancelledIds.clear();
-      cancelledEpochs.clear();
+      releaseStop();
       clearPendingDeltas();
       const activeId = activeStreamIdRef.current;
       activeStreamIdRef.current = null;
@@ -390,13 +457,19 @@ export function useTutorStream() {
         void api.tutorCancel(activeId).catch(() => {});
       }
     };
-  }, [clearPendingDeltas]);
+  }, [clearPendingDeltas, releaseStop]);
 
   const sendMessage = useCallback(
     async (input: TutorSendInput) => {
       const text = input.content.trim();
+      if (!text) return null;
+      if (stoppingRef.current && activeSessionIdRef.current !== input.sessionId) resetStream();
+      const epoch = streamEpochRef.current;
+      if (stoppingRef.current) {
+        await stoppingRef.current.settled;
+        if (!mountedRef.current || epoch !== streamEpochRef.current) return null;
+      }
       if (
-        !text ||
         activeStreamIdRef.current ||
         inFlightSendEpochRef.current === streamEpochRef.current
       ) {
@@ -406,92 +479,82 @@ export function useTutorStream() {
       bufferedEventsRef.current.clear();
       setStreamError(null);
       setIsStreaming(true);
-      const epoch = streamEpochRef.current;
       inFlightSendEpochRef.current = epoch;
       activeSessionIdRef.current = input.sessionId;
 
       const optimisticUserMsgId = `pending-user-${Date.now()}`;
       const optimisticAstMsgId = `pending-ast-${Date.now()}`;
-      setPendingTurn({
+      const optimistic: PendingTutorTurn = {
         sessionId: input.sessionId,
         userMessageId: optimisticUserMsgId,
         assistantMessageId: optimisticAstMsgId,
         userContent: text,
         contextSnippet: input.contextSnippet ?? null,
+        targetPage: input.targetPage,
         assistantContent: "",
         reasoning: "",
         citations: [],
         autoSelectedSkillIds: [],
         error: null,
         done: false,
-      });
+      };
+      // Keep the original exchange intact until the backend commits an edit.
+      if (!input.replaceFromMessageId) setPendingTurn(optimistic);
 
       try {
         const res = await api.tutorSend({ ...input, content: text });
+        const queryKey = ["tutorSession", input.sessionId];
+        if (epoch === streamEpochRef.current) {
+          // An immediate done event may precede the first refetch. Insert the
+          // actual question first so a reply never jumps above its question.
+          if (input.replaceFromMessageId) void qc.cancelQueries({ queryKey });
+          qc.setQueryData<TutorSessionDetail>(queryKey, (old) => {
+            if (!old || old.messages.some(m => m.id === res.userMessageId)) return old;
+            const index = input.replaceFromMessageId
+              ? old.messages.findIndex(m => m.id === input.replaceFromMessageId)
+              : -1;
+            const messages = index < 0 ? old.messages : old.messages.slice(0, index);
+            const user: TutorMessage = {
+              id: res.userMessageId,
+              sessionId: input.sessionId,
+              role: "user",
+              content: text,
+              citations: [],
+              citationsJson: null,
+              contextSnippet: input.contextSnippet ?? null,
+              targetPage: input.targetPage,
+              tokenIn: 0,
+              tokenOut: 0,
+              createdAt: new Date().toISOString(),
+            };
+            return { ...old, messages: [...messages, user] };
+          });
+        }
+        if (input.replaceFromMessageId) {
+          notifyTutorHistoryChange(input.sessionId);
+          void qc.invalidateQueries({ queryKey });
+        }
         if (inFlightSendEpochRef.current === epoch) {
           inFlightSendEpochRef.current = null;
         }
         if (epoch !== streamEpochRef.current) {
           bufferedEventsRef.current.delete(res.streamId);
-          const wasInFlightCancelled = cancelledInFlightEpochsRef.current.delete(epoch);
-          if (wasInFlightCancelled && mountedRef.current) {
-            cancelledStreamIdsRef.current.add(res.streamId);
-            await api.tutorCancel(res.streamId).catch(() => {});
-            if (!mountedRef.current) return null;
-            qc.setQueryData<TutorSessionDetail>(["tutorSession", input.sessionId], (old) => {
-              if (!old) return old;
-              if (old.messages.some((m) => m.id === res.userMessageId)) {
-                return old;
-              }
-              return {
-                ...old,
-                messages: [
-                  ...old.messages,
-                  {
-                    id: res.userMessageId,
-                    sessionId: input.sessionId,
-                    role: "user",
-                    content: text,
-                    citations: [],
-                    citationsJson: null,
-                    contextSnippet: input.contextSnippet ?? null,
-                    tokenIn: 0,
-                    tokenOut: 0,
-                    createdAt: new Date().toISOString(),
-                  },
-                ],
-              };
-            });
-            setPendingTurn((prev) =>
-              prev && prev.userMessageId === optimisticUserMsgId
-                ? {
-                    ...prev,
-                    userMessageId: res.userMessageId,
-                    assistantMessageId: res.assistantMessageId,
-                    done: true,
-                  }
-                : prev,
-            );
-            void qc.invalidateQueries({ queryKey: ["tutorSession", input.sessionId] });
-            void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
-            void qc.invalidateQueries({ queryKey: ["usageSummary"] });
-          } else {
-            void api.tutorCancel(res.streamId).catch(() => {});
-          }
-          // Cancellation stops the reply, but the acknowledged user message is already persisted.
-          return wasInFlightCancelled ? res : null;
+          void api.tutorCancel(res.streamId).catch(() => {});
+          return null;
         }
-        activeStreamIdRef.current = res.streamId;
-        setStreamId(res.streamId);
-        setPendingTurn((prev) =>
-          prev
-            ? {
-                ...prev,
-                userMessageId: res.userMessageId,
-                assistantMessageId: res.assistantMessageId,
-              }
-            : prev,
-        );
+        const stopping = !!stoppingRef.current;
+        if (!stopping) {
+          activeStreamIdRef.current = res.streamId;
+          setStreamId(res.streamId);
+        }
+        setPendingTurn({
+          ...optimistic,
+          userMessageId: res.userMessageId,
+          assistantMessageId: res.assistantMessageId,
+          done: stopping,
+          stopping,
+        });
+        if (stopping) void stopAcknowledgedStream(res.streamId, res.userMessageId);
 
         const buffered = bufferedEventsRef.current.get(res.streamId);
         bufferedEventsRef.current.clear();
@@ -508,21 +571,25 @@ export function useTutorStream() {
         }
         return res;
       } catch (err) {
-        cancelledInFlightEpochsRef.current.delete(epoch);
         if (inFlightSendEpochRef.current === epoch) {
           inFlightSendEpochRef.current = null;
         }
-        bufferedEventsRef.current.clear();
         if (epoch !== streamEpochRef.current) return null;
+        releaseStop();
+        bufferedEventsRef.current.clear();
         clearPendingDeltas();
         const msg = errorTextRef.current(err);
         setStreamError(msg);
         setIsStreaming(false);
-        setPendingTurn((prev) => (prev ? { ...prev, error: msg, done: true } : prev));
+        if (input.replaceFromMessageId) {
+          void qc.invalidateQueries({ queryKey: ["tutorSession", input.sessionId] });
+        } else {
+          setPendingTurn((prev) => (prev ? { ...prev, error: msg, done: true, stopping: false } : prev));
+        }
         return null;
       }
     },
-    [clearPendingDeltas, processDelta, processDone, processError, qc],
+    [clearPendingDeltas, processDelta, processDone, processError, qc, releaseStop, resetStream, stopAcknowledgedStream],
   );
 
   return {

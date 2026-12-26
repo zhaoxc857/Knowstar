@@ -515,7 +515,7 @@ describe("R2 Frontend Polish & UX E2E Suite", () => {
     }
   });
 
-  it("T1-R2-10-2 PlaygroundPage avatar self-start Clear cancels stream and auto-scroll", async () => {
+  it("T1-R2-10-2 PlaygroundPage right-aligns questions, auto-scrolls and cancels streams on New chat", async () => {
     seedR2Course("c-r2", "en-US");
     await initI18n("en-US");
 
@@ -551,9 +551,7 @@ describe("R2 Frontend Polish & UX E2E Suite", () => {
       fireEvent.click(screen.getByTestId("tutor-send-btn"));
 
       const turnRow = await screen.findByTestId("tutor-turn-user");
-      const avatarBox = turnRow.firstElementChild as HTMLElement | null;
-      expect(avatarBox).not.toBeNull();
-      expect(avatarBox?.className).toContain("self-start");
+      expect(turnRow.firstElementChild).toHaveClass("ml-auto", "w-fit");
       expect(await screen.findByTestId("tutor-stop-btn")).toBeInTheDocument();
 
       mockScrollIntoView.mockClear();

@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 
-pub const LATEST_SCHEMA_VERSION: i32 = 17;
+pub const LATEST_SCHEMA_VERSION: i32 = 18;
 pub const RESEARCH_LIBRARY_COURSE_ID: &str = "__research_library__";
 
 #[cfg(test)]
@@ -114,6 +114,11 @@ const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 17,
         sql: include_str!("../migrations/0017_flashcard_material.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 18,
+        sql: include_str!("../migrations/0018_quick_notes.sql"),
         disable_foreign_keys: false,
     },
 ];

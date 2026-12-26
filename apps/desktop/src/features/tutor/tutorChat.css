@@ -1,0 +1,49 @@
+.ks-chat .ks-prose {
+  font-size: 15px;
+  line-height: 1.75;
+  overflow-wrap: anywhere;
+}
+
+.ks-chat .ks-prose > :first-child { margin-top: 0; }
+.ks-chat .ks-prose > :last-child { margin-bottom: 0; }
+
+.ks-chat-main .ks-chat-intro {
+  max-width: 34rem;
+}
+
+.ks-chat-main .ks-prompt-title {
+  font-size: clamp(1.35rem, 3cqi, 1.75rem);
+  font-weight: 550;
+}
+
+.ks-chat-main [data-quick-note-tutor-composer] {
+  padding: 1rem 1.5rem 1.5rem;
+}
+
+.ks-chat-main .ks-tutor-input textarea {
+  font-size: 15px;
+}
+
+/* On a new chat the question sits just above the composer. On short
+   windows keep room for model selection, multi-line drafts and skills. */
+.ks-chat-main[data-empty="true"]::after {
+  content: "";
+  flex: 1 1 0%;
+  max-height: max(0px, 100% - 26rem);
+}
+
+.ks-chat-main .ks-chat-welcome {
+  justify-content: flex-end;
+}
+
+/* Keep the latest exchange discoverable, including recall. Older rows
+   reveal their actions on hover or keyboard focus. */
+@media (hover: hover) and (pointer: fine) {
+  .ks-chat-turn:has(~ .ks-chat-turn ~ .ks-chat-turn):not(:hover, :focus-within) .ks-chat-actions {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ks-chat-actions { transition: opacity 120ms ease; }
+}

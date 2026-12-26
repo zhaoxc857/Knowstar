@@ -1,25 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Brain, ExternalLink, MessageSquarePlus, PanelRightClose, Quote, Sparkles, Trash2, X } from "lucide-react";
+import { Brain, ChevronDown, Expand, PanelRightClose, Quote, SquarePen, Trash2, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
-import { Badge } from "@/components/ui/card";
-import { Select } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type ResolvedChunk, type TutorSession } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import {
+  isSameTutorScope,
   MAX_TUTOR_PANEL_WIDTH,
   MIN_TUTOR_PANEL_WIDTH,
   useTutorDrawerStore,
 } from "@/stores/tutorDrawerStore";
 import { useUiStyleStore } from "@/stores/uiStyleStore";
 import { AgentMemoryModal } from "@/components/AgentMemoryModal";
-import { TutorChatPane, type QuickPromptItem } from "./TutorChatPane";
+import { TutorChatPane, type QuickPromptItem, type TutorResendContext } from "./TutorChatPane";
+import { TutorSessionRename } from "./TutorSessionRename";
 import { useTutorModel } from "./useTutorModel";
 import {
   toAddonSelectorScopeKind,
@@ -148,6 +148,11 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   });
 
   const { resetStream } = stream;
+  useEffect(() => {
+    if (effectiveSessionId && stream.pendingTurn && stream.pendingTurn.sessionId !== effectiveSessionId) {
+      resetStream();
+    }
+  }, [effectiveSessionId, stream.pendingTurn, resetStream]);
 
   useEffect(() => {
     resetStream();
@@ -272,8 +277,10 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     matchingSessions.find((s) => s.id === effectiveSessionId) ??
     null;
   const messages = sessionDetailQuery.data?.messages ?? [];
+  const source = [context.label, context.sectionTitle].filter(Boolean).join(" · ");
+  const scopeLabel = t(`playground.scopes.${context.scopeType}`);
 
-  async function handleSend(text: string, targetPage?: number) {
+  async function handleSend(text: string, targetPage?: number, resend?: TutorResendContext) {
     setDrawerError(null);
     let targetSessionId = effectiveSessionId;
 
@@ -286,7 +293,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         return (
           creatingSession.current === request &&
           state.isOpen &&
-          state.context === context &&
+          isSameTutorScope(state.context, context) &&
           !state.selectedSessionId
         );
       };
@@ -331,6 +338,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
       content: text,
       ...(targetPage ? { targetPage } : {}),
       contextSnippet: combinedSnippet,
+      ...resend,
       materialId: context.materialId ?? null,
       kpId: context.kpId ?? null,
       mistakeId: context.mistakeId ?? null,
@@ -382,6 +390,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
       role="complementary"
       aria-label={t("tutor.drawerTitle")}
       data-testid="tutor-drawer"
+      data-quick-note-rail
       data-docked="right"
       data-chrome-layout={uiStyle.chromeLayout}
       style={{ width: `${panelWidth}px` }}
@@ -416,12 +425,19 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         />
       </div>
 
-      <div className="border-b border-border/70 px-4 py-3">
+      <div className="px-3 pb-0.5 pt-2.5">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex min-w-0 items-center gap-1.5">
-            <Sparkles className="size-4 shrink-0 text-primary" />
-            <h2 className="truncate text-sm font-semibold">{t("tutor.drawerTitle")}</h2>
-            <Badge className="shrink-0 bg-muted">{t(`playground.scopes.${context.scopeType}`)}</Badge>
+          <div className="flex min-w-0 items-center gap-2 pl-1">
+            <h2 className="shrink-0 text-sm font-semibold">{t("tutor.drawerTitle")}</h2>
+            <span aria-hidden className="h-3 w-px shrink-0 bg-foreground/15" />
+            {context.page && context.materialId ? (
+              <span className="shrink-0 text-xs font-medium tabular-nums text-primary-text">
+                {t("tutor.pageBadge", { page: context.page })}
+              </span>
+            ) : source && <span className="shrink-0 text-xs font-medium text-muted-foreground">{scopeLabel}</span>}
+            <span className="truncate text-xs text-muted-foreground" title={[scopeLabel, source].filter(Boolean).join(" · ")}>
+              {source || scopeLabel}
+            </span>
           </div>
           <div className="flex shrink-0 items-center gap-1">
             <Button
@@ -433,7 +449,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
               title={t("agentMemory.triggerBtn")}
               onClick={() => setMemoryModalOpen(true)}
             >
-              <Brain className="size-3.5 text-primary" />
+              <Brain className="size-3.5" />
               <span className="sr-only">{t("agentMemory.triggerBtn")}</span>
             </Button>
             <Button
@@ -445,7 +461,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
               title={t("tutor.openInPlayground")}
               onClick={handleOpenInPlayground}
             >
-              <ExternalLink className="size-3.5" />
+              <Expand className="size-3.5" />
               <span className="sr-only">{t("tutor.openInPlayground")}</span>
             </Button>
             <Button
@@ -461,60 +477,53 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
             </Button>
           </div>
         </div>
-        {((context.page && context.materialId) || context.label || context.sectionTitle) && (
-          <div className="mt-1.5 flex min-w-0 items-center gap-1.5">
-            {context.page && context.materialId && (
-              <Badge className="shrink-0 border-primary/40 bg-primary/10 text-primary">
-                {t("tutor.pageBadge", { page: context.page })}
-              </Badge>
-            )}
-            {(context.label || context.sectionTitle) && (
-              <p className="truncate text-xs text-muted-foreground">
-                {[context.label, context.sectionTitle].filter(Boolean).join(" · ")}
-              </p>
-            )}
-          </div>
-        )}
       </div>
 
-      <div className="flex flex-wrap items-center gap-2 border-b border-border/70 bg-muted/25 px-3.5 py-2">
-        <Select
-          aria-label={t("tutor.sessionSelect")}
-          data-testid="tutor-session-select"
-          className="h-8 min-w-0 flex-1 text-xs"
-          value={effectiveSessionId ?? ""}
-          onChange={(e) => handleSwitchSession(e.target.value)}
-        >
-          <option value="">{t("tutor.newSession")}</option>
-          {matchingSessions.map((s) => (
-            <option key={s.id} value={s.id}>
-              {s.title}
-            </option>
-          ))}
-        </Select>
+      <div className="flex items-center gap-1 border-b border-foreground/8 px-2.5 pb-2 pt-0.5">
+        <div className="relative mr-auto flex min-w-0 items-center rounded-lg hover:bg-foreground/5 focus-within:ring-1 focus-within:ring-ring">
+          <ChevronDown aria-hidden className="pointer-events-none absolute right-1.5 size-3.5 text-muted-foreground" />
+          <select
+            aria-label={t("tutor.sessionSelect")}
+            title={activeSession?.title ?? t("tutor.sessionSelect")}
+            data-testid="tutor-session-select"
+            className="h-8 min-w-0 max-w-full cursor-pointer appearance-none truncate bg-transparent pr-6 pl-1.5 text-[13px] font-medium outline-none [field-sizing:content]"
+            value={effectiveSessionId ?? ""}
+            onChange={(e) => handleSwitchSession(e.target.value)}
+          >
+            <option value="">{t("tutor.newSession")}</option>
+            {matchingSessions.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.title}
+              </option>
+            ))}
+          </select>
+        </div>
         <Button
           type="button"
-          variant="outline"
-          size="sm"
+          variant="ghost"
+          size="icon"
+          className="size-7 text-muted-foreground hover:text-foreground"
           data-testid="tutor-new-session-btn"
           aria-label={t("tutor.newSession")}
           title={t("tutor.newSession")}
           onClick={handleNewChat}
         >
-          <MessageSquarePlus className="size-3.5" />
-          <span className="hidden @min-[420px]/tutor:inline">{t("tutor.newSession")}</span>
+          <SquarePen className="size-3.5" />
         </Button>
+        {activeSession && <TutorSessionRename key={activeSession.id} session={activeSession} />}
         {activeSession && (
           <Button
             type="button"
-            variant="ghost"
+            variant="destructiveGhost"
             size="icon"
+            className="size-7"
             title={t("tutor.deleteSession")}
             aria-label={t("tutor.deleteSession")}
             data-testid="tutor-delete-session-btn"
+            disabled={stream.isStreaming}
             onClick={() => setConfirmDeleteSession(activeSession)}
           >
-            <Trash2 className="size-4 text-destructive" />
+            <Trash2 className="size-3.5" />
           </Button>
         )}
       </div>
@@ -522,7 +531,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
       {context.selectionText && (
         <div
           data-testid="tutor-context-snippet"
-          className="flex items-start justify-between gap-2 border-b border-border/70 bg-primary/5 px-3.5 py-2 text-xs"
+          className="mx-4 mt-3 flex items-start justify-between gap-2 border-l-2 border-foreground/20 pl-3 text-xs"
         >
           <div className="flex min-w-0 items-start gap-2">
             <Quote className="mt-0.5 size-3.5 shrink-0 text-primary" />
@@ -558,6 +567,8 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         sessionId={effectiveSessionId}
         messages={messages}
         pendingTurn={stream.pendingTurn}
+        streamError={stream.streamError}
+        onReset={stream.resetStream}
         isStreaming={stream.isStreaming}
         lastUsage={stream.lastUsage}
         hasModel={Boolean(mainModel)}
