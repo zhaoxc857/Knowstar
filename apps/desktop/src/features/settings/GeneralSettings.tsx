@@ -24,6 +24,7 @@ import {
 } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/form";
 import { isPresetIncompatibleWithTheme, useAppearance } from "@/app/useAppearance";
+import { useExportTools } from "@/app/useExportTools";
 import { useSettings } from "@/app/useSettings";
 import { dispatchOpenOnboarding } from "@/features/onboarding/OnboardingModal";
 import { LANG_LABELS, SUPPORTED_LANGS, type Lang } from "@/i18n";
@@ -60,13 +61,7 @@ export function GeneralSettings() {
   const [exportToolsProgress, setExportToolsProgress] =
     useState<ExportToolDownloadProgress | null>(null);
   const [exportToolsNotice, setExportToolsNotice] = useState<string | null>(null);
-  const [exportToolsError, setExportToolsError] = useState<string | null>(null);
-
-  const toolsQuery = useQuery({
-    queryKey: ["exportTools"],
-    queryFn: api.exportCheckTools,
-    staleTime: 30_000,
-  });
+  const { toolsQuery, toolDownloadError, setToolDownloadError } = useExportTools();
 
   const sidecarQuery = useQuery({
     queryKey: ["sidecarPing"],
@@ -234,7 +229,7 @@ export function GeneralSettings() {
   const handleDownloadExportTools = async () => {
     if (downloadingExportTools || missingExportTools.length === 0) return;
     setDownloadingExportTools(true);
-    setExportToolsError(null);
+    setToolDownloadError(null);
     setExportToolsNotice(null);
     setExportToolsProgress({
       tool: missingExportTools[0],
@@ -257,7 +252,7 @@ export function GeneralSettings() {
       if (isAppError(err) && err.code === "cancelled") {
         setExportToolsNotice(t("export.toolsStatus.downloadCancelled"));
       } else {
-        setExportToolsError(errorText(err));
+        setToolDownloadError({ error: err, tools: missingExportTools });
       }
     } finally {
       setDownloadingExportTools(false);
@@ -581,13 +576,13 @@ export function GeneralSettings() {
                 </div>
               )}
 
-              {exportToolsError && !downloadingExportTools && (
+              {toolDownloadError && !downloadingExportTools && (
                 <div
                   role="alert"
                   data-testid="settings-export-tools-error"
                   className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive"
                 >
-                  <span>{exportToolsError}</span>
+                  <span>{toolDownloadError}</span>
                   <Button
                     type="button"
                     size="sm"

@@ -16,6 +16,7 @@ import {
 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
+import { useExportTools } from "@/app/useExportTools";
 import { SETTINGS_KEY } from "@/app/useSettings";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
@@ -259,7 +260,6 @@ function ExportDialogInner({
   const [downloadingTools, setDownloadingTools] = useState(false);
   const [toolDownloadProgress, setToolDownloadProgress] =
     useState<ExportToolDownloadProgress | null>(null);
-  const [toolDownloadError, setToolDownloadError] = useState<string | null>(null);
   const [toolDownloadNotice, setToolDownloadNotice] = useState<string | null>(null);
 
   const canPushToObsidian = Boolean(
@@ -288,11 +288,7 @@ function ExportDialogInner({
     submitBtn: testIds?.submitBtn ?? "export-submit-btn",
   };
 
-  const toolsQuery = useQuery({
-    queryKey: ["exportTools"],
-    queryFn: api.exportCheckTools,
-    staleTime: 30_000,
-  });
+  const { toolsQuery, toolDownloadError, setToolDownloadError } = useExportTools();
 
   const settingsQuery = useQuery({
     queryKey: SETTINGS_KEY,
@@ -488,7 +484,7 @@ function ExportDialogInner({
       if (isAppError(err) && err.code === "cancelled") {
         setToolDownloadNotice(t("export.toolsStatus.downloadCancelled"));
       } else {
-        setToolDownloadError(errorText(err));
+        setToolDownloadError({ error: err, tools: missingToolsForFormat });
       }
     } finally {
       setDownloadingTools(false);

@@ -1323,7 +1323,10 @@ async fn t1_m2_15_2_layered_discovery_prefers_resource_dir_then_settings_then_pa
     assert_eq!(resolve_pandoc(&s1, Some(&res_root)).unwrap(), set_pandoc);
     assert_eq!(resolve_typst(&s1, Some(&res_root)).unwrap(), set_typst);
     let c1 = check_tools(&s1, Some(&res_root)).await;
-    assert!(c1.pandoc_available && c1.typst_available);
+    // The selected overrides are dummy files without a valid --version response.
+    // Never hide the repair action or silently fall back to another installation.
+    assert!(!c1.pandoc_available && !c1.typst_available);
+    assert!(c1.pandoc_version.is_none() && c1.typst_version.is_none());
     assert_eq!(PathBuf::from(c1.pandoc_path.unwrap()), set_pandoc);
     assert_eq!(PathBuf::from(c1.typst_path.unwrap()), set_typst);
 
@@ -1376,6 +1379,8 @@ async fn t1_m2_15_4_export_check_tools_detects_installed_binaries() {
     );
     assert!(status.pandoc_path.is_some_and(|p| !p.is_empty()));
     assert!(status.typst_path.is_some_and(|p| !p.is_empty()));
+    assert!(status.pandoc_version.is_some_and(|v| !v.is_empty()));
+    assert!(status.typst_version.is_some_and(|v| !v.is_empty()));
 }
 
 #[tokio::test]

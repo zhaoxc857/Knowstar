@@ -1288,6 +1288,7 @@
     "artifact_not_found": "Study artifact not found",
     "export_tool_missing": "Required export tool is missing; install or configure Pandoc / Typst",
     "export_failed": "Export failed",
+    "export_tool_busy": "Could not install the export tools. Close any programs using the export tools, check that you have write access to the installation folder, and try again.",
     "question_not_found": "Question not found",
     "attempt_not_found": "Attempt not found",
     "mistake_not_found": "Mistake entry not found",

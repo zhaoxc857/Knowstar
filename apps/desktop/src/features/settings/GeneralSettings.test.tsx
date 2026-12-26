@@ -427,6 +427,48 @@ describe("GeneralSettings", () => {
     expect(attempts).toBe(2);
   });
 
+  it("explains a busy export tool in Chinese and clears the error after a healthy recheck", async () => {
+    let status: ExportToolsStatus = {
+      pandocAvailable: true,
+      pandocPath: "C:\\tools\\pandoc.exe",
+      pandocVersion: "pandoc 3.10.1",
+      typstAvailable: false,
+      typstPath: null,
+      typstVersion: null,
+      fontsAvailable: true,
+      cjkFonts: [],
+    };
+    mockIPC((cmd) => {
+      if (cmd === "settings_get") {
+        return { uiLang: "zh-CN", outputLang: null, theme: "system", roles: {} };
+      }
+      if (cmd === "export_check_tools") return status;
+      if (cmd === "export_download_tools") {
+        throw { code: "export_tool_busy", message: "typst (os error 32)" };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<GeneralSettings />);
+    fireEvent.click(await screen.findByTestId("settings-download-export-tools"));
+    const alert = await screen.findByTestId("settings-export-tools-error");
+    expect.soft(alert).toHaveTextContent("关闭正在使用导出组件的程序");
+    expect.soft(alert).toHaveTextContent("写入权限");
+    expect.soft(alert).not.toHaveTextContent("os error");
+    expect(screen.getByTestId("settings-retry-export-tools-download")).toBeEnabled();
+
+    status = {
+      ...status,
+      typstAvailable: true,
+      typstPath: "C:\\tools\\typst.exe",
+      typstVersion: "typst 0.15.1",
+    };
+    fireEvent.click(screen.getByTestId("settings-check-export-tools"));
+    await screen.findByText("Typst 就绪");
+    expect(screen.queryByTestId("settings-export-tools-error")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-retry-export-tools-download")).not.toBeInTheDocument();
+  });
+
   it("downloads missing export toolchain from GeneralSettings with progress, cancel, retry, and status refresh", async () => {
     const settings: AppSettings = {
       uiLang: "en-US",
