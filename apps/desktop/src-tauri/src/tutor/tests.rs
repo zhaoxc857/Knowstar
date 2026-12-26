@@ -1991,13 +1991,6 @@ async fn shared_paper_saved_note_after_project_a_deleted_never_leaks_project_b()
         )
         .unwrap();
 
-        // Soft-delete Project A so Paper P's only active project is now Project B.
-        conn.execute(
-            "UPDATE research_project SET deleted_at = ?1 WHERE id = ?2",
-            params![now_millis(), &fx.proj_a_id],
-        )
-        .unwrap();
-
         let s_art = tutor_session_create(
             &conn,
             CreateTutorSessionInput {
@@ -2017,6 +2010,32 @@ async fn shared_paper_saved_note_after_project_a_deleted_never_leaks_project_b()
         .unwrap();
         (note.summary.id, s_art.id, s_global.id)
     };
+
+    // Reuse the same note session across deletion to verify per-turn resolution.
+    let prompt_active = send_turn_and_capture_llm_prompt(
+        &state,
+        &server,
+        TutorSendInput {
+            session_id: s_art_id.clone(),
+            content: "Review active Alpha note".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert!(prompt_active.contains("GLOBAL_SHARED_MEMORY_TOKEN"));
+    assert!(prompt_active.contains("ONLY_A_PROJECT_MEMORY_TOKEN"));
+    assert!(!prompt_active.contains("ONLY_B_PROJECT_MEMORY_TOKEN"));
+
+    // Soft-delete Project A so Paper P's only active project is now Project B.
+    state
+        .db
+        .lock()
+        .unwrap()
+        .execute(
+            "UPDATE research_project SET deleted_at = ?1 WHERE id = ?2",
+            params![now_millis(), &fx.proj_a_id],
+        )
+        .unwrap();
 
     let prompt_art = send_turn_and_capture_llm_prompt(
         &state,
