@@ -15,7 +15,7 @@ import { buildCitationReaderUrl } from "@/components/CitationLink";
 import { PageHeader } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
-import { Badge, Card } from "@/components/ui/card";
+import { Badge } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
@@ -57,28 +57,24 @@ const COACH_LAUNCHERS: ReadonlyArray<{
   titleKey: `playground.coaches.${"socraticTitle" | "feynmanTitle" | "diagnosticianTitle"}`;
   hintKey: `playground.coaches.${"socraticHint" | "feynmanHint" | "diagnosticianHint"}`;
   icon: typeof Sparkles;
-  accentClass: string;
 }> = [
   {
     id: "socratic-coach",
     titleKey: "playground.coaches.socraticTitle",
     hintKey: "playground.coaches.socraticHint",
     icon: Sparkles,
-    accentClass: "text-amber-600 dark:text-amber-400",
   },
   {
     id: "feynman-examiner",
     titleKey: "playground.coaches.feynmanTitle",
     hintKey: "playground.coaches.feynmanHint",
     icon: Brain,
-    accentClass: "text-emerald-600 dark:text-emerald-400",
   },
   {
     id: "misconception-diagnostician",
     titleKey: "playground.coaches.diagnosticianTitle",
     hintKey: "playground.coaches.diagnosticianHint",
     icon: Stethoscope,
-    accentClass: "text-rose-600 dark:text-rose-400",
   },
 ] as const;
 
@@ -117,6 +113,7 @@ export function PlaygroundPage() {
   });
 
   const sessions = sessionsQuery.data ?? [];
+  const messages = sessionDetailQuery.data?.messages ?? [];
   const activeSession =
     sessionDetailQuery.data?.session ??
     sessions.find((s) => s.id === sessionIdParam) ??
@@ -373,7 +370,7 @@ export function PlaygroundPage() {
   const hasSpecificContext = contextJumpPath !== "/courses";
 
   return (
-    <div className="flex h-[calc(100vh-4rem)] flex-col">
+    <div className="@container/chat flex h-full min-h-[540px] flex-col">
       <PageHeader
         title={t("playground.title")}
         description={t("playground.desc")}
@@ -477,7 +474,7 @@ export function PlaygroundPage() {
 
       <div
         data-testid="playground-coaches-strip"
-        className="ks-glass-chrome mb-3 flex flex-wrap items-center justify-between gap-2 rounded-2xl border px-3.5 py-2"
+        className="mb-3 flex flex-wrap items-center justify-between gap-2"
       >
         <div className="flex flex-wrap items-center gap-2">
           <div className="inline-flex items-center gap-1.5 pr-1 text-xs font-semibold text-foreground">
@@ -492,20 +489,22 @@ export function PlaygroundPage() {
             {COACH_LAUNCHERS.map((coach) => {
               const Icon = coach.icon;
               return (
-                <button
+                <Button
+                  variant="ghost"
+                  size="sm"
                   key={coach.id}
                   type="button"
                   data-testid={`playground-coach-${coach.id}`}
                   title={t(coach.hintKey)}
                   onClick={() => setActiveCoach(coach.id)}
-                  className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-xs font-medium text-foreground transition-colors hover:border-primary/45 hover:bg-primary/10"
+                  className="gap-1.5 px-2 text-xs text-foreground hover:bg-primary/6 hover:text-primary-text active:bg-primary/12"
                 >
-                  <Icon className={cn("size-3.5 shrink-0", coach.accentClass)} />
+                  <Icon className="size-3.5 shrink-0 text-muted-foreground" />
                   <span>{t(coach.titleKey)}</span>
-                  <span className="hidden text-[10px] font-normal text-muted-foreground xl:inline">
+                  <span className="hidden text-[11px] font-normal text-muted-foreground xl:inline">
                     {t(coach.hintKey)}
                   </span>
-                </button>
+                </Button>
               );
             })}
           </div>
@@ -529,8 +528,11 @@ export function PlaygroundPage() {
       </div>
 
       <div className="flex min-h-0 flex-1 gap-4">
-        <Card className="flex w-64 shrink-0 flex-col overflow-hidden">
-          <div className="flex items-center justify-between gap-2 border-b border-border px-3 py-2.5">
+        <aside
+          aria-label={t("playground.sessionsTitle")}
+          className="flex w-48 shrink-0 flex-col overflow-hidden border-r border-border/70 pr-3 @min-[860px]/chat:w-64"
+        >
+          <div className="flex items-center justify-between gap-2 py-2">
             <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
               {t("playground.sessionsTitle")}
             </span>
@@ -546,9 +548,9 @@ export function PlaygroundPage() {
             </Button>
           </div>
 
-          <div className="min-h-0 flex-1 overflow-y-auto p-2">
+          <div className="min-h-0 flex-1 overflow-y-auto py-2">
             {sessions.length === 0 ? (
-              <p className="px-2 py-4 text-center text-xs text-muted-foreground">
+              <p className="ks-hint py-1 text-sm">
                 {t("playground.noSessions")}
               </p>
             ) : (
@@ -568,14 +570,13 @@ export function PlaygroundPage() {
                     >
                       <button
                         type="button"
-                        className="min-w-0 flex-1 text-left"
+                        aria-current={isActive ? "true" : undefined}
+                        className="min-w-0 flex-1 rounded-sm text-left focus-visible:outline-2 focus-visible:outline-ring"
                         onClick={() => selectSession(s.id)}
                       >
                         <div className="truncate text-foreground">{s.title}</div>
-                        <div className="mt-1 flex items-center gap-1">
-                          <Badge className="bg-muted px-1.5 py-0 text-[10px]">
-                            {t(`playground.scopes.${s.scopeType}`)}
-                          </Badge>
+                        <div className="mt-1 text-[11px] text-muted-foreground">
+                          {t(`playground.scopes.${s.scopeType}`)}
                         </div>
                       </button>
                       <Button
@@ -595,34 +596,36 @@ export function PlaygroundPage() {
               </div>
             )}
           </div>
-        </Card>
+        </aside>
 
-        <Card className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          <TutorChatPane
-            sessionId={sessionIdParam}
-            messages={sessionDetailQuery.data?.messages ?? []}
-            pendingTurn={stream.pendingTurn}
-            isStreaming={stream.isStreaming}
-            lastUsage={stream.lastUsage}
-            hasModel={Boolean(modelRef)}
-            modelLabel={modelRef?.model ?? null}
-            modelProviderId={modelRef?.providerId}
-            modelPinned={selection.pinned}
-            onModelChange={selection.choose}
-            placeholder={t("playground.placeholder")}
-            emptyDesc={displayedScopeType === "global" ? t("tutor.globalDesc") : undefined}
-            smartSkillMode={smartSkillMode}
-            onSmartSkillModeChange={setSmartSkillMode}
-            onSend={handleSend}
-            onCancel={stream.cancelStream}
-            onNavigateCitation={handleNavigateCitation}
-            skills={{
-              scopeKind: toAddonSelectorScopeKind(displayedScopeType),
-              selectedIds: addonSkillIds,
-              onChange: setAddonSkillIds,
-            }}
-          />
-        </Card>
+        <TutorChatPane
+          className={cn(
+            "min-w-0 overflow-hidden rounded-2xl",
+            (messages.length > 0 || stream.pendingTurn) && "ks-glass-chrome border",
+          )}
+          sessionId={sessionIdParam}
+          messages={messages}
+          pendingTurn={stream.pendingTurn}
+          isStreaming={stream.isStreaming}
+          lastUsage={stream.lastUsage}
+          hasModel={Boolean(modelRef)}
+          modelLabel={modelRef?.model ?? null}
+          modelProviderId={modelRef?.providerId}
+          modelPinned={selection.pinned}
+          onModelChange={selection.choose}
+          placeholder={t("playground.placeholder")}
+          emptyDesc={displayedScopeType === "global" ? t("tutor.globalDesc") : undefined}
+          smartSkillMode={smartSkillMode}
+          onSmartSkillModeChange={setSmartSkillMode}
+          onSend={handleSend}
+          onCancel={stream.cancelStream}
+          onNavigateCitation={handleNavigateCitation}
+          skills={{
+            scopeKind: toAddonSelectorScopeKind(displayedScopeType),
+            selectedIds: addonSkillIds,
+            onChange: setAddonSkillIds,
+          }}
+        />
       </div>
 
       <SpecializedAgentModal

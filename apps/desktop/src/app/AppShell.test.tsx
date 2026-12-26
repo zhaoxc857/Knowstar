@@ -48,9 +48,41 @@ function makeTask(id: string, status: TaskView["status"]): TaskView {
   };
 }
 
+function renderSidebar(route = "/") {
+  mockIPC((cmd) => {
+    if (cmd === "settings_get") {
+      return { uiLang: "zh-CN", outputLang: null, theme: "light", roles: {}, onboardingCompleted: true };
+    }
+    if (cmd === "appearance_get") return DEFAULT_APPEARANCE;
+    if (cmd === "wallpaper_list" || cmd === "task_list" || cmd === "providers_list") return [];
+    if (cmd === "tutor_session_list") return [];
+    return undefined;
+  });
+  renderWithProviders(<AppShell />, { route, path: route });
+  return screen.getByTestId("app-sidebar");
+}
+
+function advanceTime(ms: number) {
+  act(() => {
+    vi.advanceTimersByTime(ms);
+  });
+}
+
+function focusWith(element: HTMLElement, input: "keyboard" | "mouse") {
+  // jsdom doesn't infer the input modality from the previous event.
+  const matches = element.matches.bind(element);
+  const spy = vi.spyOn(element, "matches").mockImplementation((selector) =>
+    selector === ":focus-visible" ? input === "keyboard" : matches(selector),
+  );
+  act(() => element.focus());
+  spy.mockRestore();
+}
+
 describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
   afterEach(() => {
     cleanup();
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
     clearMocks();
     vi.restoreAllMocks();
     window.localStorage?.removeItem("knowstar.sidebarCollapsed");
@@ -68,6 +100,90 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
       configurable: true,
       value: false,
     });
+  });
+
+  it("starts with an icon rail and temporarily expands after 140 ms of mouse hover", () => {
+    vi.useFakeTimers();
+    const sidebar = renderSidebar();
+    expect(sidebar).toHaveAttribute("data-collapsed", "true");
+    expect(sidebar).toHaveClass("w-16");
+    expect(screen.queryByTestId("nav-learning-sublinks")).not.toBeInTheDocument();
+
+    fireEvent.pointerEnter(sidebar, { pointerType: "mouse" });
+    advanceTime(139);
+    expect(sidebar).toHaveAttribute("data-collapsed", "true");
+    advanceTime(1);
+    expect(sidebar).toHaveAttribute("data-collapsed", "false");
+    expect(sidebar).toHaveClass("w-56");
+    expect(sidebar.parentElement).toHaveClass("w-16");
+    expect(screen.getByTestId("nav-learning-sublinks")).toBeInTheDocument();
+    expect(window.localStorage.getItem("knowstar.sidebarCollapsed")).toBeNull();
+
+    fireEvent.pointerLeave(sidebar, { pointerType: "mouse" });
+    expect(sidebar).toHaveAttribute("data-collapsed", "true");
+    expect(sidebar).toHaveClass("w-16");
+    expect(screen.queryByTestId("nav-learning-sublinks")).not.toBeInTheDocument();
+    expect(window.localStorage.getItem("knowstar.sidebarCollapsed")).toBeNull();
+  });
+
+  it("cancels a brief mouse pass and ignores touch hover", () => {
+    vi.useFakeTimers();
+    const sidebar = renderSidebar();
+    fireEvent.pointerEnter(sidebar, { pointerType: "mouse" });
+    advanceTime(70);
+    fireEvent.pointerLeave(sidebar, { pointerType: "mouse" });
+    advanceTime(140);
+    expect(sidebar).toHaveAttribute("data-collapsed", "true");
+
+    fireEvent.pointerEnter(sidebar, { pointerType: "touch" });
+    advanceTime(140);
+    expect(sidebar).toHaveAttribute("data-collapsed", "true");
+    expect(window.localStorage.getItem("knowstar.sidebarCollapsed")).toBeNull();
+  });
+
+  it("previews only for visible keyboard focus and closes on focus exit or Escape", () => {
+    const sidebar = renderSidebar();
+    const toggle = screen.getByTestId("sidebar-collapse-toggle");
+
+    focusWith(toggle, "mouse");
+    expect(sidebar).toHaveClass("w-16");
+    act(() => toggle.blur());
+
+    focusWith(toggle, "keyboard");
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    act(() => screen.getByTestId("topbar-tutor-toggle").focus());
+    expect(sidebar).toHaveClass("w-16");
+
+    focusWith(toggle, "keyboard");
+    const subnav = screen.getByTestId("nav-learning-subnav-toggle");
+    focusWith(subnav, "keyboard");
+    expect(sidebar).toHaveClass("w-56");
+    fireEvent.keyDown(subnav, { key: "Escape" });
+    expect(toggle).toHaveFocus();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(sidebar).toHaveClass("w-16");
+    expect(window.localStorage.getItem("knowstar.sidebarCollapsed")).toBeNull();
+  });
+
+  it("keeps the keyboard preview open for an immediate mouse click inside it", () => {
+    vi.useFakeTimers();
+    const sidebar = renderSidebar();
+    focusWith(screen.getByTestId("sidebar-collapse-toggle"), "keyboard");
+    const subnav = screen.getByTestId("nav-learning-subnav-toggle");
+
+    fireEvent.pointerEnter(sidebar, { pointerType: "mouse" });
+    fireEvent.pointerDown(subnav, { pointerType: "mouse" });
+    focusWith(subnav, "mouse");
+    expect(subnav).toHaveFocus();
+    fireEvent.click(subnav);
+    expect(subnav).toHaveAttribute("aria-expanded", "false");
+    expect(sidebar).toHaveClass("w-56");
+
+    fireEvent.pointerLeave(sidebar, { pointerType: "mouse" });
+    advanceTime(140);
+    expect(sidebar).toHaveClass("w-16");
+    expect(window.localStorage.getItem("knowstar.sidebarCollapsed")).toBeNull();
   });
 
   it("displays active task count on sidebar-tasks-badge, renders topbar quick HUD, and opens TaskDrawer", async () => {
@@ -120,7 +236,7 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(useTaskDrawerStore.getState().isOpen).toBe(true);
   });
 
-  it("toggles sidebar collapse (w-56 <-> w-16), stacks footer vertically, syncs preset polarity, and revokes wallpaper blob URLs", async () => {
+  it("pins the hovered sidebar, restores the compact footer, syncs preset polarity, and revokes wallpaper blob URLs", async () => {
     let settings: AppSettings = {
       uiLang: "zh-CN",
       outputLang: null,
@@ -191,11 +307,23 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     );
 
     const sidebar = screen.getByTestId("app-sidebar");
-    expect(sidebar.className).toContain("w-56");
+    fireEvent.pointerEnter(sidebar, { pointerType: "mouse" });
+    await screen.findByTestId("nav-learning-sublinks");
+    const sidebarToggle = screen.getByTestId("sidebar-collapse-toggle");
+    fireEvent.click(sidebarToggle);
+    fireEvent.pointerLeave(sidebar, { pointerType: "mouse" });
+    expect(sidebar).toHaveClass("w-56");
+    expect(sidebar).toHaveAttribute("data-collapsed", "false");
+    expect(sidebarToggle).toHaveAttribute("aria-pressed", "true");
+    expect(sidebar.parentElement).toHaveClass("w-56");
+    expect(window.localStorage.getItem("knowstar.sidebarCollapsed")).toBe("false");
 
     // Collapse sidebar -> w-16 + vertical footer + compact ModelQuotaCard
-    fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
-    expect(sidebar.className).toContain("w-16");
+    fireEvent.click(sidebarToggle);
+    expect(sidebar).toHaveClass("w-16");
+    expect(sidebar).toHaveAttribute("data-collapsed", "true");
+    expect(sidebarToggle).toHaveAttribute("aria-pressed", "false");
+    expect(window.localStorage.getItem("knowstar.sidebarCollapsed")).toBe("true");
     expect(screen.getByTestId("sidebar-footer").className).toContain("flex-col");
     expect(screen.getByTestId("model-quota-card")).toBeInTheDocument();
     expect(screen.getByTestId("quota-today-cost")).toHaveTextContent("¥0.12");
@@ -380,7 +508,8 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     await waitFor(() => expect(appearance.themePreset).toBe("ios26-frost"));
     expect(appearance.wallpaperId).toBe("aurora-indigo");
 
-    const coursesLink = screen.getByRole("link", { name: /课程/ });
+    fireEvent.pointerEnter(screen.getByTestId("app-sidebar"), { pointerType: "mouse" });
+    const coursesLink = await screen.findByRole("link", { name: "课程" });
     fireEvent.mouseEnter(coursesLink);
     expect(preloadSpy).toHaveBeenCalledWith("/courses");
 
@@ -428,9 +557,11 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     const sidebar = screen.getByTestId("app-sidebar");
     expect(sidebar).toHaveAttribute("data-chrome-layout", "floating");
     expect(sidebar.className).toContain("rounded-2xl");
-    expect(sidebar.className).toContain("w-56");
+    expect(sidebar).toHaveClass("w-16");
     fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
-    expect(sidebar.className).toContain("w-16");
+    expect(sidebar).toHaveClass("w-56");
+    fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
+    expect(sidebar).toHaveClass("w-16");
 
     // R2 + R6: Zen Peek fades main content; pressing Escape while Spotlight is open closes Spotlight first without exiting Zen Peek
     fireEvent.click(screen.getByTestId("topbar-zen-peek-btn"));
@@ -462,25 +593,8 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(screen.getByTitle("切换主题")).toBeInTheDocument();
   });
 
-  it("consolidates sidebar into 4 primary spaces with collapsible Learning Hub sub-links and active route tracking", async () => {
-    mockIPC((cmd) => {
-      if (cmd === "settings_get") {
-        return {
-          uiLang: "zh-CN",
-          outputLang: null,
-          theme: "light",
-          roles: {},
-          onboardingCompleted: true,
-        };
-      }
-      if (cmd === "appearance_get") return DEFAULT_APPEARANCE;
-      if (cmd === "wallpaper_list") return [];
-      if (cmd === "task_list") return [];
-      if (cmd === "providers_list") return [];
-      return undefined;
-    });
-
-    renderWithProviders(<AppShell />, { route: "/plans", path: "/plans" });
+  it("consolidates sidebar into 4 primary spaces with collapsible Learning Hub sub-links and active route tracking", () => {
+    renderSidebar("/plans");
 
     expect(screen.getByTestId("nav-space-home")).toHaveTextContent("首页");
     expect(screen.getByTestId("nav-space-learning")).toHaveTextContent("学习中心");
@@ -493,7 +607,9 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(screen.getByTestId("app-topbar")).toHaveTextContent("学习中心");
     expect(screen.getByTestId("app-topbar")).toHaveTextContent("学习计划");
 
-    // Sub-links are expanded by default and collapsible with persistence
+    // The Learning Hub remembers its own expansion separately from the sidebar.
+    expect(screen.queryByTestId("nav-learning-sublinks")).not.toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
     expect(screen.getByTestId("nav-learning-sublinks")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "课程" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "单文件资料" })).toBeInTheDocument();
@@ -520,25 +636,10 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
   });
 
   it("docks the AI Tutor sidebar to the right of main content via the topbar toggle without an overlay backdrop", async () => {
-    mockIPC((cmd) => {
-      if (cmd === "settings_get") {
-        return {
-          uiLang: "zh-CN",
-          outputLang: null,
-          theme: "light",
-          roles: {},
-          onboardingCompleted: true,
-        };
-      }
-      if (cmd === "appearance_get") return DEFAULT_APPEARANCE;
-      if (cmd === "wallpaper_list") return [];
-      if (cmd === "task_list") return [];
-      if (cmd === "providers_list") return [];
-      if (cmd === "tutor_session_list") return [];
-      return undefined;
-    });
-
-    renderWithProviders(<AppShell />, { route: "/", path: "/" });
+    vi.stubGlobal("innerWidth", 1100);
+    window.localStorage.setItem("knowstar.sidebarCollapsed", "false");
+    const sidebar = renderSidebar();
+    expect(sidebar).toHaveClass("w-56");
 
     const toggleBtn = screen.getByTestId("topbar-tutor-toggle");
     expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
@@ -547,6 +648,8 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     // Open docked right panel from topbar
     fireEvent.click(toggleBtn);
     const panel = await screen.findByTestId("tutor-drawer");
+    expect(sidebar).toHaveClass("w-16");
+    expect(window.localStorage.getItem("knowstar.sidebarCollapsed")).toBe("false");
     expect(toggleBtn).toHaveAttribute("aria-pressed", "true");
     expect(panel).toHaveAttribute("data-docked", "right");
     expect(screen.queryByTestId("tutor-drawer-backdrop")).not.toBeInTheDocument();
@@ -566,5 +669,6 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     fireEvent.click(toggleBtn);
     expect(screen.queryByTestId("tutor-drawer")).not.toBeInTheDocument();
     expect(toggleBtn).toHaveAttribute("aria-pressed", "false");
+    expect(sidebar).toHaveClass("w-56");
   });
 });

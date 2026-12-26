@@ -44,6 +44,24 @@ function baseProps() {
   };
 }
 
+it("keeps the four library destinations available without empty counters or an empty bar", () => {
+  renderWithProviders(
+    <HomeBentoWidgets
+      {...baseProps()}
+      coursesCount={0}
+      materialsCount={0}
+      plansCount={0}
+      artifactsCount={0}
+    />,
+  );
+
+  expect(screen.queryByTestId("bento-library-bar")).not.toBeInTheDocument();
+  expect(screen.getByTestId("bento-widget-libraryTelemetry")).not.toHaveTextContent("0");
+  for (const id of ["courses", "materials", "plans", "artifacts"]) {
+    expect(screen.getByTestId(`bento-library-seg-${id}`)).toBeEnabled();
+  }
+});
+
 describe("HomeBentoWidgets Pomodoro focus telemetry closure", () => {
   afterEach(() => {
     cleanup();

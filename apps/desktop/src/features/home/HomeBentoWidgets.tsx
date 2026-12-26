@@ -62,6 +62,9 @@ export interface HomeBentoWidgetsProps {
 }
 
 const POMODORO_PRESETS: readonly PomodoroPresetMinutes[] = [15, 25, 45] as const;
+const widgetTitle = "flex min-w-0 items-center gap-2 text-sm font-medium text-foreground";
+const metricStyle = "text-[22px] leading-7 font-semibold tracking-tight text-foreground tabular-nums";
+const shortcutStyle = "inline-flex items-center gap-1.5 py-1 text-xs text-muted-foreground transition-colors hover:text-primary-text hover:underline";
 const presetStyle = "inline-flex h-6 flex-1 items-center justify-center rounded-full text-muted-foreground transition-colors enabled:hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default";
 
 function formatCompactTokensLocal(tokens: number): string {
@@ -211,32 +214,36 @@ export function HomeBentoWidgets({
   const ringDashoffset = ringCircumference * (1 - progressPct / 100);
 
   const totalAssets = coursesCount + materialsCount + plansCount + artifactsCount;
-  const pctFor = (n: number) => (totalAssets > 0 ? (n / totalAssets) * 100 : 0);
+  const libraryItems = [
+    { id: "courses", count: coursesCount, to: "/courses", color: "bg-primary/85", label: t("home.bento.librarySegCourses") },
+    { id: "materials", count: materialsCount, to: "/files", color: "bg-sky-700/55 dark:bg-sky-300/60", label: t("home.bento.librarySegMaterials") },
+    { id: "plans", count: plansCount, to: "/plans", color: "bg-teal-700/60 dark:bg-teal-300/60", label: t("home.bento.librarySegPlans") },
+    { id: "artifacts", count: artifactsCount, to: primaryArtifactsHref, color: "bg-violet-600/50 dark:bg-violet-300/65", label: t("home.bento.librarySegArtifacts") },
+  ];
 
   const getWidgetLabel = (id: BentoWidgetId): string => {
     switch (id) {
       case "todayPulse":
-        return t("home.bento.todayPulseTitle", { defaultValue: "今日学习脉搏" });
+        return t("home.bento.todayPulseTitle");
       case "pomodoro":
-        return t("home.bento.pomodoroTitle", { defaultValue: "专注番茄钟" });
+        return t("home.bento.pomodoroTitle");
       case "libraryTelemetry":
-        return t("home.bento.libraryTitle", { defaultValue: "知识资产构成" });
+        return t("home.bento.libraryTitle");
       case "modelQuota":
-        return t("home.bento.quotaTitle", { defaultValue: "AI 网关与用量" });
+        return t("home.bento.quotaTitle");
       case "activePipeline":
-        return t("home.bento.pipelineTitle", { defaultValue: "采集与任务流水线" });
+        return t("home.bento.pipelineTitle");
     }
   };
 
-  const anyWidgetEnabled = BENTO_WIDGET_IDS.some((id) => enabledWidgets[id]);
+  const widgetCount = BENTO_WIDGET_IDS.filter((id) => enabledWidgets[id]).length;
 
   return (
     <section className="@container/widgets min-w-0 space-y-3">
-      {/* p5 Segmented Capsule Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2">
+      <div className="flex flex-wrap items-center justify-between gap-2 border-b border-foreground/8">
         <div
           role="group"
-          className="ks-glass-chrome inline-flex items-center gap-1 rounded-full border p-1 text-xs"
+          className="inline-flex items-center gap-6 text-sm"
         >
           <button
             type="button"
@@ -244,15 +251,15 @@ export function HomeBentoWidgets({
             aria-pressed={widgetStyle === "bento"}
             onClick={() => setWidgetStyle("bento")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition-colors",
+              "-mb-px inline-flex items-center gap-1.5 border-b-2 py-2.5 font-medium transition-colors",
               widgetStyle === "bento"
-                ? "ks-glass-pill text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
+                ? "border-primary text-primary-text"
+                : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
-            <LayoutGrid className="size-3.5 text-primary" />
+            <LayoutGrid className="size-3.5" />
             <span>
-              {t("home.bento.toolbarModeBento", { defaultValue: "Bento 小组件" })}
+              {t("home.bento.toolbarModeBento", { defaultValue: "学习概览" })}
             </span>
           </button>
 
@@ -262,10 +269,10 @@ export function HomeBentoWidgets({
             aria-pressed={widgetStyle === "classic"}
             onClick={() => setWidgetStyle("classic")}
             className={cn(
-              "inline-flex items-center gap-1.5 rounded-full px-3 py-1 font-medium transition-colors",
+              "-mb-px inline-flex items-center gap-1.5 border-b-2 py-2.5 font-medium transition-colors",
               widgetStyle === "classic"
-                ? "ks-glass-pill text-foreground shadow-xs"
-                : "text-muted-foreground hover:text-foreground",
+                ? "border-primary text-primary-text"
+                : "border-transparent text-muted-foreground hover:text-foreground",
             )}
           >
             <Rows3 className="size-3.5" />
@@ -281,7 +288,7 @@ export function HomeBentoWidgets({
             data-testid="home-bento-customize-btn"
             aria-expanded={customizeOpen}
             onClick={() => setCustomizeOpen((prev) => !prev)}
-            className="ks-glass-chrome inline-flex items-center gap-1.5 rounded-full border px-3 py-1.5 text-xs font-medium text-foreground/90 transition-colors hover:border-primary/40 hover:text-foreground"
+            className="inline-flex items-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/6 hover:text-foreground"
           >
             <SlidersHorizontal className="size-3.5 text-muted-foreground" />
             <span>
@@ -333,75 +340,53 @@ export function HomeBentoWidgets({
       </div>
 
       {/* The docked tutor and navigation both reduce the space available here. */}
-      {widgetStyle === "bento" && anyWidgetEnabled && (
+      {widgetStyle === "bento" && widgetCount > 0 && (
         <div
           data-testid="home-bento-grid"
-          className="grid gap-3.5 @min-[480px]/widgets:grid-cols-2 @min-[864px]/widgets:grid-cols-3"
+          className="grid gap-x-10 gap-y-4 py-2 @min-[560px]/widgets:grid-cols-2 @min-[864px]/widgets:grid-cols-3"
         >
           {/* 1. Today's Study Pulse (SVG Progress Ring) */}
           {enabledWidgets.todayPulse && (
             <div
               data-testid="bento-widget-todayPulse"
-              className="ks-glass-surface flex min-w-0 flex-col justify-between gap-3 rounded-2xl border p-4"
+              className="flex min-w-0 flex-col gap-2 py-2"
             >
-              <div className="flex items-center gap-2.5">
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-600 dark:text-emerald-400">
-                  <Activity className="size-4" />
-                </div>
-                <span className="text-[13px] leading-5 font-medium text-foreground">
-                  {t("home.bento.todayPulseTitle", {
-                    defaultValue: "今日学习脉搏",
-                  })}
-                </span>
+              <div className={widgetTitle}>
+                <Activity className="size-4 shrink-0 text-muted-foreground" />
+                {getWidgetLabel("todayPulse")}
               </div>
-
-              <div className="flex items-center justify-between gap-3">
-                <div className="min-w-0 space-y-0.5">
-                  <div className="text-2xl font-bold tracking-tight tabular-nums text-emerald-600 dark:text-emerald-400">
-                    {progressPct}%
+              {totalTodayCount > 0 ? (
+                <div className="flex items-center justify-between gap-3">
+                  <div className="min-w-0 space-y-1">
+                    <div className={metricStyle}>{progressPct}%</div>
+                    <div className="text-[13px] leading-5 text-muted-foreground tabular-nums">
+                      {t("home.bento.todayPulseSub", { done: completedTodayCount, total: totalTodayCount })}
+                    </div>
                   </div>
-                  <div className="text-xs leading-5 text-muted-foreground tabular-nums">
-                    {totalTodayCount > 0
-                      ? t("home.bento.todayPulseSub", {
-                          done: completedTodayCount,
-                          total: totalTodayCount,
-                          defaultValue: "已完成 {{done}} / {{total}} 项排程",
-                        })
-                      : t("home.bento.todayPulseIdle", {
-                          defaultValue: "今日暂无排程任务",
-                        })}
-                  </div>
+                  <svg
+                    viewBox="0 0 48 48"
+                    data-testid="bento-today-pulse-ring"
+                    aria-hidden="true"
+                    className="size-12 shrink-0 -rotate-90"
+                  >
+                    <circle cx="24" cy="24" r={ringRadius} fill="none" stroke="currentColor" strokeWidth="4" className="text-foreground/8" />
+                    <circle
+                      cx="24"
+                      cy="24"
+                      r={ringRadius}
+                      fill="none"
+                      stroke="currentColor"
+                      strokeWidth="4"
+                      strokeLinecap="round"
+                      strokeDasharray={ringCircumference.toFixed(2)}
+                      strokeDashoffset={ringDashoffset.toFixed(2)}
+                      className="text-primary/80 motion-safe:transition-[stroke-dashoffset] motion-safe:duration-300"
+                    />
+                  </svg>
                 </div>
-
-                <svg
-                  viewBox="0 0 48 48"
-                  data-testid="bento-today-pulse-ring"
-                  aria-hidden="true"
-                  className="size-12 shrink-0 -rotate-90"
-                >
-                  <circle
-                    cx="24"
-                    cy="24"
-                    r={ringRadius}
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="4.5"
-                    className="text-muted/60"
-                  />
-                  <circle
-                    cx="24"
-                    cy="24"
-                    r={ringRadius}
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="4.5"
-                    strokeLinecap="round"
-                    strokeDasharray={ringCircumference.toFixed(2)}
-                    strokeDashoffset={ringDashoffset.toFixed(2)}
-                    className="text-emerald-500 transition-all duration-300"
-                  />
-                </svg>
-              </div>
+              ) : (
+                <p className="text-[13px] leading-5 text-muted-foreground">{t("home.bento.todayPulseIdle")}</p>
+              )}
 
               {dueReviewCardsCount > 0 && (
                 <div className="pt-0.5">
@@ -409,9 +394,9 @@ export function HomeBentoWidgets({
                     type="button"
                     data-testid="bento-due-reviews-btn"
                     onClick={() => navigate(primaryReviewHref)}
-                    className="ks-glass-pill inline-flex max-w-full items-center gap-1.5 rounded-full border border-emerald-500/35 bg-emerald-500/10 px-2.5 py-1 text-[11px] font-medium text-emerald-700 transition-colors hover:border-emerald-500/55 hover:bg-emerald-500/18 dark:text-emerald-300"
+                    className="inline-flex max-w-full items-center gap-1.5 text-[13px] font-medium text-primary-text underline-offset-4 hover:underline"
                   >
-                    <span className="size-1.5 shrink-0 rounded-full bg-emerald-500" />
+                    <span className="size-1.5 shrink-0 rounded-full bg-primary" />
                     <span className="text-balance tabular-nums">
                       {t("home.bento.dueReviewsAction", {
                         count: dueReviewCardsCount,
@@ -428,14 +413,17 @@ export function HomeBentoWidgets({
           {enabledWidgets.pomodoro && (
             <div
               data-testid="bento-widget-pomodoro"
-              className="ks-glass-surface @container/timer flex min-w-0 flex-col justify-between gap-2.5 rounded-2xl border p-4"
+              className={cn(
+                "@container/timer flex min-w-0 flex-col gap-3 py-2",
+                widgetCount === BENTO_WIDGET_IDS.length && "@min-[864px]/widgets:col-start-2 @min-[864px]/widgets:row-span-2 @min-[864px]/widgets:row-start-1",
+              )}
             >
-              <div className="flex items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+              <div className="flex h-5 items-center justify-between gap-2">
+                <div className={widgetTitle}>
+                  <div className="shrink-0 text-muted-foreground">
                     {pomodoro.phase === "break" ? <Coffee className="size-4" /> : <Timer className="size-4" />}
                   </div>
-                  <span className="truncate text-[13px] leading-5 font-medium text-foreground">
+                  <span className="truncate">
                     {t("home.bento.pomodoroTitle")}
                   </span>
                 </div>
@@ -453,7 +441,7 @@ export function HomeBentoWidgets({
               <div
                 role="group"
                 aria-label={t("home.bento.pomodoroMode")}
-                className="flex min-w-0 items-center gap-0.5 rounded-full bg-muted/60 p-0.5 text-[11px] font-medium tabular-nums"
+                className="flex min-w-0 items-center gap-0.5 rounded-full bg-foreground/5 p-1 text-xs font-medium tabular-nums"
               >
                 {POMODORO_PRESETS.map((mins) => {
                   const selected = pomodoro.phase === "focus" && pomodoro.presetMinutes === mins;
@@ -466,7 +454,7 @@ export function HomeBentoWidgets({
                       aria-pressed={selected}
                       disabled={timerLocked}
                       onClick={() => selectPomodoroPreset(mins)}
-                      className={cn(presetStyle, selected && "ks-glass-pill text-primary shadow-xs")}
+                      className={cn(presetStyle, selected && "bg-background font-medium text-primary-text dark:bg-primary/18")}
                     >
                       {mins}m
                     </button>
@@ -482,7 +470,7 @@ export function HomeBentoWidgets({
                   className={cn(
                     presetStyle,
                     "gap-1",
-                    pomodoro.phase === "break" && "ks-glass-pill text-primary shadow-xs",
+                    pomodoro.phase === "break" && "bg-background font-medium text-primary-text dark:bg-primary/18",
                   )}
                 >
                   <Coffee className="size-3.5" />
@@ -498,27 +486,31 @@ export function HomeBentoWidgets({
               <div>
                 <div
                   data-testid="pomodoro-sessions-today"
-                  className="text-xs leading-5 text-muted-foreground tabular-nums"
+                  className="flex flex-wrap gap-x-2 text-xs leading-5 text-muted-foreground tabular-nums"
                   aria-live="polite"
                 >
                   {pomodoro.status === "completed" && (
-                    <>{pomodoro.phase === "focus" ? t("home.bento.pomodoroDone") : t("home.bento.pomodoroBreakDone")} · </>
+                    <span>{pomodoro.phase === "focus" ? t("home.bento.pomodoroDone") : t("home.bento.pomodoroBreakDone")}</span>
                   )}
-                  {t("home.bento.pomodoroSessions", { count: todayCompletedSessions })}
+                  {todayCompletedSessions > 0 && (
+                    <span>{t("home.bento.pomodoroSessions", { count: todayCompletedSessions })}</span>
+                  )}
                 </div>
-                <div
-                  data-testid="pomodoro-focus-telemetry"
-                  className="flex items-center gap-1 text-xs leading-5 font-medium text-amber-700 tabular-nums dark:text-amber-300"
-                >
-                  <Flame className="size-3 shrink-0 text-amber-500" />
-                  <span>
-                    {t("home.bento.focusStreakSummary", {
-                      minutes: todayFocusMinutes,
-                      days: focusStreakDays,
-                      defaultValue: "今日专注 {{minutes}} 分钟 · 连续 {{days}} 天",
-                    })}
-                  </span>
-                </div>
+                {(todayFocusMinutes > 0 || focusStreakDays > 0) && (
+                  <div
+                    data-testid="pomodoro-focus-telemetry"
+                    className="flex items-center gap-1 text-xs leading-5 text-muted-foreground tabular-nums"
+                  >
+                    {focusStreakDays > 0 && <Flame className="size-3 shrink-0" />}
+                    <span>
+                      {t("home.bento.focusStreakSummary", {
+                        minutes: todayFocusMinutes,
+                        days: focusStreakDays,
+                        defaultValue: "今日专注 {{minutes}} 分钟 · 连续 {{days}} 天",
+                      })}
+                    </span>
+                  </div>
+                )}
               </div>
 
               {pendingCompletionMinutes !== null && (
@@ -559,7 +551,7 @@ export function HomeBentoWidgets({
                       title={nextIncompleteTask?.title}
                       disabled={checkOffTaskMutation.isPending}
                       onClick={handleLogAndCheckOffTodayTask}
-                      className="ks-glass-pill inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 transition-colors hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-100"
+                      className="inline-flex max-w-full items-center gap-1 rounded-full border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-900 transition-colors hover:bg-emerald-500/25 disabled:opacity-50 dark:text-emerald-100"
                     >
                       <CheckCircle2 className="size-3 shrink-0" />
                       <span className="truncate">
@@ -603,243 +595,101 @@ export function HomeBentoWidgets({
             </div>
           )}
 
-          {/* 3. Knowledge Library Telemetry & Stacked Composition Bar */}
           {enabledWidgets.libraryTelemetry && (
-            <div
-              data-testid="bento-widget-libraryTelemetry"
-              className="ks-glass-surface flex min-w-0 flex-col justify-between gap-3 rounded-2xl border p-4"
-            >
-              <div className="flex items-center gap-2.5">
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sky-500/15 text-sky-600 dark:text-sky-400">
-                  <Layers className="size-4" />
-                </div>
-                <span className="text-[13px] leading-5 font-medium text-foreground">
-                  {t("home.bento.libraryTitle", {
-                    defaultValue: "知识资产构成",
-                  })}
-                </span>
+            <div data-testid="bento-widget-libraryTelemetry" className="flex min-w-0 flex-col gap-2 py-2">
+              <div className={widgetTitle}>
+                <Layers className="size-4 shrink-0 text-muted-foreground" />
+                {getWidgetLabel("libraryTelemetry")}
+                {totalAssets > 0 && (
+                  <span className="ml-auto text-xs font-normal text-muted-foreground tabular-nums">
+                    {totalAssets} {t("home.bento.libraryTotalUnit")}
+                  </span>
+                )}
               </div>
-
-              <div className="space-y-2">
-                <div className="flex items-baseline gap-1.5">
-                  <span className="text-2xl font-bold tracking-tight tabular-nums text-sky-600 dark:text-sky-400">
-                    {totalAssets}
-                  </span>
-                  <span className="text-xs text-muted-foreground">
-                    {t("home.bento.libraryTotalUnit", { defaultValue: "项资产" })}
-                  </span>
-                </div>
-
+              {totalAssets > 0 && (
                 <div
                   data-testid="bento-library-bar"
-                  className="flex h-2 w-full overflow-hidden rounded-full bg-muted/60"
+                  aria-hidden="true"
+                  className="mt-1 flex h-1 w-full overflow-hidden rounded-full"
                 >
-                  {coursesCount > 0 && (
-                    <div
-                      className="h-full bg-sky-500"
-                      style={{ width: `${pctFor(coursesCount)}%` }}
-                    />
-                  )}
-                  {materialsCount > 0 && (
-                    <div
-                      className="h-full bg-indigo-500"
-                      style={{ width: `${pctFor(materialsCount)}%` }}
-                    />
-                  )}
-                  {plansCount > 0 && (
-                    <div
-                      className="h-full bg-emerald-500"
-                      style={{ width: `${pctFor(plansCount)}%` }}
-                    />
-                  )}
-                  {artifactsCount > 0 && (
-                    <div
-                      className="h-full bg-purple-500"
-                      style={{ width: `${pctFor(artifactsCount)}%` }}
-                    />
-                  )}
+                  {libraryItems.map(({ id, count, color }) => (
+                    <div key={id} className={color} style={{ width: `${(count / totalAssets) * 100}%` }} />
+                  ))}
                 </div>
-
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground tabular-nums">
+              )}
+              <div className="flex flex-wrap items-center gap-x-3.5 gap-y-1 tabular-nums">
+                {libraryItems.map(({ id, to, label, color, count }) => (
                   <button
+                    key={id}
                     type="button"
-                    data-testid="bento-library-seg-courses"
-                    onClick={() => navigate("/courses")}
-                    className="inline-flex items-center gap-1 transition-colors hover:text-foreground hover:underline"
+                    data-testid={`bento-library-seg-${id}`}
+                    onClick={() => navigate(to)}
+                    className={shortcutStyle}
                   >
-                    <span className="size-1.5 rounded-full bg-sky-500" />
-                    {t("home.bento.librarySegCourses", {
-                      count: coursesCount,
-                      defaultValue: "课程 {{count}}",
-                    })}
+                    {count > 0 && <span className={cn("size-1.5 rounded-full", color)} />}
+                    {label}{count > 0 && ` ${count}`}
                   </button>
-                  <button
-                    type="button"
-                    data-testid="bento-library-seg-materials"
-                    onClick={() => navigate("/files")}
-                    className="inline-flex items-center gap-1 transition-colors hover:text-foreground hover:underline"
-                  >
-                    <span className="size-1.5 rounded-full bg-indigo-500" />
-                    {t("home.bento.librarySegMaterials", {
-                      count: materialsCount,
-                      defaultValue: "资料 {{count}}",
-                    })}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="bento-library-seg-plans"
-                    onClick={() => navigate("/plans")}
-                    className="inline-flex items-center gap-1 transition-colors hover:text-foreground hover:underline"
-                  >
-                    <span className="size-1.5 rounded-full bg-emerald-500" />
-                    {t("home.bento.librarySegPlans", {
-                      count: plansCount,
-                      defaultValue: "计划 {{count}}",
-                    })}
-                  </button>
-                  <button
-                    type="button"
-                    data-testid="bento-library-seg-artifacts"
-                    onClick={() => navigate(primaryArtifactsHref)}
-                    className="inline-flex items-center gap-1 transition-colors hover:text-foreground hover:underline"
-                  >
-                    <span className="size-1.5 rounded-full bg-purple-500" />
-                    {t("home.bento.librarySegArtifacts", {
-                      count: artifactsCount,
-                      defaultValue: "文档 {{count}}",
-                    })}
-                  </button>
-                </div>
+                ))}
               </div>
             </div>
           )}
 
-          {/* 4. AI Gateway & Model Quota Tile */}
           {enabledWidgets.modelQuota && (
-            <div
-              data-testid="bento-widget-modelQuota"
-              className="ks-glass-surface flex min-w-0 flex-col justify-between gap-3 rounded-2xl border p-4"
-            >
+            <div data-testid="bento-widget-modelQuota" className="flex min-w-0 flex-col gap-2 py-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex min-w-0 items-center gap-2.5">
-                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-purple-500/15 text-purple-600 dark:text-purple-400">
-                    <Cpu className="size-4" />
-                  </div>
-                  <span className="text-[13px] leading-5 font-medium text-foreground">
-                    {t("home.bento.quotaTitle", { defaultValue: "AI 网关与用量" })}
-                  </span>
+                <div className={widgetTitle}>
+                  <Cpu className="size-4 shrink-0 text-muted-foreground" />
+                  {getWidgetLabel("modelQuota")}
                 </div>
-
                 <button
                   type="button"
                   data-testid="bento-quota-settings-btn"
                   title={providerSummaryLabel}
                   onClick={() => navigate("/settings?tab=models")}
-                  className="ks-glass-pill max-w-[140px] shrink-0 truncate rounded-full border px-2.5 py-0.5 text-[11px] font-medium text-foreground/85 transition-colors hover:border-purple-500/45 hover:text-foreground"
+                  className="max-w-[140px] truncate text-xs text-muted-foreground hover:text-foreground hover:underline"
                 >
                   {providerSummaryLabel}
                 </button>
               </div>
-
-              <div className="space-y-0.5">
-                <div className="text-2xl font-bold tracking-tight tabular-nums text-purple-600 dark:text-purple-400">
-                  {formatCompactTokensLocal(todayTokens)}
-                </div>
-                <div className="flex flex-wrap items-center justify-between gap-1 text-xs text-muted-foreground tabular-nums">
-                  <span>
-                    {t("home.bento.quotaTodayTokens", {
-                      tokens: formatCompactTokensLocal(todayTokens),
-                      defaultValue: "今日 {{tokens}} Tokens",
-                    })}
-                  </span>
-                  <span>
-                    {t("home.bento.quotaCalls", {
-                      count: totalRequests,
-                      defaultValue: "累计 {{count}} 次调用",
-                    })}
-                  </span>
-                </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[13px] leading-5 text-muted-foreground tabular-nums">
+                {totalRequests > 0 || todayTokens > 0 ? (
+                  <>
+                    <span>{t("home.bento.quotaTodayTokens", { tokens: formatCompactTokensLocal(todayTokens) })}</span>
+                    <span>{t("home.bento.quotaCalls", { count: totalRequests })}</span>
+                  </>
+                ) : (
+                  <span>{t("home.bento.quotaIdle")}</span>
+                )}
               </div>
             </div>
           )}
 
-          {/* 5. Active Ingest & Background Task Pipeline */}
           {enabledWidgets.activePipeline && (
-            <div
-              data-testid="bento-widget-activePipeline"
-              className="ks-glass-surface flex min-w-0 flex-col justify-between gap-3 rounded-2xl border p-4"
-            >
-              <div className="flex items-center gap-2.5">
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-cyan-500/15 text-cyan-600 dark:text-cyan-400">
-                  <Workflow className="size-4" />
+            <div data-testid="bento-widget-activePipeline" className="flex min-w-0 flex-col gap-2 py-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className={widgetTitle}>
+                  <Workflow className="size-4 shrink-0 text-muted-foreground" />
+                  {getWidgetLabel("activePipeline")}
                 </div>
-                <span className="text-[13px] leading-5 font-medium text-foreground">
-                  {t("home.bento.pipelineTitle", {
-                    defaultValue: "采集与任务流水线",
-                  })}
+                <span className={cn("text-xs tabular-nums", activeTaskCount > 0 ? "text-primary-text" : "text-muted-foreground")}>
+                  {activeTaskCount > 0
+                    ? t("home.bento.pipelineActive", { count: activeTaskCount })
+                    : t("home.bento.pipelineIdle")}
                 </span>
               </div>
-
-              <div className="space-y-2.5">
-                <div className="flex items-baseline gap-2">
-                  <span className="text-2xl font-bold tracking-tight tabular-nums text-cyan-600 dark:text-cyan-400">
-                    {activeTaskCount}
-                  </span>
-                  <span className="text-xs leading-5 text-muted-foreground">
-                    {activeTaskCount > 0
-                      ? t("home.bento.pipelineActive", {
-                          count: activeTaskCount,
-                          defaultValue: "{{count}} 个任务运行中",
-                        })
-                      : t("home.bento.pipelineIdle", {
-                          defaultValue: "流水线空闲就绪",
-                        })}
-                  </span>
-                </div>
-
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <button
-                    type="button"
-                    data-testid="bento-pipeline-clip-btn"
-                    onClick={onOpenQuickClip}
-                    className="ks-glass-pill inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium text-foreground/90 transition-colors hover:border-cyan-500/45"
-                  >
-                    <Scissors className="size-3 text-cyan-500" />
-                    <span>
-                      {t("home.bento.pipelineClipBtn", {
-                        defaultValue: "网页剪藏",
-                      })}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    data-testid="bento-pipeline-obsidian-btn"
-                    onClick={onOpenObsidianSync}
-                    className="ks-glass-pill inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium text-foreground/90 transition-colors hover:border-cyan-500/45"
-                  >
-                    <FolderSync className="size-3 text-purple-500" />
-                    <span>
-                      {t("home.bento.pipelineObsidianBtn", {
-                        defaultValue: "Obsidian 同步",
-                      })}
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    data-testid="bento-pipeline-tasks-btn"
-                    onClick={onOpenTaskDrawer}
-                    className="ks-glass-pill inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-medium text-foreground/90 transition-colors hover:border-cyan-500/45"
-                  >
-                    <ListChecks className="size-3 text-emerald-500" />
-                    <span>
-                      {t("home.bento.pipelineTasksBtn", {
-                        defaultValue: "任务队列",
-                      })}
-                    </span>
-                  </button>
-                </div>
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1">
+                <button type="button" data-testid="bento-pipeline-clip-btn" onClick={onOpenQuickClip} className={shortcutStyle}>
+                  <Scissors className="size-3.5" />
+                  {t("home.bento.pipelineClipBtn")}
+                </button>
+                <button type="button" data-testid="bento-pipeline-obsidian-btn" onClick={onOpenObsidianSync} className={shortcutStyle}>
+                  <FolderSync className="size-3.5" />
+                  {t("home.bento.pipelineObsidianBtn")}
+                </button>
+                <button type="button" data-testid="bento-pipeline-tasks-btn" onClick={onOpenTaskDrawer} className={shortcutStyle}>
+                  <ListChecks className="size-3.5" />
+                  {t("home.bento.pipelineTasksBtn")}
+                </button>
               </div>
             </div>
           )}

@@ -58,7 +58,7 @@ export function PomodoroControls({ timer, compact, onStartFocus }: PomodoroContr
             data-testid={`${prefix}-countdown`}
             className={cn(
               "font-semibold leading-none tracking-[-0.04em] text-foreground tabular-nums",
-              compact ? "text-[36px]" : "text-[30px]",
+              compact ? "text-[36px]" : "text-[28px] font-medium",
             )}
           >
             {formattedClock}
@@ -91,7 +91,7 @@ export function PomodoroControls({ timer, compact, onStartFocus }: PomodoroContr
             aria-label={t("home.bento.pomodoroReset")}
             title={t("home.bento.pomodoroReset")}
             onClick={resetPomodoro}
-            className={cn(buttonStyle, "size-8 border border-border/80 text-muted-foreground hover:bg-muted hover:text-foreground")}
+            className={cn(buttonStyle, "size-8 text-muted-foreground hover:bg-foreground/6 hover:text-foreground")}
           >
             <RotateCcw className="size-3.5" />
           </button>
@@ -102,7 +102,7 @@ export function PomodoroControls({ timer, compact, onStartFocus }: PomodoroContr
         aria-label={t("home.bento.pomodoroProgress")}
         aria-valuenow={Math.round(progressPct)}
         aria-valuetext={formattedClock}
-        className="pointer-events-none h-1 shrink-0 overflow-hidden rounded-full bg-primary/15"
+        className="pointer-events-none h-1 shrink-0 overflow-hidden rounded-full bg-primary/10"
       >
         <div
           className={cn(

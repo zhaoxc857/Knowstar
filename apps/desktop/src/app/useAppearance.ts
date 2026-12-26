@@ -211,6 +211,19 @@ function clamp(value: number, min: number, max: number, fallback: number): numbe
   return Math.min(Math.max(value, min), max);
 }
 
+// Compare black and white against the custom fill, independently of the window theme.
+function accentForeground(hex: string): string {
+  function linearChannel(offset: number) {
+    const channel = parseInt(hex.slice(offset, offset + 2), 16) / 255;
+    return channel <= 0.04045 ? channel / 12.92 : ((channel + 0.055) / 1.055) ** 2.4;
+  }
+  const luminance =
+    0.2126 * linearChannel(1) + 0.7152 * linearChannel(3) + 0.0722 * linearChannel(5);
+  const contrastBlack = (luminance + 0.05) / 0.05;
+  const contrastWhite = 1.05 / (luminance + 0.05);
+  return contrastBlack > contrastWhite ? "#000000" : "#ffffff";
+}
+
 export function applyAppearanceToDocument(appearance: AppearanceSettings): void {
   if (typeof document === "undefined") return;
   const root = document.documentElement;
@@ -239,9 +252,11 @@ export function applyAppearanceToDocument(appearance: AppearanceSettings): void 
   const accent = appearance.accentColor?.trim();
   if (accent && /^#[0-9a-fA-F]{6}$/.test(accent)) {
     root.style.setProperty("--primary", accent);
-    root.style.setProperty("--ring", accent);
+    root.style.setProperty("--primary-foreground", accentForeground(accent));
+    root.style.setProperty("--ring", "color-mix(in oklab, var(--primary) 55%, var(--foreground))");
   } else {
     root.style.removeProperty("--primary");
+    root.style.removeProperty("--primary-foreground");
     root.style.removeProperty("--ring");
   }
 

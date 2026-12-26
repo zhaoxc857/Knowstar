@@ -28,6 +28,9 @@ describe("M0 Baseline Frontend E2E", () => {
     renderApp("/");
 
     expect(await screen.findByText("今日任务")).toBeInTheDocument();
+    const sidebar = await screen.findByTestId("app-sidebar");
+    fireEvent.pointerEnter(sidebar, { pointerType: "mouse" });
+    await screen.findByTestId("nav-learning-sublinks");
     expect(screen.getByRole("link", { name: "课程" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "学习计划" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "Skills" })).toBeInTheDocument();

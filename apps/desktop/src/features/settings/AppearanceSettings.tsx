@@ -440,7 +440,7 @@ export function AppearanceSettings() {
             </div>
 
             {wallpapers.length === 0 ? (
-              <p className="ks-glass-surface rounded-xl border border-dashed p-3 text-xs text-muted-foreground">
+              <p className="py-3 text-xs text-muted-foreground">
                 {t("settings.appearance.noLocalWallpapers")}
               </p>
             ) : (
@@ -592,7 +592,7 @@ export function AppearanceSettings() {
             <div
               role="status"
               data-testid="appearance-workshop-loading"
-              className="ks-glass-surface flex items-center justify-center gap-2 rounded-xl border border-dashed p-4 text-xs text-muted-foreground"
+              className="flex items-center justify-center gap-2 py-4 text-xs text-muted-foreground"
             >
               <Loader2 className="size-3.5 animate-spin text-primary" />
               <span>{t("settings.appearance.workshop.scanning")}</span>
@@ -600,7 +600,7 @@ export function AppearanceSettings() {
           ) : workshopItems.length === 0 ? (
             <p
               data-testid="appearance-workshop-empty"
-              className="ks-glass-surface rounded-xl border border-dashed p-4 text-center text-xs text-muted-foreground"
+              className="py-4 text-center text-xs text-muted-foreground"
             >
               {t("settings.appearance.workshop.empty")}
             </p>

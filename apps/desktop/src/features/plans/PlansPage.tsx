@@ -246,15 +246,47 @@ export function PlansPage() {
   }, [courseMap, coursesQuery.data, planFilter, plans]);
 
   return (
-    <div className="space-y-6">
+    <div className="@container/plans min-w-0 space-y-5">
       <LearningSpaceTabs activeTab="plans" />
       <PageHeader
         title={t("plans.title")}
+        meta={
+          widgetStyle === "bento" && plans.length > 0 && (
+            <dl
+              data-testid="plans-bento-kpis"
+              className="flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-muted-foreground"
+            >
+              <div data-testid="plans-kpi-total" className="inline-flex items-center gap-1.5">
+                <dt className="inline-flex items-center gap-1.5">
+                  <CalendarCheck aria-hidden="true" className="size-3.5" />
+                  {t("plans.kpi.totalPlans", { defaultValue: "计划总数" })}
+                </dt>
+                <dd className="font-medium text-foreground tabular-nums">{plans.length}</dd>
+              </div>
+              <div data-testid="plans-kpi-materials" className="inline-flex items-center gap-1.5">
+                <dt className="inline-flex items-center gap-1.5">
+                  <FileText aria-hidden="true" className="size-3.5" />
+                  {t("plans.kpi.linkedMaterials", { defaultValue: "覆盖资料" })}
+                </dt>
+                <dd className="font-medium text-foreground tabular-nums">{linkedMaterialsTotal}</dd>
+              </div>
+              <div data-testid="plans-kpi-deadlines" className="inline-flex items-center gap-1.5">
+                <dt className="inline-flex items-center gap-1.5">
+                  <Clock aria-hidden="true" className="size-3.5" />
+                  {t("plans.kpi.withDeadline", { defaultValue: "设定截止日" })}
+                </dt>
+                <dd className="font-medium text-foreground tabular-nums">{deadlineCount}</dd>
+              </div>
+            </dl>
+          )
+        }
         actions={
-          <Button type="button" size="sm" onClick={startNew}>
-            <Plus className="size-4" />
-            {t("plans.createTitle")}
-          </Button>
+          plans.length > 0 && (
+            <Button type="button" size="sm" onClick={startNew}>
+              <Plus className="size-4" />
+              {t("plans.createTitle")}
+            </Button>
+          )
         }
       />
 
@@ -277,7 +309,7 @@ export function PlansPage() {
           </CardHeader>
           <CardContent>
             <form onSubmit={handleSubmit} className="space-y-4">
-              <div className="grid gap-4 md:grid-cols-2">
+              <div className="grid gap-4 @min-[680px]/plans:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label htmlFor="plan-title">{t("plans.planTitle")}</Label>
                   <Input
@@ -387,110 +419,54 @@ export function PlansPage() {
           {errorText(plansQuery.error)}
         </div>
       ) : plans.length === 0 ? (
-        <EmptyState
-          icon={CalendarCheck}
-          title={t("plans.empty")}
-          description={t("plans.emptyDesc")}
-          action={
-            <Button type="button" size="sm" onClick={startNew}>
-              <Plus className="size-4" />
-              {t("plans.createTitle")}
-            </Button>
-          }
-          extra={
-            <div className="mt-2 flex w-full flex-col items-center gap-2.5 border-t border-border/50 pt-4">
-              <p className="text-xs font-medium text-foreground/70">
-                {t("plans.templates.heading", {
-                  defaultValue: "或者从预设模板一键开启：",
-                })}
-              </p>
-              <div className="flex flex-wrap items-center justify-center gap-2">
-                <button
-                  type="button"
-                  data-testid="plan-template-sprint7d"
-                  onClick={() => applyTemplate("sprint7d")}
-                  className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
-                >
-                  <Flame className="size-3.5 text-amber-500" />
-                  {t("plans.templates.sprint7dTitle", { defaultValue: "7天考前冲刺" })}
-                </button>
-                <button
-                  type="button"
-                  data-testid="plan-template-chapter14d"
-                  onClick={() => applyTemplate("chapter14d")}
-                  className="ks-glass-pill inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-medium text-foreground transition-colors hover:border-primary/40 hover:bg-primary/10 hover:text-primary"
-                >
-                  <Layers className="size-3.5 text-sky-500" />
-                  {t("plans.templates.chapter14dTitle", { defaultValue: "章节循序精学" })}
-                </button>
+        !editing && (
+          <EmptyState
+            icon={CalendarCheck}
+            title={t("plans.empty")}
+            description={t("plans.emptyDesc")}
+            action={
+              <Button type="button" size="sm" onClick={startNew}>
+                <Plus className="size-4" />
+                {t("plans.createTitle")}
+              </Button>
+            }
+            extra={
+              <div className="mt-2 flex w-full flex-col items-center gap-2.5 border-t border-border/50 pt-4">
+                <p className="text-xs font-medium text-foreground/70">
+                  {t("plans.templates.heading", {
+                    defaultValue: "或者从预设模板一键开启：",
+                  })}
+                </p>
+                <div className="flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    data-testid="plan-template-sprint7d"
+                    onClick={() => applyTemplate("sprint7d")}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-foreground/6 hover:text-primary-text"
+                  >
+                    <Flame className="size-3.5 text-amber-500" />
+                    {t("plans.templates.sprint7dTitle", { defaultValue: "7天考前冲刺" })}
+                  </button>
+                  <button
+                    type="button"
+                    data-testid="plan-template-chapter14d"
+                    onClick={() => applyTemplate("chapter14d")}
+                    className="inline-flex items-center gap-1.5 rounded-lg px-3 py-2 text-sm font-medium text-foreground transition-colors hover:bg-foreground/6 hover:text-primary-text"
+                  >
+                    <Layers className="size-3.5 text-sky-500" />
+                    {t("plans.templates.chapter14dTitle", { defaultValue: "章节循序精学" })}
+                  </button>
+                </div>
               </div>
-            </div>
-          }
-        />
+            }
+          />
+        )
       ) : (
         <div className="space-y-4">
-          {widgetStyle === "bento" && (
-            <div
-              data-testid="plans-bento-kpis"
-              className="grid gap-3 sm:grid-cols-3"
-            >
-              <div
-                data-testid="plans-kpi-total"
-                className="ks-glass-surface flex items-center justify-between gap-3 rounded-2xl border p-4"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="text-xs font-medium text-muted-foreground">
-                    {t("plans.kpi.totalPlans", { defaultValue: "计划总数" })}
-                  </div>
-                  <div className="text-2xl font-bold tracking-tight text-foreground tabular-nums">
-                    {plans.length}
-                  </div>
-                </div>
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/14 text-primary">
-                  <CalendarCheck className="size-4" />
-                </div>
-              </div>
-
-              <div
-                data-testid="plans-kpi-materials"
-                className="ks-glass-surface flex items-center justify-between gap-3 rounded-2xl border p-4"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="text-xs font-medium text-muted-foreground">
-                    {t("plans.kpi.linkedMaterials", { defaultValue: "覆盖资料" })}
-                  </div>
-                  <div className="text-2xl font-bold tracking-tight text-sky-600 tabular-nums dark:text-sky-400">
-                    {linkedMaterialsTotal}
-                  </div>
-                </div>
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-sky-500/14 text-sky-600 dark:text-sky-400">
-                  <FileText className="size-4" />
-                </div>
-              </div>
-
-              <div
-                data-testid="plans-kpi-deadlines"
-                className="ks-glass-surface flex items-center justify-between gap-3 rounded-2xl border p-4"
-              >
-                <div className="min-w-0 space-y-1">
-                  <div className="text-xs font-medium text-muted-foreground">
-                    {t("plans.kpi.withDeadline", { defaultValue: "设定截止日" })}
-                  </div>
-                  <div className="text-2xl font-bold tracking-tight text-amber-600 tabular-nums dark:text-amber-400">
-                    {deadlineCount}
-                  </div>
-                </div>
-                <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-amber-500/14 text-amber-600 dark:text-amber-400">
-                  <Clock className="size-4" />
-                </div>
-              </div>
-            </div>
-          )}
-
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div
               data-testid="plans-filter-bar"
-              className="ks-glass-chrome inline-flex flex-wrap items-center gap-1 rounded-2xl border p-1"
+              className="inline-flex flex-wrap items-center gap-1"
             >
               {(
                 [
@@ -515,10 +491,10 @@ export function PlansPage() {
                   aria-pressed={planFilter === item.id}
                   onClick={() => setPlanFilter(item.id)}
                   className={cn(
-                    "rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all",
+                    "rounded-full px-3.5 py-2 text-xs font-medium transition-colors",
                     planFilter === item.id
-                      ? "ks-glass-pill border border-primary/30 bg-primary/12 text-foreground shadow-xs"
-                      : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
+                      ? "bg-primary/12 text-primary-text"
+                      : "text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
                   )}
                 >
                   {item.label}
@@ -528,9 +504,9 @@ export function PlansPage() {
           </div>
 
           {filteredPlans.length === 0 ? (
-            <div className="ks-glass-surface flex flex-col items-center justify-center gap-2 rounded-2xl border py-10 text-center">
+            <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 py-4 text-center">
               <Sparkles className="size-5 text-primary/70" />
-              <p className="text-sm text-foreground/75">{t("plans.empty")}</p>
+              <p className="ks-prompt-title">{t("plans.empty")}</p>
               <Button
                 type="button"
                 variant="outline"
@@ -541,36 +517,36 @@ export function PlansPage() {
               </Button>
             </div>
           ) : (
-            <div className="grid gap-4 md:grid-cols-2">
+            <div className="grid gap-4 @min-[680px]/plans:grid-cols-2">
               {filteredPlans.map((plan) => {
                 const linkedCourse = plan.courseId ? courseMap.get(plan.courseId) : undefined;
                 return (
-                  <Card key={plan.id} data-testid={`plan-card-${plan.id}`} className="flex min-w-0 flex-col">
+                  <Card key={plan.id} variant="flat" data-testid={`plan-card-${plan.id}`} className="flex min-w-0 flex-col">
                     <CardHeader className="flex-1">
                       <div className="flex items-start justify-between gap-2">
-                        <Link to={`/plans/${plan.id}`} className="min-w-0 flex-1 hover:text-primary">
-                          <CardTitle className="truncate text-base">{plan.title}</CardTitle>
+                        <Link to={`/plans/${plan.id}`} className="min-w-0 flex-1 hover:text-primary-text">
+                          <CardTitle title={plan.title} className="line-clamp-2 text-base [overflow-wrap:anywhere]">{plan.title}</CardTitle>
                         </Link>
-                        <Badge className="shrink-0 bg-muted">
+                        <span className="shrink-0 text-xs text-muted-foreground">
                           {t("plans.materialCount", { count: plan.materialIds.length })}
-                        </Badge>
+                        </span>
                       </div>
-                      {plan.goal && <CardDescription className="line-clamp-2">{plan.goal}</CardDescription>}
-                      <div className="flex flex-wrap gap-1.5 pt-1 text-xs text-muted-foreground">
+                      {plan.goal && <CardDescription className="line-clamp-2 [overflow-wrap:anywhere]">{plan.goal}</CardDescription>}
+                      <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                         {plan.deadline && (
-                          <Badge>
+                          <span>
                             {t("plans.deadlineLabel", { date: dateFmt.format(new Date(plan.deadline)) })}
-                          </Badge>
+                          </span>
                         )}
                         {linkedCourse && (
-                          <Badge>{t("plans.courseLabel", { title: linkedCourse.title })}</Badge>
+                          <span>{t("plans.courseLabel", { title: linkedCourse.title })}</span>
                         )}
                       </div>
                     </CardHeader>
                     <CardContent className="flex items-center justify-between gap-2 pt-0">
                       <Link
                         to={`/plans/${plan.id}`}
-                        className={buttonVariants({ variant: "outline", size: "sm" })}
+                        className={buttonVariants({ variant: "subtle", size: "sm" })}
                       >
                         {t("common.open")}
                       </Link>
@@ -579,6 +555,7 @@ export function PlansPage() {
                           type="button"
                           variant="ghost"
                           size="icon"
+                          className="text-muted-foreground"
                           aria-label={t("common.edit")}
                           onClick={() => startEdit(plan)}
                         >
@@ -586,13 +563,13 @@ export function PlansPage() {
                         </Button>
                         <Button
                           type="button"
-                          variant="ghost"
+                          variant="destructiveGhost"
                           size="icon"
                           aria-label={t("common.delete")}
                           disabled={deleteMutation.isPending}
                           onClick={() => setConfirmDeletePlan(plan)}
                         >
-                          <Trash2 className="size-4 text-destructive" />
+                          <Trash2 className="size-4" />
                         </Button>
                       </div>
                     </CardContent>

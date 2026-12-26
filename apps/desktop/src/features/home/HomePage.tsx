@@ -7,7 +7,6 @@ import { SETTINGS_KEY } from "@/app/useSettings";
 import { ObsidianVaultSyncModal } from "@/components/ObsidianVaultSyncModal";
 import { QuickClipModal, type ClipMode } from "@/components/QuickClipModal";
 import { buttonVariants } from "@/components/ui/button";
-import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { HomeBentoWidgets } from "@/features/home/HomeBentoWidgets";
 import {
   HomeCommandHero,
@@ -261,7 +260,6 @@ export function HomePage() {
 
   return (
     <div className="flex min-w-0 flex-col gap-5">
-      {/* R3: p4 Centered Atmospheric Command-Stage Hero */}
       <HomeCommandHero
         courses={courses}
         materials={materials}
@@ -295,38 +293,37 @@ export function HomePage() {
       />
 
       {/* Today's Study Plan Schedule Checklist */}
-      <Card data-testid="home-today-tasks-card" className="min-w-0">
-        <CardHeader>
+      <section data-testid="home-today-tasks-card" className="min-w-0 space-y-3 border-t border-foreground/8 pt-4">
+        <header className="space-y-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <CalendarCheck className="size-5 text-primary" />
-              <CardTitle>{t("home.todayTasks.title")}</CardTitle>
+              <CalendarCheck className="size-[18px] text-muted-foreground" />
+              <h2 className="font-semibold">{t("home.todayTasks.title")}</h2>
               {todayTasks.length > 0 && (
-                <Badge className="bg-primary/15 text-primary">
+                <span className="text-xs text-muted-foreground tabular-nums">
                   {t("home.todayTasks.progress", {
                     done: completedCount,
                     total: todayTasks.length,
                   })}
-                </Badge>
+                </span>
               )}
             </div>
             <Link to="/plans" className={buttonVariants({ variant: "ghost", size: "sm" })}>
               {t("home.todayTasks.managePlans")}
             </Link>
           </div>
-          <CardDescription>{t("home.todayTasks.desc")}</CardDescription>
           {todayTasks.length > 0 && (
             <div className="pt-1">
-              <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted/60">
+              <div className="h-1 w-full overflow-hidden rounded-full bg-foreground/6">
                 <div
-                  className="h-full rounded-full bg-primary transition-all duration-300"
+                  className="h-full rounded-full bg-primary/55 motion-safe:transition-[width] motion-safe:duration-300"
                   style={{ width: `${progressPct}%` }}
                 />
               </div>
             </div>
           )}
-        </CardHeader>
-        <CardContent className="space-y-3">
+        </header>
+        <div className="space-y-3">
           {taskError && (
             <div
               role="alert"
@@ -346,19 +343,14 @@ export function HomePage() {
               {errorText(todayTasksQuery.error)}
             </div>
           ) : todayTasks.length === 0 ? (
-            <div className="ks-glass-surface flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-border p-4 text-xs text-muted-foreground">
-              <span>{t("home.todayTasks.empty")}</span>
-              <Link to="/plans" className={buttonVariants({ variant: "outline", size: "sm" })}>
-                {t("home.todayTasks.emptyAction")}
-              </Link>
-            </div>
+            <p className="ks-hint">{t("home.todayTasks.empty")}</p>
           ) : (
             <div className="space-y-2">
               {todayTasks.map((task) => (
                 <div
                   key={task.id}
                   data-testid={`today-task-${task.id}`}
-                  className="ks-glass-surface flex flex-wrap items-center justify-between gap-2 rounded-xl border px-3 py-2 text-xs"
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl px-2 py-2 text-sm transition-colors hover:bg-card/60 focus-within:bg-card/60"
                 >
                   <label className="flex min-w-0 flex-1 cursor-pointer items-center gap-2.5">
                     <input
@@ -373,7 +365,9 @@ export function HomePage() {
                       }
                       className="size-4 accent-primary"
                     />
-                    <Badge className="bg-muted">{t(`home.stages.${task.stage}.title`)}</Badge>
+                    <span className="rounded-md bg-primary/6 px-2 py-1 text-xs text-primary-text">
+                      {t(`home.stages.${task.stage}.title`)}
+                    </span>
                     <div className="min-w-0 flex-1">
                       <div
                         className={cn(
@@ -384,7 +378,7 @@ export function HomePage() {
                         {task.title}
                       </div>
                       {(task.planTitle || task.kpTitle) && (
-                        <div className="truncate text-[11px] text-muted-foreground">
+                        <div className="truncate text-xs text-muted-foreground">
                           {[task.planTitle, task.kpTitle].filter(Boolean).join(" · ")}
                         </div>
                       )}
@@ -402,28 +396,27 @@ export function HomePage() {
               ))}
             </div>
           )}
-        </CardContent>
-      </Card>
+        </div>
+      </section>
 
       {/* Study Plans List */}
-      <Card data-testid="home-study-plans-card" className="min-w-0">
-        <CardHeader>
+      <section data-testid="home-study-plans-card" className="@container/plans min-w-0 space-y-3 border-t border-foreground/8 pt-4">
+        <header className="space-y-1">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="flex items-center gap-2">
-              <ListTodo className="size-5 text-primary" />
-              <CardTitle>{t("plans.title")}</CardTitle>
+              <ListTodo className="size-[18px] text-muted-foreground" />
+              <h2 className="font-semibold">{t("plans.title")}</h2>
               {plans.length > 0 && (
-                <Badge className="bg-muted">{plans.length}</Badge>
+                <span className="text-xs text-muted-foreground tabular-nums">{plans.length}</span>
               )}
             </div>
-            <Link to="/plans" className={buttonVariants({ size: "sm" })}>
+            <Link to="/plans" className={buttonVariants({ variant: "ghost", size: "sm" })}>
               <Plus className="size-4" />
               {t("plans.createTitle")}
             </Link>
           </div>
-          <CardDescription>{t("plans.emptyDesc")}</CardDescription>
-        </CardHeader>
-        <CardContent>
+        </header>
+        <div>
           {plansQuery.isLoading ? (
             <div className="py-4 text-xs text-muted-foreground">{t("common.loading")}</div>
           ) : plansQuery.error ? (
@@ -434,52 +427,47 @@ export function HomePage() {
               {errorText(plansQuery.error)}
             </div>
           ) : plans.length === 0 ? (
-            <div className="ks-glass-surface flex flex-wrap items-center justify-between gap-2 rounded-xl border border-dashed border-border p-4 text-xs text-muted-foreground">
-              <span>{t("plans.empty")}</span>
-              <Link to="/plans" className={buttonVariants({ variant: "outline", size: "sm" })}>
-                {t("plans.createTitle")}
-              </Link>
-            </div>
+            <p className="ks-hint">{t("plans.emptyDesc")}</p>
           ) : (
-            <div className="grid gap-3 md:grid-cols-2">
+            <div className="grid gap-3 @min-[680px]/plans:grid-cols-2">
               {plans.map((plan) => {
                 const linkedCourse = plan.courseId ? courseMap.get(plan.courseId) : undefined;
                 return (
                   <div
                     key={plan.id}
                     data-testid={`home-plan-card-${plan.id}`}
-                    className="ks-glass-surface flex min-w-0 flex-col justify-between gap-3 rounded-xl border p-4 transition-colors hover:border-primary/40"
+                    className="flex min-w-0 flex-col justify-between gap-3 rounded-xl border border-foreground/8 bg-card/45 p-4 transition-colors hover:border-primary/20 hover:bg-card/75"
                   >
                     <div className="space-y-1.5">
                       <div className="flex items-start justify-between gap-2">
                         <Link
                           to={`/plans/${plan.id}`}
-                          className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground hover:text-primary"
+                          className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground hover:text-primary-text"
                         >
                           {plan.title}
                         </Link>
-                        <Badge className="shrink-0 bg-muted text-[11px]">
+                        <span className="shrink-0 text-xs text-muted-foreground">
                           {t("plans.materialCount", { count: plan.materialIds.length })}
-                        </Badge>
+                        </span>
                       </div>
                       {plan.goal && (
                         <p className="line-clamp-2 text-xs text-muted-foreground">{plan.goal}</p>
                       )}
-                      <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-xs text-muted-foreground">
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 text-xs break-words text-muted-foreground">
                         {plan.deadline ? (
-                          <Badge className="gap-1">
+                          <span className="inline-flex items-center gap-1">
                             <CalendarClock className="size-3" />
                             {t("plans.deadlineLabel", {
                               date: dateFmt.format(new Date(plan.deadline)),
                             })}
-                          </Badge>
+                          </span>
                         ) : (
-                          <Badge className="bg-muted/70 text-muted-foreground">
+                          <span>
                             {t("plans.noDeadline")}
-                          </Badge>
+                          </span>
                         )}
                         {linkedCourse && (
-                          <Badge>{t("plans.courseLabel", { title: linkedCourse.title })}</Badge>
+                          <span>{t("plans.courseLabel", { title: linkedCourse.title })}</span>
                         )}
                       </div>
                     </div>
@@ -504,8 +492,8 @@ export function HomePage() {
               })}
             </div>
           )}
-        </CardContent>
-      </Card>
+        </div>
+      </section>
 
       {/* Modals for Web Quick Clip & Obsidian Vault Sync */}
       <QuickClipModal

@@ -65,7 +65,7 @@ export function normalizeAnnotationColor(raw: string | null | undefined): Annota
 }
 
 export function parseAnnotationRects(rectsJson: string | null | undefined): NormalizedRect[] {
-  if (!rectsJson || !rectsJson.trim()) return [];
+  if (!rectsJson?.trimStart().startsWith("[")) return [];
   let parsed: unknown;
   try {
     parsed = JSON.parse(rectsJson);

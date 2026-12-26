@@ -220,6 +220,7 @@ describe("PlaygroundPage", () => {
     });
 
     expect(await screen.findByText("Question from session 1")).toBeInTheDocument();
+    expect(screen.getByText("First Session").closest("button")).toHaveAttribute("aria-current", "true");
 
     fireEvent.click(screen.getByText("Second Session"));
     expect(await screen.findByText("Question from session 2")).toBeInTheDocument();
@@ -619,7 +620,15 @@ describe("PlaygroundPage", () => {
       ],
     });
 
-    expect(await screen.findByTestId("playground-coaches-strip")).toBeInTheDocument();
+    const coaches = await screen.findByTestId("playground-coaches-strip");
+    expect(coaches).toBeVisible();
+    expect(coaches).not.toHaveClass("ks-glass-chrome");
+    expect(screen.getByTestId("playground-coach-socratic-coach")).not.toHaveClass("ks-glass-pill");
+    const prompt = await screen.findByText(/Try asking|可以试着问/);
+    expect(prompt.closest(".ks-glass-chrome, .ks-glass-surface")).toBeNull();
+    const history = screen.getByRole("complementary");
+    expect(history).not.toHaveClass("ks-glass-chrome");
+    expect(within(history).getByTestId("playground-new-session-btn")).toBeEnabled();
 
     // Select a course scope so coaches inherit course context
     fireEvent.change(screen.getByTestId("playground-scope-type"), { target: { value: "course" } });

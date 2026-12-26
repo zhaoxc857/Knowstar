@@ -12,7 +12,10 @@ export const buttonVariants = cva(
           "bg-secondary/75 text-secondary-foreground backdrop-blur-xs hover:bg-secondary/90",
         outline:
           "ks-glass-surface border hover:bg-accent/70 hover:text-accent-foreground",
+        subtle: "bg-primary/6 text-primary-text hover:bg-primary/12",
         ghost: "hover:bg-accent/65 hover:text-accent-foreground",
+        destructiveGhost:
+          "text-muted-foreground hover:bg-destructive/8 hover:text-destructive focus-visible:text-destructive",
         destructive: "bg-destructive text-white shadow-2xs hover:bg-destructive/90",
       },
       size: {

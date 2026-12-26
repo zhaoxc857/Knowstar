@@ -88,6 +88,21 @@ describe("useAppearance", () => {
     expect(document.documentElement.dataset.reducedTransparency).toBe("true");
   });
 
+  it("adapts control text to the chosen accent and restores theme colors on reset", () => {
+    const style = document.documentElement.style;
+    applyAppearanceToDocument({ ...DEFAULT_APPEARANCE, accentColor: "#f59e0b" });
+    expect(style.getPropertyValue("--primary")).toBe("#f59e0b");
+    expect(style.getPropertyValue("--primary-foreground")).toBe("#000000");
+
+    applyAppearanceToDocument({ ...DEFAULT_APPEARANCE, accentColor: "#4338ca" });
+    expect(style.getPropertyValue("--primary-foreground")).toBe("#ffffff");
+
+    applyAppearanceToDocument({ ...DEFAULT_APPEARANCE, accentColor: null });
+    expect(style.getPropertyValue("--primary")).toBe("");
+    expect(style.getPropertyValue("--primary-foreground")).toBe("");
+    expect(style.getPropertyValue("--ring")).toBe("");
+  });
+
   it("persists appearance updates and syncs fixed preset polarity via applyThemePreset", async () => {
     let stored: AppearanceSettings = { ...DEFAULT_APPEARANCE };
     mockIPC((cmd, args) => {

@@ -91,20 +91,17 @@ export function QuickAppearancePopover() {
         type="button"
         data-testid="quick-appearance-trigger"
         aria-label={t("quickAppearance.triggerLabel")}
-        title={t("quickAppearance.triggerLabel")}
+        title={`${t("quickAppearance.triggerLabel")} · ${t(`settings.appearance.presets.${appearance.themePreset}.title`)}`}
         aria-expanded={open}
         aria-haspopup="dialog"
         onClick={() => setOpen((prev) => !prev)}
         className={cn(
-          "ks-glass-surface inline-flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium text-foreground transition-all hover:bg-accent/65",
-          open && "ring-2 ring-ring/50",
+          "inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/5 hover:text-foreground",
+          open && "bg-primary/10 text-primary-text",
         )}
       >
-        <Sparkles className="size-3.5 text-primary" />
+        <Sparkles className="size-3.5" />
         <span className="hidden @min-[760px]/workspace:inline">{t("quickAppearance.triggerLabel")}</span>
-        <span className="hidden max-w-28 truncate text-[11px] text-muted-foreground @min-[1020px]/workspace:inline">
-          · {t(`settings.appearance.presets.${appearance.themePreset}.title`)}
-        </span>
       </button>
 
       {open && (
@@ -205,7 +202,7 @@ export function QuickAppearancePopover() {
                     <span className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground">
                       {t(`settings.appearance.presets.${preset.id}.title`)}
                     </span>
-                    {active && <Check className="size-3 shrink-0 text-primary" />}
+                    {active && <Check className="size-3 shrink-0 text-primary-text" />}
                   </button>
                 );
               })}
@@ -301,11 +298,11 @@ export function QuickAppearancePopover() {
               className={cn(
                 "flex w-full items-center justify-center gap-1.5 rounded-xl border px-3 py-1.5 text-[11px] font-medium transition-colors",
                 uiStyle.zenPeek
-                  ? "ks-glass-pill border-primary text-primary"
+                  ? "ks-glass-pill border-primary text-primary-text"
                   : "ks-glass-surface text-foreground hover:bg-accent/60",
               )}
             >
-              <Eye className="size-3.5 text-primary" />
+              <Eye className="size-3.5 text-primary-text" />
               <span>
                 {uiStyle.zenPeek
                   ? t("quickAppearance.zenPeekExit")
@@ -454,7 +451,7 @@ export function QuickAppearancePopover() {
                     }
                     className={cn(
                       "ks-glass-surface h-7 max-w-20 shrink-0 truncate rounded-lg border px-2 text-[10px] font-medium",
-                      selected && "border-primary text-primary ring-1 ring-primary/40",
+                      selected && "border-primary text-primary-text ring-1 ring-primary/40",
                     )}
                   >
                     {wp.name}
@@ -470,7 +467,7 @@ export function QuickAppearancePopover() {
                 setOpen(false);
                 navigate("/settings?tab=appearance");
               }}
-              className="ks-glass-surface flex w-full items-center justify-between rounded-xl border px-3 py-2 text-[11px] font-medium text-primary transition-colors hover:bg-accent/60"
+              className="ks-glass-surface flex w-full items-center justify-between rounded-xl border px-3 py-2 text-[11px] font-medium text-primary-text transition-colors hover:bg-accent/60"
             >
               <span>{t("quickAppearance.moreSettings")}</span>
               <ExternalLink className="size-3.5 shrink-0" />

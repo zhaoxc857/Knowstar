@@ -95,14 +95,12 @@ export function ModelQuotaCard({ compact = false, mainProviderId }: { compact?: 
       <div
         data-testid="model-quota-card"
         title={`${t("quota.title")} · ${t("quota.todayCost")}: ${formattedTodayCost}`}
-        className="ks-glass-chrome mb-2 flex shrink-0 flex-col items-center gap-1 rounded-xl border border-border px-1.5 py-2 text-center"
+        className="mt-auto flex h-11 shrink-0 items-center justify-center text-foreground/75"
       >
-        <div className="flex size-5 items-center justify-center rounded-md bg-primary/14 text-primary">
-          <Wallet className="size-3" />
-        </div>
+        <Wallet className="size-[18px]" />
         <span
           data-testid="quota-today-cost"
-          className="max-w-full truncate text-[10px] font-semibold tabular-nums text-purple-600 dark:text-purple-400"
+          className="sr-only"
         >
           {formattedTodayCost}
         </span>
@@ -113,13 +111,11 @@ export function ModelQuotaCard({ compact = false, mainProviderId }: { compact?: 
   return (
     <div
       data-testid="model-quota-card"
-      className="ks-glass-chrome mb-3 shrink-0 rounded-2xl border border-border p-3 text-xs"
+      className="mt-auto shrink-0 border-t border-foreground/10 px-3.5 py-3 text-xs"
     >
       <div className="flex items-center justify-between gap-1.5">
         <div className="flex min-w-0 items-center gap-2 font-medium text-foreground">
-          <div className="flex size-6 shrink-0 items-center justify-center rounded-lg bg-primary/14 text-primary">
-            <Wallet className="size-3.5" />
-          </div>
+          <Wallet className="size-4 shrink-0 text-muted-foreground" />
           <span className="truncate">{t("quota.title")}</span>
         </div>
         <button
@@ -178,17 +174,17 @@ export function ModelQuotaCard({ compact = false, mainProviderId }: { compact?: 
         ) : (
           <Link
             to="/settings?tab=models"
-            className="block text-[11px] text-primary hover:underline"
+            className="block text-[11px] text-primary-text hover:underline"
           >
             {t("quota.configureDeepseek")}
           </Link>
         )}
       </div>
 
-      <div className="mt-2 space-y-1.5 border-t border-border/60 pt-2">
+      <div className="mt-2 space-y-1.5">
         <div className="flex items-center justify-between gap-1 text-[11px]">
           <span className="text-muted-foreground">{t("quota.todayTokens")}</span>
-          <span className="font-semibold tabular-nums text-sky-600 dark:text-sky-400">
+          <span className="font-medium tabular-nums text-foreground">
             {formatCompactTokens(todayTokens)}
           </span>
         </div>
@@ -204,7 +200,7 @@ export function ModelQuotaCard({ compact = false, mainProviderId }: { compact?: 
         >
           <span className="text-muted-foreground">{t("quota.todayCost")}</span>
           <span
-            className="font-semibold tabular-nums text-purple-600 dark:text-purple-400"
+            className="font-medium tabular-nums text-foreground"
             data-testid="quota-today-cost"
           >
             {nonDeepseekOnly && todayCostCny === 0 && totalCostCny === 0
@@ -228,12 +224,12 @@ export function ModelQuotaCard({ compact = false, mainProviderId }: { compact?: 
           >
             <div
               data-testid="quota-prompt-segment"
-              className="h-full bg-sky-500/85 transition-all duration-300"
+              className="h-full bg-primary/80 motion-safe:transition-[width] motion-safe:duration-300"
               style={{ width: `${promptPct}%` }}
             />
             <div
               data-testid="quota-completion-segment"
-              className="h-full bg-purple-500/85 transition-all duration-300"
+              className="h-full bg-primary/40 motion-safe:transition-[width] motion-safe:duration-300"
               style={{ width: `${completionPct}%` }}
             />
           </div>

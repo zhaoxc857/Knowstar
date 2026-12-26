@@ -350,7 +350,8 @@ export function AppearanceProvider() {
           />
           <div
             data-testid="appearance-atmospheric-scrim"
-            className="ks-atmospheric-scrim absolute inset-0 transition-opacity duration-200"
+            className="ks-atmospheric-scrim absolute inset-0 transition-colors duration-200"
+            data-source={builtinDef ? "builtin" : "media"}
           />
         </>
       )}

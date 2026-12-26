@@ -373,7 +373,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
         </div>
       )}
 
-      <div className="ks-glass-header-plinth ks-glass-chrome min-w-0 space-y-2 rounded-2xl border px-5 py-4">
+      <header className="min-w-0 space-y-2 py-1">
         <h1 className="text-2xl font-semibold tracking-tight break-words text-foreground">{summary.title}</h1>
         <div className="flex flex-wrap items-center gap-2">
           <Badge className="bg-muted">{summary.skillId}</Badge>
@@ -400,7 +400,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
             {dateFmt.format(new Date(summary.createdAt))}
           </span>
         </div>
-      </div>
+      </header>
 
       <Card className="min-w-0 overflow-hidden">
         {isInteractive ? (

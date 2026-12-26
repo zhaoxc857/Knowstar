@@ -1,4 +1,4 @@
-import { useEffect, useState, useSyncExternalStore } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowUpCircle,
   BookOpen,
@@ -17,7 +17,8 @@ import {
   Loader2,
   Moon,
   PanelLeftClose,
-  PanelLeftOpen,
+  Menu,
+  Pin,
   PanelRightClose,
   PanelRightOpen,
   Puzzle,
@@ -64,11 +65,11 @@ const LEARNING_SUBNAV_OPEN_KEY = "knowstar.learningSubnavOpen";
 function loadSidebarCollapsed(): boolean {
   try {
     return (
-      typeof window !== "undefined" &&
-      window.localStorage?.getItem(SIDEBAR_COLLAPSED_KEY) === "true"
+      typeof window === "undefined" ||
+      window.localStorage?.getItem(SIDEBAR_COLLAPSED_KEY) !== "false"
     );
   } catch {
-    return false;
+    return true;
   }
 }
 
@@ -152,8 +153,15 @@ export function AppShell() {
   // A temporary icon rail leaves the saved navigation preference intact.
   const compactDock = tutorDrawerOpen && width < 1280;
   const [expandInDock, setExpandInDock] = useState(false);
-  const collapsed = compactDock ? !expandInDock : sidebarCollapsed;
-  const shellWidth = (collapsed ? 64 : 224) + (uiStyle.chromeLayout === "floating" ? 40 : 0);
+  // Only pinning changes the space reserved for navigation and the tutor.
+  const rail = compactDock ? !expandInDock : sidebarCollapsed;
+  const [hovered, setHovered] = useState(false);
+  const [keyboardWithin, setKeyboardWithin] = useState(false);
+  const hoverTimer = useRef<number | undefined>(undefined);
+  const sidebarToggle = useRef<HTMLButtonElement>(null);
+  const collapsed = rail && !hovered && !keyboardWithin;
+  const sidebarAction = !rail ? t("sidebar.collapse") : collapsed ? t("sidebar.expand") : t("sidebar.pin");
+  const shellWidth = (rail ? 64 : 224) + (uiStyle.chromeLayout === "floating" ? 40 : 0);
   const tutorMaxWidth = Math.max(
     MIN_TUTOR_PANEL_WIDTH,
     Math.min(MAX_TUTOR_PANEL_WIDTH, Math.floor(width * 0.46), width - shellWidth - 540),
@@ -248,7 +256,16 @@ export function AppShell() {
       task.status === "awaiting_approval",
   ).length;
 
+  useEffect(() => () => window.clearTimeout(hoverTimer.current), []);
+
+  const endHover = () => {
+    window.clearTimeout(hoverTimer.current);
+    setHovered(false);
+  };
+
   const toggleCollapsed = () => {
+    endHover();
+    setKeyboardWithin(false);
     if (compactDock) {
       setExpandInDock(!expandInDock);
       return;
@@ -321,21 +338,15 @@ export function AppShell() {
   })();
   const ActiveSectionIcon = activeNav.icon;
 
+  const sidebarMotion = "duration-150 ease-out motion-reduce:transition-none";
+  const sidebarFocus = "focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring";
   const navItem = ({ isActive }: { isActive: boolean }) =>
     cn(
-      "flex items-center rounded-xl text-sm transition-all",
-      collapsed ? "justify-center px-2 py-2" : "gap-3 px-3 py-2",
+      "flex h-10 shrink-0 items-center gap-3 rounded-full px-3.5 text-sm whitespace-nowrap transition-colors",
+      sidebarFocus,
       isActive
-        ? "ks-glass-pill border font-medium text-foreground"
-        : "text-muted-foreground hover:bg-accent/55 hover:text-foreground",
-    );
-
-  const subNavItem = (isActive: boolean) =>
-    cn(
-      "flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs transition-all",
-      isActive
-        ? "bg-primary/12 font-medium text-foreground"
-        : "text-muted-foreground hover:bg-accent/55 hover:text-foreground",
+        ? "bg-primary/12 font-medium text-primary-text"
+        : "text-foreground/80 hover:bg-foreground/6 hover:text-foreground",
     );
 
   return (
@@ -346,99 +357,119 @@ export function AppShell() {
       )}
     >
       <AppearanceProvider />
-      <aside
-        data-testid="app-sidebar"
-        data-collapsed={collapsed ? "true" : "false"}
-        data-chrome-layout={uiStyle.chromeLayout}
-        className={cn(
-          "relative z-20 flex shrink-0 flex-col",
-          !compactDock && "transition-[width] duration-200",
-          isFloatingChrome
-            ? "ks-glass-chrome rounded-2xl border"
-            : "ks-glass-sidebar border-r",
-          collapsed ? "w-16 p-2" : "w-56 p-3",
-        )}
-      >
-        <div
+      <div className={cn("relative z-20 shrink-0 transition-[width]", sidebarMotion, rail ? "w-16" : "w-56")}>
+        <aside
+          data-testid="app-sidebar"
+          data-collapsed={collapsed}
+          data-chrome-layout={uiStyle.chromeLayout}
+          onPointerEnter={(event) => {
+            if (!rail || event.pointerType === "touch") return;
+            window.clearTimeout(hoverTimer.current);
+            // Keep the pressed item mounted when mouse focus replaces keyboard focus.
+            if (keyboardWithin) {
+              setHovered(true);
+              return;
+            }
+            hoverTimer.current = window.setTimeout(() => setHovered(true), 140);
+          }}
+          onPointerLeave={endHover}
+          onPointerCancel={endHover}
+          onFocus={(event) => {
+            setKeyboardWithin(event.target.matches(":focus-visible"));
+          }}
+          onBlur={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget)) setKeyboardWithin(false);
+          }}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && rail && !collapsed) {
+              event.preventDefault();
+              sidebarToggle.current?.focus();
+              endHover();
+              setKeyboardWithin(false);
+            }
+          }}
           className={cn(
-            "mb-4 flex items-center pt-1",
-            collapsed ? "flex-col gap-2" : "justify-between gap-2 px-1",
+            "absolute inset-y-0 left-0 flex flex-col overflow-clip p-2 transition-[width,background-color,box-shadow]",
+            sidebarMotion,
+            isFloatingChrome ? "ks-glass-chrome rounded-2xl border" : "ks-glass-sidebar border-r",
+            rail && !collapsed && "ks-sidebar-preview",
+            collapsed ? "w-16" : "w-56",
           )}
         >
-          <BrandLogo
-            size="md"
-            showWordmark={!collapsed}
-            subtitle={collapsed ? undefined : t("app.shortTagline")}
-            className={collapsed ? "" : "min-w-0 flex-1"}
-          />
-          <Button
-            type="button"
-            variant="ghost"
-            size="icon"
-            data-testid="sidebar-collapse-toggle"
-            aria-label={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
-            title={collapsed ? t("sidebar.expand") : t("sidebar.collapse")}
-            onClick={toggleCollapsed}
-            className="size-7 shrink-0 text-muted-foreground hover:text-foreground"
+          <div className="mb-3 flex h-11 shrink-0 items-center gap-1">
+            <Button
+              ref={sidebarToggle}
+              type="button"
+              variant="ghost"
+              size="icon"
+              data-testid="sidebar-collapse-toggle"
+              aria-label={sidebarAction}
+              aria-expanded={!collapsed}
+              aria-pressed={!rail}
+              title={sidebarAction}
+              onClick={toggleCollapsed}
+              className="mx-1 size-10 shrink-0 rounded-full text-foreground/80 hover:bg-foreground/6"
+            >
+              {!rail ? <PanelLeftClose /> : collapsed ? <Menu className="size-5" /> : <Pin />}
+            </Button>
+            {!collapsed && <BrandLogo size="sm" showWordmark className="shrink-0" />}
+          </div>
+
+          {/* Clip the scroll area at its target width so the quota text doesn't rewrap mid-transition.
+              The expanded rail has 13rem inside its padding, minus up to two borders. */}
+          <div
+            className={cn(
+              "flex min-h-0 flex-1 flex-col overflow-x-hidden overflow-y-auto",
+              collapsed ? "max-w-12" : "min-w-[calc(13rem-2px)]",
+            )}
           >
-            {collapsed ? <PanelLeftOpen className="size-4" /> : <PanelLeftClose className="size-4" />}
-          </Button>
-        </div>
+            <nav
+              data-testid="sidebar-primary-nav"
+              className="flex shrink-0 flex-col gap-1 pb-2"
+            >
+              {PRIMARY_SPACES.map((space) => {
+                const Icon = space.icon;
+                const learning = space.key === "learning";
+                return (
+                  <NavLink
+                    key={space.key}
+                    to={space.to}
+                    end={Boolean(space.end)}
+                    data-testid={`nav-space-${space.key}`}
+                    data-active={learning ? inLearningHub : undefined}
+                    aria-label={space.ariaLabelKey ? t(space.ariaLabelKey) : undefined}
+                    onMouseEnter={() => {
+                      void preloadRouteForPathname(space.to).catch(() => {});
+                    }}
+                    onFocus={() => {
+                      void preloadRouteForPathname(space.to).catch(() => {});
+                    }}
+                    className={learning ? navItem({ isActive: inLearningHub }) : navItem}
+                  >
+                    <Icon className="size-[18px] shrink-0" />
+                    <span className={collapsed ? "sr-only" : "truncate"}>{t(space.labelKey)}</span>
+                  </NavLink>
+                );
+              })}
 
-        <nav
-          data-testid="sidebar-primary-nav"
-          className="flex min-h-0 flex-1 flex-col gap-1 overflow-x-hidden overflow-y-auto pr-0.5"
-        >
-          {PRIMARY_SPACES.map((space) => {
-            const Icon = space.icon;
-            const visibleLabel = t(space.labelKey);
-
-            if (space.key === "learning") {
-              return (
-                <div key={space.key} data-testid="nav-group-learning" className="flex flex-col gap-0.5">
-                  <div className="flex items-center gap-0.5">
-                    <NavLink
-                      to={space.to}
-                      data-testid="nav-space-learning"
-                      data-active={inLearningHub ? "true" : "false"}
-                      title={collapsed ? visibleLabel : undefined}
-                      onMouseEnter={() => {
-                        void preloadRouteForPathname(space.to).catch(() => {});
-                      }}
-                      onFocus={() => {
-                        void preloadRouteForPathname(space.to).catch(() => {});
-                      }}
-                      className={() =>
-                        cn(navItem({ isActive: inLearningHub }), "min-w-0 flex-1")
-                      }
-                    >
-                      <Icon className="size-4 shrink-0" />
-                      <span className={collapsed ? "sr-only" : "truncate"}>{visibleLabel}</span>
-                    </NavLink>
-                    {!collapsed && (
-                      <button
-                        type="button"
-                        data-testid="nav-learning-subnav-toggle"
-                        aria-expanded={learningSubnavOpen}
-                        aria-label={t("nav.spaces.toggleLearningSubnav")}
-                        title={t("nav.spaces.toggleLearningSubnav")}
-                        onClick={toggleLearningSubnav}
-                        className="inline-flex size-7 shrink-0 items-center justify-center rounded-lg text-muted-foreground transition-colors hover:bg-accent/55 hover:text-foreground"
-                      >
-                        {learningSubnavOpen ? (
-                          <ChevronDown className="size-3.5" />
-                        ) : (
-                          <ChevronRight className="size-3.5" />
-                        )}
-                      </button>
+              {!collapsed && (
+                <div data-testid="nav-group-learning" className="mt-2 border-t border-foreground/10 pt-1">
+                  <button
+                    type="button"
+                    data-testid="nav-learning-subnav-toggle"
+                    aria-expanded={learningSubnavOpen}
+                    aria-label={t("nav.spaces.toggleLearningSubnav")}
+                    onClick={toggleLearningSubnav}
+                    className={cn(
+                      "flex w-full items-center justify-between rounded-lg px-3.5 py-2 text-xs font-medium whitespace-nowrap text-muted-foreground hover:text-foreground",
+                      sidebarFocus,
                     )}
-                  </div>
-
-                  {!collapsed && learningSubnavOpen && (
-                    <div
-                      data-testid="nav-learning-sublinks"
-                      className="ml-4 flex flex-col gap-0.5 border-l border-border/60 py-0.5 pl-2.5"
-                    >
+                  >
+                    {t("sidebar.shortcuts")}
+                    {learningSubnavOpen ? <ChevronDown className="size-3.5" /> : <ChevronRight className="size-3.5" />}
+                  </button>
+                  {learningSubnavOpen && (
+                    <div data-testid="nav-learning-sublinks" className="flex flex-col">
                       {LEARNING_SUBLINKS.map(({ to, key, icon: SubIcon }) => {
                         const isSubActive =
                           key === "files"
@@ -457,9 +488,9 @@ export function AppShell() {
                             onFocus={() => {
                               void preloadRouteForPathname(to).catch(() => {});
                             }}
-                            className={() => subNavItem(isSubActive)}
+                            className={cn(navItem({ isActive: isSubActive }), "h-9 text-[13px] [@media(max-height:700px)]:h-8")}
                           >
-                            <SubIcon className="size-3.5 shrink-0" />
+                            <SubIcon className="size-4 shrink-0" />
                             <span className="truncate">{t(`nav.${key}`)}</span>
                           </NavLink>
                         );
@@ -467,151 +498,119 @@ export function AppShell() {
                     </div>
                   )}
                 </div>
-              );
-            }
+              )}
+            </nav>
 
-            return (
-              <NavLink
-                key={space.key}
-                to={space.to}
-                end={Boolean(space.end)}
-                data-testid={`nav-space-${space.key}`}
-                aria-label={space.ariaLabelKey ? t(space.ariaLabelKey) : undefined}
-                title={collapsed ? visibleLabel : undefined}
-                onMouseEnter={() => {
-                  void preloadRouteForPathname(space.to).catch(() => {});
-                }}
-                onFocus={() => {
-                  void preloadRouteForPathname(space.to).catch(() => {});
-                }}
-                className={navItem}
-              >
-                <Icon className="size-4 shrink-0" />
-                <span className={collapsed ? "sr-only" : "truncate"}>{visibleLabel}</span>
-              </NavLink>
-            );
-          })}
-        </nav>
+            <ModelQuotaCard compact={collapsed} mainProviderId={settings?.roles?.main?.providerId} />
+          </div>
 
-        <div className="mt-2 mb-2 shrink-0">
-          <button
-            type="button"
-            data-testid="sidebar-tasks-trigger"
-            title={collapsed ? t("tasks.sidebarButton") : undefined}
-            onClick={() => openDrawer()}
-            className={cn(
-              "ks-glass-surface relative flex w-full items-center rounded-xl border text-sm text-foreground transition-colors hover:bg-accent/65",
-              collapsed ? "justify-center px-2 py-2" : "justify-between gap-2 px-3 py-2",
-            )}
-          >
-            <span className={cn("flex items-center", collapsed ? "justify-center" : "gap-2.5")}>
-              <ListChecks className="size-4 shrink-0 text-primary" />
-              <span className={collapsed ? "sr-only" : undefined}>{t("tasks.sidebarButton")}</span>
-            </span>
-            {activeTaskCount > 0 && (
-              <span
-                data-testid="sidebar-tasks-badge"
-                className={cn(
-                  "inline-flex min-w-5 items-center justify-center rounded-full bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-foreground",
-                  collapsed && "absolute -top-1 -right-1 min-w-4 px-1 py-0 text-[10px]",
-                )}
-              >
-                {activeTaskCount}
-              </span>
-            )}
-          </button>
-        </div>
-
-        {updateQuery.data?.status === "available" &&
-          updateQuery.data.latestVersion &&
-          dismissedUpdateVersion !== updateQuery.data.latestVersion && (
-            <div className="mb-2 shrink-0">
-              <div
-                className={cn(
-                  "flex items-center rounded-xl border border-emerald-500/40 bg-emerald-500/12 text-xs text-emerald-800 dark:text-emerald-200",
-                  collapsed ? "justify-center p-1" : "justify-between gap-1 px-2 py-1.5",
-                )}
-              >
-                <button
-                  type="button"
-                  data-testid="sidebar-update-pill"
-                  title={t("settings.sidebarUpdatePill", {
-                    version: updateQuery.data.latestVersion,
-                  })}
-                  onClick={() => setUpdateModalOpen(true)}
+          <div className="shrink-0 border-t border-foreground/10 pt-1">
+            <button
+              type="button"
+              data-testid="sidebar-tasks-trigger"
+              onClick={() => openDrawer()}
+              className={cn(navItem({ isActive: taskDrawerOpen }), "relative w-full")}
+            >
+              <ListChecks className="size-[18px] shrink-0" />
+              <span className={collapsed ? "sr-only" : "truncate"}>{t("tasks.sidebarButton")}</span>
+              {activeTaskCount > 0 && (
+                <span
+                  data-testid="sidebar-tasks-badge"
                   className={cn(
-                    "relative flex min-w-0 flex-1 items-center text-left font-medium transition-opacity hover:opacity-85",
-                    collapsed ? "justify-center p-1" : "gap-1.5",
+                    "inline-flex min-w-5 items-center justify-center rounded-full bg-primary px-1.5 py-0.5 text-[11px] font-medium text-primary-foreground",
+                    collapsed && "absolute top-0 right-0 min-w-4 px-1 py-0 text-[10px]",
                   )}
                 >
-                  <ArrowUpCircle className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
-                  <span className={collapsed ? "sr-only" : "truncate"}>
-                    {t("settings.sidebarUpdatePill", {
-                      version: updateQuery.data.latestVersion,
-                    })}
-                  </span>
-                  {collapsed && (
-                    <span className="absolute top-0.5 right-0.5 size-2 rounded-full bg-emerald-500" />
+                  {activeTaskCount}
+                </span>
+              )}
+            </button>
+          </div>
+
+          {updateQuery.data?.status === "available" &&
+            updateQuery.data.latestVersion &&
+            dismissedUpdateVersion !== updateQuery.data.latestVersion && (
+              <div className="mb-2 shrink-0">
+                <div
+                  className={cn(
+                    "flex items-center rounded-xl border border-emerald-500/40 bg-emerald-500/12 text-xs text-emerald-800 dark:text-emerald-200",
+                    collapsed ? "justify-center p-1" : "justify-between gap-1 px-2 py-1.5",
                   )}
-                </button>
-                {!collapsed && (
+                >
                   <button
                     type="button"
-                    data-testid="sidebar-update-dismiss"
-                    aria-label={t("common.close")}
-                    onClick={() => setDismissedUpdateVersion(updateQuery.data?.latestVersion ?? null)}
-                    className="rounded p-0.5 text-emerald-700/75 hover:bg-emerald-500/20 hover:text-emerald-900 dark:text-emerald-300/75 dark:hover:text-emerald-100"
+                    data-testid="sidebar-update-pill"
+                    title={t("settings.sidebarUpdatePill", {
+                      version: updateQuery.data.latestVersion,
+                    })}
+                    onClick={() => setUpdateModalOpen(true)}
+                    className={cn(
+                      "relative flex min-w-0 flex-1 items-center text-left font-medium transition-opacity hover:opacity-85",
+                      collapsed ? "justify-center p-1" : "gap-1.5",
+                    )}
                   >
-                    <X className="size-3" />
+                    <ArrowUpCircle className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+                    <span className={collapsed ? "sr-only" : "truncate"}>
+                      {t("settings.sidebarUpdatePill", {
+                        version: updateQuery.data.latestVersion,
+                      })}
+                    </span>
+                    {collapsed && (
+                      <span className="absolute top-0.5 right-0.5 size-2 rounded-full bg-emerald-500" />
+                    )}
                   </button>
-                )}
+                  {!collapsed && (
+                    <button
+                      type="button"
+                      data-testid="sidebar-update-dismiss"
+                      aria-label={t("common.close")}
+                      onClick={() => setDismissedUpdateVersion(updateQuery.data?.latestVersion ?? null)}
+                      className="rounded p-0.5 text-emerald-700/75 hover:bg-emerald-500/20 hover:text-emerald-900 dark:text-emerald-300/75 dark:hover:text-emerald-100"
+                    >
+                      <X className="size-3" />
+                    </button>
+                  )}
+                </div>
               </div>
-            </div>
-          )}
+            )}
 
-        <ModelQuotaCard compact={collapsed} mainProviderId={settings?.roles?.main?.providerId} />
-
-        <div
-          data-testid="sidebar-footer"
-          className={cn(
-            "flex shrink-0 border-t border-border/70 pt-2.5",
-            collapsed ? "flex-col items-center gap-1.5" : "items-center gap-1",
-          )}
-        >
-          <NavLink
-            to="/settings"
-            title={collapsed ? t("nav.settings") : undefined}
-            onMouseEnter={() => {
-              void preloadRouteForPathname("/settings").catch(() => {});
-            }}
-            onFocus={() => {
-              void preloadRouteForPathname("/settings").catch(() => {});
-            }}
-            className={(s) => cn(navItem(s), collapsed ? "w-9" : "flex-1")}
-          >
-            <Settings className="size-4 shrink-0" />
-            <span className={collapsed ? "sr-only" : "truncate"}>{t("nav.settings")}</span>
-          </NavLink>
-          <Button
-            variant="ghost"
-            size="icon"
-            title={t("common.switchLanguage")}
-            disabled={!settings}
-            onClick={() => update({ uiLang: settings?.uiLang === "zh-CN" ? "en-US" : "zh-CN" })}
-          >
-            <Languages />
-          </Button>
-          <Button
-            variant="ghost"
-            size="icon"
-            title={t("common.toggleTheme")}
-            disabled={!settings}
-            onClick={handleToggleTheme}
-          >
-            {resolvedTheme === "dark" ? <Sun /> : <Moon />}
-          </Button>
-        </div>
-      </aside>
+          <div data-testid="sidebar-footer" className="flex shrink-0 flex-col">
+            <NavLink
+              to="/settings"
+              onMouseEnter={() => {
+                void preloadRouteForPathname("/settings").catch(() => {});
+              }}
+              onFocus={() => {
+                void preloadRouteForPathname("/settings").catch(() => {});
+              }}
+              className={navItem}
+            >
+              <Settings className="size-[18px] shrink-0" />
+              <span className={collapsed ? "sr-only" : "truncate"}>{t("nav.settings")}</span>
+            </NavLink>
+            <button
+              type="button"
+              className={navItem({ isActive: false })}
+              title={t("common.switchLanguage")}
+              disabled={!settings}
+              onClick={() => update({ uiLang: settings?.uiLang === "zh-CN" ? "en-US" : "zh-CN" })}
+            >
+              <Languages className="size-[18px] shrink-0" />
+              <span className={collapsed ? "sr-only" : "truncate"}>{t("common.switchLanguage")}</span>
+            </button>
+            <button
+              type="button"
+              className={navItem({ isActive: false })}
+              title={t("common.toggleTheme")}
+              disabled={!settings}
+              onClick={handleToggleTheme}
+            >
+              {resolvedTheme === "dark" ? <Sun className="size-[18px] shrink-0" /> : <Moon className="size-[18px] shrink-0" />}
+              <span className={collapsed ? "sr-only" : "truncate"}>{t("common.toggleTheme")}</span>
+            </button>
+          </div>
+        </aside>
+      </div>
 
       <div
         className={cn(
@@ -631,8 +630,8 @@ export function AppShell() {
           )}
         >
           <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
-            <span className="ks-glass-surface inline-flex min-w-0 items-center gap-1.5 rounded-full border px-2.5 py-1 font-medium text-foreground">
-              <ActiveSectionIcon className="size-3.5 shrink-0 text-primary" />
+            <span className="inline-flex min-w-0 items-center gap-1.5 py-1 font-medium text-foreground">
+              <ActiveSectionIcon className="size-3.5 shrink-0 text-muted-foreground" />
               <span className={cn("truncate", activeNav.subLabel && "hidden @min-[620px]/workspace:inline")}>{activeNav.label}</span>
               {activeNav.subLabel && (
                 <>
@@ -650,11 +649,11 @@ export function AppShell() {
               aria-label={t("spotlight.triggerLabel")}
               title={t("spotlight.triggerLabel")}
               onClick={() => setSpotlightOpen(true)}
-              className="ks-glass-surface inline-flex h-8 items-center gap-2 rounded-full border px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-accent/65 hover:text-foreground"
+              className="inline-flex h-8 items-center gap-2 rounded-full px-3 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/6 hover:text-foreground"
             >
-              <Search className="size-3.5 text-primary" />
+              <Search className="size-3.5" />
               <span className="hidden @min-[860px]/workspace:inline">{t("spotlight.triggerLabel")}</span>
-              <kbd className="hidden rounded border border-border/70 @min-[680px]/workspace:inline bg-muted/50 px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
+              <kbd className="hidden rounded border border-foreground/10 @min-[680px]/workspace:inline px-1.5 py-0.5 font-mono text-[10px] text-muted-foreground">
                 Ctrl+K
               </kbd>
             </button>
@@ -665,7 +664,7 @@ export function AppShell() {
                 data-testid="topbar-pomodoro-pill"
                 title={t("home.bento.pomodoroShowMini")}
                 onClick={() => void showPomodoroWindow()}
-                className="ks-glass-surface inline-flex h-8 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-xs font-semibold text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-xs font-semibold text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
               >
                 {pomodoroCountdown.pomodoro.phase === "break" ? (
                   <Coffee className="size-3.5" />
@@ -684,7 +683,7 @@ export function AppShell() {
                 data-testid="topbar-tasks-trigger"
                 title={t("tasks.sidebarButton")}
                 onClick={() => openDrawer()}
-                className="ks-glass-surface inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium text-primary transition-colors hover:bg-accent/65"
+                className="inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-primary-text transition-colors hover:bg-foreground/6"
               >
                 <Loader2 className="size-3.5 animate-spin" />
                 <span className="sr-only @min-[940px]/workspace:not-sr-only">{t("tasks.sidebarButton")}</span>
@@ -706,13 +705,13 @@ export function AppShell() {
               }
               onClick={() => toggleZenPeek()}
               className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors",
+                "inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors",
                 zenPeek
-                  ? "ks-glass-pill border-primary text-primary"
-                  : "ks-glass-surface text-foreground hover:bg-accent/65",
+                  ? "bg-primary/10 text-primary-text"
+                  : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
               )}
             >
-              <Eye className="size-3.5 text-primary" />
+              <Eye className="size-3.5" />
               <span className="hidden @min-[940px]/workspace:inline">{t("quickAppearance.zenPeekBtn")}</span>
             </button>
 
@@ -724,16 +723,16 @@ export function AppShell() {
               title={tutorDrawerOpen ? t("tutor.collapsePanel") : t("tutor.expandPanel")}
               onClick={() => toggleTutor()}
               className={cn(
-                "inline-flex h-8 items-center gap-1.5 rounded-full border px-2.5 text-xs font-medium transition-colors",
+                "inline-flex h-8 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium transition-colors",
                 tutorDrawerOpen
-                  ? "ks-glass-pill border-primary text-primary"
-                  : "ks-glass-surface text-foreground hover:bg-accent/65",
+                  ? "bg-primary/10 text-primary-text"
+                  : "text-muted-foreground hover:bg-foreground/5 hover:text-foreground",
               )}
             >
               {tutorDrawerOpen ? (
-                <PanelRightClose className="size-3.5 text-primary" />
+                <PanelRightClose className="size-3.5" />
               ) : (
-                <PanelRightOpen className="size-3.5 text-primary" />
+                <PanelRightOpen className="size-3.5" />
               )}
               <span className="hidden @min-[760px]/workspace:inline">{t("tutor.drawerTitle")}</span>
             </button>
@@ -755,7 +754,12 @@ export function AppShell() {
               <Outlet />
             </div>
           ) : (
-            <div className="mx-auto w-full min-w-0 max-w-6xl px-4 py-6">
+            <div
+              className={cn(
+                "mx-auto w-full min-w-0 max-w-6xl px-4 py-6",
+                location.pathname === "/playground" && "h-full",
+              )}
+            >
               <Outlet />
             </div>
           )}
@@ -770,9 +774,9 @@ export function AppShell() {
             type="button"
             data-testid="zen-peek-exit-pill"
             onClick={() => setZenPeek(false)}
-            className="ks-glass-dense pointer-events-auto inline-flex items-center gap-2 rounded-full border px-4 py-2 text-xs font-medium text-foreground transition-transform hover:scale-[1.02]"
+            className="ks-glass-dense pointer-events-auto inline-flex items-center gap-2 rounded-full px-4 py-2 text-xs font-medium text-foreground transition-transform hover:scale-[1.02]"
           >
-            <EyeOff className="size-3.5 text-primary" />
+            <EyeOff className="size-3.5" />
             <span>{t("quickAppearance.zenPeekExit")}</span>
           </button>
         </div>

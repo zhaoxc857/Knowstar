@@ -1135,6 +1135,9 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     expect(document.documentElement.classList.contains("dark")).toBe(true);
 
     // Navigate to course and open TutorDrawer — en-US + dark persist
+    const sidebar = await screen.findByTestId("app-sidebar");
+    fireEvent.pointerEnter(sidebar, { pointerType: "mouse" });
+    await screen.findByTestId("nav-learning-sublinks");
     fireEvent.click(screen.getByRole("link", { name: "Courses" }));
     fireEvent.click(await screen.findByText(course.title));
     fireEvent.click(await screen.findByTestId("course-ask-tutor-btn"));

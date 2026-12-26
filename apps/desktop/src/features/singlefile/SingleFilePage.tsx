@@ -219,15 +219,11 @@ export function SingleFilePage() {
             data-collapsed={isCollapsed ? "true" : "false"}
             onDragEnter={() => setUserExpanded(true)}
             onDragOver={() => setUserExpanded(true)}
-            className={cn(
-              "rounded-2xl transition-colors",
-              materials.length > 0 && "ks-glass-chrome border px-4 py-3",
-            )}
           >
             {materials.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/14 text-primary">
+                  <div className="shrink-0 text-primary-text">
                     <FileText className="size-4" />
                   </div>
                   <span className="truncate text-sm font-medium text-foreground tabular-nums">
@@ -297,7 +293,7 @@ export function SingleFilePage() {
             <Card data-testid="bundle-course-review-form">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
-                  <BookOpenCheck className="size-4 text-primary" />
+                  <BookOpenCheck className="size-4 text-primary-text" />
                   {t("review.studyGuide.bundleModalTitle", { count: bundleMaterials.length })}
                 </CardTitle>
                 <CardDescription>{t("review.studyGuide.courseBannerDesc")}</CardDescription>
@@ -362,7 +358,7 @@ export function SingleFilePage() {
             <Card data-testid="promote-course-form">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
-                  <FolderUp className="size-4 text-primary" />
+                  <FolderUp className="size-4 text-primary-text" />
                   {t("files.promoteTitle")}
                 </CardTitle>
                 <CardDescription>{t("files.promoteDesc")}</CardDescription>
@@ -417,7 +413,7 @@ export function SingleFilePage() {
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div
                   data-testid="single-file-kind-filters"
-                  className="ks-glass-chrome inline-flex flex-wrap items-center gap-1 rounded-2xl border p-1"
+                  className="inline-flex flex-wrap items-center gap-1"
                 >
                   {(
                     [
@@ -446,10 +442,10 @@ export function SingleFilePage() {
                       aria-pressed={kindFilter === item.id}
                       onClick={() => setKindFilter(item.id)}
                       className={cn(
-                        "rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all",
+                        "rounded-full px-3.5 py-2 text-xs font-medium transition-colors",
                         kindFilter === item.id
-                          ? "ks-glass-pill border border-primary/30 bg-primary/12 text-foreground shadow-xs"
-                          : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
+                          ? "bg-primary/12 text-primary-text"
+                          : "text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
                       )}
                     >
                       {item.label}
@@ -459,9 +455,9 @@ export function SingleFilePage() {
               </div>
 
               {filteredMaterials.length === 0 ? (
-                <div className="ks-glass-surface flex flex-col items-center justify-center gap-2 rounded-2xl border py-10 text-center">
+                <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 py-4 text-center">
                   <FileText className="size-5 text-primary/70" />
-                  <p className="text-sm text-foreground/75">{t("files.empty")}</p>
+                  <p className="ks-prompt-title">{t("files.empty")}</p>
                   <Button
                     type="button"
                     variant="outline"
@@ -475,15 +471,15 @@ export function SingleFilePage() {
                 filteredMaterials.map((m) => {
                   const targetCourseId = moveTargets[m.id] ?? courses[0]?.id ?? "";
                   return (
-                    <Card key={m.id} data-testid={`standalone-file-${m.id}`} className="min-w-0">
+                    <Card key={m.id} variant="flat" data-testid={`standalone-file-${m.id}`} className="min-w-0">
                     <CardHeader className="pb-3">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0 space-y-1">
                           <MaterialTitle material={m} number={numbers.get(m.id)} />
                           <div className="flex flex-wrap items-center gap-1.5">
-                            <Badge className="uppercase">{m.kind}</Badge>
-                            <Badge className="bg-muted">{t(`import.status.${m.parseStatus}`)}</Badge>
-                            <Badge className="bg-muted">{t("common.pages", { count: m.pageCount })}</Badge>
+                            <span className="text-xs font-medium uppercase">{m.kind}</span>
+                            <span className="text-xs text-muted-foreground">{t(`import.status.${m.parseStatus}`)}</span>
+                            <span className="text-xs text-muted-foreground">{t("common.pages", { count: m.pageCount })}</span>
                             {m.visionSkippedReason && (
                               <Badge className="border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
                                 <AlertTriangle className="mr-1 size-3" />
@@ -500,18 +496,18 @@ export function SingleFilePage() {
                           </Link>
                           <Button
                             type="button"
-                            variant="outline"
+                            variant="ghost"
                             size="sm"
                             data-testid={`standalone-review-doc-${m.id}`}
                             disabled={m.parseStatus !== "ready"}
                             onClick={() => setReviewMaterial(m)}
                           >
-                            <BookOpenCheck className="size-3.5 text-primary" />
+                            <BookOpenCheck className="size-3.5 text-muted-foreground" />
                             {t("review.studyGuide.openGenerator")}
                           </Button>
                           <Button
                             type="button"
-                            variant="outline"
+                            variant="ghost"
                             size="sm"
                             onClick={() =>
                               updateWorkspaceParams({
@@ -528,7 +524,7 @@ export function SingleFilePage() {
                           </Button>
                           <Button
                             type="button"
-                            variant="outline"
+                            variant="ghost"
                             size="sm"
                             onClick={() => openPromote(m)}
                           >
@@ -537,13 +533,13 @@ export function SingleFilePage() {
                           </Button>
                           <Button
                             type="button"
-                            variant="ghost"
+                            variant="destructiveGhost"
                             size="icon"
                             aria-label={t("common.delete")}
                             disabled={deleteMutation.isPending}
                             onClick={() => setConfirmDeleteMaterial(m)}
                           >
-                            <Trash2 className="size-4 text-destructive" />
+                            <Trash2 className="size-4" />
                           </Button>
                         </div>
                       </div>
@@ -606,7 +602,7 @@ export function SingleFilePage() {
             />
           ) : (
             <>
-              <div className="ks-glass-chrome flex flex-wrap items-center gap-3 rounded-2xl border p-3">
+              <div className="flex flex-wrap items-center gap-3">
                 <Label htmlFor="standalone-material-select" className="shrink-0 text-xs">
                   {t("files.selectMaterialForWorkspace")}
                 </Label>

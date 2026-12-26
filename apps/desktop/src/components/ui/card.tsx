@@ -1,10 +1,20 @@
 import type { ComponentPropsWithRef, HTMLAttributes } from "react";
 import { cn } from "@/lib/utils";
 
-export function Card({ className, ...props }: ComponentPropsWithRef<"div">) {
+export function Card({
+  className,
+  variant = "glass",
+  ...props
+}: ComponentPropsWithRef<"div"> & { variant?: "glass" | "flat" }) {
   return (
     <div
-      className={cn("ks-glass-chrome rounded-2xl border text-card-foreground", className)}
+      className={cn(
+        "rounded-2xl border text-card-foreground",
+        variant === "flat"
+          ? "border-foreground/8 bg-card/45 transition-colors hover:border-primary/20 hover:bg-card/75"
+          : "ks-glass-chrome",
+        className,
+      )}
       {...props}
     />
   );

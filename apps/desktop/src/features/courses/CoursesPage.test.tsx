@@ -15,6 +15,17 @@ describe("CoursesPage & CourseDetailPage", () => {
     window.localStorage.removeItem("knowstar.uiStyle.v1");
   });
 
+  it("shows one create action beside the empty course hint and hides the hint while editing", async () => {
+    mockIPC((cmd) => (cmd === "course_list" ? [] : undefined));
+    renderWithProviders(<CoursesPage />, { route: "/courses", path: "/courses" });
+
+    const hint = await screen.findByText("还没有课程");
+    expect(hint.closest(".ks-glass-chrome, .ks-glass-surface")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "创建课程" }));
+    expect(screen.getByTestId("course-form-card")).toBeVisible();
+    expect(hint).not.toBeInTheDocument();
+  });
+
   it("lists explicit courses, creates, renames, and deletes a course", async () => {
     let courses: Course[] = [
       {

@@ -540,6 +540,9 @@ describe("M1 Frontend Views, Reader & Localization E2E", () => {
     await initI18n("zh-CN");
     await renderApp("/courses");
 
+    const sidebar = await screen.findByTestId("app-sidebar");
+    fireEvent.pointerEnter(sidebar, { pointerType: "mouse" });
+    await screen.findByTestId("nav-learning-sublinks");
     expect(await screen.findByRole("link", { name: "课程" })).toBeInTheDocument();
     const langBtn = screen.getByTitle("切换语言");
     await waitFor(() => expect(langBtn).not.toBeDisabled());
@@ -578,6 +581,9 @@ describe("M1 Frontend Views, Reader & Localization E2E", () => {
     await renderApp("/courses");
 
     expect(await screen.findByText("Algorithms")).toBeInTheDocument();
+    const sidebar = await screen.findByTestId("app-sidebar");
+    fireEvent.pointerEnter(sidebar, { pointerType: "mouse" });
+    await screen.findByTestId("nav-learning-sublinks");
     const langBtn = screen.getByTitle("切换语言");
     await waitFor(() => expect(langBtn).not.toBeDisabled());
     fireEvent.click(langBtn);

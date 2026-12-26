@@ -135,6 +135,16 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
       "Calculus & Linear Algebra Finals",
     );
 
+    const pulse = screen.getByTestId("bento-widget-todayPulse");
+    expect(pulse).toHaveTextContent("今天还没有安排任务");
+    expect(pulse).not.toHaveTextContent("0%");
+    expect(screen.queryByTestId("bento-today-pulse-ring")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("home-context-today")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("home-context-courses")).not.toBeInTheDocument();
+    expect(screen.getByTestId("pomodoro-sessions-today")).toBeEmptyDOMElement();
+    expect(screen.queryByTestId("pomodoro-focus-telemetry")).not.toBeInTheDocument();
+    expect(screen.getByTestId("bento-widget-modelQuota")).toHaveTextContent("暂无使用记录");
+
     expect(screen.queryByTestId("home-quick-import-card")).not.toBeInTheDocument();
     expect(screen.queryByTestId("home-stage-launcher-preview")).not.toBeInTheDocument();
   });
@@ -298,6 +308,12 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     expect(screen.getByTestId("home-composer-result-plan-p-alg")).toBeInTheDocument();
     expect(screen.getByTestId("home-composer-result-artifact-a-dp")).toBeInTheDocument();
 
+    const lastResult = screen.getByTestId("home-composer-result-artifact-a-dp").parentElement!;
+    const reveal = vi.fn();
+    lastResult.scrollIntoView = reveal;
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(reveal).toHaveBeenCalledWith({ block: "nearest" });
+
     fireEvent.click(screen.getByTestId("home-composer-result-material-m-dp"));
     expect(await screen.findByTestId("reader-destination")).toBeInTheDocument();
   });
@@ -399,12 +415,16 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
 
     renderWithProviders(<HomePage />);
 
+    expect(screen.getByTestId("home-hero-greeting").closest(".ks-glass-chrome")).toBeNull();
+    expect(screen.getByTestId("home-command-composer")).toBeVisible();
     expect(await screen.findByTestId("home-bento-grid")).toBeInTheDocument();
     expect(document.documentElement.dataset.widgetStyle).toBe("bento");
     expect(screen.getByTestId("bento-widget-todayPulse")).toHaveTextContent(
-      "今日学习脉搏",
+      "今日进度",
     );
-    expect(screen.getByTestId("bento-today-pulse-ring")).toBeInTheDocument();
+    expect(await screen.findByTestId("bento-today-pulse-ring")).toBeInTheDocument();
+    expect(screen.getByTestId("home-context-today")).toHaveTextContent("今日任务 1/1");
+    expect(screen.getByTestId("bento-widget-todayPulse")).toHaveTextContent("100%");
     expect(screen.getByTestId("bento-widget-pomodoro")).toBeInTheDocument();
     expect(screen.getByTestId("bento-widget-libraryTelemetry")).toBeInTheDocument();
     expect(screen.getByTestId("bento-widget-modelQuota")).toBeInTheDocument();

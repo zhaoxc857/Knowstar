@@ -5,7 +5,10 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { useErrorText } from "@/lib/errors";
 import { api, type SlideImage } from "@/lib/ipc";
+import type { MaterialAnnotation } from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
+import { MarkupToggle, MarkupToolbar } from "./MarkupToolbar";
+import { PageMarkupLayer } from "./PageMarkupLayer";
 import { parseChunkBboxes } from "./citationUtils";
 
 export interface SlideCitationHighlight {
@@ -21,6 +24,8 @@ interface SlideViewerProps {
   slides: SlideImage[];
   page: number;
   activeCitation?: SlideCitationHighlight | null;
+  annotations?: MaterialAnnotation[];
+  focusedAnnotationId?: string | null;
   onPageChange: (page: number) => void;
 }
 
@@ -125,10 +130,13 @@ export function SlideViewer({
   slides,
   page,
   activeCitation = null,
+  annotations = [],
+  focusedAnnotationId,
   onPageChange,
 }: SlideViewerProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
+  const [imageRatio, setImageRatio] = useState(16 / 9);
   const thumbRefs = useRef<Record<number, HTMLButtonElement | null>>({});
   const stripRef = useRef<HTMLDivElement | null>(null);
 
@@ -157,6 +165,11 @@ export function SlideViewer({
     }
   }
   const activeSlide = sortedSlides[currentIdx];
+
+  const pageAnnotations = useMemo(
+    () => annotations.filter(item => item.page === activeSlide?.page),
+    [annotations, activeSlide],
+  );
 
   const isCitedSlide = Boolean(
     activeCitation &&
@@ -241,7 +254,9 @@ export function SlideViewer({
             <ChevronRight className="size-4" />
           </Button>
         </div>
+        <MarkupToggle />
       </div>
+      <MarkupToolbar />
 
       <div className="ks-scroll-stable flex-1 overflow-y-auto bg-muted/30 p-6">
         <div className="mx-auto flex max-w-4xl flex-col gap-4">
@@ -258,12 +273,22 @@ export function SlideViewer({
               <span className="text-sm text-destructive">{errorText(mainImageQuery.error)}</span>
             )}
             {mainImageQuery.data && (
-              <div className="relative inline-block">
+              <div className="relative inline-block min-w-0">
                 <img
                   data-testid="slide-main-image"
                   src={mainImageQuery.data}
+                  onLoad={({ currentTarget: image }) => {
+                    if (image.naturalHeight) setImageRatio(image.naturalWidth / image.naturalHeight);
+                  }}
                   alt={t("reader.slideNumber", { page: activeSlide.page })}
                   className="block max-h-[55vh] w-auto rounded object-contain"
+                />
+                <PageMarkupLayer
+                  key={activeSlide.page}
+                  page={activeSlide.page}
+                  aspectRatio={imageRatio}
+                  annotations={pageAnnotations}
+                  focusedAnnotationId={focusedAnnotationId}
                 />
                 {normalizedSlideBoxes.length > 0 && (
                   <div

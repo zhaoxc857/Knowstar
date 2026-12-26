@@ -1,14 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
+  ArrowUpRight,
   Bookmark,
   BookmarkPlus,
+  Circle,
   Highlighter,
   Loader2,
+  Pen,
   Pencil,
   Plus,
+  Slash,
   Sparkles,
+  Square,
   StickyNote,
   Trash2,
+  Type,
+  type LucideIcon,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -24,13 +31,30 @@ import {
   type MaterialAnnotationUpdateInput,
 } from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
+import { markupFor, type PageMarkup } from "./pageMarkup";
 
-const KIND_FILTERS: readonly (AnnotationKind | "all")[] = [
+type KindFilter = AnnotationKind | "all" | "drawings";
+
+const ANNOTATION_ICONS: Record<AnnotationKind | PageMarkup["tool"], LucideIcon> = {
+  highlight: Highlighter,
+  note: StickyNote,
+  bookmark: Bookmark,
+  pen: Pen,
+  marker: Highlighter,
+  line: Slash,
+  arrow: ArrowUpRight,
+  rect: Square,
+  ellipse: Circle,
+  text: Type,
+};
+
+const KIND_FILTERS: readonly KindFilter[] = [
   "all",
   "highlight",
   "note",
+  "drawings",
   "bookmark",
-] as const;
+];
 
 const COLOR_BORDER_CLASSES: Record<AnnotationColor, string> = {
   amber: "border-amber-500/70",
@@ -77,7 +101,7 @@ export function AnnotationsSidebar({
 }: AnnotationsSidebarProps) {
   const { t } = useTranslation();
 
-  const [kindFilter, setKindFilter] = useState<AnnotationKind | "all">("all");
+  const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [colorFilter, setColorFilter] = useState<AnnotationColor | "all">("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [creatingNote, setCreatingNote] = useState(false);
@@ -92,40 +116,50 @@ export function AnnotationsSidebar({
   const [formBusy, setFormBusy] = useState(false);
   const [panelError, setPanelError] = useState<string | null>(null);
 
-  const cardRefs = useRef<Map<string, HTMLDivElement>>(new Map());
-
-  useEffect(() => {
-    if (!focusedAnnotationId) return;
-    const card = cardRefs.current.get(focusedAnnotationId);
-    if (card && typeof card.scrollIntoView === "function") {
-      try {
-        card.scrollIntoView({ behavior: "auto", block: "nearest" });
-      } catch {
-        // jsdom safety
-      }
-    }
-  }, [focusedAnnotationId]);
+  const focusedCard = useRef<HTMLDivElement>(null);
 
   const isCurrentPageBookmarked = useMemo(
     () => annotations.some((a) => a.kind === "bookmark" && a.page === currentPage),
     [annotations, currentPage],
   );
 
+  // Keep stroke decoding out of the search and edit paths.
+  const rows = useMemo(() => annotations.map((ann) => {
+    const tool = markupFor(ann)?.tool;
+    const kind = tool && tool !== "text" ? "drawings" : ann.kind;
+    const label = tool ? t(`reader.markup.${tool}`) : t(`reader.annotations.kinds.${ann.kind}`);
+    return { ann, tool, kind, label };
+  }), [annotations, t]);
+
   const filtered = useMemo(() => {
     const kw = searchQuery.trim().toLowerCase();
-    return annotations.filter((ann) => {
-      if (kindFilter !== "all" && ann.kind !== kindFilter) return false;
+    return rows.filter(({ ann, kind, label }) => {
+      if (kindFilter !== "all" && kind !== kindFilter) return false;
       if (colorFilter !== "all" && normalizeAnnotationColor(ann.color) !== colorFilter) {
         return false;
       }
       if (!kw) return true;
       return (
+        label.toLowerCase().includes(kw) ||
         ann.quoteText.toLowerCase().includes(kw) ||
         ann.noteText.toLowerCase().includes(kw) ||
         String(ann.page).includes(kw)
       );
     });
-  }, [annotations, colorFilter, kindFilter, searchQuery]);
+  }, [rows, colorFilter, kindFilter, searchQuery]);
+
+  // A click on the page should reveal a newly focused item even if filtered out.
+  useEffect(() => {
+    if (!focusedAnnotationId || focusedCard.current) return;
+    setKindFilter("all");
+    setColorFilter("all");
+    setSearchQuery("");
+  }, [focusedAnnotationId]);
+
+  const focusVisible = !isLoading && filtered.some(({ ann }) => ann.id === focusedAnnotationId);
+  useEffect(() => {
+    if (focusVisible) focusedCard.current?.scrollIntoView?.({ block: "nearest" });
+  }, [focusedAnnotationId, focusVisible]);
 
   const openCreateNoteForm = () => {
     setEditingId(null);
@@ -200,17 +234,6 @@ export function AnnotationsSidebar({
     }
   };
 
-  const renderKindIcon = (kind: AnnotationKind) => {
-    switch (kind) {
-      case "highlight":
-        return <Highlighter className="size-3" />;
-      case "note":
-        return <StickyNote className="size-3" />;
-      case "bookmark":
-        return <Bookmark className="size-3 fill-current" />;
-    }
-  };
-
   return (
     <div
       className="flex h-full flex-col gap-2.5 overflow-y-auto pr-0.5"
@@ -274,6 +297,7 @@ export function AnnotationsSidebar({
               key={kind}
               type="button"
               data-testid={`annotations-filter-${kind}`}
+              aria-pressed={kindFilter === kind}
               onClick={() => setKindFilter(kind)}
               className={cn(
                 "rounded-full border px-2 py-0.5 text-[11px] font-medium transition-colors",
@@ -284,7 +308,9 @@ export function AnnotationsSidebar({
             >
               {kind === "all"
                 ? t("reader.annotations.filterAll")
-                : t(`reader.annotations.kinds.${kind}`)}
+                : kind === "drawings"
+                  ? t("reader.markup.drawings")
+                  : t(`reader.annotations.kinds.${kind}`)}
             </button>
           ))}
         </div>
@@ -293,6 +319,7 @@ export function AnnotationsSidebar({
           <button
             type="button"
             data-testid="annotations-color-filter-all"
+            aria-pressed={colorFilter === "all"}
             aria-label={t("reader.annotations.colors.all")}
             title={t("reader.annotations.colors.all")}
             onClick={() => setColorFilter("all")}
@@ -310,6 +337,7 @@ export function AnnotationsSidebar({
               key={color}
               type="button"
               data-testid={`annotations-color-filter-${color}`}
+              aria-pressed={colorFilter === color}
               aria-label={t(`reader.annotations.colors.${color}`)}
               title={t(`reader.annotations.colors.${color}`)}
               onClick={() => setColorFilter((prev) => (prev === color ? "all" : color))}
@@ -413,7 +441,7 @@ export function AnnotationsSidebar({
       ) : filtered.length === 0 ? (
         <div
           data-testid="annotations-empty"
-          className="rounded-lg border border-dashed border-border p-4 text-center text-xs text-muted-foreground"
+          className="p-4 text-center text-xs text-muted-foreground"
         >
           <Highlighter className="mx-auto mb-1.5 size-5 opacity-60" />
           <div className="font-medium text-foreground">{t("reader.annotations.empty")}</div>
@@ -421,8 +449,10 @@ export function AnnotationsSidebar({
         </div>
       ) : (
         <div className="space-y-2" data-testid="annotations-list">
-          {filtered.map((ann) => {
+          {filtered.map(({ ann, tool, label }) => {
             const color = normalizeAnnotationColor(ann.color);
+            const Icon = ANNOTATION_ICONS[tool ?? ann.kind];
+            const hasText = Boolean(ann.noteText.trim() || ann.quoteText.trim());
             const isEditing = editingId === ann.id;
             const isFocused = focusedAnnotationId === ann.id;
             const isBusy = busyId === ann.id;
@@ -430,13 +460,7 @@ export function AnnotationsSidebar({
             return (
               <div
                 key={ann.id}
-                ref={(node) => {
-                  if (node) {
-                    cardRefs.current.set(ann.id, node);
-                  } else {
-                    cardRefs.current.delete(ann.id);
-                  }
-                }}
+                ref={isFocused ? focusedCard : undefined}
                 data-testid={`annotation-card-${ann.id}`}
                 className={cn(
                   "ks-glass-surface space-y-1.5 rounded-xl border p-2.5 text-xs transition-colors",
@@ -446,6 +470,9 @@ export function AnnotationsSidebar({
                 <div className="flex items-center justify-between gap-2">
                   <div className="flex items-center gap-1.5">
                     <span
+                      role="img"
+                      aria-label={t(`reader.annotations.colors.${color}`)}
+                      title={t(`reader.annotations.colors.${color}`)}
                       className={cn("inline-block size-2.5 rounded-full border", COLOR_DOT_CLASSES[color])}
                     />
                     <button
@@ -458,8 +485,8 @@ export function AnnotationsSidebar({
                       {t("reader.annotations.pageLabel", { page: ann.page })}
                     </button>
                     <Badge className="inline-flex items-center gap-1 bg-muted text-[10px]">
-                      {renderKindIcon(ann.kind)}
-                      {t(`reader.annotations.kinds.${ann.kind}`)}
+                      <Icon className={cn("size-3", ann.kind === "bookmark" && "fill-current")} />
+                      {label}
                     </Badge>
                   </div>
 
@@ -517,6 +544,7 @@ export function AnnotationsSidebar({
                           key={c}
                           type="button"
                           data-testid={`annotation-edit-color-${c}`}
+                          aria-pressed={editColor === c}
                           aria-label={t(`reader.annotations.colors.${c}`)}
                           onClick={() => setEditColor(c)}
                           className={cn(
@@ -530,6 +558,8 @@ export function AnnotationsSidebar({
                     <Textarea
                       rows={2}
                       data-testid={`annotation-edit-input-${ann.id}`}
+                      aria-label={tool === "text" ? label : t("reader.annotations.noteInputLabel")}
+                      required={tool === "text"}
                       value={editNote}
                       onChange={(e) => setEditNote(e.target.value)}
                       placeholder={t("reader.annotations.notePlaceholder")}
@@ -550,7 +580,7 @@ export function AnnotationsSidebar({
                         type="button"
                         size="sm"
                         data-testid={`annotation-edit-save-${ann.id}`}
-                        disabled={isBusy}
+                        disabled={isBusy || (tool === "text" && !editNote.trim())}
                         onClick={() => void handleSaveEdit(ann)}
                         className="h-6 px-2 text-[11px]"
                       >
@@ -568,7 +598,7 @@ export function AnnotationsSidebar({
                 )}
 
                 {/* 1-click study actions */}
-                {ann.kind !== "bookmark" && !isEditing && (
+                {ann.kind !== "bookmark" && hasText && !isEditing && (
                   <div className="flex flex-wrap items-center gap-1.5 pt-1">
                     <button
                       type="button"

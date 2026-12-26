@@ -199,7 +199,7 @@ export function ReviewStudioPage() {
     <div data-testid="review-studio-page" className="@container/studio min-w-0 space-y-4">
       <LearningSpaceTabs activeTab="reviewStudio" />
       {/* Header */}
-      <div className="ks-glass-header-plinth ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3">
+      <header className="flex flex-wrap items-center justify-between gap-3 py-1">
         <div className="min-w-0 flex-[1_1_23rem] space-y-1">
           <div className="flex items-center gap-2">
             <BookOpenCheck className="size-6 shrink-0 text-primary" />
@@ -227,19 +227,17 @@ export function ReviewStudioPage() {
             {t("skills.manageLink")}
           </Link>
         </div>
-      </div>
+      </header>
 
       {/* Step 1: One-click multi-file / folder import & workspace selector */}
-      <Card data-testid="review-studio-import-card" className="min-w-0">
-        <CardHeader className="space-y-2">
+      <section data-testid="review-studio-import-card" className="min-w-0 space-y-4 border-y border-foreground/10 py-4">
+        <header className="space-y-1">
           <div className="flex flex-wrap items-center justify-between gap-3">
-            <div className="flex items-center gap-2">
-              <Badge className="border-primary/40 bg-primary/10 text-primary">
-                {t("reviewStudio.step1Badge")}
-              </Badge>
-              <CardTitle className="text-base">{t("reviewStudio.step1Title")}</CardTitle>
-            </div>
-            <div className="inline-flex max-w-full flex-wrap rounded-lg border border-border bg-muted/40 p-1">
+            <h3 className="flex flex-wrap items-baseline gap-x-2 font-semibold">
+              <span className="text-sm text-primary">{t("reviewStudio.step1Badge")}</span>
+              {t("reviewStudio.step1Title")}
+            </h3>
+            <div className="inline-flex max-w-full flex-wrap gap-1">
               <button
                 type="button"
                 data-testid="review-studio-mode-new"
@@ -252,7 +250,7 @@ export function ReviewStudioPage() {
                 className={cn(
                   "inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors",
                   mode === "new"
-                    ? "ks-glass-pill border text-foreground"
+                    ? "bg-primary/12 text-primary"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -274,7 +272,7 @@ export function ReviewStudioPage() {
                 className={cn(
                   "inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition-colors disabled:opacity-45",
                   mode === "existing"
-                    ? "ks-glass-pill border text-foreground"
+                    ? "bg-primary/12 text-primary"
                     : "text-muted-foreground hover:text-foreground",
                 )}
               >
@@ -283,10 +281,10 @@ export function ReviewStudioPage() {
               </button>
             </div>
           </div>
-          {!isCollapsed && <CardDescription>{t("reviewStudio.step1Desc")}</CardDescription>}
-        </CardHeader>
+          {!isCollapsed && <p className="ks-hint">{t("reviewStudio.step1Desc")}</p>}
+        </header>
 
-        <CardContent className="space-y-4">
+        <div className="space-y-4">
           {mode === "new" ? (
             <div className="space-y-1.5">
               <Label htmlFor="review-studio-new-topic">
@@ -346,15 +344,11 @@ export function ReviewStudioPage() {
             data-collapsed={isCollapsed ? "true" : "false"}
             onDragEnter={() => setUserExpanded(true)}
             onDragOver={() => setUserExpanded(true)}
-            className={cn(
-              "rounded-2xl transition-colors",
-              materials.length > 0 && "ks-glass-surface border px-4 py-3",
-            )}
           >
             {materials.length > 0 && (
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2.5">
-                  <div className="flex size-8 shrink-0 items-center justify-center rounded-lg bg-primary/14 text-primary">
+                  <div className="shrink-0 text-primary">
                     <FileText className="size-4" />
                   </div>
                   <span className="truncate text-sm font-medium text-foreground tabular-nums">
@@ -491,33 +485,36 @@ export function ReviewStudioPage() {
               </div>
             </div>
           </div>
-        </CardContent>
-      </Card>
+        </div>
+      </section>
 
       {/* Step 2: Inline Smart Skill Recommendation & Review Document Generator */}
-      <Card data-testid="review-studio-generator-card" className="min-w-0">
-        <CardHeader className="space-y-1.5">
-          <div className="flex items-center gap-2">
-            <Badge className="border-primary/40 bg-primary/10 text-primary">
-              {t("reviewStudio.step2Badge")}
-            </Badge>
-            <CardTitle className="flex items-center gap-1.5 text-base">
-              <Sparkles className="size-4 text-primary" />
-              {t("reviewStudio.step2Title")}
-            </CardTitle>
-          </div>
-          <CardDescription>{t("reviewStudio.step2Desc")}</CardDescription>
-        </CardHeader>
-
-        <CardContent>
-          {!effectiveCourseId || readyMaterials.length === 0 ? (
-            <div
-              data-testid="review-studio-generator-empty"
-              className="rounded-xl border border-dashed border-border bg-muted/20 px-4 py-8 text-center text-sm text-muted-foreground"
-            >
-              {t("reviewStudio.waitingForImport")}
+      {!effectiveCourseId || readyMaterials.length === 0 ? (
+        <section data-testid="review-studio-generator-card" className="min-w-0 space-y-1">
+          <h3 className="flex flex-wrap items-baseline gap-x-2 font-semibold">
+            <span className="text-sm text-primary">{t("reviewStudio.step2Badge")}</span>
+            {t("reviewStudio.step2Title")}
+          </h3>
+          <p data-testid="review-studio-generator-empty" className="ks-hint">
+            {t("reviewStudio.waitingForImport")}
+          </p>
+        </section>
+      ) : (
+        <Card data-testid="review-studio-generator-card" className="min-w-0">
+          <CardHeader className="space-y-1.5">
+            <div className="flex items-center gap-2">
+              <Badge className="border-primary/40 bg-primary/10 text-primary">
+                {t("reviewStudio.step2Badge")}
+              </Badge>
+              <CardTitle className="flex items-center gap-1.5 text-base">
+                <Sparkles className="size-4 text-primary" />
+                {t("reviewStudio.step2Title")}
+              </CardTitle>
             </div>
-          ) : (
+            <CardDescription>{t("reviewStudio.step2Desc")}</CardDescription>
+          </CardHeader>
+
+          <CardContent>
             <ReviewDocGeneratorForm
               active
               layout="inline"
@@ -530,105 +527,106 @@ export function ReviewStudioPage() {
                 });
               }}
             />
-          )}
-        </CardContent>
-      </Card>
+          </CardContent>
+        </Card>
+      )}
 
       {/* Step 3: Generated Review Documents (Preview & Export) */}
-      <Card data-testid="review-studio-artifacts-card" className="min-w-0">
-        <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <div className="flex items-center gap-2">
-              <Badge className="border-primary/40 bg-primary/10 text-primary">
-                {t("reviewStudio.step3Badge")}
-              </Badge>
-              <CardTitle className="text-base">{t("reviewStudio.step3Title")}</CardTitle>
-            </div>
-            <CardDescription>{t("reviewStudio.step3Desc")}</CardDescription>
-          </div>
-          {activeArtifactSummary && (
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="review-studio-export-btn"
-                onClick={() => setExportOpen(true)}
-              >
-                <Download className="size-3.5" />
-                {t("reviewStudio.exportDoc")}
-              </Button>
-              <Link
-                to={`/artifacts/${activeArtifactSummary.id}`}
-                data-testid="review-studio-open-full"
-                className={buttonVariants({ variant: "outline", size: "sm" })}
-              >
-                <ExternalLink className="size-3.5" />
-                {t("review.cram.openFull")}
-              </Link>
-            </div>
-          )}
-        </CardHeader>
-
-        <CardContent className="space-y-4">
-          {reviewArtifacts.length === 0 ? (
-            <div
-              data-testid="review-studio-artifacts-empty"
-              className="rounded-xl border border-dashed border-border bg-muted/20 px-4 py-6 text-center text-xs text-muted-foreground"
-            >
-              {t("reviewStudio.noArtifactsYet")}
-            </div>
-          ) : (
-            <>
-              <div className="flex flex-wrap gap-2">
-                {reviewArtifacts.map((art) => {
-                  const selected = art.id === activeArtifactId;
-                  return (
-                    <button
-                      key={art.id}
-                      type="button"
-                      data-testid={`review-studio-artifact-${art.id}`}
-                      aria-pressed={selected}
-                      onClick={() => setSelectedArtifactId(art.id)}
-                      className={cn(
-                        "max-w-full rounded-xl border px-3 py-1.5 text-xs font-medium [overflow-wrap:anywhere] transition-colors",
-                        selected
-                          ? "ks-glass-pill border-primary bg-primary/10 text-primary"
-                          : "ks-glass-surface text-muted-foreground hover:text-foreground",
-                      )}
-                    >
-                      {art.title}
-                    </button>
-                  );
-                })}
+      {reviewArtifacts.length === 0 ? (
+        <section data-testid="review-studio-artifacts-card" className="min-w-0 space-y-1">
+          <h3 className="flex flex-wrap items-baseline gap-x-2 font-semibold">
+            <span className="text-sm text-primary">{t("reviewStudio.step3Badge")}</span>
+            {t("reviewStudio.step3Title")}
+          </h3>
+          <p data-testid="review-studio-artifacts-empty" className="ks-hint">
+            {t("reviewStudio.noArtifactsYet")}
+          </p>
+        </section>
+      ) : (
+        <Card data-testid="review-studio-artifacts-card" className="min-w-0">
+          <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Badge className="border-primary/40 bg-primary/10 text-primary">
+                  {t("reviewStudio.step3Badge")}
+                </Badge>
+                <CardTitle className="text-base">{t("reviewStudio.step3Title")}</CardTitle>
               </div>
-
-              {artifactDetailQuery.isLoading ? (
-                <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
-                  <Loader2 className="size-4 animate-spin" />
-                  <span>{t("common.loading")}</span>
-                </div>
-              ) : artifactDetailQuery.data ? (
-                <div
-                  data-testid="review-studio-artifact-preview"
-                  className={cn(
-                    "min-w-0 overflow-hidden rounded-xl border border-border bg-background/70 p-4 transition-opacity duration-150",
-                    artifactDetailQuery.isPlaceholderData && "opacity-75",
-                  )}
+              <CardDescription>{t("reviewStudio.step3Desc")}</CardDescription>
+            </div>
+            {activeArtifactSummary && (
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  data-testid="review-studio-export-btn"
+                  onClick={() => setExportOpen(true)}
                 >
-                  <DocRenderer
-                    content={artifactDetailQuery.data.contentMd}
-                    citations={artifactDetailQuery.data.citations}
-                    autoResolveCitations
-                    theme={resolvedTheme}
-                    onNavigateCitation={handleNavigateCitation}
-                  />
-                </div>
-              ) : null}
-            </>
-          )}
-        </CardContent>
-      </Card>
+                  <Download className="size-3.5" />
+                  {t("reviewStudio.exportDoc")}
+                </Button>
+                <Link
+                  to={`/artifacts/${activeArtifactSummary.id}`}
+                  data-testid="review-studio-open-full"
+                  className={buttonVariants({ variant: "outline", size: "sm" })}
+                >
+                  <ExternalLink className="size-3.5" />
+                  {t("review.cram.openFull")}
+                </Link>
+              </div>
+            )}
+          </CardHeader>
+
+          <CardContent className="space-y-4">
+            <div className="flex flex-wrap gap-2">
+              {reviewArtifacts.map((art) => {
+                const selected = art.id === activeArtifactId;
+                return (
+                  <button
+                    key={art.id}
+                    type="button"
+                    data-testid={`review-studio-artifact-${art.id}`}
+                    aria-pressed={selected}
+                    onClick={() => setSelectedArtifactId(art.id)}
+                    className={cn(
+                      "max-w-full rounded-xl border px-3 py-1.5 text-xs font-medium [overflow-wrap:anywhere] transition-colors",
+                      selected
+                        ? "ks-glass-pill border-primary bg-primary/10 text-primary"
+                        : "ks-glass-surface text-muted-foreground hover:text-foreground",
+                    )}
+                  >
+                    {art.title}
+                  </button>
+                );
+              })}
+            </div>
+
+            {artifactDetailQuery.isLoading ? (
+              <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
+                <Loader2 className="size-4 animate-spin" />
+                <span>{t("common.loading")}</span>
+              </div>
+            ) : artifactDetailQuery.data ? (
+              <div
+                data-testid="review-studio-artifact-preview"
+                className={cn(
+                  "min-w-0 overflow-hidden rounded-xl border border-border bg-background/70 p-4 transition-opacity duration-150",
+                  artifactDetailQuery.isPlaceholderData && "opacity-75",
+                )}
+              >
+                <DocRenderer
+                  content={artifactDetailQuery.data.contentMd}
+                  citations={artifactDetailQuery.data.citations}
+                  autoResolveCitations
+                  theme={resolvedTheme}
+                  onNavigateCitation={handleNavigateCitation}
+                />
+              </div>
+            ) : null}
+          </CardContent>
+        </Card>
+      )}
 
       {activeArtifactSummary && (
         <ExportModal

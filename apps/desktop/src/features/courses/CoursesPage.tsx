@@ -3,11 +3,11 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, FileText, FolderPlus, Pencil, Plus, Search, Trash2 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
-import { EmptyState, useWidgetStyleMode } from "@/components/common";
+import { EmptyState, PageHeader, useWidgetStyleMode } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type Course } from "@/lib/ipc";
@@ -129,29 +129,33 @@ export function CoursesPage() {
   return (
     <div className="@container/courses min-w-0 space-y-5">
       <LearningSpaceTabs activeTab="courses" />
-      <div className="ks-glass-header-plinth ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight">{t("courses.title")}</h1>
-          {widgetStyle === "bento" && courses.length > 0 && (
-            <div data-testid="courses-bento-kpis" className="flex flex-wrap gap-x-4 gap-y-1 text-sm text-muted-foreground">
+      <PageHeader
+        title={t("courses.title")}
+        meta={
+          widgetStyle === "bento" && courses.length > 0 && (
+            <div data-testid="courses-bento-kpis" className="flex flex-wrap gap-x-4 gap-y-1 text-[13px] text-muted-foreground">
               <span data-testid="courses-kpi-total" className="inline-flex items-center gap-1.5">
-                <BookOpen className="size-4 text-primary" />
+                <BookOpen className="size-3.5" />
                 {t("courses.kpi.totalCourses")}
-                <strong className="font-semibold text-foreground tabular-nums">{courses.length}</strong>
+                <strong className="font-medium text-foreground tabular-nums">{courses.length}</strong>
               </span>
               <span data-testid="courses-kpi-materials" className="inline-flex items-center gap-1.5">
-                <FileText className="size-4 text-primary" />
+                <FileText className="size-3.5" />
                 {t("courses.kpi.totalMaterials")}
-                <strong className="font-semibold text-foreground tabular-nums">{totalMaterialsCount}</strong>
+                <strong className="font-medium text-foreground tabular-nums">{totalMaterialsCount}</strong>
               </span>
             </div>
-          )}
-        </div>
-        <Button type="button" size="sm" onClick={startNew}>
-          <Plus className="size-4" />
-          {t("courses.create")}
-        </Button>
-      </div>
+          )
+        }
+        actions={
+          courses.length > 0 && (
+            <Button type="button" size="sm" onClick={startNew}>
+              <Plus className="size-4" />
+              {t("courses.create")}
+            </Button>
+          )
+        }
+      />
 
       {actionError && (
         <div
@@ -167,7 +171,7 @@ export function CoursesPage() {
         <Card data-testid="course-form-card">
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
-              <FolderPlus className="size-4 text-primary" />
+              <FolderPlus className="size-4 text-primary-text" />
               {editing === "new" ? t("courses.createTitle") : t("courses.editTitle")}
             </CardTitle>
           </CardHeader>
@@ -214,24 +218,26 @@ export function CoursesPage() {
           {errorText(coursesQuery.error)}
         </div>
       ) : courses.length === 0 ? (
-        <EmptyState
-          icon={BookOpen}
-          title={t("courses.empty")}
-          description={t("courses.emptyDesc")}
-          action={
-            <Button type="button" size="sm" onClick={startNew}>
-              <Plus className="size-4" />
-              {t("courses.create")}
-            </Button>
-          }
-        />
+        !editing && (
+          <EmptyState
+            icon={BookOpen}
+            title={t("courses.empty")}
+            description={t("courses.emptyDesc")}
+            action={
+              <Button type="button" size="sm" onClick={startNew}>
+                <Plus className="size-4" />
+                {t("courses.create")}
+              </Button>
+            }
+          />
+        )
       ) : (
         <div className="space-y-4">
           <div
             data-testid="courses-filter-bar"
             className="flex flex-wrap items-center justify-between gap-3"
           >
-            <div className="ks-glass-chrome inline-flex flex-wrap items-center gap-1 rounded-2xl border p-1">
+            <div className="inline-flex flex-wrap items-center gap-1">
               {(
                 [
                   {
@@ -255,10 +261,10 @@ export function CoursesPage() {
                   aria-pressed={courseFilter === item.id}
                   onClick={() => setCourseFilter(item.id)}
                   className={cn(
-                    "rounded-xl px-3.5 py-1.5 text-xs font-medium transition-all",
+                    "rounded-full px-3.5 py-2 text-xs font-medium transition-colors",
                     courseFilter === item.id
-                      ? "ks-glass-pill border border-primary/30 bg-primary/12 text-foreground shadow-xs"
-                      : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
+                      ? "bg-primary/12 text-primary-text"
+                      : "text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
                   )}
                 >
                   {item.label}
@@ -267,7 +273,7 @@ export function CoursesPage() {
             </div>
 
             <div className="relative min-w-0 flex-[1_1_14rem] @min-[660px]/courses:max-w-xs">
-              <Search className="pointer-events-none absolute top-1/2 left-3 size-3.5 -translate-y-1/2 text-muted-foreground" />
+              <Search aria-hidden="true" className="pointer-events-none absolute top-1/2 left-3 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" />
               <Input
                 data-testid="courses-search-input"
                 value={searchQuery}
@@ -284,7 +290,7 @@ export function CoursesPage() {
           </div>
 
           {filteredCourses.length === 0 ? (
-            <div className="ks-glass-surface flex flex-col items-center justify-center gap-2 rounded-2xl border py-10 text-center">
+            <div className="flex flex-wrap items-center justify-center gap-x-3 gap-y-2 py-4 text-center">
               <BookOpen className="size-5 text-primary/70" />
               <p className="ks-prompt-title">{t("courses.filters.noMatches")}</p>
               <Button
@@ -304,19 +310,20 @@ export function CoursesPage() {
               {filteredCourses.map((course) => (
                 <Card
                   key={course.id}
+                  variant="flat"
                   data-testid={`course-card-${course.id}`}
                   className="flex min-w-0 flex-col"
                 >
                   <CardHeader className="flex-1">
                     <div className="flex items-start justify-between gap-2">
                       <Link to={`/courses/${course.id}`} className="group min-w-0 flex-1">
-                        <CardTitle title={course.title} className="line-clamp-2 text-base [overflow-wrap:anywhere] group-hover:text-primary">
+                        <CardTitle title={course.title} className="line-clamp-2 text-base [overflow-wrap:anywhere] group-hover:text-primary-text">
                           {course.title}
                         </CardTitle>
                       </Link>
-                      <Badge className="shrink-0 bg-muted">
+                      <span className="shrink-0 text-xs text-muted-foreground">
                         {t("courses.materialCount", { count: course.materialCount })}
-                      </Badge>
+                      </span>
                     </div>
                     {course.description && (
                       <CardDescription className="line-clamp-2 [overflow-wrap:anywhere]">{course.description}</CardDescription>
@@ -325,7 +332,7 @@ export function CoursesPage() {
                   <CardContent className="flex items-center justify-between gap-2 pt-0">
                     <Link
                       to={`/courses/${course.id}`}
-                      className={buttonVariants({ variant: "outline", size: "sm" })}
+                      className={buttonVariants({ variant: "subtle", size: "sm" })}
                     >
                       {t("common.open")}
                     </Link>
@@ -334,6 +341,7 @@ export function CoursesPage() {
                         type="button"
                         variant="ghost"
                         size="icon"
+                        className="text-muted-foreground"
                         aria-label={t("common.edit")}
                         onClick={() => startEdit(course)}
                       >
@@ -341,13 +349,13 @@ export function CoursesPage() {
                       </Button>
                       <Button
                         type="button"
-                        variant="ghost"
+                        variant="destructiveGhost"
                         size="icon"
                         aria-label={t("common.delete")}
                         disabled={deleteMutation.isPending}
                         onClick={() => setConfirmDeleteCourse(course)}
                       >
-                        <Trash2 className="size-4 text-destructive" />
+                        <Trash2 className="size-4" />
                       </Button>
                     </div>
                   </CardContent>

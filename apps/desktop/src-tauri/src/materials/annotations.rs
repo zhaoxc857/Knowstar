@@ -14,6 +14,7 @@ use crate::state::AppState;
 const ALLOWED_COLORS: &[&str] = &["amber", "emerald", "sky", "rose"];
 const MAX_ANNOTATION_TEXT_LEN: usize = 20_000;
 const MAX_RECTS_COUNT: usize = 256;
+const MAX_DRAWING_POINTS: usize = 4096;
 
 const KS_MATERIAL_MAX_RANGE_CHUNK: u64 = 4 * 1024 * 1024;
 const KS_MATERIAL_MAX_UNRANGED_BYTES: u64 = 256 * 1024 * 1024;
@@ -146,6 +147,78 @@ fn validate_text_field(raw: Option<&str>, field_name: &str) -> AppResult<String>
     Ok(trimmed.to_string())
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Drawing {
+    v: u8,
+    tool: String,
+    width: u8,
+    points: Vec<[f64; 2]>,
+}
+
+fn validate_drawing(raw: &str, kind: AnnotationKind, note_text: &str) -> AppResult<()> {
+    let drawing: Drawing = serde_json::from_str(raw)
+        .map_err(|e| AppError::invalid_input(format!("Invalid rectsJson drawing: {e}")))?;
+    if drawing.v != 1 || !(1..=3).contains(&drawing.width) {
+        return Err(AppError::invalid_input(
+            "Drawing requires v = 1 and width of 1, 2 or 3",
+        ));
+    }
+
+    let count = drawing.points.len();
+    let valid_count = match drawing.tool.as_str() {
+        "pen" | "marker" => (1..=MAX_DRAWING_POINTS).contains(&count),
+        "line" | "arrow" | "rect" | "ellipse" => count == 2,
+        "text" => count == 1,
+        _ => return Err(AppError::invalid_input("Unsupported drawing tool")),
+    };
+    if !valid_count {
+        return Err(AppError::invalid_input(
+            "Invalid point count for drawing tool",
+        ));
+    }
+    if drawing
+        .points
+        .iter()
+        .flatten()
+        .any(|c| !c.is_finite() || !(0.0..=1.0).contains(c))
+    {
+        return Err(AppError::invalid_input(
+            "Drawing coordinates must be within [0, 1]",
+        ));
+    }
+
+    if drawing.tool == "text" {
+        if kind != AnnotationKind::Note || note_text.trim().is_empty() {
+            return Err(AppError::invalid_input(
+                "Text drawings require a note with non-empty noteText",
+            ));
+        }
+    } else if kind != AnnotationKind::Highlight {
+        return Err(AppError::invalid_input(
+            "Non-text drawings require a highlight annotation",
+        ));
+    }
+    Ok(())
+}
+
+fn resolve_annotation_geometry(
+    raw: Option<String>,
+    existing: Option<String>,
+    kind: AnnotationKind,
+    note_text: &str,
+) -> AppResult<Option<String>> {
+    // Recheck existing text drawings on note-only edits, without rewriting legacy arrays.
+    if let Some(json) = raw.as_ref().or(existing.as_ref()) {
+        if json.trim_start().starts_with('{') {
+            validate_drawing(json, kind, note_text)?;
+        } else if raw.is_some() {
+            return validate_and_normalize_rects_json(raw.as_deref());
+        }
+    }
+    Ok(raw.or(existing))
+}
+
 fn is_valid_unit_coord(v: f64) -> bool {
     v.is_finite() && (-0.001..=1.001).contains(&v)
 }
@@ -158,7 +231,7 @@ fn validate_and_normalize_rects_json(raw: Option<&str>) -> AppResult<Option<Stri
         .map_err(|e| AppError::invalid_input(format!("Invalid rectsJson payload: {e}")))?;
     let arr = value
         .as_array()
-        .ok_or_else(|| AppError::invalid_input("rectsJson must be a JSON array"))?;
+        .ok_or_else(|| AppError::invalid_input("rectsJson must be an array or a drawing"))?;
     if arr.len() > MAX_RECTS_COUNT {
         return Err(AppError::invalid_input(format!(
             "rectsJson exceeds maximum of {MAX_RECTS_COUNT} rectangles"
@@ -343,7 +416,7 @@ pub fn create_annotation(
     let color = normalize_color(input.color.as_deref())?;
     let quote_text = validate_text_field(input.quote_text.as_deref(), "quoteText")?;
     let note_text = validate_text_field(input.note_text.as_deref(), "noteText")?;
-    let rects_json = validate_and_normalize_rects_json(input.rects_json.as_deref())?;
+    let rects_json = resolve_annotation_geometry(input.rects_json, None, input.kind, &note_text)?;
 
     match input.kind {
         AnnotationKind::Highlight => {
@@ -412,10 +485,12 @@ pub fn update_annotation(
         Some(ref n) => validate_text_field(Some(n), "noteText")?,
         None => existing.note_text,
     };
-    let next_rects = match input.rects_json {
-        Some(ref r) => validate_and_normalize_rects_json(Some(r))?,
-        None => existing.rects_json,
-    };
+    let next_rects = resolve_annotation_geometry(
+        input.rects_json,
+        existing.rects_json,
+        existing.kind,
+        &next_note,
+    )?;
 
     if existing.kind == AnnotationKind::Note && next_note.is_empty() && next_quote.is_empty() {
         return Err(AppError::invalid_input(
@@ -1156,11 +1231,176 @@ mod tests {
         assert_eq!(updated.color, "sky");
         assert_eq!(updated.note_text, "Updated margin note");
         assert_eq!(updated.quote_text, hl.quote_text);
+        assert_eq!(updated.rects_json, hl.rects_json);
 
         // Delete
         assert!(delete_annotation(&conn, &bm.id).unwrap());
         assert!(!delete_annotation(&conn, &bm.id).unwrap());
         assert_eq!(list_annotations(&conn, "m1").unwrap().len(), 2);
+    }
+
+    #[test]
+    fn drawings_round_trip_and_keep_geometry_on_note_edits() {
+        let conn = open_memory().unwrap();
+        seed_material(&conn, "m1", Path::new("m1.pdf"), None);
+        for (tool, width, count) in [
+            ("pen", 1, 1),
+            ("marker", 2, MAX_DRAWING_POINTS),
+            ("line", 3, 2),
+            ("arrow", 1, 2),
+            ("rect", 2, 2),
+            ("ellipse", 3, 2),
+            ("text", 1, 1),
+        ] {
+            let mut points = vec![[0.0, 1.0]; count];
+            points[0] = [1.0, 0.0];
+            let json =
+                serde_json::json!({"v":1, "tool":tool, "width":width, "points":points}).to_string();
+            let is_text = tool == "text";
+            let created = create_annotation(
+                &conn,
+                MaterialAnnotationCreateInput {
+                    material_id: "m1".into(),
+                    page: 1,
+                    kind: if is_text {
+                        AnnotationKind::Note
+                    } else {
+                        AnnotationKind::Highlight
+                    },
+                    color: None,
+                    quote_text: None,
+                    note_text: is_text.then(|| "Original".into()),
+                    rects_json: Some(json.clone()),
+                },
+            )
+            .unwrap();
+            assert_eq!(created.rects_json.as_ref(), Some(&json));
+            let updated = update_annotation(
+                &conn,
+                MaterialAnnotationUpdateInput {
+                    id: created.id,
+                    color: None,
+                    quote_text: None,
+                    note_text: Some("  Edited  ".into()),
+                    rects_json: None,
+                    page: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(updated.note_text, "Edited");
+            assert_eq!(updated.rects_json.as_ref(), Some(&json));
+        }
+        assert_eq!(list_annotations(&conn, "m1").unwrap().len(), 7);
+    }
+
+    #[test]
+    fn drawing_kind_and_effective_note_are_checked_before_writing() {
+        use AnnotationKind::{Bookmark, Highlight, Note};
+        let conn = open_memory().unwrap();
+        seed_material(&conn, "m1", Path::new("m1.pdf"), None);
+        let text = r#"{"v":1,"tool":"text","width":1,"points":[[0,1]]}"#;
+        let pen = r#"{"v":1,"tool":"pen","width":2,"points":[[1,0]]}"#;
+        let create = |kind, json: &str, note: &str| {
+            create_annotation(
+                &conn,
+                MaterialAnnotationCreateInput {
+                    material_id: "m1".into(),
+                    page: 1,
+                    kind,
+                    color: None,
+                    quote_text: Some("Quoted passage".into()),
+                    note_text: Some(note.into()),
+                    rects_json: Some(json.into()),
+                },
+            )
+        };
+        for (kind, json, note) in [
+            (Note, text, "  "),
+            (Highlight, text, "A"),
+            (Bookmark, text, "A"),
+            (Note, pen, "A"),
+            (Bookmark, pen, "A"),
+        ] {
+            assert_eq!(create(kind, json, note).unwrap_err().code, "invalid_input");
+        }
+        let max_text = "\u{5b57}".repeat(MAX_ANNOTATION_TEXT_LEN);
+        let created = create(Note, text, &max_text).unwrap();
+        let update = |json: Option<&str>, note: Option<&str>| {
+            update_annotation(
+                &conn,
+                MaterialAnnotationUpdateInput {
+                    id: created.id.clone(),
+                    color: None,
+                    quote_text: None,
+                    note_text: note.map(str::to_owned),
+                    rects_json: json.map(str::to_owned),
+                    page: None,
+                },
+            )
+        };
+        assert_eq!(update(None, Some("\n ")).unwrap_err().code, "invalid_input");
+        assert_eq!(
+            update(None, Some(&format!("{max_text}a")))
+                .unwrap_err()
+                .code,
+            "invalid_input"
+        );
+        assert_eq!(update(Some(pen), None).unwrap_err().code, "invalid_input");
+        assert_eq!(update(Some("{}"), None).unwrap_err().code, "invalid_input");
+        assert_eq!(
+            list_annotations(&conn, "m1").unwrap(),
+            vec![created.clone()]
+        );
+        let moved = r#"{"v":1,"tool":"text","width":3,"points":[[0.3,0.2]]}"#;
+        let updated = update(Some(moved), None).unwrap();
+        assert_eq!(updated.rects_json.as_deref(), Some(moved));
+        assert_eq!(updated.note_text, max_text);
+    }
+
+    #[test]
+    fn drawings_reject_invalid_fields_points_and_counts() {
+        use AnnotationKind::{Highlight, Note};
+        for raw in [
+            r#"{"v":1,"tool":"pen","width":1,"points":[[0,1]],"extra":1}"#,
+            r#"{"v":1,"v":1,"tool":"pen","width":1,"points":[[0,1]]}"#,
+            r#"{"tool":"pen","width":1,"points":[[0,1]]}"#,
+            r#"{"v":2,"tool":"pen","width":1,"points":[[0,1]]}"#,
+            r#"{"v":1,"tool":"Pen","width":1,"points":[[0,1]]}"#,
+            r#"{"v":1,"tool":"pen","width":0,"points":[[0,1]]}"#,
+            r#"{"v":1,"tool":"pen","width":4,"points":[[0,1]]}"#,
+            r#"{"v":1,"tool":"pen","width":"1","points":[[0,1]]}"#,
+            r#"{"v":1,"tool":"pen","width":1.5,"points":[[0,1]]}"#,
+            r#"{"v":1,"tool":"pen","width":1,"points":[[0]]}"#,
+            r#"{"v":1,"tool":"pen","width":1,"points":[[0,1,2]]}"#,
+            r#"{"v":1,"tool":"pen","width":1,"points":[[-0.0001,0]]}"#,
+            r#"{"v":1,"tool":"pen","width":1,"points":[[0,1.0001]]}"#,
+            r#"{"v":1,"tool":"pen","width":1,"points":[[0,1e999]]}"#,
+            r#"{"v":1,"tool":"pen","width":1,"points":[["0",1]]}"#,
+        ] {
+            assert_eq!(
+                validate_drawing(raw, Highlight, "").unwrap_err().code,
+                "invalid_input",
+                "{raw}"
+            );
+        }
+        for (tool, count) in [
+            ("pen", 0),
+            ("marker", MAX_DRAWING_POINTS + 1),
+            ("line", 1),
+            ("arrow", 3),
+            ("rect", 1),
+            ("ellipse", 3),
+            ("text", 2),
+        ] {
+            let points = vec![[0, 0]; count];
+            let raw = serde_json::json!({"v":1,"tool":tool,"width":1,"points":points}).to_string();
+            let kind = if tool == "text" { Note } else { Highlight };
+            assert_eq!(
+                validate_drawing(&raw, kind, "A").unwrap_err().code,
+                "invalid_input",
+                "{tool}"
+            );
+        }
     }
 
     #[test]

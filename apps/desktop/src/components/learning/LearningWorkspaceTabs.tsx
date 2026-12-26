@@ -81,7 +81,7 @@ export function LearningWorkspaceTabs<T extends LearningWorkspaceTabKey>({
   return (
     <div
       className={cn(
-        "ks-glass-chrome flex min-w-0 flex-wrap gap-1 rounded-2xl border p-1.5",
+        "flex min-w-0 flex-wrap gap-1",
         tabs.length === 8 && "@max-[760px]/course:grid @max-[760px]/course:grid-cols-4",
       )}
       data-testid={containerTestId}
@@ -96,10 +96,10 @@ export function LearningWorkspaceTabs<T extends LearningWorkspaceTabKey>({
             onClick={() => onSelectTab(key)}
             aria-pressed={activeTab === key}
             className={cn(
-              "min-w-0 flex-auto rounded-xl px-3 py-1.5 text-sm transition-colors [overflow-wrap:anywhere] @max-[760px]/course:px-1.5",
+              "min-w-0 flex-auto rounded-lg px-3 py-2 text-sm transition-colors [overflow-wrap:anywhere] @max-[760px]/course:px-1.5",
               activeTab === key
-                ? "ks-glass-pill border border-primary/30 bg-primary/12 font-semibold text-foreground shadow-xs"
-                : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
+                ? "bg-primary/12 font-semibold text-primary-text"
+                : "text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
             )}
           >
             {t(labelKey)}

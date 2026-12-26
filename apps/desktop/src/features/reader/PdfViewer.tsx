@@ -47,6 +47,9 @@ import {
 import { loadPdfDocument, type PdfDocumentProxy, type PdfRenderTask } from "@/lib/pdf";
 import { cn } from "@/lib/utils";
 import { bboxesToCssRects, parseChunkBboxes } from "./citationUtils";
+import { MarkupToggle, MarkupToolbar } from "./MarkupToolbar";
+import { PageMarkupLayer } from "./PageMarkupLayer";
+import { usePageMarkup } from "./usePageMarkup";
 
 export interface PdfCitationHighlight {
   chunkId: string;
@@ -526,6 +529,15 @@ const PdfPageView = memo(function PdfPageView({
         </div>
       )}
 
+      {viewportSize && boxWidth > 0 && boxHeight > 0 && (
+        <PageMarkupLayer
+          page={pageNumber}
+          aspectRatio={boxWidth / boxHeight}
+          annotations={pageAnnotations}
+          focusedAnnotationId={focusedAnnotationId}
+        />
+      )}
+
       {/* Page Bookmark Indicator */}
       {hasBookmark && (
         <div
@@ -910,11 +922,14 @@ export function PdfViewer({
     }
   }, [defaultBaseSize.height, effectiveScale, onPageChange, safePage, viewMode]);
 
+  const editingPage = usePageMarkup()?.editingPage;
   const renderedPageSet = useMemo(() => {
     if (viewMode === "single") {
       return new Set<number>([safePage]);
     }
     const set = new Set<number>([safePage]);
+    // Keep the focused text draft alive while the user scrolls to another page.
+    if (editingPage) set.add(editingPage);
     if (observedVisiblePages.length > 0) {
       const minVis = Math.min(...observedVisiblePages);
       const maxVis = Math.max(...observedVisiblePages);
@@ -937,6 +952,7 @@ export function PdfViewer({
     return set;
   }, [
     containerMetrics.height,
+    editingPage,
     effectiveTotal,
     observedVisiblePages,
     safePage,
@@ -1376,8 +1392,8 @@ export function PdfViewer({
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="pdf-viewer">
       <style>{PDF_TEXT_LAYER_CSS}</style>
-      <div className="ks-glass-dense flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2">
-        <div className="flex flex-wrap items-center gap-1.5 @max-[560px]/document:[&_button]:px-2">
+      <div className="ks-glass-dense flex flex-wrap items-center justify-between gap-2 border-b border-border px-4 py-2 @max-[820px]/document:px-2 @max-[820px]/document:[&_button]:px-1.5">
+        <div className="flex flex-wrap items-center gap-1.5 @max-[820px]/document:gap-1">
           <Button
             type="button"
             variant="outline"
@@ -1388,7 +1404,7 @@ export function PdfViewer({
           >
             <ChevronLeft className="size-4" />
           </Button>
-          <form onSubmit={handlePageJump} className="flex flex-wrap items-center gap-1.5 @max-[560px]/document:[&_button]:px-2">
+          <form onSubmit={handlePageJump} className="flex flex-wrap items-center gap-1.5 @max-[820px]/document:gap-1">
             <Input
               type="number"
               min={1}
@@ -1452,6 +1468,7 @@ export function PdfViewer({
             </span>
           </Button>
 
+          <MarkupToggle />
           {onToggleBookmark && (
             <Button
               type="button"
@@ -1481,7 +1498,7 @@ export function PdfViewer({
           )}
         </div>
 
-        <div className="flex flex-wrap items-center gap-1.5 @max-[560px]/document:[&_button]:px-2">
+        <div className="flex flex-wrap items-center gap-1.5 @max-[820px]/document:gap-1">
           <Button
             type="button"
             variant={findOpen ? "secondary" : "outline"}
@@ -1573,10 +1590,13 @@ export function PdfViewer({
         </div>
       </div>
 
+      <MarkupToolbar />
+
       {/* In-PDF Ctrl+F Search Bar */}
       {findOpen && (
         <div
           data-testid="pdf-find-bar"
+          data-pdf-find-bar
           className="ks-glass-dense flex flex-wrap items-center gap-2 border-b border-border px-4 py-1.5 text-xs"
         >
           <Search className="size-3.5 text-muted-foreground" />
@@ -1669,7 +1689,7 @@ export function PdfViewer({
           </div>
         )}
         {!isLoading && !loadError && !renderError && (
-          <div className="flex flex-col items-center gap-5">
+          <div className="flex min-w-max flex-col items-center gap-5">
             {pageNumbers.map((p) => {
               const est = pageBaseSizes[p] ?? defaultBaseSize;
               const estWidth = Math.floor(est.width * effectiveScale);

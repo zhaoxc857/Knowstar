@@ -37,6 +37,7 @@ import { findDeepestSection, OutlineSidebar } from "./OutlineSidebar";
 import { PdfViewer, type PdfHighlightCreatePayload } from "./PdfViewer";
 import { SlideViewer } from "./SlideViewer";
 import { TextReader } from "./TextReader";
+import { PageMarkupProvider } from "./usePageMarkup";
 
 export interface ActiveCitation {
   chunkId: string;
@@ -282,37 +283,37 @@ function ReaderBody({
 
   const annotationsQuery = useQuery({
     queryKey: ["materialAnnotations", materialId],
-    queryFn: async () => {
-      try {
-        return (await materialAnnotationsApi.list(materialId!)) ?? [];
-      } catch {
-        return [];
-      }
-    },
+    queryFn: async () => (await materialAnnotationsApi.list(materialId!)) ?? [],
     enabled: Boolean(materialId),
     retry: false,
   });
   const annotations = useMemo(() => annotationsQuery.data ?? [], [annotationsQuery.data]);
 
+  // The IPC returns the persisted record. Keep the page and sidebar in sync without
+  // reloading every stroke in a long document after each pointer-up.
+  const patchAnnotations = (change: (items: MaterialAnnotation[]) => MaterialAnnotation[]) => {
+    const queryKey = ["materialAnnotations", materialId];
+    const refresh = qc.isFetching({ queryKey }) || !qc.getQueryData(queryKey);
+    if (refresh) void qc.cancelQueries({ queryKey });
+    qc.setQueryData<MaterialAnnotation[]>(queryKey, items => change(items ?? []));
+    if (refresh) void qc.invalidateQueries({ queryKey });
+  };
+
   const createAnnotationMutation = useMutation({
     mutationFn: (input: MaterialAnnotationCreateInput) => materialAnnotationsApi.create(input),
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: ["materialAnnotations", materialId] });
-    },
+    onSuccess: item => patchAnnotations(items =>
+      [...items.filter(a => a.id !== item.id), item].sort((a, b) => a.page - b.page),
+    ),
   });
 
   const updateAnnotationMutation = useMutation({
     mutationFn: (input: MaterialAnnotationUpdateInput) => materialAnnotationsApi.update(input),
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: ["materialAnnotations", materialId] });
-    },
+    onSuccess: item => patchAnnotations(items => items.map(a => a.id === item.id ? item : a)),
   });
 
   const deleteAnnotationMutation = useMutation({
     mutationFn: (id: string) => materialAnnotationsApi.delete(id),
-    onSuccess: async () => {
-      await qc.invalidateQueries({ queryKey: ["materialAnnotations", materialId] });
-    },
+    onSuccess: (_, id) => patchAnnotations(items => items.filter(item => item.id !== id)),
   });
 
   const handleToggleBookmark = useCallback(
@@ -1016,8 +1017,62 @@ function ReaderBody({
           inert={layout === "overlay" && (showOutline || showSearch)}
           className="@container/document relative min-w-0 flex-1 overflow-hidden"
         >
-          {material.parseStatus === "failed" ? (
-            textContent?.trim() ? (
+          <PageMarkupProvider
+            materialId={material.id}
+            annotations={annotations}
+            create={createAnnotationMutation.mutateAsync}
+            remove={deleteAnnotationMutation.mutateAsync}
+            inspect={handleAnnotationClick}
+            openList={() => {
+              setRightTab("annotations");
+              onOpenSidebar();
+            }}
+          >
+            {material.parseStatus === "failed" ? (
+              textContent?.trim() ? (
+                <TextReader
+                  key={material.id}
+                  kind={material.kind}
+                  textContent={textContent}
+                  sections={sections}
+                  currentPage={currentPage}
+                  activeSectionId={activeSectionId}
+                  activeCitation={activeCitation}
+                  scrollNonce={scrollNonce}
+                  onSelectSection={handleSelectSection}
+                />
+              ) : null
+            ) : material.kind === "pdf" ? (
+              <PdfViewer
+                key={material.id}
+                materialId={material.id}
+                page={currentPage}
+                totalPages={totalPages}
+                activeCitation={activeCitation}
+                annotations={annotations}
+                focusedAnnotationId={focusedAnnotationId}
+                onPageChange={(p) => jumpToPage(p)}
+                onDocumentLoaded={(n) => {
+                  setPdfLoadFailed(false);
+                  setPdfNumPages(n);
+                }}
+                onDocumentError={() => setPdfLoadFailed(true)}
+                onCreateHighlight={handleCreatePdfHighlight}
+                onToggleBookmark={handleToggleBookmark}
+                onAnnotationClick={handleAnnotationClick}
+              />
+            ) : material.kind === "pptx" || (material.kind === "ppt" && slideImages.length > 0) ? (
+              <SlideViewer
+                key={material.id}
+                materialId={material.id}
+                slides={slideImages}
+                annotations={annotations}
+                focusedAnnotationId={focusedAnnotationId}
+                page={currentPage}
+                activeCitation={activeCitation}
+                onPageChange={(p) => jumpToPage(p)}
+              />
+            ) : (
               <TextReader
                 key={material.id}
                 kind={material.kind}
@@ -1029,47 +1084,15 @@ function ReaderBody({
                 scrollNonce={scrollNonce}
                 onSelectSection={handleSelectSection}
               />
-            ) : null
-          ) : material.kind === "pdf" ? (
-            <PdfViewer
-              key={material.id}
-              materialId={material.id}
-              page={currentPage}
-              totalPages={totalPages}
-              activeCitation={activeCitation}
-              annotations={annotations}
-              focusedAnnotationId={focusedAnnotationId}
-              onPageChange={(p) => jumpToPage(p)}
-              onDocumentLoaded={(n) => {
-                setPdfLoadFailed(false);
-                setPdfNumPages(n);
-              }}
-              onDocumentError={() => setPdfLoadFailed(true)}
-              onCreateHighlight={handleCreatePdfHighlight}
-              onToggleBookmark={handleToggleBookmark}
-              onAnnotationClick={handleAnnotationClick}
-            />
-          ) : material.kind === "pptx" || (material.kind === "ppt" && slideImages.length > 0) ? (
-            <SlideViewer
-              key={material.id}
-              materialId={material.id}
-              slides={slideImages}
-              page={currentPage}
-              activeCitation={activeCitation}
-              onPageChange={(p) => jumpToPage(p)}
-            />
-          ) : (
-            <TextReader
-              key={material.id}
-              kind={material.kind}
-              textContent={textContent}
-              sections={sections}
-              currentPage={currentPage}
-              activeSectionId={activeSectionId}
-              activeCitation={activeCitation}
-              scrollNonce={scrollNonce}
-              onSelectSection={handleSelectSection}
-            />
+            )}
+          </PageMarkupProvider>
+          {annotationsQuery.isError && (
+            <div role="alert" className="absolute inset-x-0 bottom-0 z-10 flex justify-center gap-3 border-t bg-background p-2 text-xs">
+              <span>{t("reader.markup.loadFailed")}</span>
+              <button type="button" className="text-primary-text" onClick={() => void annotationsQuery.refetch()}>
+                {t("reader.markup.retry")}
+              </button>
+            </div>
           )}
           <SelectionActionMenu
             containerRef={readerRegionRef}

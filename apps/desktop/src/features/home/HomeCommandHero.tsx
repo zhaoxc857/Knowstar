@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatGptUsage } from "@/components/ChatGptUsage";
 import type { ProviderView } from "@/lib/ipc";
 import {
@@ -47,7 +47,14 @@ export interface HomeCommandHeroProps {
   onOpenQuickClip: (options?: OpenQuickClipOptions) => void;
 }
 
-type SearchResultKind = "course" | "material" | "plan" | "artifact";
+const RESULT_KINDS = {
+  course: [BookOpen, "home.hero.resultKindCourse"],
+  material: [FileText, "home.hero.resultKindMaterial"],
+  plan: [ListTodo, "home.hero.resultKindPlan"],
+  artifact: [Sparkles, "home.hero.resultKindArtifact"],
+} as const;
+
+type SearchResultKind = keyof typeof RESULT_KINDS;
 
 interface LocalSearchResultItem {
   kind: SearchResultKind;
@@ -76,6 +83,8 @@ export function HomeCommandHero({
   const [query, setQuery] = useState("");
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
   const [activeIndex, setActiveIndex] = useState(0);
+  const activeResult = useRef<HTMLDivElement>(null);
+  const pointerSelection = useRef(false);
   const [dropdownDismissed, setDropdownDismissed] = useState(false);
 
   const [showIdeas, setShowIdeas] = useState(false);
@@ -179,6 +188,12 @@ export function HomeCommandHero({
   const showSearchDropdown =
     Boolean(trimmedQuery) && !detectedUrl && !dropdownDismissed;
 
+  useLayoutEffect(() => {
+    if (showSearchDropdown && !pointerSelection.current) {
+      activeResult.current?.scrollIntoView?.({ block: "nearest" });
+    }
+  }, [showSearchDropdown, safeActiveIndex, trimmedQuery, selectedCourseId]);
+
   const handleModelSetupClick = () => {
     if (typeof window !== "undefined") {
       window.dispatchEvent(new CustomEvent(OPEN_ONBOARDING_EVENT));
@@ -212,96 +227,53 @@ export function HomeCommandHero({
     navigate("/review-studio");
   };
 
-  const renderKindBadge = (kind: SearchResultKind) => {
-    switch (kind) {
-      case "course":
-        return (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-sky-500/15 px-1.5 py-0.5 text-[10px] font-medium text-sky-600 dark:text-sky-400">
-            <BookOpen className="size-3" />
-            {t("home.hero.resultKindCourse", { defaultValue: "课程" })}
-          </span>
-        );
-      case "material":
-        return (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-indigo-500/15 px-1.5 py-0.5 text-[10px] font-medium text-indigo-600 dark:text-indigo-400">
-            <FileText className="size-3" />
-            {t("home.hero.resultKindMaterial", { defaultValue: "资料" })}
-          </span>
-        );
-      case "plan":
-        return (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-600 dark:text-emerald-400">
-            <ListTodo className="size-3" />
-            {t("home.hero.resultKindPlan", { defaultValue: "计划" })}
-          </span>
-        );
-      case "artifact":
-        return (
-          <span className="inline-flex shrink-0 items-center gap-1 rounded-md bg-purple-500/15 px-1.5 py-0.5 text-[10px] font-medium text-purple-600 dark:text-purple-400">
-            <Sparkles className="size-3" />
-            {t("home.hero.resultKindArtifact", { defaultValue: "文档" })}
-          </span>
-        );
-    }
+  const renderKindLabel = (kind: SearchResultKind) => {
+    const [Icon, labelKey] = RESULT_KINDS[kind];
+    return (
+      <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+        <Icon aria-hidden="true" className="size-3.5" />
+        {t(labelKey)}
+      </span>
+    );
   };
 
   return (
     <section
       data-testid="home-command-hero"
-      className="ks-glass-chrome @container/hero relative z-20 min-w-0 rounded-3xl border px-5 py-6"
+      className="@container/hero relative z-20 min-w-0 pt-5 pb-2"
     >
-      {/* Decorative Clipped Radial Glow */}
-      <div
-        aria-hidden="true"
-        className="pointer-events-none absolute inset-0 overflow-hidden rounded-3xl"
-      >
-        <div className="absolute -top-24 left-1/3 h-52 w-96 -translate-x-1/2 rounded-full bg-primary/12 blur-3xl" />
-        <div className="absolute -top-24 left-2/3 h-52 w-80 -translate-x-1/2 rounded-full bg-amber-400/10 blur-3xl" />
-      </div>
-
       <div className="relative mx-auto flex w-full max-w-3xl flex-col items-center">
         {/* Time-of-day Greeting */}
         <h1
           data-testid="home-hero-greeting"
-          className="ks-prompt-title text-center text-[clamp(1.375rem,4cqi,1.875rem)]"
+          className="ks-prompt-title text-center text-[clamp(1.375rem,4cqi,1.75rem)] tracking-normal"
         >
           {greetingText}
         </h1>
 
-        {/* Compact Live Context Strip Above Composer */}
-        <div className="mt-4 flex w-full max-w-2xl flex-wrap items-center justify-between gap-2 px-1 text-xs text-muted-foreground">
-          <div className="flex flex-wrap items-center gap-2.5">
-            <span
-              data-testid="home-context-courses"
-              className="inline-flex items-center gap-1 tabular-nums"
-            >
-              <span className="size-1.5 rounded-full bg-sky-500" />
-              {t("home.hero.contextCourses", {
-                count: courses.length,
-                defaultValue: "{{count}} 门课程",
-              })}
-            </span>
-            <span aria-hidden="true" className="text-border">
-              ·
-            </span>
-            <span
-              data-testid="home-context-today"
-              className="inline-flex items-center gap-1 tabular-nums"
-            >
-              <span className="size-1.5 rounded-full bg-emerald-500" />
-              {t("home.hero.contextToday", {
-                done: completedTodayCount,
-                total: totalTodayCount,
-                defaultValue: "今日任务 {{done}}/{{total}}",
-              })}
-            </span>
+        <div className="mt-4 flex w-full max-w-2xl flex-wrap items-center justify-between gap-2 px-1 text-[13px] text-muted-foreground">
+          <div className="flex flex-wrap items-center gap-2 tabular-nums">
+            {courses.length > 0 && (
+              <span data-testid="home-context-courses">
+                {t("home.hero.contextCourses", { count: courses.length })}
+              </span>
+            )}
+            {courses.length > 0 && totalTodayCount > 0 && <span aria-hidden="true">·</span>}
+            {totalTodayCount > 0 && (
+              <span data-testid="home-context-today">
+                {t("home.hero.contextToday", {
+                  done: completedTodayCount,
+                  total: totalTodayCount,
+                })}
+              </span>
+            )}
           </div>
 
           <div className="min-w-0">
             {activeMainModel ? (
               <span data-testid="home-context-model-ready" className="flex max-w-full flex-col items-end gap-1">
-                <span className="inline-flex max-w-full items-center gap-1 truncate font-medium text-foreground/85">
-                  <Cpu className="size-3 shrink-0 text-purple-500" />
+                <span className="inline-flex max-w-full items-center gap-1 truncate font-medium text-muted-foreground">
+                  <Cpu className="size-3.5 shrink-0" />
                   <span className="truncate">
                     {t("home.hero.contextModelReady", {
                       model: activeMainModel,
@@ -316,9 +288,9 @@ export function HomeCommandHero({
                 type="button"
                 data-testid="home-context-model-unset"
                 onClick={handleModelSetupClick}
-                className="inline-flex items-center gap-1 font-medium text-amber-800 transition-colors hover:underline dark:text-amber-400"
+                className="inline-flex items-center gap-1.5 text-muted-foreground transition-colors hover:text-primary-text hover:underline"
               >
-                <Cpu className="size-3 shrink-0" />
+                <Cpu className="size-3.5 shrink-0" />
                 <span>
                   {t("home.hero.contextModelUnset", {
                     defaultValue: "设置 AI 模型",
@@ -329,23 +301,23 @@ export function HomeCommandHero({
           </div>
         </div>
 
-        {/* Floating Smoked-Glass Command Composer */}
         <form
           data-testid="home-command-composer"
           onSubmit={(e) => {
             e.preventDefault();
             executeComposerSubmit();
           }}
-          className="ks-glass-surface relative z-10 mt-2 w-full max-w-2xl rounded-2xl border p-3 transition-colors focus-within:border-primary/50"
+          className="@container/search relative z-10 mt-2 w-full max-w-2xl rounded-[1.25rem] border border-foreground/10 bg-card p-3.5 shadow-[0_3px_14px_rgb(15_23_42/0.035)] transition-[border-color,box-shadow] duration-200 focus-within:border-primary/45 focus-within:ring-2 focus-within:ring-primary/10 motion-reduce:transition-none"
         >
           <div className="flex items-center gap-2 px-1">
-            <Search aria-hidden="true" className="size-4 shrink-0 text-primary" />
+            <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
             <input
               type="text"
               aria-label={t("home.hero.composerPlaceholder")}
               data-testid="home-command-input"
               value={query}
               onChange={(e) => {
+                pointerSelection.current = false;
                 setQuery(e.target.value);
                 setActiveIndex(0);
                 setDropdownDismissed(false);
@@ -362,18 +334,12 @@ export function HomeCommandHero({
                   }
                   return;
                 }
-                if (e.key === "ArrowDown" && searchResults.length > 0) {
+                if ((e.key === "ArrowDown" || e.key === "ArrowUp") && searchResults.length > 0) {
                   e.preventDefault();
+                  pointerSelection.current = false;
+                  const step = e.key === "ArrowDown" ? 1 : -1;
                   setDropdownDismissed(false);
-                  setActiveIndex((prev) => (prev + 1) % searchResults.length);
-                  return;
-                }
-                if (e.key === "ArrowUp" && searchResults.length > 0) {
-                  e.preventDefault();
-                  setDropdownDismissed(false);
-                  setActiveIndex((prev) =>
-                    prev <= 0 ? searchResults.length - 1 : prev - 1,
-                  );
+                  setActiveIndex((safeActiveIndex + step + searchResults.length) % searchResults.length);
                   return;
                 }
                 if (e.key === "Enter") {
@@ -389,7 +355,7 @@ export function HomeCommandHero({
           {detectedUrl && (
             <div
               data-testid="home-composer-url-badge"
-              className="mt-2 inline-flex max-w-full items-center gap-1.5 rounded-lg border border-cyan-500/30 bg-cyan-500/12 px-2.5 py-1 text-xs font-medium text-cyan-700 dark:text-cyan-300"
+              className="mt-2 inline-flex max-w-full items-center gap-1.5 px-1 text-xs text-primary-text"
             >
               <Globe className="size-3.5 shrink-0" />
               <span className="truncate">
@@ -401,7 +367,7 @@ export function HomeCommandHero({
           )}
 
           {/* Bottom Action Bar */}
-          <div className="mt-2 flex flex-wrap items-center justify-between gap-2 border-t border-border/50 pt-2">
+          <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
             <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
               <button
                 type="button"
@@ -423,7 +389,7 @@ export function HomeCommandHero({
                         },
                   )
                 }
-                className="ks-glass-pill inline-flex size-7 shrink-0 items-center justify-center rounded-full border text-muted-foreground transition-colors hover:border-primary/40 hover:text-foreground"
+                className="inline-flex size-8 shrink-0 items-center justify-center rounded-full text-muted-foreground transition-colors hover:bg-foreground/6 hover:text-foreground"
               >
                 <Plus className="size-3.5" />
               </button>
@@ -432,13 +398,14 @@ export function HomeCommandHero({
                 data-testid="home-composer-course-select"
                 value={selectedCourseId}
                 onChange={(e) => {
+                  pointerSelection.current = false;
                   setSelectedCourseId(e.target.value);
                   setActiveIndex(0);
                 }}
                 aria-label={t("home.hero.composerAllCourses", {
                   defaultValue: "全部课程",
                 })}
-                className="ks-glass-pill h-7 max-w-[220px] min-w-0 truncate rounded-full border px-2.5 text-xs text-foreground/90 focus:border-primary/50 focus:outline-none"
+                className="h-8 max-w-[220px] min-w-0 truncate rounded-lg bg-transparent px-2 text-[13px] text-muted-foreground hover:bg-foreground/5 focus-visible:outline-primary"
               >
                 <option value="">
                   {t("home.hero.composerAllCourses", {
@@ -459,7 +426,7 @@ export function HomeCommandHero({
               aria-label={t("home.hero.composerSubmitLabel", {
                 defaultValue: "执行或跳转",
               })}
-              className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground shadow-xs transition-transform hover:opacity-90 active:scale-95"
+              className="inline-flex size-8 shrink-0 items-center justify-center rounded-full bg-primary text-primary-foreground transition-colors hover:bg-primary/90"
             >
               <ArrowUp className="size-4" />
             </button>
@@ -495,9 +462,13 @@ export function HomeCommandHero({
                     return (
                       <div
                         key={`${item.kind}:${item.id}`}
-                        onMouseEnter={() => setActiveIndex(idx)}
+                        ref={idx === safeActiveIndex ? activeResult : null}
+                        onMouseMove={() => {
+                          pointerSelection.current = true;
+                          setActiveIndex(idx);
+                        }}
                         className={cn(
-                          "flex w-full min-w-0 items-center justify-between gap-2 rounded-xl px-2 py-1.5 text-xs transition-colors",
+                          "flex w-full min-w-0 flex-col gap-1 rounded-xl px-2 py-1.5 text-xs transition-colors @min-[420px]/search:flex-row @min-[420px]/search:items-center @min-[420px]/search:gap-2",
                           idx === safeActiveIndex
                             ? "bg-accent/70 text-foreground"
                             : "text-foreground/90 hover:bg-accent/40",
@@ -514,18 +485,18 @@ export function HomeCommandHero({
                           className="flex min-w-0 flex-1 items-center justify-between gap-2 rounded-lg px-1 py-0.5 text-left"
                         >
                           <div className="flex min-w-0 flex-1 items-center gap-2">
-                            {renderKindBadge(item.kind)}
+                            {renderKindLabel(item.kind)}
                             <span className="truncate font-medium">{item.title}</span>
                           </div>
                           {item.subtitle && (
-                            <span className="max-w-[140px] shrink-0 truncate text-[11px] text-muted-foreground">
+                            <span className="hidden max-w-[30%] shrink-0 truncate text-xs text-muted-foreground @min-[480px]/search:block">
                               {item.subtitle}
                             </span>
                           )}
                         </button>
 
                         {hasQuickTabs && (
-                          <div className="flex shrink-0 items-center gap-1">
+                          <div className="flex shrink-0 flex-wrap items-center gap-1">
                             {(
                               [
                                 {
@@ -557,7 +528,7 @@ export function HomeCommandHero({
                                   setDropdownDismissed(false);
                                   navigate(`${item.to}?tab=${chip.tab}`);
                                 }}
-                                className="ks-glass-pill rounded-full border px-2 py-0.5 text-[10px] font-medium text-foreground/85 transition-colors hover:border-primary/45 hover:text-primary"
+                                className="rounded-md px-2 py-1 text-xs text-muted-foreground transition-colors hover:bg-primary/8 hover:text-primary-text"
                               >
                                 {chip.label}
                               </button>
@@ -573,7 +544,7 @@ export function HomeCommandHero({
           )}
         </form>
 
-        <div className="mt-4 grid w-full max-w-2xl grid-cols-2 gap-2 @min-[670px]/hero:flex @min-[670px]/hero:justify-center">
+        <div className="mt-2 grid w-full max-w-2xl grid-cols-2 gap-2 @min-[670px]/hero:flex @min-[670px]/hero:justify-center">
           {[
             { id: "importCourseware", icon: FileUp, run: () => navigate("/files") },
             { id: "reviewStudio", icon: BookOpenCheck, run: () => navigate("/review-studio") },
@@ -585,9 +556,9 @@ export function HomeCommandHero({
               type="button"
               data-testid={`home-pill-${id}`}
               onClick={run}
-              className="ks-glass-pill inline-flex min-w-0 items-center justify-center gap-1.5 rounded-xl border px-2 py-2 text-[13px] font-medium text-foreground/90 transition-colors hover:text-primary @min-[710px]/hero:px-3"
+              className="inline-flex min-w-0 items-center justify-center gap-1.5 rounded-lg px-2 py-2 text-[13px] font-medium text-muted-foreground transition-colors hover:bg-primary/6 hover:text-primary-text @min-[710px]/hero:px-3"
             >
-              <Icon aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
+              <Icon aria-hidden="true" className="size-4 shrink-0" />
               <span>{t(`home.hero.pills.${id}`)}</span>
             </button>
           ))}
@@ -596,10 +567,10 @@ export function HomeCommandHero({
             aria-expanded={showIdeas}
             aria-controls="home-ideas"
             onClick={() => setShowIdeas((open) => !open)}
-            className="col-span-full inline-flex items-center justify-center gap-1 rounded-xl px-2 py-2 text-[13px] text-muted-foreground hover:bg-accent hover:text-foreground"
+            className="col-span-full inline-flex items-center justify-center gap-1 rounded-lg px-2 py-2 text-[13px] text-muted-foreground transition-colors hover:bg-primary/6 hover:text-primary-text"
           >
             {t("home.hero.tryLabel")}
-            <ChevronDown aria-hidden="true" className={cn("size-3.5", showIdeas && "rotate-180")} />
+            <ChevronDown aria-hidden="true" className={cn("size-3.5 motion-safe:transition-transform", showIdeas && "rotate-180")} />
           </button>
         </div>
         <div id="home-ideas" hidden={!showIdeas} className="mt-3 w-full max-w-2xl">
@@ -616,7 +587,7 @@ export function HomeCommandHero({
                 onClick={run}
                 className="ks-hint flex items-center gap-2 rounded-lg px-3 py-1.5 text-left text-[13px] hover:bg-accent hover:text-foreground"
               >
-                <Sparkles aria-hidden="true" className="size-3.5 shrink-0 text-primary" />
+                <Sparkles aria-hidden="true" className="size-4 shrink-0" />
                 {t(`home.hero.starters.${id}`)}
               </button>
             ))}

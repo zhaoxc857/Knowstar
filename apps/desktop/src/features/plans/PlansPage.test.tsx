@@ -135,7 +135,8 @@ describe("PlansPage & PlanDetailPage", () => {
     renderWithProviders(<PlansPage />, { route: "/plans", path: "/plans" });
 
     await screen.findByText("还没有学习计划");
-    fireEvent.click(screen.getAllByRole("button", { name: /新建学习计划/ })[0]);
+    fireEvent.click(screen.getByRole("button", { name: /新建学习计划/ }));
+    expect(screen.queryByText("还没有学习计划")).not.toBeInTheDocument();
 
     fireEvent.change(screen.getByLabelText("计划名称"), { target: { value: "Finals Prep" } });
     fireEvent.change(screen.getByLabelText("学习目标（可选）"), { target: { value: "Score 90+" } });

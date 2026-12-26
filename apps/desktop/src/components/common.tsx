@@ -63,10 +63,8 @@ export function EmptyState({
   extra?: ReactNode;
 }) {
   return (
-    <div className="ks-glass-surface mx-auto flex w-full max-w-xl flex-col items-center justify-center gap-4 rounded-2xl border px-6 py-8 text-center">
-      <div className="flex size-11 items-center justify-center rounded-2xl border border-primary/15 bg-primary/8 text-primary">
-        <Icon aria-hidden="true" className="size-5" />
-      </div>
+    <div className="mx-auto flex w-full max-w-xl flex-col items-center justify-center gap-4 px-6 py-10 text-center">
+      <Icon aria-hidden="true" className="size-7 text-primary" strokeWidth={1.6} />
       <div className="min-w-0 max-w-md space-y-1.5">
         <h3 className="ks-prompt-title">{title}</h3>
         {description && <p className="ks-hint text-balance">{description}</p>}
@@ -80,19 +78,24 @@ export function EmptyState({
 export function PageHeader({
   title,
   description,
+  meta,
   actions,
 }: {
   title: string;
   description?: string;
+  meta?: ReactNode;
   actions?: ReactNode;
 }) {
   return (
-    <div className="ks-glass-header-plinth ks-glass-chrome mb-5 flex flex-wrap items-center justify-between gap-4 rounded-2xl border px-5 py-4">
+    <header className="mb-5 flex flex-wrap items-center justify-between gap-4 py-1">
       <div className="min-w-0">
-        <h1 className="text-2xl font-semibold tracking-tight text-foreground">{title}</h1>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1">
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">{title}</h1>
+          {meta}
+        </div>
         {description && <p className="ks-hint mt-1 max-w-prose">{description}</p>}
       </div>
       {actions}
-    </div>
+    </header>
   );
 }

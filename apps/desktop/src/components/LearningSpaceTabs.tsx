@@ -4,7 +4,6 @@ import {
   BookOpenCheck,
   CalendarCheck,
   FileText,
-  Layers,
 } from "lucide-react";
 import { useLocation, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -94,20 +93,12 @@ export function LearningSpaceTabs({ activeTab, className }: LearningSpaceTabsPro
   return (
     <div
       data-testid="learning-space-tabs"
-      className={cn(
-        "@container/learning flex flex-wrap items-center justify-between gap-2",
-        className,
-      )}
+      className={cn("@container/learning border-b border-foreground/10", className)}
     >
-      <div className="hidden items-center gap-1.5 text-xs font-medium text-muted-foreground @min-[700px]/learning:inline-flex">
-        <Layers className="size-3.5 text-primary" />
-        <span>{t("learningSpace.label")}</span>
-      </div>
-
       <div
         role="tablist"
         aria-label={t("learningSpace.navAriaLabel")}
-        className="ks-glass-chrome flex max-w-full flex-wrap items-center gap-1 rounded-2xl border p-1"
+        className="flex flex-wrap items-center gap-x-2 @min-[520px]/learning:gap-x-6"
       >
         {LEARNING_SPACE_TABS.map((tab, index) => {
           const Icon = tab.icon;
@@ -136,13 +127,13 @@ export function LearningSpaceTabs({ activeTab, className }: LearningSpaceTabsPro
                 }
               }}
               className={cn(
-                "inline-flex min-w-0 flex-auto items-center justify-center gap-1.5 rounded-xl px-2.5 py-1.5 text-xs font-medium transition-all",
+                "-mb-px inline-flex min-w-0 items-center justify-center gap-2 border-b-2 px-1 py-2.5 text-sm font-medium transition-colors",
                 isActive
-                  ? "ks-glass-pill border border-primary/30 bg-primary/12 text-foreground shadow-xs"
-                  : "border border-transparent text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
+                  ? "border-primary text-primary-text"
+                  : "border-transparent text-muted-foreground hover:border-foreground/25 hover:text-foreground",
               )}
             >
-              <Icon className={cn("size-3.5 shrink-0", isActive ? "text-primary" : "text-muted-foreground")} />
+              <Icon className={cn("size-3.5 shrink-0", isActive ? "text-primary-text" : "text-muted-foreground")} />
               <span>{t(tab.labelKey)}</span>
             </button>
           );

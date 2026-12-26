@@ -406,9 +406,7 @@ export function TutorChatPane({
             </div>
           ) : (
             <div className="flex min-h-full flex-col items-center justify-center gap-4 px-2 text-center">
-              <div className="rounded-full bg-primary/10 p-3 text-primary">
-                <Bot className="size-6" />
-              </div>
+              <Bot className="size-7 text-primary" aria-hidden="true" />
               <div className="max-w-sm space-y-2">
                 <h3 className="ks-prompt-title text-xl">
                   {emptyTitle ?? t("tutor.emptyTitle")}
@@ -423,7 +421,7 @@ export function TutorChatPane({
                       type="button"
                       disabled={submitting || isStreaming}
                       onClick={() => void submitText(qp.prompt, qp.targetPage)}
-                      className="ks-glass-surface rounded-full border border-[var(--ks-glass-border)] px-3 py-1.5 text-xs text-foreground transition-colors hover:border-primary/50 hover:bg-accent/70"
+                      className="rounded-lg px-2 py-1.5 text-xs font-medium text-primary-text transition-colors hover:bg-primary/8 hover:underline"
                     >
                       {qp.label}
                     </button>
@@ -455,7 +453,7 @@ export function TutorChatPane({
         )}
       </div>
 
-      <div className="ks-glass-surface border-t border-border/60 p-3">
+      <div className="rounded-2xl border border-foreground/10 bg-card/85 p-3 focus-within:border-primary/50">
         {!hasModel && turns.length > 0 && (
           <div
             data-testid="tutor-no-model-banner"

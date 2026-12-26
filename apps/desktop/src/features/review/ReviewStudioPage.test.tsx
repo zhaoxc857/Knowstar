@@ -233,8 +233,13 @@ describe("ReviewStudioPage", () => {
       ],
     });
 
-    // Empty initially when no courses exist
-    expect(await screen.findByTestId("review-studio-generator-empty")).toBeInTheDocument();
+    // Until there is content to act on, the next steps are compact, unboxed hints.
+    for (const step of ["generator", "artifacts"]) {
+      const hint = await screen.findByTestId(`review-studio-${step}-empty`);
+      expect(hint).toBeVisible();
+      expect(hint.closest("section")).not.toBeNull();
+      expect(hint.closest(".ks-glass-chrome, .ks-glass-surface, .border-dashed")).toBeNull();
+    }
 
     // Type workspace title and click one-click folder import
     fireEvent.change(screen.getByTestId("review-studio-new-name-input"), {
@@ -347,9 +352,9 @@ describe("ReviewStudioPage", () => {
     // Step 2 inline skill generator renders immediately for pre-existing ready materials
     expect(await screen.findByTestId("review-doc-scope-summary")).toHaveTextContent("75");
 
-    // Header wrapped in glass plinth for p2 bright-wallpaper legibility
     const heading = screen.getByRole("heading", { level: 1 });
-    expect(heading.closest(".ks-glass-header-plinth")).not.toBeNull();
+    expect(heading.closest("header")).not.toBeNull();
+    expect(heading.closest(".ks-glass-header-plinth, .ks-glass-chrome")).toBeNull();
 
     // Step 1 Smart Import Capsule starts collapsed while keeping MaterialImportPanel mounted
     const capsule = screen.getByTestId("review-studio-import-capsule");

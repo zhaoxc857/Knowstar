@@ -130,7 +130,7 @@ export function CourseDetailPage() {
 
   return (
     <div className="@container/course min-w-0 space-y-4">
-      <div className="ks-glass-header-plinth ks-glass-chrome flex flex-wrap items-center justify-between gap-3 rounded-2xl border px-4 py-3">
+      <header className="flex flex-wrap items-center justify-between gap-3 py-1">
         <div className="flex min-w-0 flex-1 items-center gap-2">
           <Link
             to="/courses"
@@ -181,7 +181,7 @@ export function CourseDetailPage() {
             <span className="hidden @min-[720px]/course:inline">{t("tutor.askAction")}</span>
           </Button>
         </div>
-      </div>
+      </header>
 
       <LearningWorkspaceTabs
         tabs={COURSE_TABS}

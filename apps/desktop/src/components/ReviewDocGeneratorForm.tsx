@@ -516,7 +516,7 @@ export function ReviewDocGeneratorForm({
       ) : (
         <div
           data-testid="review-doc-scope-summary"
-          className="ks-glass-surface flex flex-wrap items-center gap-2 rounded-xl border px-3 py-2 text-xs"
+          className="flex flex-wrap items-center gap-2 text-sm"
         >
           <span className="font-medium text-foreground">
             {t("review.studyGuide.scopeSummary", {
