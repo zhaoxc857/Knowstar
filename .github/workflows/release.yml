@@ -226,7 +226,8 @@ jobs:
       fail-fast: false
       matrix:
         platform:
-          - windows-latest
+          # Server 2025 starts the UI but does not expose the WebView2 test port.
+          - windows-2022
           - macos-15
           - macos-15-intel
           - ubuntu-22.04
@@ -347,7 +348,7 @@ jobs:
 
       - name: Configure Windows Authenticode signing (conditional)
         id: windows_sign_config
-        if: matrix.platform == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           WINDOWS_CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
@@ -476,7 +477,7 @@ jobs:
           prerelease: false
 
       - name: Verify the installed learning edition on Windows
-        if: matrix.platform == 'windows-latest' && matrix.variant == 'lite'
+        if: runner.os == 'Windows' && matrix.variant == 'lite'
         timeout-minutes: 6
         env:
           KNOWSTAR_RUNNER: ${{ runner.environment }}
@@ -541,14 +542,14 @@ jobs:
           gh release upload "$TAG_NAME" "$OUT_DIR"/* --clobber
 
       - name: Cleanup temporary Windows signing files
-        if: always() && matrix.platform == 'windows-latest'
+        if: always() && runner.os == 'Windows'
         shell: pwsh
         run: |
           Remove-Item (Join-Path $env:RUNNER_TEMP "codesign.pfx") -Force -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $env:RUNNER_TEMP "tauri.winsign.conf.json") -Force -ErrorAction SilentlyContinue
 
       - name: Windows SignPath notice (conditional)
-        if: matrix.platform == 'windows-latest'
+        if: runner.os == 'Windows'
         shell: pwsh
         env:
           WINDOWS_CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}

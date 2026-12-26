@@ -10,7 +10,8 @@ jobs:
   windows-installer:
     name: Windows candidate install and WebView2 smoke test
     if: github.event_name == 'pull_request' && startsWith(github.head_ref, 'dev/v')
-    runs-on: windows-latest
+    # Use the image with a working WebView2 test port for the installer check.
+    runs-on: windows-2022
     permissions:
       contents: read
     steps:
