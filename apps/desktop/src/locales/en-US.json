@@ -1324,7 +1324,7 @@
     "bibtex_parse_failed": "Failed to parse bibliography entries",
     "zotero_import_failed": "Zotero import failed",
     "dataset_spec_frozen": "Dataset specification is frozen and cannot be modified until unfrozen",
-    "dataset_spec_conflict": "Dataset specification state changed; refresh and try again",
+    "dataset_spec_conflict": "This dataset specification changed or the name is already taken. Refresh and check the name before trying again.",
     "unknown": "Unknown error",
     "tutor_busy": "A reply is in progress in this conversation. Wait for it to finish."
   },

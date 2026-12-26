@@ -1324,7 +1324,7 @@
     "bibtex_parse_failed": "参考文献格式解析失败",
     "zotero_import_failed": "Zotero 导入失败",
     "dataset_spec_frozen": "该数据集规格处于冻结保护状态，需先人工确认解冻后方可修改",
-    "dataset_spec_conflict": "数据集规格状态已发生变更，请刷新后重试",
+    "dataset_spec_conflict": "数据集规格已变更或名称已被占用，请刷新后检查名称并重试",
     "unknown": "未知错误",
     "tutor_busy": "当前对话正在回复，请稍后再发送。"
   },
