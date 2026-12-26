@@ -9,6 +9,19 @@ describe("ModelQuotaCard", () => {
     vi.restoreAllMocks();
   });
 
+  it("links to the current ChatGPT plan even when a DeepSeek provider is available", async () => {
+    vi.spyOn(api, "providersList").mockResolvedValue([
+      { id: "api", name: "DeepSeek", kind: "deepseek", baseUrl: "https://api.deepseek.com", hasKey: true, models: [] },
+      { id: "plan", name: "ChatGPT", kind: "chatgpt", baseUrl: "https://api.openai.com/v1", hasKey: true, models: [] },
+    ]);
+    const balance = vi.spyOn(api, "providerBalance");
+    const manage = vi.spyOn(api, "chatgptManageUsage").mockResolvedValue();
+    renderWithProviders(<ModelQuotaCard mainProviderId="plan" />);
+    fireEvent.click(await screen.findByRole("button", { name: "管理用量" }));
+    expect(manage).toHaveBeenCalledOnce();
+    expect(balance).not.toHaveBeenCalled();
+  });
+
   it("displays DeepSeek official balance and local token usage stats", async () => {
     vi.spyOn(api, "providersList").mockResolvedValue([
       {

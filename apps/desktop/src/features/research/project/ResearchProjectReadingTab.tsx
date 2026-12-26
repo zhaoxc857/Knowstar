@@ -134,7 +134,7 @@ export function ResearchProjectReadingTab({
                 <div className="flex flex-wrap items-center gap-1.5">
                   {readingPaper.materialId && (
                     <Link
-                      to={`/reader/${readingPaper.materialId}`}
+                      to={`/reader/${readingPaper.materialId}?projectId=${encodeURIComponent(projectId)}`}
                       data-testid="reading-open-reader-link"
                       className={buttonVariants({ variant: "outline", size: "sm" })}
                     >

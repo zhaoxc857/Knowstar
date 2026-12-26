@@ -6,7 +6,7 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 
-pub const LATEST_SCHEMA_VERSION: i32 = 16;
+pub const LATEST_SCHEMA_VERSION: i32 = 17;
 pub const RESEARCH_LIBRARY_COURSE_ID: &str = "__research_library__";
 
 pub fn ensure_research_library_course(conn: &Connection) -> AppResult<()> {
@@ -110,6 +110,11 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0016_tutor_write_receipts.sql"),
         disable_foreign_keys: false,
     },
+    Migration {
+        version: 17,
+        sql: include_str!("../migrations/0017_flashcard_material.sql"),
+        disable_foreign_keys: false,
+    },
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -209,8 +214,75 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<()> {
 }
 
 #[cfg(test)]
+pub(crate) fn open_db_at_schema_version(path: &Path, max_version: i32) -> AppResult<Connection> {
+    ensure_sqlite_vec();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut conn = Connection::open(path)?;
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA temp_store = MEMORY;
+         PRAGMA cache_size = -32000;
+         PRAGMA mmap_size = 268435456;
+         PRAGMA foreign_keys = ON;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+
+    let current_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    for migration in MIGRATIONS.iter().filter(|m| m.version <= max_version) {
+        if current_version < migration.version {
+            if migration.disable_foreign_keys {
+                conn.execute_batch("PRAGMA foreign_keys = OFF;")?;
+                let tx = conn.transaction()?;
+                tx.execute_batch(migration.sql)?;
+                tx.pragma_update(None, "user_version", migration.version)?;
+                tx.commit()?;
+                conn.execute_batch("PRAGMA foreign_keys = ON;")?;
+            } else {
+                let tx = conn.transaction()?;
+                tx.execute_batch(migration.sql)?;
+                tx.pragma_update(None, "user_version", migration.version)?;
+                tx.commit()?;
+            }
+        }
+    }
+    Ok(conn)
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upgrade_v16_preserves_legacy_flashcards_without_guessing_a_material() {
+        ensure_sqlite_vec();
+        let mut conn = Connection::open_in_memory().unwrap();
+        for migration in &MIGRATIONS[..16] {
+            conn.pragma_update(None, "foreign_keys", !migration.disable_foreign_keys).unwrap();
+            conn.execute_batch(migration.sql).unwrap();
+            conn.pragma_update(None, "user_version", migration.version).unwrap();
+        }
+        conn.execute_batch(
+            "INSERT INTO course (id, title, created_at, updated_at) VALUES ('c', 'Old', 1, 1);
+             INSERT INTO flashcard (id, course_id, front, back, created_at, updated_at)
+                 VALUES ('f', 'c', 'Legacy', 'Answer', 1, 1);
+             INSERT INTO review_card (id, course_id, flashcard_id, front, back, due_at, created_at, updated_at)
+                 VALUES ('r', 'c', 'f', 'Legacy', 'Answer', 10, 1, 1);",
+        ).unwrap();
+
+        run_migrations(&mut conn).unwrap();
+        run_migrations(&mut conn).unwrap();
+        let card: (String, Option<String>, i64) = conn.query_row(
+            "SELECT f.front, f.material_id, r.due_at FROM flashcard f
+             JOIN review_card r ON r.flashcard_id = f.id WHERE f.id = 'f'",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).unwrap();
+        assert_eq!(card, ("Legacy".to_string(), None, 10));
+        assert!(conn.execute("UPDATE flashcard SET material_id = 'missing'", []).is_err());
+    }
 
     #[test]
     fn migrations_are_idempotent_and_create_schema() {

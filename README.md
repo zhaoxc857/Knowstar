@@ -85,17 +85,17 @@ pnpm dev
 </td>
 <td width="50%" valign="top">
 
-**下载预编译桌面安装包**（v0.6.0 提供 Lite 版，内置 Python Sidecar）
+**下载预编译桌面安装包**（v0.6.1 提供 Lite 版，内置 Python Sidecar）
 
 前往 [**GitHub Releases**](https://github.com/zhaoxc857/Knowstar/releases/latest) 直接下载对应平台安装包：
 
-- Windows 10 / 11：NSIS `KnowStar_x64-setup.exe`（中英双语安装器）
+- Windows 10 / 11：NSIS `KnowStar_0.6.1_x64-setup.exe`（中英双语安装器）
 - macOS 12+：`.dmg`（Apple Silicon `aarch64` & Intel `x64`）
-- Linux x86_64：`knowstar_amd64.deb`
+- Linux x86_64：`KnowStar_0.6.1_amd64.deb`
 
 Lite 安装包不内置 `bge-m3` 模型及 Pandoc / Typst 导出工具，使用相关功能时按需下载，首次下载需要联网。
 
-**升级提示：** v0.6.0 首次启动会迁移本地数据库。升级前请单独备份现有工作区；如需回退旧版，请使用升级前的副本。
+**升级提示：** v0.6.1 首次启动会迁移本地数据库。升级前请单独备份现有工作区。如需回退旧版，请在空工作区恢复升级前的备份。详见[升级与回退步骤](docs/releases/v0.6.1.md)。
 
 多端发布由 `v*` 版本标签或手动触发 Release 工作流启动，也可以通过 `pnpm release` 发起发布。
 
@@ -223,7 +223,25 @@ Lite 安装包不内置 `bge-m3` 模型及 Pandoc / Typst 导出工具，使用�
   <img src="https://img.shields.io/badge/LM_Studio-10A37F?style=flat-square" alt="LM Studio">
 </p>
 
+### 连接 ChatGPT 套餐
+
+在首次设置中选择 **ChatGPT**，或打开 **设置 → 模型 → ChatGPT 套餐**。点击「使用 ChatGPT 继续」，在系统浏览器中选择账户和工作区，再单独允许使用套餐。回到智星后，可以在助教里为当前对话选择模型，也可以点击「设为主模型」作为全局默认。登录本身不会替换已有模型，只有获得套餐权限后才能发起请求。
+
+符合条件的请求会使用 ChatGPT 套餐额度或点数。请在 [ChatGPT 用量](https://chatgpt.com/settings/usage) 中查看实际用量和限制。智星不按 API 单价估算这些请求，也不会为此自动切换服务商。使用该模型时，请求中的提示、选区和相关资料会发送至 OpenAI。登录凭据保存在系统凭据库中，不进入工作区备份。退出后可以重连同一账户，换机时需重新添加。
+
+此功能遵循 [OpenAI 开源客户端授权说明](https://developers.openai.com/siwc/token-sharing-open-source) 与 [预览限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations)。模型和权限以授权结果为准。
+
 底层内置多重纵深安全防护：**系统钥匙串加密存储 API Key**、**智能体工具白名单 RBAC 硬鉴权**、**数据集 `frozen` 冻结写保护锁**、**`ks-sandbox://` 零 Tauri IPC 权限微组件隔离**、**`ks-media://` 二次 `canonicalize` 防目录穿越与可执行文件过滤**，以及 **OA PDF 下载逐跳 DNS 解析与私有网段 SSRF 拦截**。
+
+### 在助教中切换模型和技能
+
+在助教侧栏或完整对话页点击输入框下方的模型名，或在新行输入 `/model` 并按回车。输入模型名或服务商筛选，用 ↑ ↓ 选择，回车确认，Esc 取消。下一条消息使用新模型。已发送的消息和草稿会保留。选择只对当前对话生效，保存在本机。要重新跟随设置，点击「恢复默认模型」。
+
+在行首输入 `/` 查看命令和可用技能。`/smart` 可开关智能选 Skill。也可以输入技能名称手动选择，最多同时选 4 个。点击输入框上方的技能标签即可移除。
+
+### 使用番茄钟小窗
+
+在首页的「专注番茄钟」选择 15、25 或 45 分钟，开始专注后会弹出可拖动的置顶小窗。关闭小窗后倒计时继续，点击顶部剩余时间或首页卡片的浮窗按钮即可重新打开。专注结束后可以手动开始 5 分钟短休。
 
 ## 仓库结构与参与开发
 

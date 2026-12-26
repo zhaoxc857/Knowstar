@@ -1,3 +1,4 @@
+pub(crate) mod adaptive;
 pub mod evidence;
 pub mod grading;
 pub mod mastery;

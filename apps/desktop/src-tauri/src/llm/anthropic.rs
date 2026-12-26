@@ -598,6 +598,7 @@ impl AnthropicProvider {
             .iter()
             .map(|id| ModelInfo {
                 id: (*id).to_string(),
+                display_name: None,
                 caps: self.capabilities(id),
             })
             .collect()
@@ -1011,7 +1012,7 @@ impl ChatProvider for AnthropicProvider {
             for entry in parsed.data {
                 if seen.insert(entry.id.clone()) {
                     let caps = self.capabilities(&entry.id);
-                    models.push(ModelInfo { id: entry.id, caps });
+                    models.push(ModelInfo { id: entry.id, display_name: None, caps });
                 }
             }
 

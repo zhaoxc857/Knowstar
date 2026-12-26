@@ -81,6 +81,52 @@ describe("MistakesPanel", () => {
     await i18n.changeLanguage("zh-CN");
   });
 
+  it("keeps the selected course file in the list, photo and export requests", async () => {
+    const calls = new Map<string, unknown>();
+    vi.mocked(open).mockResolvedValue("C:\\tmp\\mistake.png");
+    vi.mocked(save).mockResolvedValue("C:\\tmp\\mistakes.md");
+    mockIPC((cmd, args) => {
+      calls.set(cmd, args);
+      if (cmd === "mistakes_list") return [BASE_MISTAKE];
+      if (cmd === "knowledge_points_list") return [];
+      if (cmd === "mistake_create_from_image") return { warnings: [], mistake: BASE_MISTAKE };
+      if (cmd === "mistake_export") return { warnings: [], bytesWritten: 80 };
+      return undefined;
+    });
+    renderWithProviders(
+      <MistakesPanel
+        scopeKind="material"
+        scopeId="m1"
+        materialId="m1"
+        courseId="c1"
+        materials={MATERIALS}
+      />,
+    );
+    await screen.findByTestId("mistake-card-mis1");
+    expect(calls.get("mistakes_list")).toMatchObject({ courseId: "c1", materialId: "m1" });
+    expect(calls.get("knowledge_points_list")).toMatchObject({ materialId: "m1" });
+
+    fireEvent.click(screen.getByTestId("mistake-photo-browse-btn"));
+    await waitFor(() => expect(screen.getByTestId("mistake-photo-submit-btn")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("mistake-photo-submit-btn"));
+    await waitFor(() =>
+      expect(calls.get("mistake_create_from_image")).toMatchObject({
+        materialId: "m1",
+        req: { courseId: "c1" },
+      }),
+    );
+
+    fireEvent.click(screen.getByTestId("mistakes-export-btn"));
+    fireEvent.click(await screen.findByTestId("mistake-export-format-markdown"));
+    fireEvent.click(screen.getByTestId("mistake-export-submit-btn"));
+    await waitFor(() =>
+      expect(calls.get("mistake_export")).toMatchObject({
+        materialId: "m1",
+        req: { courseId: "c1" },
+      }),
+    );
+  });
+
   it("updates notes & status and jumps to practice variant", async () => {
     let mistakes: MistakeView[] = [BASE_MISTAKE];
     const recordedCmds: Array<{ cmd: string; args: unknown }> = [];

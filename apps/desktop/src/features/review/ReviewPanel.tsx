@@ -109,31 +109,24 @@ export function ReviewPanel({
     [materials],
   );
 
+  const cardScope = {
+    courseId: planId ? null : effectiveCourseId,
+    planId: planId ?? null,
+    ...(scopeKind === "material" ? { materialId: materialId ?? scopeId } : {}),
+  };
+  const canReadCards =
+    scopeKind === "material" ? Boolean(cardScope.materialId) : Boolean(effectiveCourseId || planId);
+
   const dueCardsQuery = useQuery({
-    queryKey: [
-      "reviewDueCards",
-      { courseId: planId ? null : effectiveCourseId, planId: planId ?? null },
-    ],
-    queryFn: async () =>
-      (await api.reviewDueCards({
-        courseId: planId ? null : effectiveCourseId,
-        planId: planId ?? null,
-        limit: 50,
-      })) ?? [],
-    enabled: Boolean(effectiveCourseId || planId),
+    queryKey: ["reviewDueCards", cardScope],
+    queryFn: async () => (await api.reviewDueCards({ ...cardScope, limit: 50 })) ?? [],
+    enabled: canReadCards,
   });
 
   const flashcardsQuery = useQuery({
-    queryKey: [
-      "flashcards",
-      { courseId: planId ? null : effectiveCourseId, planId: planId ?? null },
-    ],
-    queryFn: async () =>
-      (await api.flashcardsList({
-        courseId: planId ? null : effectiveCourseId,
-        planId: planId ?? null,
-      })) ?? [],
-    enabled: Boolean(effectiveCourseId || planId),
+    queryKey: ["flashcards", cardScope],
+    queryFn: async () => (await api.flashcardsList(cardScope)) ?? [],
+    enabled: canReadCards,
   });
 
   const cramArtifactsQuery = useQuery({
@@ -225,8 +218,7 @@ export function ReviewPanel({
         return null;
       }
       return api.exportAnki({
-        courseId: planId ? null : effectiveCourseId,
-        planId: planId ?? null,
+        ...cardScope,
         format: fmt,
         outputPath: picked,
       });

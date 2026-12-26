@@ -22,6 +22,12 @@ pub(crate) fn invalidate_settings_cache(conn: &Connection) {
     }
 }
 
+pub(crate) fn clear_all_settings_caches() {
+    if let Ok(mut cache) = settings_cache().lock() {
+        cache.clear();
+    }
+}
+
 pub(crate) fn db_main_file_path(conn: &Connection) -> String {
     if let Some(path) = conn.path() {
         return path.to_owned();

@@ -186,7 +186,7 @@ export function ResearchProjectPapersTab({
 
                     {paper.materialId ? (
                       <Link
-                        to={`/reader/${paper.materialId}`}
+                        to={`/reader/${paper.materialId}?projectId=${encodeURIComponent(projectId)}`}
                         className={buttonVariants({ size: "sm" })}
                       >
                         <BookOpen className="size-3.5" />

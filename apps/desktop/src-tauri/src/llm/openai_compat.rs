@@ -501,6 +501,8 @@ struct TextBody<'a> {
     max_completion_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     response_format: Option<ResponseFormat>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
 }
 
 fn normalize_base_url(base_url: &str) -> &str {
@@ -667,7 +669,7 @@ impl OpenAICompatibleProvider {
             let id = entry.id.trim().to_string();
             if !id.is_empty() && seen.insert(id.clone()) {
                 let caps = self.capabilities(&id);
-                models.push(ModelInfo { id, caps });
+                models.push(ModelInfo { id, display_name: None, caps });
             }
         }
         for entry in parsed.models {
@@ -679,7 +681,7 @@ impl OpenAICompatibleProvider {
             let id = raw.trim().to_string();
             if !id.is_empty() && seen.insert(id.clone()) {
                 let caps = self.capabilities(&id);
-                models.push(ModelInfo { id, caps });
+                models.push(ModelInfo { id, display_name: None, caps });
             }
         }
         Ok(models)
@@ -778,81 +780,11 @@ impl OpenAICompatibleProvider {
     }
 }
 
-#[async_trait]
-impl ChatProvider for OpenAICompatibleProvider {
-    fn id(&self) -> &str {
-        &self.id
-    }
-
-    fn kind(&self) -> ProviderKind {
-        self.kind
-    }
-
-    fn capabilities(&self, model: &str) -> ModelCaps {
-        self.model_caps
-            .get(model)
-            .cloned()
-            .unwrap_or_else(|| guess_model_caps(model))
-    }
-
-    async fn list_models(&self) -> AppResult<Vec<ModelInfo>> {
-        let cancel = CancellationToken::new();
-        let fetch_url = |url: String| async {
-            send_with_retry_limited(
-                self.transport.as_ref(),
-                &self.limiter,
-                TransportRequest {
-                    method: TransportMethod::Get,
-                    url,
-                    headers: auth_headers(&self.api_key),
-                    body: None,
-                    timeout: Some(Duration::from_secs(20)),
-                },
-                &self.retry,
-                &cancel,
-            )
-            .await
-        };
-
-        let primary_url = format!("{}/models", normalize_base_url(&self.base_url));
-        let resp = match fetch_url(primary_url).await {
-            Ok(r) => r,
-            Err(err) if is_http_404(&err) && self.kind == ProviderKind::Local => {
-                let v1_res = match self.local_v1_fallback_base() {
-                    Some(v1_base) => Some(fetch_url(format!("{v1_base}/models")).await),
-                    None => None,
-                };
-                match v1_res {
-                    Some(Ok(r)) => r,
-                    Some(Err(e)) if !is_http_404(&e) => return Err(e),
-                    _ => {
-                        if let Some(root) = self.local_root_base() {
-                            fetch_url(format!("{root}/api/tags")).await?
-                        } else {
-                            return Err(err);
-                        }
-                    }
-                }
-            }
-            Err(err) => return Err(err),
-        };
-
-        self.parse_models_payload(&resp.body)
-    }
-
-    async fn chat_stream(
-        &self,
-        req: ChatStreamRequest,
-        cancel: CancellationToken,
-        tx: mpsc::UnboundedSender<ChatEvent>,
-    ) -> AppResult<Option<Usage>> {
-        self.chat_stream_with_idle_timeout(req, cancel, tx, self.stream_idle_timeout())
-            .await
-    }
-
-    async fn complete_text(
+impl OpenAICompatibleProvider {
+    async fn request_text(
         &self,
         req: TextCompletionRequest,
+        reasoning_effort: Option<&'static str>,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
         let primary_url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
@@ -862,6 +794,7 @@ impl ChatProvider for OpenAICompatibleProvider {
         let build_req = |target_url: &str, use_json_format: bool| -> AppResult<TransportRequest> {
             let body = serde_json::to_value(TextBody {
                 model: &req.model,
+                reasoning_effort,
                 messages: &req.messages,
                 stream: false,
                 temperature: if is_reasoning {
@@ -951,6 +884,97 @@ impl ChatProvider for OpenAICompatibleProvider {
         };
 
         self.parse_non_stream_response(&resp.body, "text")
+    }
+}
+
+#[async_trait]
+impl ChatProvider for OpenAICompatibleProvider {
+    fn id(&self) -> &str {
+        &self.id
+    }
+
+    fn kind(&self) -> ProviderKind {
+        self.kind
+    }
+
+    fn capabilities(&self, model: &str) -> ModelCaps {
+        self.model_caps
+            .get(model)
+            .cloned()
+            .unwrap_or_else(|| guess_model_caps(model))
+    }
+
+    async fn list_models(&self) -> AppResult<Vec<ModelInfo>> {
+        let cancel = CancellationToken::new();
+        let fetch_url = |url: String| async {
+            send_with_retry_limited(
+                self.transport.as_ref(),
+                &self.limiter,
+                TransportRequest {
+                    method: TransportMethod::Get,
+                    url,
+                    headers: auth_headers(&self.api_key),
+                    body: None,
+                    timeout: Some(Duration::from_secs(20)),
+                },
+                &self.retry,
+                &cancel,
+            )
+            .await
+        };
+
+        let primary_url = format!("{}/models", normalize_base_url(&self.base_url));
+        let resp = match fetch_url(primary_url).await {
+            Ok(r) => r,
+            Err(err) if is_http_404(&err) && self.kind == ProviderKind::Local => {
+                let v1_res = match self.local_v1_fallback_base() {
+                    Some(v1_base) => Some(fetch_url(format!("{v1_base}/models")).await),
+                    None => None,
+                };
+                match v1_res {
+                    Some(Ok(r)) => r,
+                    Some(Err(e)) if !is_http_404(&e) => return Err(e),
+                    _ => {
+                        if let Some(root) = self.local_root_base() {
+                            fetch_url(format!("{root}/api/tags")).await?
+                        } else {
+                            return Err(err);
+                        }
+                    }
+                }
+            }
+            Err(err) => return Err(err),
+        };
+
+        self.parse_models_payload(&resp.body)
+    }
+
+    async fn chat_stream(
+        &self,
+        req: ChatStreamRequest,
+        cancel: CancellationToken,
+        tx: mpsc::UnboundedSender<ChatEvent>,
+    ) -> AppResult<Option<Usage>> {
+        self.chat_stream_with_idle_timeout(req, cancel, tx, self.stream_idle_timeout())
+            .await
+    }
+
+    async fn complete_text(
+        &self,
+        req: TextCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<CompletionResponse> {
+        self.request_text(req, None, cancel).await
+    }
+
+    async fn complete_verification(
+        &self,
+        req: TextCompletionRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<CompletionResponse> {
+        let ollama = crate::providers::is_loopback_base_url(&self.base_url)
+            && reqwest::Url::parse(&self.base_url).is_ok_and(|url| url.port() == Some(11434));
+        self.request_text(req, ollama.then_some("none"), cancel).await
     }
 
     async fn complete_multimodal(

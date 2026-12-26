@@ -3,6 +3,7 @@ pub mod appearance;
 pub mod backup;
 pub mod binaries;
 pub mod commands;
+mod chatgpt;
 pub mod db;
 pub mod db_pool;
 pub mod diagnostics;
@@ -91,6 +92,23 @@ pub fn run() {
                 _ => app.path().app_data_dir()?,
             };
             std::fs::create_dir_all(&data_dir)?;
+            if let Err(err) = backup::snapshot::ensure_workspace_recovered(&data_dir) {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+                log::error!("{err}");
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                // Keep the event loop available for the native dialog. No
+                // database, startup jobs, or workspace state are initialized.
+                let handle = app.handle().clone();
+                app.dialog()
+                    .message(err.message)
+                    .title("KnowStar · 工作区恢复 / Workspace recovery")
+                    .kind(MessageDialogKind::Error)
+                    .show(move |_| handle.exit(1));
+                return Ok(());
+            }
             diagnostics::install_panic_hook(data_dir.clone());
             let startup_app_log_dir = app.path().app_log_dir().ok();
             diagnostics::rotate_startup_logs(&data_dir, startup_app_log_dir.as_deref());
@@ -118,16 +136,19 @@ pub fn run() {
                 .build()?;
             let state = Arc::new_cyclic(|weak: &std::sync::Weak<AppState>| {
                 let workspace = weak.clone();
-                let llm = LlmGateway::new(http.clone()).with_budget_check(move || {
-                    let workspace = workspace
-                        .upgrade()
-                        .ok_or_else(|| crate::error::AppError::cancelled("Workspace closed"))?;
-                    let conn = workspace.db_read()?;
-                    providers::enforce_request_budget(&conn)
-                });
+                let secrets: Arc<dyn secrets::SecretStore> = Arc::new(KeyringStore);
+                let llm = LlmGateway::new(http.clone())
+                    .with_chatgpt_store(Arc::clone(&secrets))
+                    .with_budget_check(move || {
+                        let workspace = workspace
+                            .upgrade()
+                            .ok_or_else(|| crate::error::AppError::cancelled("Workspace closed"))?;
+                        let conn = workspace.db_read()?;
+                        providers::enforce_request_budget(&conn)
+                    });
                 AppState {
                     db: Mutex::new(conn),
-                    secrets: Arc::new(KeyringStore),
+                    secrets,
                     http,
                     llm: Arc::new(llm),
                     streams: Arc::new(Mutex::new(HashMap::new())),
@@ -156,6 +177,17 @@ pub fn run() {
             updater::register_updater_if_configured(app.handle())?;
             Ok(())
         })
+        .on_window_event(|window, event| {
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::Destroyed)
+                && let Some(timer) = window.get_webview_window("pomodoro")
+            {
+                // The clock must not keep the app alive after the workspace exits.
+                if timer.destroy().is_err() {
+                    window.app_handle().exit(0);
+                }
+            }
+        })
         .register_uri_scheme_protocol("ks-sandbox", |ctx, req| {
             let state = ctx.app_handle().state::<Arc<AppState>>();
             interactive::handle_ks_sandbox_request(state.inner(), &req.uri().to_string())
@@ -170,6 +202,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::app_info,
+            commands::pomodoro_window_set_visible,
             commands::settings_get,
             commands::settings_set,
             commands::appearance_get,
@@ -180,6 +213,10 @@ pub fn run() {
             commands::wallpaper_read_bytes,
             commands::wallpaper_engine_scan,
             commands::providers_list,
+            commands::chatgpt_sign_in,
+            commands::chatgpt_cancel_login,
+            commands::chatgpt_sign_out,
+            commands::chatgpt_manage_usage,
             commands::provider_upsert,
             commands::provider_delete,
             commands::provider_test,
@@ -195,6 +232,7 @@ pub fn run() {
             commands::material_scan_paths,
             commands::material_list,
             commands::material_get,
+            commands::material_rename,
             commands::material_delete,
             commands::material_move_to_course,
             commands::material_read_bytes,
@@ -349,6 +387,8 @@ pub fn run() {
             research::workbench_commands::research_dataset_specs_list,
             research::workbench_commands::research_dataset_spec_upsert,
             research::workbench_commands::research_dataset_spec_delete,
+            research::workbench_commands::research_dataset_spec_freeze,
+            research::workbench_commands::research_dataset_spec_unfreeze,
             research::workbench_commands::research_run_dataset_architect,
             research::workbench_commands::research_experiment_plans_list,
             research::workbench_commands::research_experiment_plan_upsert,

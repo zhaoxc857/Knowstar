@@ -1,29 +1,47 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { RouterProvider } from "react-router";
-import "katex/dist/katex.min.css";
 import "./index.css";
 import { detectLang, initI18n } from "@/i18n";
-import { router } from "@/app/router";
+import { initPomodoroAppearance, isPomodoroWindow } from "@/features/pomodoro/pomodoroWindow";
 
-const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      retry: false,
-      refetchOnWindowFocus: false,
-      staleTime: 15_000,
-      gcTime: 300_000,
+async function start() {
+  const root = createRoot(document.getElementById("root")!);
+  if (isPomodoroWindow()) {
+    const [{ PomodoroMini }] = await Promise.all([
+      import("@/features/pomodoro/PomodoroMini"),
+      initPomodoroAppearance(),
+    ]);
+    root.render(<StrictMode><PomodoroMini /></StrictMode>);
+    return;
+  }
+
+  const [{ router }, { QueryClient, QueryClientProvider }, { RouterProvider }, { PomodoroOverlay }] =
+    await Promise.all([
+      import("@/app/router"),
+      import("@tanstack/react-query"),
+      import("react-router"),
+      import("@/features/pomodoro/PomodoroOverlay"),
+      import("katex/dist/katex.min.css"),
+      initI18n(detectLang()),
+    ]);
+  const queryClient = new QueryClient({
+    defaultOptions: {
+      queries: {
+        retry: false,
+        refetchOnWindowFocus: false,
+        staleTime: 15_000,
+        gcTime: 300_000,
+      },
     },
-  },
-});
-
-initI18n(detectLang()).then(() => {
-  createRoot(document.getElementById("root")!).render(
+  });
+  root.render(
     <StrictMode>
       <QueryClientProvider client={queryClient}>
         <RouterProvider router={router} />
+        <PomodoroOverlay />
       </QueryClientProvider>
     </StrictMode>,
   );
-});
+}
+
+void start();

@@ -192,6 +192,24 @@ fn retrieve_kp_scoped_chunks(
     if kp_ids.is_empty() || scope.materials.is_empty() {
         return Ok(Vec::new());
     }
+    let roots: Vec<_> = scope
+        .sections
+        .iter()
+        .filter(|s| !s.is_virtual)
+        .flat_map(|s| s.section_ids.iter().cloned())
+        .collect();
+    let allowed: HashSet<_> = expand_section_subtree(conn, &roots)?.into_iter().collect();
+    let virtual_materials: HashSet<_> = scope
+        .sections
+        .iter()
+        .filter(|s| s.is_virtual)
+        .map(|s| s.material_id.as_str())
+        .collect();
+    let in_scope = |c: &RetrievedChunk| {
+        scope.sections.is_empty()
+            || allowed.contains(&c.section_id)
+            || virtual_materials.contains(c.material_id.as_str())
+    };
     let mat_ord_map: HashMap<String, i64> = scope
         .materials
         .iter()
@@ -233,6 +251,9 @@ fn retrieve_kp_scoped_chunks(
         })?;
         for r in rows {
             let (chunk, kp_id) = r?;
+            if !in_scope(&chunk) {
+                continue;
+            }
             covered_kps.insert(kp_id);
             if seen_ids.insert(chunk.id.clone()) {
                 chunks.push(chunk);
@@ -274,14 +295,16 @@ fn retrieve_kp_scoped_chunks(
         })?;
         for r in rows {
             let chunk = r?;
-            if seen_ids.insert(chunk.id.clone()) {
+            if in_scope(&chunk) && seen_ids.insert(chunk.id.clone()) {
                 chunks.push(chunk);
             }
         }
     }
 
     if include_neighbors && !chunks.is_empty() && (top_k == 0 || chunks.len() < top_k) {
+        let sources: HashSet<_> = chunks.iter().map(|c| c.section_id.clone()).collect();
         expand_neighbors_batched(conn, &mut chunks, &mat_ord_map)?;
+        chunks.retain(|c| sources.contains(&c.section_id));
     }
 
     if top_k > 0 && chunks.len() > top_k {
@@ -460,7 +483,7 @@ pub fn retrieve_chunks_sync(
         }
     }
 
-    if chunks.is_empty() {
+    if chunks.is_empty() && allowed_sub_set.is_none() {
         let mat_ids: Vec<String> = scope.materials.iter().map(|m| m.0.clone()).collect();
         let placeholders = vec!["?"; mat_ids.len()].join(", ");
         let sql = format!(
@@ -553,7 +576,11 @@ pub async fn execute_retrieve_step(
         if has_kp_priority {
             let mut kp_chunks =
                 retrieve_kp_scoped_chunks(&conn, scope, &kp_ids, top_k, include_neighbors)?;
-            if top_k == 0 || kp_chunks.len() < top_k {
+            // A focused practice set should never be padded with passages
+            // from unrelated chapters just to fill the retrieval budget.
+            let focused_practice =
+                ctx_val.get("skillId").and_then(|s| s.as_str()) == Some("ks.practice.generate");
+            if !focused_practice && (top_k == 0 || kp_chunks.len() < top_k) {
                 let backfill =
                     retrieve_chunks_sync(&conn, scope, None, top_k, include_neighbors)?;
                 let mut seen: HashSet<String> = kp_chunks.iter().map(|c| c.id.clone()).collect();

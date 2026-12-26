@@ -22,9 +22,36 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
-import { isSafeGitHubUrl, openExternalGitHubUrl } from "@/lib/external";
+import { openExternalGitHubUrl } from "@/lib/external";
 import { api, type UpdateCheckResult, type UpdateProgressEvent } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+
+export const KNOWSTAR_RELEASES_URL = "https://github.com/zhaoxc857/Knowstar/releases";
+
+const VALID_UPDATE_STATUSES = new Set([
+  "unconfigured",
+  "up_to_date",
+  "available",
+  "installed",
+  "error",
+]);
+
+export function sanitizeCachedUpdateResult(
+  raw: UpdateCheckResult | null | undefined,
+): UpdateCheckResult | null {
+  if (
+    !raw ||
+    !VALID_UPDATE_STATUSES.has(raw.status) ||
+    (raw.status === "installed" && raw.updateMode !== "tauri_updater")
+  ) {
+    return null;
+  }
+  return {
+    ...raw,
+    releaseUrl: KNOWSTAR_RELEASES_URL,
+    installerPath: null,
+  };
+}
 
 function formatUpdateBytes(bytes: number): string {
   if (!Number.isFinite(bytes) || bytes < 0) return "0 B";
@@ -53,30 +80,36 @@ export function AppUpdateCard({
   const qc = useQueryClient();
   const errorText = useErrorText();
 
-  const cachedUpdate = qc.getQueryData<UpdateCheckResult | null>(["appUpdateCheck"]);
+  const rawCachedUpdate = qc.getQueryData<UpdateCheckResult | null>(["appUpdateCheck"]);
+  const cachedUpdate = sanitizeCachedUpdateResult(rawCachedUpdate);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
   const [installingUpdate, setInstallingUpdate] = useState(false);
   const [restarting, setRestarting] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(() => {
-    if (initialResult !== undefined) return initialResult;
-    if (cachedUpdate?.status === "available") return cachedUpdate;
+    if (initialResult !== undefined) return sanitizeCachedUpdateResult(initialResult);
+    if (cachedUpdate?.status === "available" || cachedUpdate?.status === "installed") return cachedUpdate;
     return null;
   });
   const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);
   const [updateErrorMsg, setUpdateErrorMsg] = useState<string | null>(null);
 
   useEffect(() => {
+    if (rawCachedUpdate !== undefined && rawCachedUpdate !== null && !cachedUpdate) {
+      qc.setQueryData(["appUpdateCheck"], null);
+    }
+  }, [cachedUpdate, qc, rawCachedUpdate]);
+
+  useEffect(() => {
     if (initialResult !== undefined) {
-      setUpdateResult(initialResult);
+      setUpdateResult(sanitizeCachedUpdateResult(initialResult));
     }
   }, [initialResult]);
 
   const syncResult = (next: UpdateCheckResult | null) => {
-    setUpdateResult(next);
-    if (next) {
-      qc.setQueryData(["appUpdateCheck"], next);
-    }
-    onResultChange?.(next);
+    const sanitized = sanitizeCachedUpdateResult(next);
+    setUpdateResult(sanitized);
+    qc.setQueryData(["appUpdateCheck"], sanitized);
+    onResultChange?.(sanitized);
   };
 
   const handleCheckUpdates = async () => {
@@ -89,14 +122,20 @@ export function AppUpdateCard({
       const res = await api.appCheckUpdate();
       syncResult(res);
     } catch (err) {
+      syncResult(null);
       setUpdateErrorMsg(t("settings.updateError", { message: errorText(err) }));
     } finally {
       setCheckingUpdates(false);
     }
   };
 
+  const canInstallInApp =
+    updateResult?.status === "available" && updateResult?.updateMode === "tauri_updater";
+  const isManualUpdateAvailable =
+    updateResult?.status === "available" && updateResult?.updateMode !== "tauri_updater";
+
   const handleInstallUpdate = async () => {
-    if (installingUpdate) return;
+    if (installingUpdate || !canInstallInApp) return;
     setInstallingUpdate(true);
     setUpdateErrorMsg(null);
     setProgress({
@@ -107,10 +146,11 @@ export function AppUpdateCard({
     });
     try {
       const res = await api.appInstallUpdate((ev) => {
-        setProgress(ev);
+        setProgress(ev.stage === "installed" ? { ...ev, stage: "verifying" } : ev);
       });
       syncResult(res);
     } catch (err) {
+      syncResult(null);
       setUpdateErrorMsg(t("settings.updateError", { message: errorText(err) }));
     } finally {
       setInstallingUpdate(false);
@@ -130,9 +170,7 @@ export function AppUpdateCard({
   };
 
   const handleOpenRelease = () => {
-    if (isSafeGitHubUrl(updateResult?.releaseUrl)) {
-      void openExternalGitHubUrl(updateResult.releaseUrl);
-    }
+    void openExternalGitHubUrl(KNOWSTAR_RELEASES_URL);
   };
 
   const statusText = (() => {
@@ -144,11 +182,6 @@ export function AppUpdateCard({
     }
     if (updateResult.status === "installed") {
       return t("settings.updateInstalled", {
-        version: updateResult.latestVersion ?? updateResult.currentVersion,
-      });
-    }
-    if (updateResult.status === "installer_launched") {
-      return t("settings.updateInstallerLaunched", {
         version: updateResult.latestVersion ?? updateResult.currentVersion,
       });
     }
@@ -164,20 +197,21 @@ export function AppUpdateCard({
 
   const isError = Boolean(updateErrorMsg || updateResult?.status === "error");
   const isSuccess =
-    updateResult?.status === "up_to_date" ||
-    updateResult?.status === "installed" ||
-    updateResult?.status === "installer_launched";
-  const hasReleaseLink = isSafeGitHubUrl(updateResult?.releaseUrl);
+    updateResult?.status === "up_to_date" || updateResult?.status === "installed";
+  const hasReleaseLink = Boolean(updateResult || updateErrorMsg);
   const progressPct =
     progress?.percent !== null && progress?.percent !== undefined
       ? Math.max(0, Math.min(100, Math.round(progress.percent)))
       : progress?.totalBytes && progress.totalBytes > 0
-        ? Math.max(0, Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100)))
+        ? Math.max(
+            0,
+            Math.min(100, Math.round((progress.downloadedBytes / progress.totalBytes) * 100)),
+          )
         : null;
 
   const actions = (
     <div className="flex flex-wrap items-center gap-2">
-      {updateResult?.status === "available" && (
+      {canInstallInApp && (
         <Button
           type="button"
           size="sm"
@@ -298,9 +332,7 @@ export function AppUpdateCard({
               <span>{statusText}</span>
             </span>
             {updateResult?.latestVersion &&
-              (updateResult.status === "available" ||
-                updateResult.status === "installer_launched" ||
-                updateResult.status === "installed") && (
+              (updateResult.status === "available" || updateResult.status === "installed") && (
                 <div className="flex flex-wrap items-center gap-1.5">
                   <Badge className="ks-glass-surface text-[10px] font-mono">
                     v{updateResult.currentVersion} → v{updateResult.latestVersion}
@@ -331,13 +363,13 @@ export function AppUpdateCard({
             </div>
           )}
 
-          {updateResult?.installerPath && (
-            <div className="text-[11px] text-muted-foreground">
-              <span>{t("settings.updateInstallerPath")}: </span>
-              <code className="break-all rounded bg-background/70 px-1.5 py-0.5 font-mono text-foreground">
-                {updateResult.installerPath}
-              </code>
-            </div>
+          {isManualUpdateAvailable && (
+            <p
+              data-testid={`${testIdPrefix}-update-manual-hint`}
+              className="text-[11px] text-muted-foreground"
+            >
+              {t("settings.updateManualHint")}
+            </p>
           )}
 
           {updateResult?.notes && updateResult.notes.trim() && (

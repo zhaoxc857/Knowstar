@@ -1,3 +1,5 @@
+mod study_history;
+
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -8,9 +10,9 @@ use uuid::Uuid;
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
-use crate::learning::mastery::build_mastery_summary_sorted;
-use crate::learning::mistakes::{MistakeListFilter, mistake_get, mistakes_list};
-use crate::learning::preview::build_prereq_context;
+use crate::learning::mistakes::mistake_get_scoped;
+use crate::learning::preview::{PrereqContextSummary, build_prereq_context};
+use study_history::StudyHistory;
 use crate::research::{
     PaperNoteView, PaperTldrCard, PaperView, ReproChecklistItem,
     research_note_list, research_paper_get, research_paper_get_by_material,
@@ -33,7 +35,7 @@ use crate::skills::template::{
     build_jinja_env, eval_when, render_inline_template, resolve_detail_instructions,
     resolve_out_lang,
 };
-use crate::state::AppState;
+use crate::state::{AppState, WorkspaceLease};
 use crate::tasks::estimator::estimate_skill_cost_with_addons_and_papers;
 use crate::tasks::repo::{
     NewTaskStep, TaskStepRecord, approve_checkpoint_and_claim, checkpoint_step_awaiting_approval,
@@ -56,6 +58,9 @@ struct PersistedTaskParams {
     pub detail: String,
     pub custom_prompt: Option<String>,
     pub title: String,
+    // Older resumable tasks retain the original prompt and validation rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    practice_policy: Option<u8>,
     #[serde(default)]
     pub extra_params: serde_json::Value,
 }
@@ -626,9 +631,10 @@ fn create_and_prepare_task(
     state: &Arc<AppState>,
     req: &RunSkillRequest,
     mut extra_params: serde_json::Value,
-) -> AppResult<(TaskView, CancellationToken)> {
+) -> AppResult<(TaskView, CancellationToken, WorkspaceLease)> {
+    let lease = state.begin_workspace_lease()?;
     let (task_view, cancel) = {
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(lease.generation())?;
         let skill = get_skill_bundle(&conn, &req.skill_id)?;
         if !skill.definition.scope.iter().any(|s| s == &req.scope_kind) {
             return Err(AppError::invalid_input(format!(
@@ -702,6 +708,7 @@ fn create_and_prepare_task(
 
         let persisted_params = PersistedTaskParams {
             request: req.clone(),
+            practice_policy: (skill.definition.id == "ks.practice.generate").then_some(1),
             out_lang,
             detail: detail.clone(),
             custom_prompt,
@@ -737,7 +744,7 @@ fn create_and_prepare_task(
         tasks.insert(task_view.id.clone(), cancel.clone());
     }
 
-    Ok((task_view, cancel))
+    Ok((task_view, cancel, lease))
 }
 
 pub(crate) fn register_resume_token(
@@ -756,6 +763,15 @@ pub(crate) fn register_resume_token(
     let cancel = CancellationToken::new();
     tasks.insert(task_id.to_string(), cancel.clone());
     Ok(cancel)
+}
+
+fn register_resume_token_with_lease(
+    state: &Arc<AppState>,
+    task_id: &str,
+) -> AppResult<(CancellationToken, WorkspaceLease)> {
+    let lease = state.begin_workspace_lease()?;
+    let cancel = register_resume_token(state, task_id)?;
+    Ok((cancel, lease))
 }
 
 pub(crate) fn unregister_task_token(state: &Arc<AppState>, task_id: &str) {
@@ -778,7 +794,7 @@ pub async fn start_skill_task_bg_with_params(
     extra_params: serde_json::Value,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let (task_view, cancel) = create_and_prepare_task(&state, &req, extra_params)?;
+    let (task_view, cancel, lease) = create_and_prepare_task(&state, &req, extra_params)?;
     emit(TaskEvent::Started {
         task: task_view.clone(),
     });
@@ -786,8 +802,9 @@ pub async fn start_skill_task_bg_with_params(
     let task_id = task_view.id.clone();
     let state_bg = Arc::clone(&state);
     tokio::spawn(async move {
-        let _ = execute_task_loop(&state_bg, &task_id, cancel, emit).await;
+        let _ = execute_task_loop(&state_bg, &task_id, cancel, &lease, emit).await;
         unregister_task_token(&state_bg, &task_id);
+        drop(lease);
     });
 
     Ok(task_view)
@@ -807,14 +824,15 @@ pub async fn run_skill_task_to_completion_with_params(
     extra_params: serde_json::Value,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let (task_view, cancel) = create_and_prepare_task(&state, &req, extra_params)?;
+    let (task_view, cancel, lease) = create_and_prepare_task(&state, &req, extra_params)?;
     emit(TaskEvent::Started {
         task: task_view.clone(),
     });
 
     let task_id = task_view.id.clone();
-    let res = execute_task_loop(&state, &task_id, cancel, emit).await;
+    let res = execute_task_loop(&state, &task_id, cancel, &lease, emit).await;
     unregister_task_token(&state, &task_id);
+    drop(lease);
     res
 }
 
@@ -841,9 +859,9 @@ pub async fn resume_task_bg(
     task_id: String,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let cancel = register_resume_token(&state, &task_id)?;
+    let (cancel, lease) = register_resume_token_with_lease(&state, &task_id)?;
     let claim_res = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_write_in_generation(lease.generation())?;
         ensure_task_skill_enabled(&conn, &task_id)
             .and_then(|()| claim_task_for_resume(&conn, &task_id))
     };
@@ -862,8 +880,9 @@ pub async fn resume_task_bg(
     let state_bg = Arc::clone(&state);
     let tid = task_id.clone();
     tokio::spawn(async move {
-        let _ = execute_task_loop(&state_bg, &tid, cancel, emit).await;
+        let _ = execute_task_loop(&state_bg, &tid, cancel, &lease, emit).await;
         unregister_task_token(&state_bg, &tid);
+        drop(lease);
     });
 
     Ok(task_view)
@@ -874,9 +893,9 @@ pub async fn resume_task_to_completion(
     task_id: String,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let cancel = register_resume_token(&state, &task_id)?;
+    let (cancel, lease) = register_resume_token_with_lease(&state, &task_id)?;
     let claim_res = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_write_in_generation(lease.generation())?;
         ensure_task_skill_enabled(&conn, &task_id)
             .and_then(|()| claim_task_for_resume(&conn, &task_id))
     };
@@ -889,8 +908,9 @@ pub async fn resume_task_to_completion(
     };
 
     emit(TaskEvent::Started { task: task_view });
-    let res = execute_task_loop(&state, &task_id, cancel, emit).await;
+    let res = execute_task_loop(&state, &task_id, cancel, &lease, emit).await;
     unregister_task_token(&state, &task_id);
+    drop(lease);
     res
 }
 
@@ -899,9 +919,9 @@ pub async fn retry_failed_task_bg(
     task_id: String,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let cancel = register_resume_token(&state, &task_id)?;
+    let (cancel, lease) = register_resume_token_with_lease(&state, &task_id)?;
     let claim_res = {
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(lease.generation())?;
         ensure_task_skill_enabled(&conn, &task_id)
             .and_then(|()| reset_failed_steps_and_claim(&mut conn, &task_id))
     };
@@ -920,8 +940,9 @@ pub async fn retry_failed_task_bg(
     let state_bg = Arc::clone(&state);
     let tid = task_id.clone();
     tokio::spawn(async move {
-        let _ = execute_task_loop(&state_bg, &tid, cancel, emit).await;
+        let _ = execute_task_loop(&state_bg, &tid, cancel, &lease, emit).await;
         unregister_task_token(&state_bg, &tid);
+        drop(lease);
     });
 
     Ok(task_view)
@@ -932,9 +953,9 @@ pub async fn retry_failed_task_to_completion(
     task_id: String,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let cancel = register_resume_token(&state, &task_id)?;
+    let (cancel, lease) = register_resume_token_with_lease(&state, &task_id)?;
     let claim_res = {
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(lease.generation())?;
         ensure_task_skill_enabled(&conn, &task_id)
             .and_then(|()| reset_failed_steps_and_claim(&mut conn, &task_id))
     };
@@ -947,8 +968,9 @@ pub async fn retry_failed_task_to_completion(
     };
 
     emit(TaskEvent::Started { task: task_view });
-    let res = execute_task_loop(&state, &task_id, cancel, emit).await;
+    let res = execute_task_loop(&state, &task_id, cancel, &lease, emit).await;
     unregister_task_token(&state, &task_id);
+    drop(lease);
     res
 }
 
@@ -958,9 +980,9 @@ pub async fn task_approve_checkpoint(
     decision_json: &str,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let cancel = register_resume_token(state, task_id)?;
+    let (cancel, lease) = register_resume_token_with_lease(state, task_id)?;
     let claim_res = {
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(lease.generation())?;
         ensure_task_skill_enabled(&conn, task_id)
             .and_then(|()| approve_checkpoint_and_claim(&mut conn, task_id, decision_json))
     };
@@ -981,8 +1003,9 @@ pub async fn task_approve_checkpoint(
     });
     emit(TaskEvent::Started { task: task_view });
 
-    let res = execute_task_loop(state, task_id, cancel, emit).await;
+    let res = execute_task_loop(state, task_id, cancel, &lease, emit).await;
     unregister_task_token(state, task_id);
+    drop(lease);
     res
 }
 
@@ -1011,9 +1034,9 @@ async fn approve_checkpoint_bg(
     skill_step_id: Option<String>,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let cancel = register_resume_token(&state, &task_id)?;
+    let (cancel, lease) = register_resume_token_with_lease(&state, &task_id)?;
     let claim_res = {
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(lease.generation())?;
         ensure_task_skill_enabled(&conn, &task_id).and_then(|()| {
             // Match the step the user reviewed under the same lock as the claim.
             // Agent tasks have dedicated approval flows and decision schemas.
@@ -1055,8 +1078,9 @@ async fn approve_checkpoint_bg(
     let state_bg = Arc::clone(&state);
     let tid = task_id.clone();
     tokio::spawn(async move {
-        let _ = execute_task_loop(&state_bg, &tid, cancel, emit).await;
+        let _ = execute_task_loop(&state_bg, &tid, cancel, &lease, emit).await;
         unregister_task_token(&state_bg, &tid);
+        drop(lease);
     });
 
     Ok(task_view)
@@ -1134,7 +1158,7 @@ pub fn cancel_task(state: &Arc<AppState>, task_id: &str, emit: &TaskEmitter) -> 
     }
 
     let (view, transitioned) = {
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write()?;
         mark_task_cancelled_with_flag(&mut conn, task_id)?
     };
     if transitioned {
@@ -1185,14 +1209,14 @@ async fn execute_single_step_record(
     if let Some(ref when_expr) = step_def.when {
         let should_run = eval_when(env, when_expr, ctx_val)?;
         if !should_run {
-            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let mut conn = state.db_write()?;
             checkpoint_step_skipped(&mut conn, task_id, &step_rec.view.id)?;
             return Ok(None);
         }
     }
 
     let total_steps = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_write()?;
         checkpoint_step_running(&conn, task_id, &step_rec.view.id)?;
         get_task_view(&conn, task_id)?
     };
@@ -1263,7 +1287,7 @@ async fn execute_single_step_record(
             }
             let out_json = serde_json::to_string(&out_val)?;
             let (done_cnt, total_cnt) = {
-                let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                let mut conn = state.db_write()?;
                 checkpoint_step_completed(
                     &mut conn,
                     task_id,
@@ -1285,8 +1309,7 @@ async fn execute_single_step_record(
         }
         Err(err) => {
             if err.code != "cancelled" {
-                {
-                    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                if let Ok(mut conn) = state.db_write() {
                     let _ = checkpoint_step_failed(
                         &mut conn,
                         task_id,
@@ -1312,50 +1335,55 @@ async fn execute_task_loop(
     state: &Arc<AppState>,
     task_id: &str,
     cancel: CancellationToken,
+    lease: &WorkspaceLease,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let run_res: AppResult<TaskView> = async {
-        // Standalone agent workflow tasks (e.g. LiteratureScoutAgent HITL checkpoint resume)
-        let is_agent_task = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-            let rec = get_task_record(&conn, task_id)?;
-            rec.view.kind == "agent"
-        };
-        if is_agent_task {
-            let step_recs = {
-                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-                get_task_step_records(&conn, task_id)?
-            };
-            let has_remaining = step_recs.iter().any(|s| {
-                !matches!(
-                    s.view.status,
-                    TaskStepStatus::Completed | TaskStepStatus::Skipped
-                )
-            });
-            if has_remaining {
-                return Err(AppError::task_invalid_state(format!(
-                    "Agent task '{task_id}' still has unfinished non-checkpoint steps"
-                )));
-            }
-            let completed_view = {
-                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-                finalize_task_completed(&conn, task_id, None)?
-            };
-            return Ok(completed_view);
-        }
+    let generation = lease.generation();
+    lease
+        .scope(async {
+            let run_res: AppResult<TaskView> = async {
+                // Standalone agent workflow tasks (e.g. LiteratureScoutAgent HITL checkpoint resume)
+                let is_agent_task = {
+                    let conn = state.db_read()?;
+                    let rec = get_task_record(&conn, task_id)?;
+                    rec.view.kind == "agent"
+                };
+                if is_agent_task {
+                    let step_recs = {
+                        let conn = state.db_read()?;
+                        get_task_step_records(&conn, task_id)?
+                    };
+                    let has_remaining = step_recs.iter().any(|s| {
+                        !matches!(
+                            s.view.status,
+                            TaskStepStatus::Completed | TaskStepStatus::Skipped
+                        )
+                    });
+                    if has_remaining {
+                        return Err(AppError::task_invalid_state(format!(
+                            "Agent task '{task_id}' still has unfinished non-checkpoint steps"
+                        )));
+                    }
+                    let completed_view = {
+                        let conn = state.db_write_in_generation(generation)?;
+                        finalize_task_completed(&conn, task_id, None)?
+                    };
+                    return Ok(completed_view);
+                }
 
-        let (
-            task_rec,
-            step_recs,
-            skill_bundle,
-            persisted,
-            scope,
-            prereq_ctx,
-            extra_ctx,
-            resolved_addon_ids,
-        ) = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-            let task_rec = get_task_record(&conn, task_id)?;
+                let (
+                    task_rec,
+                    step_recs,
+                    skill_bundle,
+                    persisted,
+                    scope,
+                    prereq_ctx,
+                    map_history,
+                    extra_ctx,
+                    resolved_addon_ids,
+                ) = {
+                    let conn = state.db_read()?;
+                    let task_rec = get_task_record(&conn, task_id)?;
             let step_recs = get_task_step_records(&conn, task_id)?;
             let skill_slug = task_rec
                 .view
@@ -1377,13 +1405,6 @@ async fn execute_task_loop(
                 allow_empty_materials,
                 paper_ids_param.as_deref(),
             )?;
-            let prereq_ctx = build_prereq_context(&conn, &scope).unwrap_or_else(|_| {
-                crate::learning::preview::PrereqContextSummary {
-                    knowledge_points: Vec::new(),
-                    prereq_summary: String::new(),
-                }
-            });
-
             let mut extra_map = serde_json::Map::new();
             extra_map.insert(
                 "skillId".to_string(),
@@ -1438,7 +1459,7 @@ async fn execute_task_loop(
             };
 
             if let Some(ref mid) = mistake_id_opt
-                && let Ok(mv) = mistake_get(&conn, mid)
+                && let Ok(mv) = mistake_get_scoped(&conn, mid, scope.material_id.as_deref())
             {
                 let user_answer: Option<String> = mv.attempt_id.as_deref().and_then(|aid| {
                     conn.query_row(
@@ -1462,43 +1483,36 @@ async fn execute_task_loop(
                 );
             }
 
+            let mut map_history = None;
+            let mut prereq_ctx = PrereqContextSummary {
+                knowledge_points: Vec::new(),
+                prereq_summary: String::new(),
+            };
             if matches!(
                 skill_bundle.definition.stage.as_str(),
                 "learn" | "practice" | "review" | "mistakes"
             ) {
-                if let Ok(summary) = build_mastery_summary_sorted(
-                    &conn,
-                    scope.course_id.as_deref(),
-                    scope.material_id.as_deref(),
-                    scope.plan_id.as_deref(),
-                ) {
-                    extra_map.insert(
-                        "masterySummary".to_string(),
-                        serde_json::to_value(summary).unwrap_or_default(),
-                    );
+                let history = StudyHistory::load(&conn, &scope, &persisted)?;
+                prereq_ctx = history.attach(&conn, &mut extra_map, None)?;
+                if skill_bundle.definition.id == "ks.practice.generate"
+                    && persisted.practice_policy == Some(1)
+                {
+                    crate::learning::practice::apply_practice_plan(
+                        &conn,
+                        &persisted.request,
+                        &persisted.extra_params,
+                        &persisted.out_lang,
+                        history.practice_recommendation(),
+                        &mut extra_map,
+                    )?;
                 }
-                let mistake_course_id = if persisted.request.scope_kind == "plan" {
-                    None
-                } else {
-                    scope.course_id.clone()
-                };
-                if let Ok(open_list) = mistakes_list(
-                    &conn,
-                    &MistakeListFilter {
-                        course_id: mistake_course_id,
-                        material_id: scope.material_id.clone(),
-                        plan_id: scope.plan_id.clone(),
-                        kp_id: None,
-                        status: Some("open".to_string()),
-                        error_type: None,
-                    },
-                ) {
-                    let capped: Vec<_> = open_list.into_iter().take(20).collect();
-                    extra_map.insert(
-                        "openMistakes".to_string(),
-                        serde_json::to_value(capped).unwrap_or_default(),
-                    );
+                if history.needs_unit_filter(&scope)
+                    && skill_bundle.definition.steps.iter().any(|s| s.step_use == StepKind::Map)
+                {
+                    map_history = Some(history);
                 }
+            } else if let Ok(ctx) = build_prereq_context(&conn, &scope) {
+                prereq_ctx = ctx;
             }
 
             if skill_bundle.definition.stage == "research"
@@ -1572,6 +1586,7 @@ async fn execute_task_loop(
                 persisted,
                 scope,
                 prereq_ctx,
+                map_history,
                 extra_map,
                 resolved_addon_ids,
             )
@@ -1611,7 +1626,10 @@ async fn execute_task_loop(
             && let Some(root_obj) = root_ctx.as_object_mut()
         {
             for (k, v) in extra_obj {
-                root_obj.insert(k.clone(), v.clone());
+                // Only the scoped practice policy may opt in to stricter repair.
+                if k != "adaptivePracticeTargets" {
+                    root_obj.insert(k.clone(), v.clone());
+                }
             }
         }
         if let Some(root_obj) = root_ctx.as_object_mut() {
@@ -1645,8 +1663,7 @@ async fn execute_task_loop(
                         .collect();
                     to_skip.sort_by_key(|rec| rec.view.ord);
                     if !to_skip.is_empty() {
-                        let mut conn =
-                            state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                        let mut conn = state.db_write_in_generation(generation)?;
                         for rec in to_skip {
                             checkpoint_step_skipped(&mut conn, task_id, &rec.view.id)?;
                         }
@@ -1666,8 +1683,7 @@ async fn execute_task_loop(
                         .collect();
                     to_skip.sort_by_key(|rec| rec.view.ord);
                     if !to_skip.is_empty() {
-                        let mut conn =
-                            state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                        let mut conn = state.db_write_in_generation(generation)?;
                         for rec in to_skip {
                             checkpoint_step_skipped(&mut conn, task_id, &rec.view.id)?;
                         }
@@ -1676,7 +1692,7 @@ async fn execute_task_loop(
                     && rec.view.status != TaskStepStatus::Completed
                     && rec.view.status != TaskStepStatus::Skipped
                 {
-                    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let mut conn = state.db_write_in_generation(generation)?;
                     checkpoint_step_skipped(&mut conn, task_id, &rec.view.id)?;
                 }
                 continue;
@@ -1715,7 +1731,17 @@ async fn execute_task_loop(
                             .collect();
                     sorted_items.sort_by_key(|(idx, _, _)| *idx);
 
-                    let base_ctx_arc = Arc::new(root_ctx.clone());
+                    let history = map_history.as_ref().filter(|_| step_def.over.as_deref() != Some("papers"));
+                    let mut base_ctx = root_ctx.clone();
+                    if history.is_some()
+                        && let Some(obj) = base_ctx.as_object_mut()
+                    {
+                        // Do not clone the entire course history for each concurrent batch.
+                        for key in ["masterySummary", "openMistakes", "knowledgePoints", "prereqSummary"] {
+                            obj.remove(key);
+                        }
+                    }
+                    let base_ctx_arc = Arc::new(base_ctx);
                     let scope_arc = Arc::new(scope.clone());
                     let sub_defs = Arc::new(step_def.steps.clone());
                     let map_cancel = cancel.child_token();
@@ -1738,6 +1764,17 @@ async fn execute_task_loop(
                                     }
                                     let mut item_ctx = (*base_ctx).clone();
                                     if let Some(obj) = item_ctx.as_object_mut() {
+                                        if let Some(history) = history {
+                                            let local = state.db_read().and_then(|conn| {
+                                                history.attach(&conn, obj, Some(&item))
+                                            });
+                                            let prereqs = match local {
+                                                Ok(ctx) => ctx,
+                                                Err(e) => return (idx, Err(e)),
+                                            };
+                                            obj.insert("knowledgePoints".into(), serde_json::json!(prereqs.knowledge_points));
+                                            obj.insert("prereqSummary".into(), serde_json::Value::String(prereqs.prereq_summary));
+                                        }
                                         obj.insert(
                                             "item".to_string(),
                                             serde_json::to_value(&item).unwrap_or_default(),
@@ -1752,10 +1789,7 @@ async fn execute_task_loop(
                                     // reproducibility checklist, and saved paper notes.
                                     if let Some(ref pid) = item.paper_id {
                                         let loaded = {
-                                            let conn = state
-                                                .db
-                                                .lock()
-                                                .map_err(|_| AppError::db("DB lock poisoned"));
+                                            let conn = state.db_read();
                                             match conn {
                                                 Ok(guard) => research_paper_get(&guard, pid).map(|p| {
                                                     let notes = research_note_list(&guard, &p.id, None)
@@ -2115,8 +2149,7 @@ async fn execute_task_loop(
                             .unwrap_or_default();
 
                         let cur_task = {
-                            let conn =
-                                state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                            let conn = state.db_write_in_generation(generation)?;
                             checkpoint_step_running(&conn, task_id, &rec.view.id)?;
                             get_task_view(&conn, task_id)?
                         };
@@ -2146,11 +2179,7 @@ async fn execute_task_loop(
                             Ok(res) => res,
                             Err(e) => {
                                 if e.code != "cancelled" {
-                                    {
-                                        let mut conn = state
-                                            .db
-                                            .lock()
-                                            .map_err(|_| AppError::db("DB lock poisoned"))?;
+                                    if let Ok(mut conn) = state.db_write_in_generation(generation) {
                                         let _ = checkpoint_step_failed(
                                             &mut conn,
                                             task_id,
@@ -2176,8 +2205,7 @@ async fn execute_task_loop(
                         }
                         let out_json = serde_json::to_string(&out_val)?;
                         let (done_cnt, total_cnt) = {
-                            let mut conn =
-                                state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                            let mut conn = state.db_write_in_generation(generation)?;
                             checkpoint_step_completed(
                                 &mut conn,
                                 task_id,
@@ -2244,8 +2272,7 @@ async fn execute_task_loop(
                         }
                         let payload_json = build_checkpoint_payload_json(step_def, &env, &root_ctx)?;
                         let awaiting_view = {
-                            let mut conn =
-                                state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                            let mut conn = state.db_write_in_generation(generation)?;
                             checkpoint_step_awaiting_approval(
                                 &mut conn,
                                 task_id,
@@ -2314,14 +2341,14 @@ async fn execute_task_loop(
         let mut artifact_id_opt: Option<String> = None;
         if skill_bundle.definition.output.output_type == "knowledge_points" {
             let kps: KnowledgePointsEnvelope = serde_json::from_value(final_val)?;
-            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let mut conn = state.db_write_in_generation(generation)?;
             persist_knowledge_points(&mut conn, task_id, &scope, &kps)?;
         } else if matches!(
             skill_bundle.definition.output.output_type.as_str(),
             "questions" | "quiz"
         ) {
             let envelope: QuestionsEnvelope = serde_json::from_value(final_val)?;
-            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let mut conn = state.db_write_in_generation(generation)?;
             persist_questions_from_skill(
                 &mut conn,
                 task_id,
@@ -2333,14 +2360,14 @@ async fn execute_task_loop(
             let resolved_mid = extra_ctx
                 .get("resolvedMistakeId")
                 .and_then(|v| v.as_str());
-            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let mut conn = state.db_write_in_generation(generation)?;
             persist_mistake_classification(&mut conn, &scope, resolved_mid, &final_val)?;
         } else if skill_bundle.definition.output.output_type == "mistake_variants" {
             let envelope: QuestionsEnvelope = serde_json::from_value(final_val)?;
             let resolved_mid = extra_ctx
                 .get("resolvedMistakeId")
                 .and_then(|v| v.as_str());
-            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let mut conn = state.db_write_in_generation(generation)?;
             let q_ids = persist_questions_from_skill_returning_ids(
                 &mut conn,
                 task_id,
@@ -2361,7 +2388,7 @@ async fn execute_task_loop(
             }
         } else if skill_bundle.definition.output.output_type == "flashcards" {
             let envelope: FlashcardsEnvelope = serde_json::from_value(final_val)?;
-            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let mut conn = state.db_write_in_generation(generation)?;
             persist_flashcards_from_skill(
                 &mut conn,
                 task_id,
@@ -2379,7 +2406,7 @@ async fn execute_task_loop(
             } else {
                 None
             };
-            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let mut conn = state.db_write_in_generation(generation)?;
             let resolved_paper_id = extra_ctx
                 .get("resolvedPaperId")
                 .and_then(|v| v.as_str())
@@ -2436,7 +2463,7 @@ async fn execute_task_loop(
             return Err(AppError::cancelled("Task cancelled"));
         }
         let completed_view = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_write_in_generation(generation)?;
             finalize_task_completed(&conn, task_id, artifact_id_opt.as_deref())?
         };
         Ok(completed_view)
@@ -2460,26 +2487,36 @@ async fn execute_task_loop(
         }
         Err(err) => {
             if err.code == "cancelled" || cancel.is_cancelled() {
-                let (view, transitioned) = {
-                    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-                    mark_task_cancelled_with_flag(&mut conn, task_id)?
+                let cancelled_view = {
+                    if let Ok(mut conn) = state.db_write_in_generation(generation) {
+                        Some(mark_task_cancelled_with_flag(&mut conn, task_id)?)
+                    } else {
+                        None
+                    }
                 };
-                if transitioned {
+                if let Some((view, true)) = cancelled_view {
                     emit(TaskEvent::Cancelled { task: view });
                 }
                 Err(err)
             } else {
-                let view = {
-                    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-                    finalize_task_failed(&conn, task_id, err.code, &err.message)?
+                let failed_view = {
+                    if let Ok(conn) = state.db_write_in_generation(generation) {
+                        Some(finalize_task_failed(&conn, task_id, err.code, &err.message)?)
+                    } else {
+                        None
+                    }
                 };
-                emit(TaskEvent::Failed {
-                    task: view,
-                    code: err.code.to_string(),
-                    message: err.message.clone(),
-                });
+                if let Some(view) = failed_view {
+                    emit(TaskEvent::Failed {
+                        task: view,
+                        code: err.code.to_string(),
+                        message: err.message.clone(),
+                    });
+                }
                 Err(err)
             }
         }
     }
+        })
+        .await
 }

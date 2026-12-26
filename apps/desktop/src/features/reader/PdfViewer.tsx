@@ -2,6 +2,8 @@ import {
   memo,
   useCallback,
   useEffect,
+  useEffectEvent,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -114,6 +116,8 @@ const MAX_ZOOM = 2.5;
 const ZOOM_STEP = 0.25;
 const VIRTUAL_BUFFER_PAGES = 2;
 const DEFAULT_PAGE_SIZE = { width: 600, height: 800 };
+const EMPTY_ANNOTATIONS: MaterialAnnotation[] = [];
+const EMPTY_MATCHES: PdfFindMatch[] = [];
 
 const HIGHLIGHT_OVERLAY_CLASSES: Record<AnnotationColor, string> = {
   amber: "bg-amber-300/35 hover:bg-amber-300/50 border-b border-amber-500/80",
@@ -236,7 +240,7 @@ interface PdfPageViewProps {
   pageMatches: PdfFindMatch[];
   activeMatchId: string | null;
   onMeasureBaseSize: (pageNumber: number, size: { width: number; height: number }) => void;
-  onPageRenderError: (pageNumber: number, message: string) => void;
+  onPageRenderError: (pdfDoc: PdfDocumentProxy, pageNumber: number, message: string) => void;
   onAnnotationClick?: (annotation: MaterialAnnotation) => void;
   bookmarkedLabel: string;
 }
@@ -259,7 +263,20 @@ const PdfPageView = memo(function PdfPageView({
 }: PdfPageViewProps) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const textLayerRef = useRef<HTMLDivElement | null>(null);
+  const retryFailedRender = useRef<(() => void) | null>(null);
   const [viewportSize, setViewportSize] = useState<{ width: number; height: number } | null>(null);
+
+  const reportMeasuredBaseSize = useEffectEvent(
+    (measuredPage: number, size: { width: number; height: number }) => {
+      onMeasureBaseSize(measuredPage, size);
+    },
+  );
+
+  const reportPageRenderError = useEffectEvent(
+    (doc: PdfDocumentProxy, failedPage: number, message: string) => {
+      onPageRenderError(doc, failedPage, message);
+    },
+  );
 
   useEffect(() => {
     const canvas = canvasRef.current;
@@ -271,13 +288,13 @@ const PdfPageView = memo(function PdfPageView({
     const textLayerEl = textLayerRef.current;
     textLayerEl?.replaceChildren();
 
-    pdfDoc
+    const render = () => pdfDoc
       .getPage(pageNumber)
       .then(async (pdfPage) => {
         if (cancelled) return;
         const baseViewport = pdfPage.getViewport({ scale: 1 });
         if (baseViewport.width > 0 && baseViewport.height > 0) {
-          onMeasureBaseSize(pageNumber, {
+          reportMeasuredBaseSize(pageNumber, {
             width: Math.floor(baseViewport.width),
             height: Math.floor(baseViewport.height),
           });
@@ -336,17 +353,28 @@ const PdfPageView = memo(function PdfPageView({
         }
         textLayerRef.current?.replaceChildren();
         setViewportSize(null);
+        retryFailedRender.current = render;
         const msg = err instanceof Error ? err.message : String(err);
-        onPageRenderError(pageNumber, msg);
+        reportPageRenderError(pdfDoc, pageNumber, msg);
       });
 
+    void render();
     return () => {
       cancelled = true;
+      retryFailedRender.current = null;
       renderTask?.cancel();
       textLayer?.cancel();
       textLayerEl?.replaceChildren();
     };
-  }, [onMeasureBaseSize, onPageRenderError, pageNumber, pdfDoc, scale]);
+  }, [pageNumber, pdfDoc, scale]);
+
+  // Background errors are hidden while reading another page. Retry only a
+  // failed render on return, leaving successful and in-flight pages alone.
+  useEffect(() => {
+    if (!isActivePage) return;
+    retryFailedRender.current?.();
+    retryFailedRender.current = null;
+  }, [isActivePage]);
 
   const citationRects = useMemo(() => {
     if (!activeCitation || !viewportSize) return [];
@@ -518,7 +546,7 @@ export function PdfViewer({
   page,
   totalPages,
   activeCitation = null,
-  annotations = [],
+  annotations = EMPTY_ANNOTATIONS,
   focusedAnnotationId = null,
   onPageChange,
   onDocumentLoaded,
@@ -570,6 +598,13 @@ export function PdfViewer({
   const effectiveTotal = Math.max(1, pdfDoc?.numPages ?? totalPages);
   const safePage = Math.min(Math.max(1, page), effectiveTotal);
   const [pageInput, setPageInput] = useState(String(safePage));
+
+  const safePageRef = useRef(safePage);
+  const pdfDocRef = useRef(pdfDoc);
+  useLayoutEffect(() => {
+    safePageRef.current = safePage;
+    pdfDocRef.current = pdfDoc;
+  }, [pdfDoc, safePage]);
 
   // Reset per-material state if materialId prop changes without remount
   useEffect(() => {
@@ -1167,12 +1202,12 @@ export function PdfViewer({
   );
 
   const handlePageRenderError = useCallback(
-    (pageNum: number, msg: string) => {
-      if (pageNum === safePage) {
+    (doc: PdfDocumentProxy, pageNum: number, msg: string) => {
+      if (doc === pdfDocRef.current && pageNum === safePageRef.current) {
         setRenderError(msg);
       }
     },
-    [safePage],
+    [],
   );
 
   const annotationsByPage = useMemo(() => {
@@ -1663,9 +1698,9 @@ export function PdfViewer({
                       scale={effectiveScale}
                       estimatedSize={est}
                       activeCitation={activeCitation}
-                      pageAnnotations={annotationsByPage.get(p) ?? []}
+                      pageAnnotations={annotationsByPage.get(p) ?? EMPTY_ANNOTATIONS}
                       focusedAnnotationId={focusedAnnotationId}
-                      pageMatches={matchesByPage.get(p) ?? []}
+                      pageMatches={matchesByPage.get(p) ?? EMPTY_MATCHES}
                       activeMatchId={activeMatchId}
                       onMeasureBaseSize={handleMeasureBaseSize}
                       onPageRenderError={handlePageRenderError}

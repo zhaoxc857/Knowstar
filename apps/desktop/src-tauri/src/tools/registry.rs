@@ -213,6 +213,11 @@ impl ToolRegistry {
             parsed
         };
 
+        let is_write = matches!(
+            tool.access(),
+            ToolAccess::ProposeWrite | ToolAccess::MutateState
+        );
+        ctx.state.ensure_generation_active(is_write)?;
         tool.execute(ctx, args).await
     }
 

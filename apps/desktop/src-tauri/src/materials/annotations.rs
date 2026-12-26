@@ -461,10 +461,7 @@ pub fn material_annotation_create(
     state: State<'_, Arc<AppState>>,
     input: MaterialAnnotationCreateInput,
 ) -> AppResult<MaterialAnnotation> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     create_annotation(&conn, input)
 }
 
@@ -473,10 +470,7 @@ pub fn material_annotation_update(
     state: State<'_, Arc<AppState>>,
     input: MaterialAnnotationUpdateInput,
 ) -> AppResult<MaterialAnnotation> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     update_annotation(&conn, input)
 }
 
@@ -485,10 +479,7 @@ pub fn material_annotation_delete(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<bool> {
-    let conn = state
-        .db
-        .lock()
-        .map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     delete_annotation(&conn, &id)
 }
 
@@ -715,6 +706,13 @@ fn resolve_confined_material_path(
 }
 
 pub fn handle_ks_material_request(
+    state: &AppState,
+    req: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
+    state.with_uri_asset_read(|| handle_ks_material_request_inner(state, req))
+}
+
+fn handle_ks_material_request_inner(
     state: &AppState,
     req: &tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {

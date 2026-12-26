@@ -1,0 +1,24 @@
+{"case_id":"transfer01","chunk_ids":["qt1","qt2"],"claim":"两次样本的平均等待时间相同，改造后的中位数比改造前少 1 分钟。","expected":"supported","rationale":"两次均值都是 6 分钟，中位数从 4 分钟降为 3 分钟。"}
+{"case_id":"transfer01","chunk_ids":["qt3","qt4"],"claim":"改造后的样本既有上午的顾客，也有下午的顾客。","expected":"contradicted","rationale":"两次抽样都排除了上午时段。"}
+{"case_id":"transfer01","chunk_ids":["qt1","qt3"],"claim":"两次样本的平均等待时间相同，改造后的中位数比改造前少 1 分钟。","expected":"insufficient","rationale":"改造后的样本量和最长等待时间不能确定其均值和中位数。"}
+{"case_id":"transfer01","chunk_ids":["qt1","qt3"],"claim":"两个周六各抽取了 21 位顾客。","expected":"supported","rationale":"改造前后的抽样人数分别记录为 21 人。"}
+{"case_id":"transfer02","chunk_ids":["sq1","sq2"],"claim":"排好后山舍位于第一位，云帆排在石桥之前。","expected":"insufficient","rationale":"页数可以确定山舍排第一，但没有说明同页数的两份稿件如何排序。"}
+{"case_id":"transfer02","chunk_ids":["sq1","sq2","sq3"],"claim":"排好后山舍位于第一位，云帆排在石桥之前。","expected":"supported","rationale":"山舍页数最少，云帆与石桥同为 8 页，稳定模式保留云帆在前的次序。"}
+{"case_id":"transfer02","chunk_ids":["sq1","sq2"],"claim":"无论如何处理页数相同的稿件，海风都是最后一份。","expected":"supported","rationale":"海风是唯一的 12 页稿件，其余稿件页数都更少，排序按页数递增。"}
+{"case_id":"transfer02","chunk_ids":["sq1","sq4"],"claim":"整理后的列表只显示稿件名称，省略了页数。","expected":"contradicted","rationale":"列表中每份稿件的名称旁都保留了页数。"}
+{"case_id":"transfer03","chunk_ids":["rv1","rv3"],"claim":"顺流从松湾到南渡会经过石滩，沿河全程为 8 千米。","expected":"supported","rationale":"石滩位于两断面之间，沿干流两段长度相加为 6 加 2 千米。"}
+{"case_id":"transfer03","chunk_ids":["rv2","rv4"],"claim":"松湾至石滩的水面落差为 30 米，该段沿河长度是石滩至南渡的 3 倍。","expected":"insufficient","rationale":"高程差能算出落差，平均比降的定义没有给出两段河道的实际长度。"}
+{"case_id":"transfer03","chunk_ids":["rv2","rv3","rv4"],"claim":"松湾到石滩的平均比降大于石滩到南渡的平均比降。","expected":"contradicted","rationale":"两段比降依次为 30 除以 6 和 20 除以 2，即 5 和 10 米每千米，前段较小。"}
+{"case_id":"transfer03","chunk_ids":["rv2","rv3"],"claim":"松湾至石滩的水面落差为 30 米，该段沿河长度是石滩至南渡的 3 倍。","expected":"supported","rationale":"165 减 135 得 30 米，6 千米是 2 千米的 3 倍。"}
+{"case_id":"transfer04","chunk_ids":["pr1","pr2","pr3"],"claim":"乙版图框左右留白各为 5 厘米，下方留白为 8 厘米。","expected":"supported","rationale":"水平方向剩余 10 厘米，均分后每侧 5 厘米。下方剩余 60 减 48 再减 4 厘米。"}
+{"case_id":"transfer04","chunk_ids":["pr1","pr2"],"claim":"甲版图框上下留白相同，每边均为 6 厘米。","expected":"supported","rationale":"纸高与框高相差 12 厘米，纵向居中使上下各留 6 厘米。"}
+{"case_id":"transfer04","chunk_ids":["pr2","pr3"],"claim":"乙版图框比甲版图框窄 2 厘米。","expected":"contradicted","rationale":"两版图框的宽度相同。"}
+{"case_id":"transfer04","chunk_ids":["pr1","pr2","pr4"],"claim":"乙版图框左右留白各为 5 厘米，下方留白为 8 厘米。","expected":"insufficient","rationale":"只有甲版图框的尺寸和位置，乙版的具体布局未给出。"}
+{"case_id":"transfer05","chunk_ids":["ar4"],"claim":"此次数字化生成的四张正文扫描图已经包括外封照片。","expected":"contradicted","rationale":"四页各生成一张图像，外封照片另存。"}
+{"case_id":"transfer05","chunk_ids":["ar1","ar2","ar3"],"claim":"依照编目说明，这份小报的出版年份应填 1932 年，入藏年份应填 1964 年。","expected":"supported","rationale":"编目规则分别指定刊尾与入藏章为依据，两处日期的年份为 1932 和 1964。"}
+{"case_id":"transfer05","chunk_ids":["ar1","ar3","ar4"],"claim":"依照编目说明，这份小报的出版年份应填 1932 年，入藏年份应填 1964 年。","expected":"insufficient","rationale":"可以核实刊尾年份，缺少入藏章的日期。"}
+{"case_id":"transfer05","chunk_ids":["ar4"],"claim":"把逐页扫描图和单独的外封照片合计，共有 5 张图像。","expected":"supported","rationale":"四页生成四张扫描图，再加一张外封照片。"}
+{"case_id":"transfer06","chunk_ids":["lg1","lg2"],"claim":"按手册统计，开场共有 4 个词次，包含 3 个不同的词。","expected":"insufficient","rationale":"手册只规定了重复词的计数方法，缺少开场词序列。"}
+{"case_id":"transfer06","chunk_ids":["lg1","lg3","lg4"],"claim":"完整访谈的三个段落中，有两个段落出现了“出发”。","expected":"supported","rationale":"开场与问答出现了该词，叙述没有出现。"}
+{"case_id":"transfer06","chunk_ids":["lg2","lg3"],"claim":"按手册统计，开场共有 4 个词次，包含 3 个不同的词。","expected":"supported","rationale":"开场有四个词次，其中“今天”重复，去重后剩三个不同的词。"}
+{"case_id":"transfer06","chunk_ids":["lg2","lg3"],"claim":"按手册统计，开场两次出现的“今天”只贡献一个词次。","expected":"contradicted","rationale":"手册要求每次都计入总词次，因此两次出现贡献两个词次。"}

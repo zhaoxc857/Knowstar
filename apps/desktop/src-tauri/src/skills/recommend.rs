@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 use crate::learning::mastery::build_mastery_summary_sorted;
-use crate::learning::mistakes::{MistakeListFilter, mistakes_list};
+use crate::learning::mistakes::{MistakeListFilter, unresolved_mistake_count};
 use crate::settings;
 use crate::skills::executor::resolve_scope_context_with_options;
 use crate::skills::loader::{SkillView, skill_list};
@@ -276,7 +276,7 @@ fn inspect_scope_signals(
     .unwrap_or_default();
     let weak_kp_count = mastery_list
         .iter()
-        .filter(|kp| kp.tier == "weak" || kp.open_mistake_count > 0)
+        .filter(|kp| kp.needs_attention())
         .count();
 
     let mistake_course_id = if scope_kind == "plan" {
@@ -284,7 +284,7 @@ fn inspect_scope_signals(
     } else {
         scope.course_id.clone()
     };
-    let open_mistake_count = mistakes_list(
+    let open_mistake_count = unresolved_mistake_count(
         conn,
         &MistakeListFilter {
             course_id: mistake_course_id,
@@ -295,7 +295,6 @@ fn inspect_scope_signals(
             error_type: None,
         },
     )
-    .map(|v| v.len())
     .unwrap_or(0);
 
     Ok(ScopeSignals {

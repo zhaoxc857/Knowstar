@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::export::{ExportFormat, ExportResult, docx, html, markdown, pdf};
+use crate::learning::mastery::MATERIAL_KP_IDS_SQL;
 #[cfg(test)]
 use crate::learning::practice::{QuestionView, question_get};
 use crate::llm::vision_bridge::analyze_mistake_image_with_sidecar;
@@ -152,9 +153,25 @@ pub struct MistakeListFilter {
 
 const MISTAKES_BATCH_SIZE: usize = 200;
 
+// Bind the selector's file ID to an existing numbered parameter, preserving
+// the positions of any anonymous placeholders that follow in batch queries.
+fn material_kp_filter(index: usize) -> String {
+    let ids = MATERIAL_KP_IDS_SQL.replace('?', &format!("?{index}"));
+    format!("(?{index} IS NULL OR kp.id IN ({ids}))")
+}
+
+// Bind the optional file scope once (?1) before the batch's anonymous placeholders.
+fn scoped_batch_params<'a>(
+    material_id: Option<&'a str>,
+    ids: &'a [String],
+) -> impl rusqlite::Params + 'a {
+    params_from_iter(std::iter::once(material_id).chain(ids.iter().map(|id| Some(id.as_str()))))
+}
+
 fn load_variant_question_ids(
     conn: &Connection,
     mistake_ids: &[String],
+    material_id: Option<&str>,
 ) -> AppResult<HashMap<String, Vec<String>>> {
     if mistake_ids.is_empty() {
         return Ok(HashMap::new());
@@ -175,14 +192,14 @@ fn load_variant_question_ids(
              FROM mistake_variant mv
              JOIN question q ON q.id = mv.question_id
              LEFT JOIN material qm ON qm.id = q.material_id
-             WHERE mv.mistake_id IN ({placeholders})
+             WHERE (?1 IS NULL OR q.material_id = ?1)
+               AND mv.mistake_id IN ({placeholders})
                AND q.deleted_at IS NULL
                AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
              ORDER BY mv.created_at DESC, q.created_at DESC"
         );
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind), |r| {
+        let rows = stmt.query_map(scoped_batch_params(material_id, batch), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         for row in rows {
@@ -219,7 +236,9 @@ struct RawMistakeRow {
 fn load_mistake_kp_ids(
     conn: &Connection,
     raw: &[RawMistakeRow],
+    material_id: Option<&str>,
 ) -> AppResult<HashMap<String, Vec<String>>> {
+    let kp_filter = material_kp_filter(1);
     let mut question_ids: Vec<String> = Vec::new();
     let mut seen_q = HashSet::new();
     for r in raw {
@@ -238,14 +257,14 @@ fn load_mistake_kp_ids(
              FROM question_kp qk
              JOIN knowledge_point kp ON kp.id = qk.kp_id
              LEFT JOIN material km ON km.id = kp.material_id
-             WHERE qk.question_id IN ({placeholders})
+             WHERE {kp_filter}
+               AND qk.question_id IN ({placeholders})
                AND kp.deleted_at IS NULL
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
              ORDER BY qk.weight DESC, kp.created_at ASC"
         );
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind), |r| {
+        let rows = stmt.query_map(scoped_batch_params(material_id, batch), |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         for row in rows {
@@ -275,14 +294,14 @@ fn load_mistake_kp_ids(
              FROM knowledge_point kp
              JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
-             WHERE kp.id IN ({placeholders})
+             WHERE {kp_filter}
+               AND kp.id IN ({placeholders})
                AND kp.deleted_at IS NULL
                AND c.deleted_at IS NULL
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)"
         );
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(scoped_batch_params(material_id, batch), |r| r.get::<_, String>(0))?;
         for row in rows {
             active_direct_kps.insert(row?);
         }
@@ -310,15 +329,20 @@ fn load_mistake_kp_ids(
     Ok(out)
 }
 
-fn hydrate_mistake_views(conn: &Connection, raw: Vec<RawMistakeRow>) -> AppResult<Vec<MistakeView>> {
+fn hydrate_mistake_views(
+    conn: &Connection,
+    raw: Vec<RawMistakeRow>,
+    material_id: Option<&str>,
+) -> AppResult<Vec<MistakeView>> {
     let ids: Vec<String> = raw.iter().map(|r| r.id.clone()).collect();
-    let mut variants_map = load_variant_question_ids(conn, &ids)?;
-    let mut kps_map = load_mistake_kp_ids(conn, &raw)?;
+    let mut variants_map = load_variant_question_ids(conn, &ids, material_id)?;
+    let mut kps_map = load_mistake_kp_ids(conn, &raw, material_id)?;
 
     let mut out = Vec::with_capacity(raw.len());
     for row in raw {
         let variant_question_ids = variants_map.remove(&row.id).unwrap_or_default();
         let kp_ids = kps_map.remove(&row.id).unwrap_or_default();
+        let show_kp = row.kp_id.as_ref().is_some_and(|id| kp_ids.contains(id));
         let variant_count = variant_question_ids.len() as i64;
         let normalized_type = normalize_error_type(&row.error_type)
             .unwrap_or("knowledge_gap")
@@ -328,9 +352,9 @@ fn hydrate_mistake_views(conn: &Connection, raw: Vec<RawMistakeRow>) -> AppResul
             course_id: row.course_id,
             question_id: row.question_id,
             attempt_id: row.attempt_id,
-            kp_id: row.kp_id,
+            kp_id: if show_kp { row.kp_id } else { None },
             kp_ids,
-            kp_title: row.kp_title,
+            kp_title: if show_kp { row.kp_title } else { None },
             status: row.status,
             error_type: normalized_type,
             error_reason: row.error_reason,
@@ -352,7 +376,20 @@ fn hydrate_mistake_views(conn: &Connection, raw: Vec<RawMistakeRow>) -> AppResul
     Ok(out)
 }
 
-pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult<Vec<MistakeView>> {
+// The original question owns the mistake. For older records without a document
+// link, use the selected KP or an unambiguous file inferred from question_kp.
+pub(crate) const MISTAKE_MATERIAL_SQL: &str = "COALESCE(
+    q_raw.material_id, kp.material_id,
+    (SELECT CASE WHEN MIN(k.material_id) = MAX(k.material_id) THEN MIN(k.material_id) END
+     FROM question_kp qk
+     JOIN knowledge_point k ON k.id = qk.kp_id AND k.deleted_at IS NULL
+     JOIN material doc ON doc.id = k.material_id AND doc.deleted_at IS NULL
+     WHERE qk.question_id = m.question_id AND doc.course_id = m.course_id)
+)";
+
+/// Both the full mistake list and lightweight study signals must use the
+/// same material visibility, plan membership and knowledge point filters.
+fn mistake_scope_sql(filter: &MistakeListFilter) -> AppResult<(String, Vec<SqlValue>)> {
     let mut clauses = vec![
         "m.deleted_at IS NULL".to_string(),
         "c.deleted_at IS NULL".to_string(),
@@ -374,30 +411,11 @@ pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult
         idx += 1;
     }
 
-    if let Some(mid) = filter
-        .material_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        clauses.push(format!(
-            "(
-                (q.id IS NOT NULL AND q.material_id = ?{idx} AND qm.deleted_at IS NULL)
-                OR (kp.id IS NOT NULL AND kp.material_id = ?{idx} AND km.deleted_at IS NULL)
-                OR (
-                    m.question_id IS NOT NULL
-                    AND EXISTS (
-                        SELECT 1
-                        FROM question_kp qk_m
-                        JOIN knowledge_point kp_m ON kp_m.id = qk_m.kp_id AND kp_m.deleted_at IS NULL
-                        JOIN material m_m ON m_m.id = kp_m.material_id
-                        WHERE qk_m.question_id = m.question_id
-                          AND kp_m.material_id = ?{idx}
-                          AND m_m.deleted_at IS NULL
-                    )
-                )
-            )"
-        ));
+    if let Some(mid) = filter.material_id.as_deref().map(str::trim) {
+        if mid.is_empty() {
+            return Err(AppError::invalid_input("materialId cannot be empty"));
+        }
+        clauses.push(format!("{MISTAKE_MATERIAL_SQL} = ?{idx}"));
         bind.push(SqlValue::Text(mid.to_string()));
         idx += 1;
     }
@@ -523,13 +541,8 @@ pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult
         bind.push(SqlValue::Text(norm.to_string()));
     }
 
-    let sql = format!(
-        "SELECT m.id, m.course_id, m.question_id, m.attempt_id, kp.id, kp.title,
-                m.status, m.error_type, m.error_reason, m.diagnosis,
-                m.flawed_rule, m.invariant_rule, m.verified_by_attempt_id,
-                m.source_image_path, m.stem, m.notes, q.answer_key, q.explanation,
-                m.created_at, m.updated_at
-         FROM mistake m
+    let scope = format!(
+        "FROM mistake m
          JOIN course c ON c.id = m.course_id
          LEFT JOIN knowledge_point kp ON kp.id = m.kp_id AND kp.deleted_at IS NULL
          LEFT JOIN knowledge_point kp_raw ON kp_raw.id = m.kp_id
@@ -537,9 +550,47 @@ pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult
          LEFT JOIN question q_raw ON q_raw.id = m.question_id
          LEFT JOIN material qm ON qm.id = q_raw.material_id
          LEFT JOIN question q ON q.id = m.question_id AND q.deleted_at IS NULL
-         WHERE {}
-         ORDER BY m.updated_at DESC, m.created_at DESC, m.id DESC",
+         WHERE {}",
         clauses.join(" AND ")
+    );
+    Ok((scope, bind))
+}
+
+/// Count each mistake once, including reviewed items awaiting verification
+/// unless the caller asks for open items only. No answer or variant loads.
+pub(crate) fn unresolved_mistake_count(
+    conn: &Connection,
+    filter: &MistakeListFilter,
+) -> AppResult<usize> {
+    let (scope, bind) = mistake_scope_sql(filter)?;
+    let sql = format!("SELECT COUNT(*) {scope} AND m.status <> 'resolved'");
+    let count: i64 = conn.query_row(&sql, params_from_iter(bind), |row| row.get(0))?;
+    Ok(usize::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?)
+}
+
+pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult<Vec<MistakeView>> {
+    load_mistakes(conn, filter, None)
+}
+
+fn load_mistakes(
+    conn: &Connection,
+    filter: &MistakeListFilter,
+    mistake_id: Option<&str>,
+) -> AppResult<Vec<MistakeView>> {
+    let (mut scope, mut bind) = mistake_scope_sql(filter)?;
+    if let Some(id) = mistake_id {
+        scope.push_str(" AND m.id = ?");
+        bind.push(SqlValue::Text(id.to_owned()));
+    }
+    let material_id = filter.material_id.as_deref().map(str::trim);
+    let sql = format!(
+        "SELECT m.id, m.course_id, m.question_id, m.attempt_id, kp.id, kp.title,
+                m.status, m.error_type, m.error_reason, m.diagnosis,
+                m.flawed_rule, m.invariant_rule, m.verified_by_attempt_id,
+                m.source_image_path, m.stem, m.notes, q.answer_key, q.explanation,
+                m.created_at, m.updated_at
+         {scope}
+         ORDER BY m.updated_at DESC, m.created_at DESC, m.id DESC"
     );
 
     let mut stmt = conn.prepare(&sql)?;
@@ -570,66 +621,31 @@ pub fn mistakes_list(conn: &Connection, filter: &MistakeListFilter) -> AppResult
         })?
         .collect::<Result<Vec<_>, _>>()?;
 
-    hydrate_mistake_views(conn, raw)
+    hydrate_mistake_views(conn, raw, material_id)
 }
 
 pub fn mistake_get(conn: &Connection, mistake_id: &str) -> AppResult<MistakeView> {
+    mistake_get_scoped(conn, mistake_id, None)
+}
+
+pub(crate) fn mistake_get_scoped(
+    conn: &Connection,
+    mistake_id: &str,
+    material_id: Option<&str>,
+) -> AppResult<MistakeView> {
     let trimmed = mistake_id.trim();
     if trimmed.is_empty() {
         return Err(AppError::invalid_input("mistakeId cannot be empty"));
     }
 
-    let row: Option<RawMistakeRow> = conn
-        .query_row(
-            "SELECT m.id, m.course_id, m.question_id, m.attempt_id, kp.id, kp.title,
-                    m.status, m.error_type, m.error_reason, m.diagnosis,
-                    m.flawed_rule, m.invariant_rule, m.verified_by_attempt_id,
-                    m.source_image_path, m.stem, m.notes, q.answer_key, q.explanation,
-                    m.created_at, m.updated_at
-             FROM mistake m
-             JOIN course c ON c.id = m.course_id
-             LEFT JOIN knowledge_point kp ON kp.id = m.kp_id AND kp.deleted_at IS NULL
-             LEFT JOIN knowledge_point kp_raw ON kp_raw.id = m.kp_id
-             LEFT JOIN material km ON km.id = kp_raw.material_id
-             LEFT JOIN question q_raw ON q_raw.id = m.question_id
-             LEFT JOIN material qm ON qm.id = q_raw.material_id
-             LEFT JOIN question q ON q.id = m.question_id AND q.deleted_at IS NULL
-             WHERE m.id = ?1
-               AND m.deleted_at IS NULL
-               AND c.deleted_at IS NULL
-               AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
-               AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
-               AND (kp.id IS NOT NULL OR q_raw.material_id IS NOT NULL OR m.question_id IS NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = m.question_id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = m.question_id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))",
-            [trimmed],
-            |r| {
-                Ok(RawMistakeRow {
-                    id: r.get(0)?,
-                    course_id: r.get(1)?,
-                    question_id: r.get(2)?,
-                    attempt_id: r.get(3)?,
-                    kp_id: r.get(4)?,
-                    kp_title: r.get(5)?,
-                    status: r.get(6)?,
-                    error_type: r.get(7)?,
-                    error_reason: r.get(8)?,
-                    diagnosis: r.get(9)?,
-                    flawed_rule: r.get(10)?,
-                    invariant_rule: r.get(11)?,
-                    verified_by_attempt_id: r.get(12)?,
-                    source_image_path: r.get(13)?,
-                    stem: r.get(14)?,
-                    notes: r.get(15)?,
-                    answer_key: r.get(16)?,
-                    explanation: r.get(17)?,
-                    created_at: r.get(18)?,
-                    updated_at: r.get(19)?,
-                })
-            },
-        )
-        .optional()?;
-
-    let raw = row.ok_or_else(|| AppError::mistake_not_found(trimmed))?;
-    let mut views = hydrate_mistake_views(conn, vec![raw])?;
+    let mut views = load_mistakes(
+        conn,
+        &MistakeListFilter {
+            material_id: material_id.map(str::to_owned),
+            ..Default::default()
+        },
+        Some(trimmed),
+    )?;
     views
         .pop()
         .ok_or_else(|| AppError::mistake_not_found(trimmed))
@@ -661,6 +677,56 @@ pub async fn mistake_create_from_image(
     state: &Arc<AppState>,
     req: MistakeCreateFromImageRequest,
 ) -> AppResult<MistakeCreateFromImageResult> {
+    mistake_create_from_image_scoped(state, req, None).await
+}
+
+fn validate_photo_scope(
+    conn: &Connection,
+    course_id: &str,
+    material_id: Option<&str>,
+    kp_id: Option<&str>,
+) -> AppResult<()> {
+    if let Some(mid) = material_id {
+        let belongs: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM material
+             WHERE id = ?1 AND course_id = ?2 AND deleted_at IS NULL)",
+            params![mid, course_id],
+            |r| r.get(0),
+        )?;
+        if !belongs {
+            return Err(AppError::invalid_input(
+                "Material does not belong to the selected course",
+            ));
+        }
+    }
+    if let Some(kid) = kp_id {
+        let kp_filter = material_kp_filter(3);
+        let belongs: bool = conn.query_row(
+            &format!("SELECT EXISTS(
+                SELECT 1 FROM knowledge_point kp
+                LEFT JOIN material km ON km.id = kp.material_id
+                WHERE kp.id = ?1 AND kp.course_id = ?2 AND kp.deleted_at IS NULL
+                  AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+                  AND {kp_filter}
+            )"),
+            params![kid, course_id, material_id],
+            |r| r.get(0),
+        )?;
+        if !belongs {
+            return Err(AppError::invalid_input(format!(
+                "Knowledge point '{kid}' does not belong to the selected course or material"
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) async fn mistake_create_from_image_scoped(
+    state: &Arc<AppState>,
+    req: MistakeCreateFromImageRequest,
+    material_id: Option<&str>,
+) -> AppResult<MistakeCreateFromImageResult> {
+    let material_id = material_id.map(str::trim);
     let course_id = req.course_id.trim().to_string();
     if course_id.is_empty() {
         return Err(AppError::invalid_input("courseId cannot be empty"));
@@ -707,28 +773,7 @@ pub async fn mistake_create_from_image(
             Some(_) => {}
         }
 
-        if let Some(ref kp_id) = explicit_kp {
-            let kp_exists: bool = conn
-                .query_row(
-                    "SELECT EXISTS(
-                        SELECT 1
-                        FROM knowledge_point kp
-                        LEFT JOIN material km ON km.id = kp.material_id
-                        WHERE kp.id = ?1
-                          AND kp.course_id = ?2
-                          AND kp.deleted_at IS NULL
-                          AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
-                    )",
-                    params![kp_id, &course_id],
-                    |r| r.get::<_, i64>(0),
-                )
-                .map(|v| v != 0)?;
-            if !kp_exists {
-                return Err(AppError::invalid_input(format!(
-                    "Knowledge point '{kp_id}' does not belong to course '{course_id}'"
-                )));
-            }
-        }
+        validate_photo_scope(&conn, &course_id, material_id, explicit_kp.as_deref())?;
     }
 
     let src_path = PathBuf::from(&image_input);
@@ -885,19 +930,23 @@ pub async fn mistake_create_from_image(
         let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let tx = conn.transaction()?;
 
+        // OCR is asynchronous. A user can move or remove a file while it runs.
+        validate_photo_scope(&tx, &course_id, material_id, explicit_kp.as_deref())?;
         let resolved_kp_id = if explicit_kp.is_some() {
             explicit_kp
         } else if let Some(ref title) = suggested_kp_title {
+            let kp_filter = material_kp_filter(3);
             tx.query_row(
-                "SELECT kp.id
+                &format!("SELECT kp.id
                  FROM knowledge_point kp
                  LEFT JOIN material km ON km.id = kp.material_id
                  WHERE kp.course_id = ?1
                    AND kp.deleted_at IS NULL
                    AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
                    AND LOWER(TRIM(kp.title)) = LOWER(TRIM(?2))
-                 LIMIT 1",
-                params![&course_id, title],
+                   AND {kp_filter}
+                 LIMIT 1"),
+                params![&course_id, title, material_id],
                 |r| r.get::<_, String>(0),
             )
             .optional()?
@@ -910,10 +959,11 @@ pub async fn mistake_create_from_image(
                 id, course_id, material_id, section_id, source, kind, difficulty,
                 stem, options_json, answer_key, rubric, explanation, tags_json,
                 source_task_id, created_at, updated_at
-             ) VALUES (?1, ?2, NULL, NULL, 'manual', 'short_answer', 'intermediate', ?3, '[]', ?4, NULL, ?5, '[\"photo_ocr\"]', NULL, ?6, ?6)",
+             ) VALUES (?1, ?2, ?3, NULL, 'manual', 'short_answer', 'intermediate', ?4, '[]', ?5, NULL, ?6, '[\"photo_ocr\"]', NULL, ?7, ?7)",
             params![
                 &question_id,
                 &course_id,
+                material_id,
                 &stem,
                 answer_key.as_deref().unwrap_or(""),
                 &explanation,
@@ -1292,6 +1342,15 @@ pub async fn mistake_export(
     state: &AppState,
     req: MistakeExportRequest,
 ) -> AppResult<ExportResult> {
+    mistake_export_scoped(state, req, None).await
+}
+
+pub(crate) async fn mistake_export_scoped(
+    state: &AppState,
+    req: MistakeExportRequest,
+    material_id: Option<String>,
+) -> AppResult<ExportResult> {
+    let material_id = material_id.map(|id| id.trim().to_owned());
     let out_trimmed = req.output_path.trim();
     if out_trimmed.is_empty() {
         return Err(AppError::invalid_input("outputPath must not be empty"));
@@ -1330,7 +1389,7 @@ pub async fn mistake_export(
             &conn,
             &MistakeListFilter {
                 course_id: req.course_id.clone(),
-                material_id: None,
+                material_id: material_id.clone(),
                 plan_id: req.plan_id.clone(),
                 kp_id: None,
                 status: req.status.clone(),
@@ -1377,16 +1436,17 @@ pub async fn mistake_export(
                          LEFT JOIN material km ON km.id = kp.material_id
                          JOIN chunk c ON c.id = kpc.chunk_id
                          JOIN material cm ON cm.id = c.material_id
-                         WHERE kpc.kp_id IN ({placeholders})
+                         WHERE (?1 IS NULL OR c.material_id = ?1)
+                           AND kpc.kp_id IN ({placeholders})
                            AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
                            AND cm.deleted_at IS NULL
                      )
                      WHERE rn <= 3
                      ORDER BY kp_id ASC, rn ASC"
                 );
-                let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
                 let mut stmt = conn.prepare(&sql)?;
-                let rows = stmt.query_map(params_from_iter(bind), |r| {
+                let bind = scoped_batch_params(material_id.as_deref(), batch);
+                let rows = stmt.query_map(bind, |r| {
                     Ok((
                         r.get::<_, String>(0)?,
                         r.get::<_, String>(1)?,
@@ -1728,6 +1788,71 @@ mod tests {
     use crate::secrets::MemoryStore;
     use crate::sidecar::SidecarManager;
 
+    #[test]
+    fn photo_scope_keeps_chunk_linked_topics_and_rejects_other_files() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO course (id, title, created_at, updated_at) VALUES ('c', 'Course', 1, 1);
+             INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+                 VALUES ('a', 'c', 'pdf', 'A', 'a.pdf', 'sha_a', 'ready', 1, 1),
+                        ('b', 'c', 'pdf', 'B', 'b.pdf', 'sha_b', 'ready', 1, 1);
+             INSERT INTO section (id, material_id, ord, level, title, page_start, page_end)
+                 VALUES ('sec', 'a', 0, 1, 'Limits', 1, 1);
+             INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+                 VALUES ('ch', 'sec', 'a', 0, 'Limits', 1, 1, 1);
+             INSERT INTO knowledge_point (id, course_id, material_id, title, created_at, updated_at)
+                 VALUES ('old', 'c', NULL, 'Limits', 1, 1),
+                        ('other', 'c', 'b', 'Limits', 1, 1),
+                        ('orphan', 'c', NULL, 'Unrelated', 1, 1);
+             INSERT INTO knowledge_point_chunk (kp_id, chunk_id)
+                 VALUES ('old', 'ch'), ('other', 'ch');
+             INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+                 VALUES ('q', 'c', 'a', 'short_answer', 'basic', 'Question', '[]', '', 1, 1);
+             INSERT INTO question_kp (question_id, kp_id, weight)
+                 VALUES ('q', 'old', 1), ('q', 'other', 1), ('q', 'orphan', 1);
+             INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+                 VALUES ('photo', 'c', 'q', 'old', 'open', 'knowledge_gap', 'Question', 1, 1);",
+        )
+        .unwrap();
+        validate_photo_scope(&conn, "c", Some("a"), Some("old")).unwrap();
+        validate_photo_scope(&conn, "c", None, Some("orphan")).unwrap();
+        for (file, kp) in [("a", "other"), ("a", "orphan"), ("b", "old")] {
+            let err = validate_photo_scope(&conn, "c", Some(file), Some(kp)).unwrap_err();
+            assert_eq!(err.code, "invalid_input");
+        }
+        let view = mistake_get_scoped(&conn, "photo", Some("a")).unwrap();
+        assert_eq!(view.kp_id.as_deref(), Some("old"));
+        assert_eq!(view.kp_title.as_deref(), Some("Limits"));
+        assert_eq!(view.kp_ids, ["old"]);
+        conn.execute("DELETE FROM knowledge_point_chunk WHERE kp_id = 'old'", []).unwrap();
+        assert!(validate_photo_scope(&conn, "c", Some("a"), Some("old")).is_err());
+        let view = mistake_get_scoped(&conn, "photo", Some("a")).unwrap();
+        assert!(view.kp_id.is_none() && view.kp_title.is_none() && view.kp_ids.is_empty());
+    }
+
+    #[test]
+    fn unresolved_count_excludes_resolved_and_deleted_and_respects_status() {
+        let conn = crate::db::open_memory().unwrap();
+        let course = course_create(&conn, "Limits", None).unwrap();
+        let other = course_create(&conn, "Other", None).unwrap();
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, status, error_type, stem, created_at, updated_at, deleted_at)
+             VALUES ('a', ?1, 'open', 'knowledge_gap', 'A', 1, 1, NULL),
+                    ('b', ?1, 'reviewed', 'knowledge_gap', 'B', 1, 1, NULL),
+                    ('c', ?1, 'resolved', 'knowledge_gap', 'C', 1, 1, NULL),
+                    ('d', ?1, 'open', 'knowledge_gap', 'D', 1, 1, 1),
+                    ('e', ?2, 'open', 'knowledge_gap', 'E', 1, 1, NULL)",
+            params![course.id, other.id],
+        ).unwrap();
+        let mut filter = MistakeListFilter {
+            course_id: Some(course.id),
+            ..Default::default()
+        };
+        assert_eq!(unresolved_mistake_count(&conn, &filter).unwrap(), 2);
+        filter.status = Some("open".into());
+        assert_eq!(unresolved_mistake_count(&conn, &filter).unwrap(), 1);
+    }
+
     #[tokio::test]
     async fn mistake_export_rejects_empty_selection_and_trims_ids() {
         let dir = tempdir().unwrap();
@@ -2020,6 +2145,14 @@ mod tests {
         assert!(!plan_stems.contains(&"Mistake Q M1"));
         assert!(!plan_stems.contains(&"Mistake QK M1"));
         assert!(plan_stems.contains(&"Mistake Standalone"));
+        let plan_filter = MistakeListFilter {
+            plan_id: Some(plan.id.clone()),
+            ..Default::default()
+        };
+        assert_eq!(
+            unresolved_mistake_count(&conn, &plan_filter).unwrap(),
+            by_plan.len()
+        );
 
         let http = crate::http_client();
         let state = AppState {
@@ -2057,6 +2190,27 @@ mod tests {
         assert!(!md.contains("Mistake Q M1"));
         assert!(!md.contains("Mistake QK M1"));
         assert!(md.contains("Mistake Standalone"));
+
+        mistake_export_scoped(
+            &state,
+            MistakeExportRequest {
+                course_id: Some(course.id),
+                plan_id: None,
+                status: None,
+                error_type: None,
+                mistake_ids: None,
+                format: ExportFormat::Markdown,
+                output_path: export_out.to_string_lossy().into_owned(),
+                include_citations: true,
+                title: None,
+            },
+            Some("mat_2".to_string()),
+        )
+        .await
+        .unwrap();
+        let md = std::fs::read_to_string(&export_out).unwrap();
+        assert!(md.contains("Mistake Active M2"));
+        assert!(!md.contains("Mistake Standalone"));
     }
 
     #[test]
@@ -2299,6 +2453,7 @@ mod tests {
         conn.execute(
             "INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
              VALUES ('mis_q_m1', ?1, 'q_m1', NULL, 'open', 'knowledge_gap', 'MIS_Q_M1', ?2, ?2),
+                    ('mis_q_m2_kp_m1', ?1, 'q_m2', 'kp_m1', 'open', 'knowledge_gap', 'MIS_CONFLICT', ?2, ?2),
                     ('mis_kp_m1', ?1, NULL, 'kp_m1', 'open', 'knowledge_gap', 'MIS_KP_M1', ?2, ?2),
                     ('mis_qk_m1', ?1, 'q_null_m1_qk', NULL, 'open', 'knowledge_gap', 'MIS_QK_M1', ?2, ?2),
                     ('mis_m2', ?1, 'q_m2', 'kp_m2', 'open', 'knowledge_gap', 'MIS_M2', ?2, ?2),
@@ -2310,6 +2465,12 @@ mod tests {
 
         material_delete(&mut conn, "m3_del").unwrap();
 
+        conn.execute(
+            "INSERT INTO mistake_variant (mistake_id, question_id, created_at)
+             VALUES ('mis_q_m1', 'q_m2', ?1)",
+            [now],
+        )
+        .unwrap();
         let m1_list = mistakes_list(
             &conn,
             &MistakeListFilter {
@@ -2325,6 +2486,24 @@ mod tests {
         assert!(m1_ids.contains(&"mis_qk_m1"));
         assert!(!m1_ids.contains(&"mis_m2"));
         assert!(!m1_ids.contains(&"mis_standalone"));
+        assert!(!m1_ids.contains(&"mis_q_m2_kp_m1"));
+        assert!(m1_list.iter().all(|m| m.variant_question_ids.is_empty()));
+        let scoped = mistake_get_scoped(&conn, "mis_q_m2_kp_m1", Some("m2_act")).unwrap();
+        assert!(scoped.kp_id.is_none() && scoped.kp_title.is_none() && scoped.kp_ids.is_empty());
+        assert_eq!(
+            mistake_get_scoped(&conn, "mis_q_m2_kp_m1", Some("m1_act"))
+                .unwrap_err()
+                .code,
+            "mistake_not_found"
+        );
+
+        for mistake in ["mis_q_m1", "mis_kp_m1", "mis_qk_m1"] {
+            let ctx =
+                resolve_scope_context_with_options(&conn, "mistake", mistake, None, true).unwrap();
+            assert_eq!(ctx.material_id.as_deref(), Some("m1_act"));
+            assert_eq!(ctx.materials.len(), 1);
+            assert_eq!(ctx.materials[0].0, "m1_act");
+        }
 
         // Minor note #3: deleted-KP on active material + NULL-material question whose only question_kp is on deleted m3_del must be hidden
         let all_course = mistakes_list(

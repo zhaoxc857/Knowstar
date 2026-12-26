@@ -443,13 +443,16 @@ fn interleave_kps_by_course<'a>(
     while bucket_start < sorted_kps.len() {
         let first = sorted_kps[bucket_start];
         let bucket_depth = depths.get(&first.kp_id).copied().unwrap_or(0);
-        let bucket_tier = first.tier.as_str();
+        let bucket_tier = first.schedule_tier();
 
         let mut bucket_end = bucket_start + 1;
         while bucket_end < sorted_kps.len() {
             let item = sorted_kps[bucket_end];
             let d = depths.get(&item.kp_id).copied().unwrap_or(0);
-            if d != bucket_depth || item.tier.as_str() != bucket_tier {
+            if d != bucket_depth
+                || item.schedule_tier() != bucket_tier
+                || item.study_priority() != first.study_priority()
+            {
                 break;
             }
             bucket_end += 1;
@@ -563,6 +566,7 @@ pub fn plan_generate_schedule_with_locale(
             let da = depths.get(&a.kp_id).copied().unwrap_or(0);
             let db = depths.get(&b.kp_id).copied().unwrap_or(0);
             da.cmp(&db)
+                .then_with(|| a.study_priority().cmp(&b.study_priority()))
                 .then_with(|| {
                     a.mastery_score
                         .partial_cmp(&b.mastery_score)
@@ -581,7 +585,7 @@ pub fn plan_generate_schedule_with_locale(
 
         let active_kp_total = sorted_kps
             .iter()
-            .filter(|kp| kp.tier != "mastered")
+            .filter(|kp| kp.schedule_tier() != "mastered")
             .count()
             .max(1);
         let intro_span = if total_days <= 1 {
@@ -617,7 +621,7 @@ pub fn plan_generate_schedule_with_locale(
                 })
                 .unwrap_or(0);
 
-            let stages: Vec<&'static str> = match kp.tier.as_str() {
+            let stages: Vec<&'static str> = match kp.schedule_tier() {
                 "weak" => {
                     let mut s = vec!["preview", "learn", "practice"];
                     if kp.open_mistake_count > 0 {
@@ -638,7 +642,7 @@ pub fn plan_generate_schedule_with_locale(
             };
 
             let (start_day, learn_day, practice_day, mistakes_day, last_active_day) =
-                match kp.tier.as_str() {
+                match kp.schedule_tier() {
                     "weak" => {
                         let base = if intro_span == 0 {
                             0
@@ -690,7 +694,7 @@ pub fn plan_generate_schedule_with_locale(
                                         .num_days();
                                 if due_days >= 0 && (due_days as usize) < total_days {
                                     (due_days as usize, true, Some(info.earliest_due_at))
-                                } else if kp.tier == "mastered" {
+                                } else if kp.schedule_tier() == "mastered" {
                                     let d = if total_days <= 1 {
                                         0
                                     } else {
@@ -705,7 +709,7 @@ pub fn plan_generate_schedule_with_locale(
                                     ((last_active_day + review_gap).min(last_day), false, Some(info.earliest_due_at))
                                 }
                             }
-                        } else if kp.tier == "mastered" {
+                        } else if kp.schedule_tier() == "mastered" {
                             let d = if total_days <= 1 {
                                 0
                             } else {
@@ -1319,6 +1323,39 @@ mod tests {
             base_practice.scheduled_date,
             dep_learn.scheduled_date
         );
+    }
+
+    #[test]
+    fn course_rotation_keeps_retry_priority_and_practices_recent_slips() {
+        let conn = crate::db::open_memory().unwrap();
+        let now = now_millis();
+        let c1 = course_create(&conn, "Signals", None).unwrap();
+        let c2 = course_create(&conn, "Algebra", None).unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point(id, course_id, title, summary, created_at, updated_at)
+             VALUES ('a',?1,'A','',?3,?3),('b',?1,'B','',?3,?3),('c',?2,'C','',?3,?3)",
+            params![c1.id, c2.id, now],
+        )
+        .unwrap();
+        let ids = ["a".to_owned(), "b".to_owned(), "c".to_owned()];
+        let mut metrics = compute_kp_mastery_for_ids(&conn, &ids, now).unwrap();
+        for id in ["a", "b"] {
+            metrics.get_mut(id).unwrap().guidance = crate::learning::mastery::Guidance::Retry;
+        }
+        let ordered = ids.iter().map(|id| &metrics[id]).collect::<Vec<_>>();
+        let course_map = metrics
+            .iter()
+            .map(|(id, m)| (id.clone(), m.course_id.clone()))
+            .collect();
+        let result = interleave_kps_by_course(ordered, &HashMap::new(), &course_map, None);
+        assert_eq!(
+            result.iter().map(|m| &m.kp_id).collect::<Vec<_>>(),
+            ids.iter().collect::<Vec<_>>()
+        );
+        let recent = metrics.get_mut("a").unwrap();
+        recent.tier = "mastered".into();
+        assert_eq!(recent.schedule_tier(), "learning");
+        assert_eq!(recent.tier, "mastered");
     }
 
     #[test]

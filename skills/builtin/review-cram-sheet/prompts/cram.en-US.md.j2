@@ -25,7 +25,7 @@ Review Scope Title: {{ scope_title }}
 {% if masterySummary and masterySummary | length > 0 %}
 Knowledge point mastery summary (lowest mastery first — prioritize weak KPs):
 {% for kp in masterySummary %}
-- {{ kp.title }} | mastery={{ kp.masteryPct }}% | tier={{ kp.tier }} | openMistakes={{ kp.openMistakeCount }} | summary={{ kp.summary }}
+- {{ kp.title }} | mastery={% if kp.tier == "untested" %}untested{% else %}{{ kp.masteryPct }}%{% endif %} | tier={{ kp.tier }} | openMistakes={{ kp.openMistakeCount }} | summary={{ kp.summary }}
 {% endfor %}
 {% endif %}
 

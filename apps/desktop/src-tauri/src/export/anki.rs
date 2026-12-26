@@ -33,6 +33,8 @@ pub struct ExportAnkiRequest {
     #[serde(default)]
     pub course_id: Option<String>,
     #[serde(default)]
+    pub material_id: Option<String>,
+    #[serde(default)]
     pub plan_id: Option<String>,
     #[serde(default)]
     pub kp_id: Option<String>,
@@ -1511,50 +1513,13 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
             "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
         ];
         let mut bind: Vec<SqlValue> = Vec::new();
-        let mut idx = 1usize;
-
-        if let Some(cid) = req
-            .course_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            clauses.push(format!("fc.course_id = ?{idx}"));
-            bind.push(SqlValue::Text(cid.to_string()));
-            idx += 1;
-        }
-
-        if let Some(pid) = req
-            .plan_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            clauses.push(format!(
-                "(
-                    kp_raw.material_id IN (
-                        SELECT pm0.material_id
-                        FROM plan_material pm0
-                        JOIN material m0 ON m0.id = pm0.material_id
-                        WHERE pm0.plan_id = ?{idx} AND m0.deleted_at IS NULL
-                    )
-                    OR (
-                        (kp_raw.material_id IS NULL OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id = ?{idx}))
-                        AND (
-                            fc.course_id = (SELECT course_id FROM study_plan WHERE id = ?{idx} AND deleted_at IS NULL)
-                            OR fc.course_id IN (
-                                SELECT DISTINCT m2.course_id
-                                FROM plan_material pm2
-                                JOIN material m2 ON m2.id = pm2.material_id
-                                WHERE pm2.plan_id = ?{idx} AND m2.deleted_at IS NULL
-                            )
-                        )
-                    )
-                )"
-            ));
-            bind.push(SqlValue::Text(pid.to_string()));
-            idx += 1;
-        }
+        crate::learning::review::apply_card_scope(
+            req.course_id.as_deref(),
+            req.plan_id.as_deref(),
+            req.material_id.as_deref(),
+            &mut clauses,
+            &mut bind,
+        );
 
         if let Some(kid) = req
             .kp_id
@@ -1562,8 +1527,8 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            clauses.push(format!("(kp.id IS NOT NULL AND fc.kp_id = ?{idx})"));
             bind.push(SqlValue::Text(kid.to_string()));
+            clauses.push(format!("(kp.id IS NOT NULL AND fc.kp_id = ?{})", bind.len()));
         }
 
         let sql = format!(
@@ -1745,6 +1710,7 @@ mod tests {
         let empty_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -1762,6 +1728,7 @@ mod tests {
         let blank_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -1779,6 +1746,7 @@ mod tests {
         let missing_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -1797,6 +1765,7 @@ mod tests {
         let one_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -1817,6 +1786,7 @@ mod tests {
         let all_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,
@@ -1900,6 +1870,7 @@ mod tests {
         let course_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,
@@ -1922,6 +1893,7 @@ mod tests {
         let plan_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: None,
                 plan_id: Some(plan.id),
                 kp_id: None,
@@ -2005,6 +1977,7 @@ mod tests {
         let res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: None,
                 plan_id: Some(plan.id),
                 kp_id: None,
@@ -2085,6 +2058,7 @@ mod tests {
         let plan_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: None,
                 plan_id: Some(plan.id),
                 kp_id: None,
@@ -2102,6 +2076,7 @@ mod tests {
         let kp_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: None,
                 plan_id: None,
                 kp_id: Some("kp_soft".to_string()),
@@ -2290,6 +2265,7 @@ mod tests {
         export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -2323,6 +2299,7 @@ mod tests {
         let apkg_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,
@@ -2478,6 +2455,7 @@ mod tests {
         let csv_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -2501,6 +2479,7 @@ mod tests {
         let apkg_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -2524,6 +2503,7 @@ mod tests {
         let only_err = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,
@@ -2575,6 +2555,7 @@ mod tests {
         let csv_res = export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id.clone()),
                 plan_id: None,
                 kp_id: None,
@@ -2599,6 +2580,7 @@ mod tests {
         export_anki(
             &state,
             ExportAnkiRequest {
+                material_id: None,
                 course_id: Some(course.id),
                 plan_id: None,
                 kp_id: None,

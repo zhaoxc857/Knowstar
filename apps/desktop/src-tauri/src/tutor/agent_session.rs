@@ -5,7 +5,6 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 use crate::agents::{AgentManifest, AgentRegistry};
@@ -28,7 +27,7 @@ use crate::state::AppState;
 use crate::tasks::agent_loop::AgentLoopLiveEvent;
 use crate::tasks::types::{AgentStreamEmitter, AgentStreamPayload};
 use crate::tools::{ToolAccess, ToolContext, ToolOutput, ToolRegistry};
-use crate::tutor::citations::{normalize_tutor_citations, resolve_and_serialize_citations};
+use crate::tutor::citations::{finalize_citations, normalize_tutor_citations, semantic};
 use crate::tutor::repo::{
     InsertAgentMessageParams, StoredAgentSessionRow, agent_message_insert,
     agent_messages_list_visible, agent_session_create, agent_session_get_row,
@@ -612,9 +611,25 @@ fn hydrate_kp_mastery_block(conn: &Connection, kp_id: &str) -> AppResult<Option<
     };
 
     let mut lines = vec![format!(
-        "Knowledge Point: {} (kp_id={}) — Mastery: {}% ({}), Attempts: {}, Open Mistakes: {}",
-        m.title, m.kp_id, m.mastery_pct, m.tier, m.attempt_count, m.open_mistake_count
+        "Knowledge Point: {} (kp_id={}) — Mastery: {}, Attempts: {}, Open Mistakes: {}",
+        m.title,
+        m.kp_id,
+        m.mastery_label(),
+        m.attempt_count,
+        m.open_mistake_count
     )];
+    lines.push(format!(
+        "Optional teaching approach within the current phase: {} {}",
+        m.guidance.advice(false),
+        m.profile.summary(false)
+    ));
+    let causes = m.root_cause_summary(false);
+    if !causes.is_empty() {
+        lines.push(causes);
+    }
+    if let Some(rec) = crate::learning::adaptive::recommend(std::slice::from_ref(m)) {
+        lines.push(format!("For the next practice set only, if requested without constraints, suggest {} {} questions. {}", rec.count, rec.difficulty, rec.guidance(false)));
+    }
     if !m.summary.trim().is_empty() {
         lines.push(format!("KP Summary: {}", m.summary.trim()));
     }
@@ -623,7 +638,7 @@ fn hydrate_kp_mastery_block(conn: &Connection, kp_id: &str) -> AppResult<Option<
             .iter()
             .map(|(pid, title)| {
                 if let Some(pm) = prereq_metrics.get(pid) {
-                    format!("{title} ({}%, {})", pm.mastery_pct, pm.tier)
+                    format!("{title} ({})", pm.mastery_label())
                 } else {
                     title.clone()
                 }
@@ -752,8 +767,8 @@ fn hydrate_candidate_kps_block(
     for (id, title, difficulty) in rows {
         if let Some(m) = metrics.get(&id) {
             lines.push(format!(
-                "- {title} (kp_id={id}, difficulty={difficulty}, mastery_score={:.2} [{}% / {}])",
-                m.mastery_score, m.mastery_pct, m.tier
+                "- {title} (kp_id={id}, difficulty={difficulty}, mastery={})",
+                m.mastery_label()
             ));
         } else {
             lines.push(format!("- {title} (kp_id={id}, difficulty={difficulty})"));
@@ -767,8 +782,9 @@ fn hydrate_kp_ground_truth_chunks(conn: &Connection, kp_id: &str) -> AppResult<S
     let mut stmt = conn.prepare(
         "SELECT ch.id, m.title, COALESCE(s.title, ''), ch.page_start, ch.text
          FROM knowledge_point_chunk kpc
+         JOIN knowledge_point kp ON kp.id = kpc.kp_id AND kp.deleted_at IS NULL
          JOIN chunk ch ON ch.id = kpc.chunk_id
-         JOIN material m ON m.id = ch.material_id
+         JOIN material m ON m.id = ch.material_id AND m.course_id = kp.course_id
          LEFT JOIN section s ON s.id = ch.section_id
          WHERE kpc.kp_id = ?1 AND m.deleted_at IS NULL
          ORDER BY kpc.relevance DESC, ch.ord ASC
@@ -887,8 +903,12 @@ fn hydrate_prereq_chain_block(conn: &Connection, kp_id: &str) -> AppResult<Optio
     for (pid, strength) in &hop1 {
         if let Some(m) = metrics.get(pid) {
             lines.push(format!(
-                "- [Direct] {} (kp_id={}): mastery={}%, tier={}, openMistakes={}, strength={:.2}",
-                m.title, m.kp_id, m.mastery_pct, m.tier, m.open_mistake_count, strength
+                "- [Direct] {} (kp_id={}): mastery={}, openMistakes={}, strength={:.2}",
+                m.title,
+                m.kp_id,
+                m.mastery_label(),
+                m.open_mistake_count,
+                strength
             ));
         }
     }
@@ -899,8 +919,8 @@ fn hydrate_prereq_chain_block(conn: &Connection, kp_id: &str) -> AppResult<Optio
                 .map(|p| p.title.as_str())
                 .unwrap_or(parent_id.as_str());
             lines.push(format!(
-                "  - [Upstream of {parent_title}] {} (kp_id={}): mastery={}%, tier={}, openMistakes={}, strength={:.2}",
-                m.title, m.kp_id, m.mastery_pct, m.tier, m.open_mistake_count, strength
+                "  - [Upstream of {parent_title}] {} (kp_id={}): mastery={}, openMistakes={}, strength={:.2}",
+                m.title, m.kp_id, m.mastery_label(), m.open_mistake_count, strength
             ));
         }
     }
@@ -1892,7 +1912,7 @@ fn effective_role_for_turn(manifest: &AgentManifest, session_state: &AgentSessio
     }
 }
 
-type ResolvedAgentProvider = (String, String, ModelRole, Arc<dyn ChatProvider>, u32);
+type ResolvedAgentProvider = (String, String, ModelRole, Arc<dyn ChatProvider>, u32, bool);
 
 fn resolve_agent_provider(
     state: &Arc<AppState>,
@@ -1932,7 +1952,7 @@ fn resolve_agent_provider(
     let provider = state.llm.provider_for(&cfg, caps);
     let model_caps = provider.capabilities(&model);
     let effective_cw = providers::effective_context_window(&model_caps, &model);
-    Ok((provider_id, model, actual_role, provider, effective_cw))
+    Ok((provider_id, model, actual_role, provider, effective_cw, semantic::enabled(&cfg)))
 }
 
 fn summarize_tool_event(
@@ -2230,7 +2250,7 @@ impl TurnWrites {
         let index = self.counts.entry(scope.clone()).or_default();
         *index += 1;
         let key = format!("{}:{scope}:{index}", self.turn);
-        let saved: Option<String> = ctx.state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?
+        let saved: Option<String> = ctx.state.db_write()?
             .query_row(
                 "SELECT result_json FROM tutor_write_receipt WHERE session_id = ?1 AND action_key = ?2",
                 (session, &key),
@@ -2241,7 +2261,7 @@ impl TurnWrites {
         }
         let output = registry.dispatch_allowed(allowed, call, ctx).await?;
         if !output.is_error {
-            ctx.state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?.execute(
+            ctx.state.db_write()?.execute(
                 "INSERT INTO tutor_write_receipt(session_id, action_key, result_json) VALUES (?1, ?2, ?3)",
                 (session, &key, serde_json::to_string(&output)?),
             )?;
@@ -2250,8 +2270,85 @@ impl TurnWrites {
     }
 }
 
+// Prose, including a retrieved passage itself, can contain arbitrary citation
+// markers. Only accept the identifiers supplied by the read tool's typed rows.
+fn record_tool_chunks(ids: &mut Vec<String>, tool: &str, output: &ToolOutput) {
+    if output.is_error {
+        return;
+    }
+    let field = match tool {
+        "rag_search_scope" => "hits",
+        "get_kp_ground_truth_chunks" | "fetch_chunks_by_id" => "chunks",
+        _ => return,
+    };
+    if let Some(rows) = output.structured.as_ref().and_then(|v| v[field].as_array()) {
+        ids.extend(rows.iter().filter_map(|row| {
+            let id = row["chunkId"].as_str()?.trim();
+            (!id.is_empty()).then(|| id.to_owned())
+        }));
+    }
+}
+
+// Recheck the current question/KP links and course boundary at commit time.
+// This also covers a pre-hydrated Feynman session with no retrieval tool calls.
+fn allowed_agent_chunks(
+    conn: &Connection,
+    row: &StoredAgentSessionRow,
+    state: &AgentSessionState,
+    tool_ids: &[String],
+) -> AppResult<Vec<String>> {
+    let session = &row.session;
+    let mut stmt = conn.prepare(
+        "WITH sources(id, course_id) AS (
+             SELECT kpc.chunk_id, kp.course_id
+             FROM knowledge_point kp
+             JOIN knowledge_point_chunk kpc ON kpc.kp_id = kp.id
+             LEFT JOIN material km ON km.id = kp.material_id
+             WHERE kp.deleted_at IS NULL AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
+               AND kp.id IN (
+                   SELECT ?1 UNION ALL
+                   SELECT qk.kp_id FROM question_kp qk
+                   JOIN question q ON q.id = qk.question_id AND q.deleted_at IS NULL
+                   WHERE q.id = ?2 AND q.course_id = ?3
+               )
+             UNION ALL SELECT value, NULL FROM json_each(?4)
+         )
+         SELECT DISTINCT ch.id FROM sources src
+         JOIN chunk ch ON ch.id = src.id
+         JOIN material m ON m.id = ch.material_id AND m.deleted_at IS NULL
+         JOIN course c ON c.id = m.course_id AND c.deleted_at IS NULL
+         WHERE (src.course_id IS NULL OR src.course_id = c.id)
+           AND (?3 IS NULL OR c.id = ?3)
+           AND (?5 != 'course' OR c.id = ?6)
+           AND (?5 != 'material' OR m.id = ?6)
+           AND (?5 != 'plan' OR EXISTS (
+               SELECT 1 FROM study_plan p WHERE p.id = ?6 AND p.deleted_at IS NULL
+                 AND (EXISTS (SELECT 1 FROM plan_material pm WHERE pm.plan_id = p.id AND pm.material_id = m.id)
+                   OR (p.course_id = c.id AND NOT EXISTS (SELECT 1 FROM plan_material pm WHERE pm.plan_id = p.id)))
+           ))",
+    )?;
+    let question = state
+        .question_id
+        .as_deref()
+        .filter(|_| row.agent_id != "feynman-examiner");
+    let ids = stmt.query_map(
+        rusqlite::params![
+            state.kp_id,
+            question,
+            state.course_id,
+            serde_json::to_string(tool_ids)?,
+            session.scope_type,
+            session.scope_id,
+        ],
+        |r| r.get(0),
+    )?;
+    Ok(ids.collect::<rusqlite::Result<_>>()?)
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn execute_agent_llm_turn(
     state: &Arc<AppState>,
+    lease: &crate::state::WorkspaceLease,
     row: &StoredAgentSessionRow,
     manifest: &AgentManifest,
     session_state: &mut AgentSessionState,
@@ -2271,7 +2368,7 @@ async fn execute_agent_llm_turn(
         }
     };
     let turn_user_ts = now_iso();
-    let (provider_id, model, actual_role, provider, effective_cw) =
+    let (provider_id, model, actual_role, provider, effective_cw, verify_sources) =
         resolve_agent_provider(state, &row.session, manifest, session_state)?;
 
     let cw_usize = (effective_cw as usize).max(512);
@@ -2388,7 +2485,8 @@ async fn execute_agent_llm_turn(
         agent_id: manifest.id.clone(),
     };
 
-    let cancel = CancellationToken::new();
+    let cancel = lease.cancel_token();
+    let generation = lease.generation();
     let mut total_usage = Usage::default();
     let mut final_text = String::new();
     let mut last_non_empty_assistant_text = String::new();
@@ -2399,6 +2497,7 @@ async fn execute_agent_llm_turn(
     let mut debrief_highlights: Vec<String> = Vec::new();
     let mut turn_tool_summaries: Vec<String> = Vec::new();
     let mut observed_tool_outputs: Vec<String> = Vec::new();
+    let mut tool_chunk_ids = Vec::new();
     let mut inserted_internal_msg_ids: Vec<String> = Vec::new();
 
     // Visible assistant turns already include their internal tool rounds.
@@ -2464,7 +2563,7 @@ async fn execute_agent_llm_turn(
             Ok(r) => r,
             Err(err) => {
                 if !inserted_internal_msg_ids.is_empty()
-                    && let Ok(conn) = state.db.lock()
+                    && let Ok(conn) = state.db_write_in_generation(generation)
                 {
                     for mid in &inserted_internal_msg_ids {
                         let _ = conn.execute("DELETE FROM tutor_message WHERE id = ?1", [mid]);
@@ -2485,7 +2584,7 @@ async fn execute_agent_llm_turn(
             .saturating_add(resp.usage.completion_tokens);
 
         if (resp.usage.prompt_tokens > 0 || resp.usage.completion_tokens > 0)
-            && let Ok(conn) = state.db.lock()
+            && let Ok(conn) = state.db_write_in_generation(generation)
         {
             let _ = providers::record_usage(&conn, &provider_id, &model, actual_role, &resp.usage);
         }
@@ -2506,10 +2605,7 @@ async fn execute_agent_llm_turn(
         let internal_ast_id = Uuid::now_v7().to_string();
         let internal_ast_ts = now_iso();
         {
-            let conn = state
-                .db
-                .lock()
-                .map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_write_in_generation(generation)?;
             agent_message_insert(
                 &conn,
                 InsertAgentMessageParams {
@@ -2678,7 +2774,7 @@ async fn execute_agent_llm_turn(
                                     // Automatic cross-session memory distillation for misconception-diagnostician
                                     if (session_state.flawed_rule.is_some()
                                         || session_state.invariant_rule.is_some())
-                                        && let Ok(conn) = state.db.lock()
+                                        && let Ok(conn) = state.db_write_in_generation(generation)
                                     {
                                         let (m_scope, m_scope_id) =
                                             crate::tutor::memory::resolve_memory_scope_for_context(
@@ -2762,6 +2858,7 @@ async fn execute_agent_llm_turn(
                             denied: false,
                             output_preview: summary.clone(),
                         });
+                        record_tool_chunks(&mut tool_chunk_ids, &call.name, &output);
                         if !output.is_error {
                             observed_tool_outputs.push(output.content.clone());
                         }
@@ -2802,10 +2899,7 @@ async fn execute_agent_llm_turn(
                 let tool_msg_id = Uuid::now_v7().to_string();
                 let tool_msg_ts = now_iso();
                 {
-                    let conn = state
-                        .db
-                        .lock()
-                        .map_err(|_| AppError::db("DB lock poisoned"))?;
+                    let conn = state.db_write_in_generation(generation)?;
                     agent_message_insert(
                         &conn,
                         InsertAgentMessageParams {
@@ -2881,20 +2975,58 @@ async fn execute_agent_llm_turn(
     let final_msg_id = Uuid::now_v7().to_string();
     let final_ts = now_iso();
 
-    let snapshot = {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-        let final_content = apply_epistemic_guard_to_output(
+    let mut final_content = {
+        let conn = state.db_write_in_generation(generation)?;
+        apply_epistemic_guard_to_output(
             &conn,
             row,
             session_state,
             &raw_normalized_content,
             &observed_tool_outputs,
-        )?;
-        let (_, citations_json) = resolve_and_serialize_citations(&conn, &final_content)
-            .unwrap_or_else(|_| (Vec::new(), "[]".to_string()));
+        )?
+    };
+    if verify_sources && final_content.contains("[cite:") {
+        let batch = state.db_read().and_then(|conn| {
+            let ids = allowed_agent_chunks(&conn, row, session_state, &tool_chunk_ids)?;
+            semantic::prepare(&conn, &final_content, &ids, None)
+        }).ok();
+        let (checked, extra) = semantic::verify(
+            semantic::Verifier {
+                gateway: &state.llm,
+                provider: provider.as_ref(),
+                model: &model,
+                window: effective_cw,
+            },
+            &cancel, final_content, batch, &session_state.out_lang,
+        ).await;
+        final_content = checked;
+        if let Some(extra) = extra {
+            total_usage.prompt_tokens = total_usage.prompt_tokens.saturating_add(extra.prompt_tokens);
+            total_usage.completion_tokens = total_usage.completion_tokens.saturating_add(extra.completion_tokens);
+            if let Ok(conn) = state.db_write_in_generation(generation) {
+                let _ = providers::record_usage(&conn, &provider_id, &model, actual_role, &extra);
+            }
+        }
+    }
+
+    let snapshot = {
+        let conn = state.db_write_in_generation(generation)?;
+        // A source can be withdrawn while the verifier is running.
+        let allowed_ids = if final_content.contains("[cite:") {
+            allowed_agent_chunks(&conn, row, session_state, &tool_chunk_ids).unwrap_or_else(|err| {
+                log::warn!("Agent citation source lookup failed: {}", err.code);
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        let (final_content, _, citations_json) = finalize_citations(
+            &conn,
+            &final_content,
+            &allowed_ids,
+            None,
+            &session_state.out_lang,
+        );
         let updated_state_json = serde_json::to_string(session_state)?;
 
         conn.execute_batch("SAVEPOINT sp_agent_turn_commit;")?;
@@ -2973,114 +3105,139 @@ pub async fn agent_session_start_with_events(
 ) -> AppResult<AgentSessionSnapshot> {
     let manifest = resolve_learning_manifest(&input.agent_id)?;
     let generate_opening = input.generate_opening.unwrap_or(true);
-
-    let (mut row, mut session_state, has_visible_messages) = {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-
-        if let Some(sid) = normalize_opt(input.session_id.as_deref()) {
-            let existing = agent_session_get_row(&conn, &sid)?;
-            if existing.agent_id != manifest.id {
-                return Err(AppError::invalid_input(format!(
-                    "Session '{}' belongs to agent '{}', not '{}'",
-                    sid, existing.agent_id, manifest.id
-                )));
-            }
-            let mut parsed = parse_session_state(&existing.state_json, &manifest)?;
-            if let Some(ep_mode) = input.epistemic_mode {
-                parsed.epistemic_mode = Some(ep_mode);
-            }
-            let vis = agent_messages_list_visible(&conn, &existing.session.id)?;
-            (existing, parsed, !vis.is_empty())
-        } else {
-            let mut resumed: Option<(StoredAgentSessionRow, AgentSessionState, bool)> = None;
-            if input.resume_existing.unwrap_or(false) {
-                let target_qid = normalize_opt(input.question_id.as_deref());
-                let target_kp = normalize_opt(input.kp_id.as_deref());
-                let target_mistake = normalize_opt(input.mistake_id.as_deref());
-                let target_selection = normalize_opt(input.selected_text.as_deref());
-                let recent = agent_session_list_recent(
-                    &conn,
-                    &manifest.id,
-                    input.scope_kind.as_deref(),
-                    input.scope_id.as_deref(),
-                    target_kp.as_deref(),
-                    10,
-                )?;
-                for candidate in recent {
-                    if let Ok(mut parsed) = parse_session_state(&candidate.state_json, &manifest)
-                        && !parsed.completed
-                        && parsed.question_id == target_qid
-                        && parsed.mistake_id == target_mistake
-                        && parsed.selected_text == target_selection
-                        && parsed.defense_mode == input.defense_mode.unwrap_or(false)
-                        && (target_kp.is_none() || parsed.kp_id == target_kp)
-                    {
-                        if let Some(ep_mode) = input.epistemic_mode {
-                            parsed.epistemic_mode = Some(ep_mode);
-                        }
-                        let vis = agent_messages_list_visible(&conn, &candidate.session.id)?;
-                        resumed = Some((candidate, parsed, !vis.is_empty()));
-                        break;
-                    }
-                }
-            }
-
-            if let Some(found) = resumed {
-                found
-            } else {
-                let init = pre_hydrate_session_init(&conn, &manifest, &input)?;
-                let state_json = serde_json::to_string(&init.state)?;
-                let created =
-                    agent_session_create(&conn, init.create_input, &manifest.id, &state_json)?;
-                (created, init.state, false)
-            }
-        }
+    let provider = normalize_opt(input.provider_id.as_deref());
+    let model = normalize_opt(input.model_id.as_deref());
+    if provider.is_some() != model.is_some() {
+        return Err(AppError::invalid_input("Specify both provider and model"));
+    }
+    // Resuming a session also resumes its model binding. Never silently route
+    // a newly pinned destination through an older or role-based session.
+    let matches_target = |session: &TutorSession| {
+        provider.is_none()
+            || (session.provider_id.as_deref().map(str::trim) == provider.as_deref()
+                && session.model_id.as_deref().map(str::trim) == model.as_deref())
     };
 
-    if generate_opening && !has_visible_messages {
-        let session_lock = acquire_session_turn_mutex(&row.session.id);
-        let _turn_guard = session_lock.lock().await;
-        let already_opened = {
-            let conn = state.db_read()?;
-            row = agent_session_get_row(&conn, &row.session.id)?;
-            let mut refreshed_state = parse_session_state(&row.state_json, &manifest)?;
-            if let Some(ep_mode) = input.epistemic_mode {
-                refreshed_state.epistemic_mode = Some(ep_mode);
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
+    lease
+        .scope(async {
+            let (mut row, mut session_state, has_visible_messages) = {
+                let conn = state.db_write_in_generation(generation)?;
+
+                if let Some(sid) = normalize_opt(input.session_id.as_deref()) {
+                    let existing = agent_session_get_row(&conn, &sid)?;
+                    if existing.agent_id != manifest.id {
+                        return Err(AppError::invalid_input(format!(
+                            "Session '{}' belongs to agent '{}', not '{}'",
+                            sid, existing.agent_id, manifest.id
+                        )));
+                    }
+                    if !matches_target(&existing.session) {
+                        return Err(AppError::invalid_input(
+                            "The selected provider and model do not match this session",
+                        ));
+                    }
+                    let mut parsed = parse_session_state(&existing.state_json, &manifest)?;
+                    if let Some(ep_mode) = input.epistemic_mode {
+                        parsed.epistemic_mode = Some(ep_mode);
+                    }
+                    let vis = agent_messages_list_visible(&conn, &existing.session.id)?;
+                    (existing, parsed, !vis.is_empty())
+                } else {
+                    let mut resumed: Option<(StoredAgentSessionRow, AgentSessionState, bool)> = None;
+                    if input.resume_existing.unwrap_or(false) {
+                        let target_qid = normalize_opt(input.question_id.as_deref());
+                        let target_kp = normalize_opt(input.kp_id.as_deref());
+                        let target_mistake = normalize_opt(input.mistake_id.as_deref());
+                        let target_selection = normalize_opt(input.selected_text.as_deref());
+                        let recent = agent_session_list_recent(
+                            &conn,
+                            &manifest.id,
+                            input.scope_kind.as_deref(),
+                            input.scope_id.as_deref(),
+                            target_kp.as_deref(),
+                            10,
+                        )?;
+                        for candidate in recent {
+                            if matches_target(&candidate.session)
+                                && let Ok(mut parsed) =
+                                    parse_session_state(&candidate.state_json, &manifest)
+                                && !parsed.completed
+                                && parsed.question_id == target_qid
+                                && parsed.mistake_id == target_mistake
+                                && parsed.selected_text == target_selection
+                                && parsed.defense_mode == input.defense_mode.unwrap_or(false)
+                                && (target_kp.is_none() || parsed.kp_id == target_kp)
+                            {
+                                if let Some(ep_mode) = input.epistemic_mode {
+                                    parsed.epistemic_mode = Some(ep_mode);
+                                }
+                                let vis = agent_messages_list_visible(&conn, &candidate.session.id)?;
+                                resumed = Some((candidate, parsed, !vis.is_empty()));
+                                break;
+                            }
+                        }
+                    }
+
+                    if let Some(found) = resumed {
+                        found
+                    } else {
+                        let init = pre_hydrate_session_init(&conn, &manifest, &input)?;
+                        let state_json = serde_json::to_string(&init.state)?;
+                        let created = agent_session_create(
+                            &conn,
+                            init.create_input,
+                            &manifest.id,
+                            &state_json,
+                        )?;
+                        (created, init.state, false)
+                    }
+                }
+            };
+
+            if generate_opening && !has_visible_messages {
+                let session_lock = acquire_session_turn_mutex(&row.session.id);
+                let _turn_guard = session_lock.lock().await;
+                let already_opened = {
+                    let conn = state.db_read()?;
+                    row = agent_session_get_row(&conn, &row.session.id)?;
+                    let mut refreshed_state = parse_session_state(&row.state_json, &manifest)?;
+                    if let Some(ep_mode) = input.epistemic_mode {
+                        refreshed_state.epistemic_mode = Some(ep_mode);
+                    }
+                    session_state = refreshed_state;
+                    !agent_messages_list_visible(&conn, &row.session.id)?.is_empty()
+                };
+                if already_opened {
+                    let conn = state.db_read()?;
+                    build_snapshot(&conn, &row, &manifest, &session_state)
+                } else {
+                    execute_agent_llm_turn(
+                        &state,
+                        &lease,
+                        &row,
+                        &manifest,
+                        &mut session_state,
+                        None,
+                        true,
+                        on_stream,
+                    )
+                    .await
+                }
+            } else if input.epistemic_mode.is_some() {
+                let conn = state.db_write_in_generation(generation)?;
+                let updated_json = serde_json::to_string(&session_state)?;
+                agent_session_update_state(&conn, &row.session.id, &updated_json, &now_iso())?;
+                row = agent_session_get_row(&conn, &row.session.id)?;
+                build_snapshot(&conn, &row, &manifest, &session_state)
+            } else {
+                let conn = state.db_read()?;
+                build_snapshot(&conn, &row, &manifest, &session_state)
             }
-            session_state = refreshed_state;
-            !agent_messages_list_visible(&conn, &row.session.id)?.is_empty()
-        };
-        if already_opened {
-            let conn = state.db_read()?;
-            build_snapshot(&conn, &row, &manifest, &session_state)
-        } else {
-            execute_agent_llm_turn(
-                &state,
-                &row,
-                &manifest,
-                &mut session_state,
-                None,
-                true,
-                on_stream,
-            )
-            .await
-        }
-    } else if input.epistemic_mode.is_some() {
-        let conn = state
-            .db
-            .lock()
-            .map_err(|_| AppError::db("DB lock poisoned"))?;
-        let updated_json = serde_json::to_string(&session_state)?;
-        agent_session_update_state(&conn, &row.session.id, &updated_json, &now_iso())?;
-        row = agent_session_get_row(&conn, &row.session.id)?;
-        build_snapshot(&conn, &row, &manifest, &session_state)
-    } else {
-        let conn = state.db_read()?;
-        build_snapshot(&conn, &row, &manifest, &session_state)
-    }
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -3109,56 +3266,68 @@ pub async fn agent_session_send_turn_with_events(
         return Err(AppError::invalid_input("Message content cannot be empty"));
     }
 
-    let session_lock = acquire_session_turn_mutex(&input.session_id);
-    let _turn_guard = session_lock.lock().await;
+    let lease = state.begin_workspace_lease()?;
 
-    let request_reveal = input.request_reveal.unwrap_or(false);
-    let finish_audit = input.finish_audit.unwrap_or(false);
+    lease
+        .scope(async {
+            let session_lock = acquire_session_turn_mutex(&input.session_id);
+            let _turn_guard = session_lock.lock().await;
 
-    let (row, manifest, mut session_state) = {
-        let conn = state.db_read()?;
-        let row = agent_session_get_row(&conn, &input.session_id)?;
-        let manifest = resolve_learning_manifest(&row.agent_id)?;
-        let mut session_state = parse_session_state(&row.state_json, &manifest)?;
+            let request_reveal = input.request_reveal.unwrap_or(false);
+            let finish_audit = input.finish_audit.unwrap_or(false);
 
-        if let Some(lang) = normalize_opt(input.out_lang.as_deref()) {
-            session_state.out_lang = if lang.to_ascii_lowercase().starts_with("zh") {
-                "zh-CN".to_string()
-            } else {
-                "en-US".to_string()
+            let (row, manifest, mut session_state) = {
+                let conn = state.db_read()?;
+                let row = agent_session_get_row(&conn, &input.session_id)?;
+                let manifest = resolve_learning_manifest(&row.agent_id)?;
+                let mut session_state = parse_session_state(&row.state_json, &manifest)?;
+
+                if let Some(lang) = normalize_opt(input.out_lang.as_deref()) {
+                    session_state.out_lang = if lang.to_ascii_lowercase().starts_with("zh") {
+                        "zh-CN".to_string()
+                    } else {
+                        "en-US".to_string()
+                    };
+                }
+
+                if let Some(ep_mode) = input.epistemic_mode {
+                    session_state.epistemic_mode = Some(ep_mode);
+                }
+
+                if session_state.turn_count >= manifest.budgets.max_turns {
+                    return Err(AppError::new(
+                        "agent_turn_budget_exceeded",
+                        format!(
+                            "Agent '{}' reached max turns ({})",
+                            manifest.id, manifest.budgets.max_turns
+                        ),
+                    ));
+                }
+
+                // Advance phase/turn_count strictly in memory; atomic persistence happens only
+                // after the LLM turn (and any tool rounds) completes successfully.
+                advance_state_before_turn(
+                    &manifest,
+                    &mut session_state,
+                    request_reveal,
+                    finish_audit,
+                );
+                (row, manifest, session_state)
             };
-        }
 
-        if let Some(ep_mode) = input.epistemic_mode {
-            session_state.epistemic_mode = Some(ep_mode);
-        }
-
-        if session_state.turn_count >= manifest.budgets.max_turns {
-            return Err(AppError::new(
-                "agent_turn_budget_exceeded",
-                format!(
-                    "Agent '{}' reached max turns ({})",
-                    manifest.id, manifest.budgets.max_turns
-                ),
-            ));
-        }
-
-        // Advance phase/turn_count strictly in memory; atomic persistence happens only
-        // after the LLM turn (and any tool rounds) completes successfully.
-        advance_state_before_turn(&manifest, &mut session_state, request_reveal, finish_audit);
-        (row, manifest, session_state)
-    };
-
-    execute_agent_llm_turn(
-        &state,
-        &row,
-        &manifest,
-        &mut session_state,
-        Some(&trimmed_content),
-        false,
-        on_stream,
-    )
-    .await
+            execute_agent_llm_turn(
+                &state,
+                &lease,
+                &row,
+                &manifest,
+                &mut session_state,
+                Some(&trimmed_content),
+                false,
+                on_stream,
+            )
+            .await
+        })
+        .await
 }
 
 #[cfg(test)]
@@ -3330,6 +3499,83 @@ mod tests {
         .unwrap();
 
         (course.id, kp_id, q_id, chunk_id)
+    }
+
+    #[test]
+    fn agent_sources_require_active_question_links_or_successful_structured_retrieval() {
+        let conn = crate::db::open_memory().unwrap();
+        let (_, kp_id, q_id, linked) = seed_course_kp_question(&conn);
+        let manifest = resolve_learning_manifest("socratic-coach").unwrap();
+        let init = pre_hydrate_session_init(
+            &conn,
+            &manifest,
+            &AgentSessionStartInput {
+                agent_id: manifest.id.clone(),
+                question_id: Some(q_id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let row = agent_session_create(&conn, init.create_input, &manifest.id, "{}").unwrap();
+        let mut state = init.state;
+        // A question can supply valid linked sources even without a pinned KP.
+        state.kp_id = None;
+        let other = course_create(&conn, "Biology", None).unwrap();
+        conn.execute(
+            "INSERT INTO material(id,course_id,kind,title,file_path,sha256,page_count,parse_status,created_at,updated_at)
+             VALUES ('other',?1,'pdf','Other','other.pdf','sha-other',1,'ready',?2,?2)",
+            params![other.id, now_millis()],
+        ).unwrap();
+        conn.execute_batch(
+            "INSERT INTO section(id,material_id,title,level,ord,page_start,page_end)
+             VALUES ('other','other','Other',1,1,1,1);
+             INSERT INTO chunk(id,material_id,section_id,ord,page_start,page_end,text,token_count) VALUES
+               ('foreign','other','other',1,1,1,'Other course',3),
+               ('rag','mat_la_agent','sec_la_agent',2,5,5,'Search result',3),
+               ('ground','mat_la_agent','sec_la_agent',3,6,6,'Other relevant topic',4),
+               ('prose','mat_la_agent','sec_la_agent',4,7,7,'Not retrieved',3);",
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_point_chunk(kp_id,chunk_id,relevance) VALUES (?1,'foreign',1.0)",
+            [&kp_id],
+        )
+        .unwrap();
+        assert!(
+            !hydrate_kp_ground_truth_chunks(&conn, &kp_id)
+                .unwrap()
+                .contains("Other course")
+        );
+        assert_eq!(
+            allowed_agent_chunks(&conn, &row, &state, &[]).unwrap(),
+            std::slice::from_ref(&linked)
+        );
+
+        let mut ids = Vec::new();
+        let mut result = ToolOutput::ok(
+            "Quoted [[cite:prose|p.7]]",
+            Some(json!({"hits":[{"chunkId":"rag"},{"chunkId":"foreign"}],
+                        "chunks":[{"chunkId":"ground"}],"missingChunkIds":["prose"]})),
+        );
+        record_tool_chunks(&mut ids, "log_scaffolding_session", &result);
+        result.is_error = true;
+        record_tool_chunks(&mut ids, "rag_search_scope", &result);
+        assert!(ids.is_empty());
+        result.is_error = false;
+        record_tool_chunks(&mut ids, "rag_search_scope", &result);
+        record_tool_chunks(&mut ids, "get_kp_ground_truth_chunks", &result);
+        let mut allowed = allowed_agent_chunks(&conn, &row, &state, &ids).unwrap();
+        allowed.sort();
+        assert_eq!(allowed, [linked, "ground".into(), "rag".into()]);
+        conn.execute(
+            "UPDATE knowledge_point SET deleted_at = 1 WHERE id = ?1",
+            [&kp_id],
+        )
+        .unwrap();
+        assert!(
+            allowed_agent_chunks(&conn, &row, &state, &[])
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -3545,6 +3791,69 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 4);
     }
 
+    fn pinned_session_fixture(dir: &Path) -> (Arc<AppState>, AgentSessionStartInput) {
+        let conn = open_db(&dir.join("pinned.db")).unwrap();
+        let (_, _, question_id, _) = seed_course_kp_question(&conn);
+        let input = AgentSessionStartInput {
+            agent_id: "socratic-coach".into(),
+            question_id: Some(question_id),
+            provider_id: Some("provider-a".into()),
+            model_id: Some("model-a".into()),
+            resume_existing: Some(true),
+            generate_opening: Some(false),
+            ..Default::default()
+        };
+        (test_state(conn, dir), input)
+    }
+
+    #[tokio::test]
+    async fn pinned_session_auto_resume_requires_the_same_provider_and_model() {
+        let dir = tempdir().unwrap();
+        let (state, input) = pinned_session_fixture(dir.path());
+        let start = |req| agent_session_start(Arc::clone(&state), req);
+        let first = start(input.clone()).await.unwrap().session;
+        let mut other = input.clone();
+        other.model_id = Some("model-b".into());
+        let second = start(other).await.unwrap().session;
+        assert_ne!(second.id, first.id);
+        let mut other = input.clone();
+        other.provider_id = Some("provider-b".into());
+        let third = start(other).await.unwrap().session;
+        assert_ne!(third.id, first.id);
+        assert_ne!(third.id, second.id);
+        assert_eq!(start(input).await.unwrap().session.id, first.id);
+    }
+
+    #[tokio::test]
+    async fn pinned_session_rejects_conflicts_and_partial_targets_without_rebinding() {
+        let dir = tempdir().unwrap();
+        let (state, mut input) = pinned_session_fixture(dir.path());
+        let start = |req| agent_session_start(Arc::clone(&state), req);
+        let first = start(input.clone()).await.unwrap().session;
+        input.session_id = Some(first.id.clone());
+        for (provider_id, model_id) in [
+            (Some("provider-b"), Some("model-a")),
+            (Some("provider-a"), Some("model-b")),
+            (Some("provider-a"), None),
+            (None, Some("model-a")),
+            (Some("  "), Some("model-a")),
+        ] {
+            let request = AgentSessionStartInput {
+                provider_id: provider_id.map(str::to_owned),
+                model_id: model_id.map(str::to_owned),
+                ..input.clone()
+            };
+            assert_eq!(start(request).await.unwrap_err().code, "invalid_input");
+        }
+        assert_eq!(start(input.clone()).await.unwrap().session.id, first.id);
+        input.provider_id = None;
+        input.model_id = None;
+        let resumed = start(input).await.unwrap().session;
+        assert_eq!(resumed.id, first.id);
+        assert_eq!(resumed.provider_id, first.provider_id);
+        assert_eq!(resumed.model_id, first.model_id);
+    }
+
     #[tokio::test]
     async fn retry_after_a_write_reuses_its_result_and_keeps_the_card_limit() {
         let dir = tempdir().unwrap();
@@ -3697,7 +4006,7 @@ mod tests {
                         "choices": [{
                             "message": {
                                 "role": "assistant",
-                                "content": format!("Great intuition on geometric scaling! One gap to remember: SVD works for every rectangular $m \\times n$ matrix [[cite:{chunk_id}|p.4]]. I saved 1 gap flashcard and 1 misconception record.")
+                                "content": format!("Great intuition on geometric scaling! One gap to remember: SVD works for every rectangular $m \\times n$ matrix [[cite:{chunk_id}|p.99]]. Also [cite:invented|p.1]. I saved 1 gap flashcard and 1 misconception record.")
                             },
                             "finish_reason": "stop"
                         }],
@@ -3764,6 +4073,9 @@ mod tests {
         let last_msg = t2.messages.last().unwrap();
         assert_eq!(last_msg.citations.len(), 1);
         assert_eq!(last_msg.citations[0].chunk_id, chunk_id);
+        assert!(last_msg.content.contains(&format!("[[cite:{chunk_id}|p.4]]")));
+        assert!(last_msg.content.contains("(unverified source)"));
+        assert!(!last_msg.content.contains("invented"));
 
         // Verify teachback evidence, flashcards, mistake record, and updated mastery
         {
@@ -4567,7 +4879,7 @@ mod tests {
         };
 
         // Only Main configured -> resolves Main's model cleanly and reports actual fallback role Main
-        let (_pid1, model1, role1, _prov1, cw1) =
+        let (_pid1, model1, role1, _prov1, cw1, _) =
             resolve_agent_provider(&state, &row.session, feynman, &parsed_state).unwrap();
         assert_eq!(role1, ModelRole::Main);
         assert_eq!(model1, "mock-agent-model");
@@ -4600,7 +4912,7 @@ mod tests {
             );
             set_settings(&conn, &app_settings).unwrap();
         }
-        let (_pid2, model2, role2, _prov2, cw2) =
+        let (_pid2, model2, role2, _prov2, cw2, _) =
             resolve_agent_provider(&state, &row.session, feynman, &parsed_state).unwrap();
         assert_eq!(role2, ModelRole::Reasoner);
         assert_eq!(model2, "reasoner-model-v2");

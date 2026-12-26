@@ -42,6 +42,7 @@ Return ONLY valid JSON (no markdown code fences or extra prose) matching this sc
 Generation parameters:
 - Target difficulty: {{ eff_diff }}
 - Question count: {{ count | default(5) }}
+{% if practiceGuidance is defined and practiceGuidance %}- Keep the requested difficulty and quota. {{ practiceGuidance }}{% endif %}
 {% if subjectProfileLabel is defined and subjectProfileLabel %}- Subject profile: {{ subjectProfileLabel }}{% if subjectAutoDetected %} (auto-detected){% endif %}
 - Discipline authoring guidance: {{ subjectGuidance }}{% endif %}
 {% if typeAllocation is defined and typeAllocation | length > 0 %}

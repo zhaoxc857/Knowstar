@@ -31,6 +31,8 @@ import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
+import { MaterialTitle } from "@/components/learning/MaterialTitle";
+import { duplicateMaterialNumbers, materialLabel } from "@/lib/materialLabels";
 import { api, type Material } from "@/lib/ipc";
 import { invalidateAfterMaterialOrCourseMutation } from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
@@ -184,8 +186,10 @@ export function SingleFilePage() {
     });
   }, [kindFilter, materials]);
 
-  const activeMaterial =
-    materials.find((m) => m.id === selectedMaterialId) ?? materials[0] ?? null;
+  const numbers = duplicateMaterialNumbers(materials);
+  const activeMaterial = selectedMaterialId
+    ? materials.find((m) => m.id === selectedMaterialId)
+    : materials[0];
 
   return (
     <div className="min-w-0 space-y-6">
@@ -198,6 +202,7 @@ export function SingleFilePage() {
         onSelectTab={(key) =>
           updateWorkspaceParams({
             tab: key,
+            materialId: selectedMaterialId || (key !== "files" ? activeMaterial?.id : null),
             source: null,
             questionId: null,
             kpId: null,
@@ -474,7 +479,7 @@ export function SingleFilePage() {
                     <CardHeader className="pb-3">
                       <div className="flex flex-wrap items-start justify-between gap-2">
                         <div className="min-w-0 space-y-1">
-                          <CardTitle className="truncate text-base">{m.title}</CardTitle>
+                          <MaterialTitle material={m} number={numbers.get(m.id)} />
                           <div className="flex flex-wrap items-center gap-1.5">
                             <Badge className="uppercase">{m.kind}</Badge>
                             <Badge className="bg-muted">{t(`import.status.${m.parseStatus}`)}</Badge>
@@ -608,12 +613,15 @@ export function SingleFilePage() {
                 <Select
                   id="standalone-material-select"
                   value={activeMaterial?.id ?? ""}
-                  onChange={(e) => updateWorkspaceParams({ materialId: e.target.value })}
+                  onChange={(e) => updateWorkspaceParams({
+                    materialId: e.target.value, source: null, questionId: null, kpId: null,
+                  })}
                   className="max-w-sm"
                 >
+                  {!activeMaterial && <option value="" disabled>{t("courses.chooseAnotherFile")}</option>}
                   {materials.map((m) => (
                     <option key={m.id} value={m.id}>
-                      {m.title}
+                      {materialLabel(m, numbers, t("common.pages", { count: m.pageCount }))}
                     </option>
                   ))}
                 </Select>

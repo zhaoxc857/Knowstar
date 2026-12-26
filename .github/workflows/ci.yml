@@ -48,6 +48,8 @@ jobs:
           enable-cache: true
           python-version: "3.12"
       - run: uv run python tests/e2e/manifest.py
+      - name: Check teaching metrics and textbook fixtures offline
+        run: uv run python -B -m unittest discover -s tests/teaching_eval -v
       - run: uv run --with pytest pytest -c tests/e2e/pytest.ini tests/e2e/contracts -v
       - run: uv run --with pillow python scripts/generate_icons.py --verify
 
@@ -109,6 +111,7 @@ jobs:
           uv run python scripts/fetch-export-bins.py --verify-sha256
           uv run --project sidecar python sidecar/scripts/download_models.py --only bge-m3 --models-dir sidecar/models
           cargo test --workspace --locked -- --test-threads=2
+          cargo test --locked -p knowstar --example teaching_eval --example semantic_eval
       - name: Exercise the Windows cross-layer driver
         if: runner.os == 'Windows'
         run: uv run --with pytest python -m pytest -c tests/e2e/pytest.ini tests/e2e/integration/test_m4_workflows.py -k test_t3_m4_02 -v

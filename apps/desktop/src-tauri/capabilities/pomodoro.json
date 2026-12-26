@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pomodoro",
+  "description": "Allow the frameless focus clock to be moved and closed.",
+  "windows": ["pomodoro"],
+  "permissions": ["core:window:allow-start-dragging", "core:window:allow-close"]
+}

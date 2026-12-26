@@ -1,3 +1,10 @@
+mod guidance;
+mod profile;
+mod root_cause;
+pub(crate) use root_cause::{RootCause, root_cause_summary};
+pub(crate) use profile::LearningProfile;
+pub(crate) use guidance::Guidance;
+use guidance::RecentWork;
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
@@ -26,6 +33,12 @@ pub struct KpMasteryMetric {
     pub open_mistake_count: i64,
     pub due_card_count: i64,
     pub chunk_ids: Vec<String>,
+    pub(crate) guidance: Guidance,
+    pub(crate) profile: LearningProfile,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub(crate) root_causes: Vec<RootCause>,
+    #[serde(skip)]
+    pub(crate) section_ids: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
@@ -93,6 +106,8 @@ fn attempt_recency_weight(now_ms: i64, created_at: i64) -> f64 {
 
 #[derive(Default)]
 struct AttemptAccumulator {
+    recent_work: RecentWork,
+    history: profile::ProfileBuilder,
     count: i64,
     weighted_score_sum: f64,
     weight_sum: f64,
@@ -118,6 +133,7 @@ struct CardAccumulator {
 
 struct KpRawRow {
     id: String,
+    section_id: Option<String>,
     course_id: String,
     title: String,
     summary: String,
@@ -130,6 +146,7 @@ fn compute_raw_kp_mastery_for_ids(
     conn: &Connection,
     kp_ids: &[String],
     now_ms: i64,
+    material_id: Option<&str>,
 ) -> AppResult<HashMap<String, KpMasteryMetric>> {
     let mut unique_ids = Vec::with_capacity(kp_ids.len());
     let mut seen_ids = HashSet::with_capacity(kp_ids.len());
@@ -147,7 +164,7 @@ fn compute_raw_kp_mastery_for_ids(
         let placeholders = vec!["?"; batch.len()].join(", ");
         let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let kp_sql = format!(
-            "SELECT kp.id, kp.course_id, kp.title, kp.summary, kp.difficulty, kp.importance, kp.created_at
+            "SELECT kp.id, kp.course_id, kp.title, kp.summary, kp.difficulty, kp.importance, kp.created_at, kp.section_id
              FROM knowledge_point kp
              JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
@@ -166,6 +183,7 @@ fn compute_raw_kp_mastery_for_ids(
                 difficulty: r.get(4)?,
                 importance: r.get(5)?,
                 created_at: r.get(6)?,
+                section_id: r.get(7)?,
             })
         })?;
         for r in rows {
@@ -189,9 +207,10 @@ fn compute_raw_kp_mastery_for_ids(
                     a.score,
                     a.max_score,
                     a.created_at,
-                    qk.weight
+                    qk.weight, a.rowid, q.rowid, a.is_correct
              FROM question_kp qk
              JOIN question q ON q.id = qk.question_id
+             JOIN knowledge_point target ON target.id = qk.kp_id AND target.course_id = q.course_id
              JOIN course c ON c.id = q.course_id
              LEFT JOIN material qm ON qm.id = q.material_id
              JOIN attempt a ON a.question_id = q.id
@@ -210,10 +229,23 @@ fn compute_raw_kp_mastery_for_ids(
                 r.get::<_, f64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, Option<f64>>(5)?.unwrap_or(1.0),
+                r.get::<_, i64>(6)?,
+                r.get::<_, i64>(7)?,
+                r.get::<_, bool>(8)?,
             ))
         })?;
         for row in rows {
-            let (kp_id, difficulty, score, max_score, created_at, qk_weight) = row?;
+            let (
+                kp_id,
+                difficulty,
+                score,
+                max_score,
+                created_at,
+                qk_weight,
+                rowid,
+                question,
+                correct,
+            ) = row?;
             let norm_score = if max_score > 0.0 {
                 (score / max_score).clamp(0.0, 1.0)
             } else {
@@ -229,6 +261,16 @@ fn compute_raw_kp_mastery_for_ids(
             let w = recency_w * diff_w * kp_w;
 
             let entry = attempt_stats.entry(kp_id).or_default();
+            entry
+                .recent_work
+                .attempt(now_ms, (created_at, rowid), question, correct);
+            entry.history.attempt(
+                now_ms,
+                (created_at, rowid),
+                question,
+                correct,
+                diff_w >= 1.0,
+            );
             entry.count += 1;
             entry.weighted_score_sum += norm_score * w;
             entry.weight_sum += w;
@@ -285,6 +327,8 @@ fn compute_raw_kp_mastery_for_ids(
         }
     }
 
+    profile::add_retention(conn, &active_kp_ids, now_ms, &mut attempt_stats)?;
+
     let mut mistake_stats: HashMap<String, (i64, f64)> = HashMap::new();
     for batch in active_kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
         let kp_placeholders = (1..=batch.len())
@@ -293,27 +337,39 @@ fn compute_raw_kp_mastery_for_ids(
             .join(", ");
         let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let sql = format!(
-            "SELECT DISTINCT kp_id, id, updated_at FROM (
-                SELECT m.kp_id AS kp_id, m.id AS id, m.updated_at AS updated_at
+            "SELECT DISTINCT kp_id, id, updated_at, question, category, entry_id FROM (
+                SELECT m.kp_id AS kp_id, m.id AS id, m.updated_at AS updated_at,
+                       q_raw.rowid AS question,
+                       CASE WHEN q_raw.deleted_at IS NULL THEN m.rowid END AS entry_id,
+                       CASE WHEN q_raw.deleted_at IS NULL AND (length(trim(m.diagnosis)) > 0 OR length(trim(m.error_reason)) > 0)
+                            THEN m.error_type END AS category
                 FROM mistake m
+                JOIN knowledge_point target ON target.id = m.kp_id AND target.course_id = m.course_id
                 JOIN course c ON c.id = m.course_id
                 LEFT JOIN question q_raw ON q_raw.id = m.question_id
                 LEFT JOIN material qm ON qm.id = q_raw.material_id
                 WHERE m.kp_id IN ({kp_placeholders})
+                  AND (q_raw.id IS NULL OR q_raw.course_id = m.course_id)
                   AND m.deleted_at IS NULL
                   AND c.deleted_at IS NULL
                   AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
                   AND m.status != 'resolved'
                 UNION
-                SELECT qk.kp_id AS kp_id, m.id AS id, m.updated_at AS updated_at
+                SELECT qk.kp_id AS kp_id, m.id AS id, m.updated_at AS updated_at,
+                       q_raw.rowid AS question,
+                       CASE WHEN q_raw.deleted_at IS NULL THEN m.rowid END AS entry_id,
+                       CASE WHEN q_raw.deleted_at IS NULL AND (length(trim(m.diagnosis)) > 0 OR length(trim(m.error_reason)) > 0)
+                            THEN m.error_type END AS category
                 FROM mistake m
                 JOIN course c ON c.id = m.course_id
                 JOIN question_kp qk ON qk.question_id = m.question_id
+                JOIN knowledge_point target ON target.id = qk.kp_id AND target.course_id = m.course_id
                 LEFT JOIN knowledge_point kp_raw ON kp_raw.id = m.kp_id
                 LEFT JOIN material km ON km.id = kp_raw.material_id
                 LEFT JOIN question q_raw ON q_raw.id = m.question_id
                 LEFT JOIN material qm ON qm.id = q_raw.material_id
                 WHERE qk.kp_id IN ({kp_placeholders})
+                  AND q_raw.course_id = m.course_id
                   AND m.question_id IS NOT NULL
                   AND m.deleted_at IS NULL
                   AND c.deleted_at IS NULL
@@ -324,10 +380,25 @@ fn compute_raw_kp_mastery_for_ids(
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(2)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
+            ))
         })?;
         for row in rows {
-            let (kp_id, updated_at) = row?;
+            let (kp_id, updated_at, question, category, entry) = row?;
+            if let Some(entry) = entry
+                && updated_at <= now_ms
+            {
+                attempt_stats
+                    .entry(kp_id.clone())
+                    .or_default()
+                    .history
+                    .mistake(question, entry, category.as_deref(), updated_at);
+            }
             let days_since = ((now_ms - updated_at).max(0) as f64) / 86_400_000.0;
             let recency = (-days_since / 7.0).exp();
             let entry = mistake_stats.entry(kp_id).or_insert((0, 0.0));
@@ -342,16 +413,7 @@ fn compute_raw_kp_mastery_for_ids(
     for batch in active_kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
         let placeholders = vec!["?"; batch.len()].join(", ");
         let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
-        let sql = format!(
-            "SELECT le.kp_id,
-                    le.source_kind,
-                    le.score,
-                    le.difficulty_weight,
-                    le.hints_used,
-                    le.created_at
-             FROM learning_evidence le
-             WHERE le.kp_id IN ({placeholders})"
-        );
+        let sql = profile::evidence_query(&placeholders, now_ms);
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| {
             Ok((
@@ -361,13 +423,40 @@ fn compute_raw_kp_mastery_for_ids(
                 r.get::<_, f64>(3)?,
                 r.get::<_, i64>(4)?,
                 r.get::<_, i64>(5)?,
+                r.get::<_, i64>(6)?,
+                profile::EvidenceContext {
+                    valid: r.get(7)?,
+                    question: r.get(8)?,
+                    session: r.get(9)?,
+                },
             ))
         })?;
         for row in rows {
-            let (kp_id, source_raw, score, difficulty_weight, hints_used, created_at) = row?;
+            let (
+                kp_id,
+                source_raw,
+                score,
+                difficulty_weight,
+                hints_used,
+                created_at,
+                rowid,
+                context,
+            ) = row?;
             let Ok(source_kind) = LearningEvidenceSource::from_db(&source_raw) else {
                 continue;
             };
+            let item = attempt_stats.entry(kp_id.clone()).or_default();
+            item.recent_work
+                .exercise(now_ms, (created_at, rowid), hints_used);
+            item.history
+                .exercise(now_ms, source_kind, created_at, hints_used, score);
+            item.history.observe_context(
+                now_ms,
+                source_kind,
+                (created_at, rowid),
+                hints_used,
+                context,
+            );
             let eff_score = effective_evidence_score(source_kind, score, hints_used);
             let recency_w = attempt_recency_weight(now_ms, created_at);
             let source_w = evidence_source_weight(source_kind);
@@ -388,25 +477,40 @@ fn compute_raw_kp_mastery_for_ids(
         }
     }
 
+    let mut sections_by_kp: HashMap<String, HashSet<String>> = HashMap::new();
     let mut chunk_map: HashMap<String, Vec<String>> = HashMap::new();
     for batch in active_kp_ids.chunks(SQLITE_IN_BATCH_SIZE) {
         let placeholders = vec!["?"; batch.len()].join(", ");
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let mut bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
+        let file_filter = if let Some(mid) = material_id {
+            bind.push(SqlValue::Text(mid.to_string()));
+            "AND c.material_id = ?"
+        } else {
+            ""
+        };
         let sql = format!(
-            "SELECT kpc.kp_id, kpc.chunk_id
+            "SELECT kpc.kp_id, kpc.chunk_id, c.section_id
              FROM knowledge_point_chunk kpc
              JOIN chunk c ON c.id = kpc.chunk_id
              JOIN material cm ON cm.id = c.material_id
              WHERE kpc.kp_id IN ({placeholders})
                AND cm.deleted_at IS NULL
+               {file_filter}
              ORDER BY c.ord ASC"
         );
         let mut stmt = conn.prepare(&sql)?;
         let rows = stmt.query_map(params_from_iter(bind), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+            ))
         })?;
         for row in rows {
-            let (kp_id, chunk_id) = row?;
+            let (kp_id, chunk_id, section_id) = row?;
+            if let Some(id) = section_id {
+                sections_by_kp.entry(kp_id.clone()).or_default().insert(id);
+            }
             let list = chunk_map.entry(kp_id).or_default();
             if !list.contains(&chunk_id) {
                 list.push(chunk_id);
@@ -503,12 +607,28 @@ fn compute_raw_kp_mastery_for_ids(
         };
 
         let mastery_score = (base_score - mistake_penalty).clamp(0.0, 1.0);
+        let stats = attempt_stats.remove(&kp.id).unwrap_or_default();
+        let profile = stats.history.finish();
+        let guidance = stats.recent_work.decide(
+            now_ms,
+            open_mistake_count,
+            reviewed_card_count,
+            due_card_count,
+        );
         let mastery_pct = (mastery_score * 100.0).round() as i64;
         let tier = tier_for_score(mastery_score).to_string();
 
         out.insert(
             kp.id.clone(),
             KpMasteryMetric {
+                guidance,
+                profile,
+                root_causes: Vec::new(),
+                // Some imported topics are connected only through their source chunks.
+                section_ids: match kp.section_id {
+                    Some(id) => HashSet::from([id]),
+                    None => sections_by_kp.remove(&kp.id).unwrap_or_default(),
+                },
                 kp_id: kp.id.clone(),
                 course_id: kp.course_id,
                 title: kp.title,
@@ -535,7 +655,16 @@ pub fn compute_kp_mastery_for_ids(
     kp_ids: &[String],
     now_ms: i64,
 ) -> AppResult<HashMap<String, KpMasteryMetric>> {
-    let mut out = compute_raw_kp_mastery_for_ids(conn, kp_ids, now_ms)?;
+    compute_scoped_mastery(conn, kp_ids, now_ms, None)
+}
+
+fn compute_scoped_mastery(
+    conn: &Connection,
+    kp_ids: &[String],
+    now_ms: i64,
+    material_id: Option<&str>,
+) -> AppResult<HashMap<String, KpMasteryMetric>> {
+    let mut out = compute_raw_kp_mastery_for_ids(conn, kp_ids, now_ms, material_id)?;
     if out.is_empty() {
         return Ok(out);
     }
@@ -543,43 +672,33 @@ pub fn compute_kp_mastery_for_ids(
     // Prerequisite gating cap: query active direct prerequisites for all computed KPs.
     // If any direct prerequisite is weak (raw score < 0.45), cap dependent KP below mastered.
     let active_ids: Vec<String> = out.keys().cloned().collect();
-    let mut prereq_map: HashMap<String, Vec<String>> = HashMap::new();
-    let mut missing_prereq_ids: Vec<String> = Vec::new();
-    let mut seen_missing: HashSet<String> = HashSet::new();
-    for batch in active_ids.chunks(SQLITE_IN_BATCH_SIZE) {
-        let placeholders = vec!["?"; batch.len()].join(", ");
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
-        let prereq_sql = format!(
-            "SELECT kpp.kp_id, kpp.prereq_kp_id
-             FROM knowledge_point_prereq kpp
-             JOIN knowledge_point pkp ON pkp.id = kpp.prereq_kp_id
-             JOIN course pc ON pc.id = pkp.course_id
-             LEFT JOIN material pm ON pm.id = pkp.material_id
-             WHERE kpp.kp_id IN ({placeholders})
-               AND kpp.prereq_kp_id != kpp.kp_id
-               AND pkp.deleted_at IS NULL
-               AND pc.deleted_at IS NULL
-               AND (pkp.material_id IS NULL OR pm.deleted_at IS NULL)"
-        );
-        let mut stmt = conn.prepare(&prereq_sql)?;
-        let rows = stmt.query_map(params_from_iter(bind), |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        })?;
-        for row in rows {
-            let (kp_id, prereq_id) = row?;
-            if !out.contains_key(&prereq_id) && seen_missing.insert(prereq_id.clone()) {
-                missing_prereq_ids.push(prereq_id.clone());
-            }
-            prereq_map.entry(kp_id).or_default().push(prereq_id);
-        }
+    let mut prereq_map = root_cause::links(conn, &active_ids, false)?;
+    // For a document snapshot, the input already contains every local topic.
+    // Do not let a prerequisite in a different file affect mastery or diagnosis.
+    if material_id.is_some() {
+        prereq_map.retain(|_, ids| {
+            ids.retain(|id| out.contains_key(id));
+            !ids.is_empty()
+        });
     }
-
     if !prereq_map.is_empty() {
-        let external_prereq_metrics = if missing_prereq_ids.is_empty() {
-            HashMap::new()
-        } else {
-            compute_raw_kp_mastery_for_ids(conn, &missing_prereq_ids, now_ms)?
-        };
+        let missing_prereq_ids: Vec<_> = prereq_map
+            .values()
+            .flatten()
+            .filter(|id| !out.contains_key(*id))
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .cloned()
+            .collect();
+        let mut external_prereq_metrics =
+            compute_raw_kp_mastery_for_ids(conn, &missing_prereq_ids, now_ms, material_id)?;
+        root_cause::attach(
+            conn,
+            &mut out,
+            &mut prereq_map,
+            &mut external_prereq_metrics,
+            now_ms,
+        )?;
 
         // Snapshot weak status before applying any caps (capping never creates a weak KP,
         // so weak membership is invariant to prerequisite gating).
@@ -676,7 +795,7 @@ pub fn knowledge_graph_get_scoped(
     }
 
     let now = now_millis();
-    let metrics = compute_kp_mastery_for_ids(conn, &kp_ids, now)?;
+    let metrics = compute_scoped_mastery(conn, &kp_ids, now, m_opt)?;
     let kp_set: HashSet<String> = kp_ids.iter().cloned().collect();
 
     let mut nodes = Vec::with_capacity(kp_ids.len());
@@ -753,6 +872,20 @@ pub fn knowledge_graph_get(conn: &Connection, course_id: &str) -> AppResult<Know
     knowledge_graph_get_scoped(conn, Some(trimmed), None, None)
 }
 
+/// One file ID parameter. Older, unassigned topics need a source chunk from
+/// this file. A direct assignment to a different file always takes priority.
+pub(crate) const MATERIAL_KP_IDS_SQL: &str = "
+    SELECT kp.id
+    FROM knowledge_point kp
+    JOIN course c ON c.id = kp.course_id
+    JOIN material km ON km.id = ? AND km.course_id = kp.course_id
+    WHERE (kp.material_id = km.id OR (kp.material_id IS NULL AND EXISTS (
+        SELECT 1 FROM knowledge_point_chunk kpc
+        JOIN chunk ch ON ch.id = kpc.chunk_id
+        WHERE kpc.kp_id = kp.id AND ch.material_id = km.id
+    )))
+      AND kp.deleted_at IS NULL AND c.deleted_at IS NULL AND km.deleted_at IS NULL";
+
 pub fn collect_scoped_kp_ids(
     conn: &Connection,
     course_id: Option<&str>,
@@ -763,17 +896,9 @@ pub fn collect_scoped_kp_ids(
     let mut seen = HashSet::new();
 
     if let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut stmt = conn.prepare(
-            "SELECT kp.id
-             FROM knowledge_point kp
-             JOIN course c ON c.id = kp.course_id
-             JOIN material km ON km.id = kp.material_id
-             WHERE kp.material_id = ?1
-               AND kp.deleted_at IS NULL
-               AND c.deleted_at IS NULL
-               AND km.deleted_at IS NULL
-             ORDER BY kp.created_at ASC, kp.id ASC",
-        )?;
+        let mut stmt = conn.prepare(&format!(
+            "{MATERIAL_KP_IDS_SQL} ORDER BY kp.created_at ASC, kp.id ASC"
+        ))?;
         for row in stmt.query_map([mid], |r| r.get::<_, String>(0))? {
             let id = row?;
             if seen.insert(id.clone()) {
@@ -851,15 +976,16 @@ pub fn build_mastery_summary_sorted(
     plan_id: Option<&str>,
 ) -> AppResult<Vec<KpMasteryMetric>> {
     let kp_ids = collect_scoped_kp_ids(conn, course_id, material_id, plan_id)?;
-    let metrics = compute_kp_mastery_for_ids(conn, &kp_ids, now_millis())?;
+    let metrics = compute_scoped_mastery(conn, &kp_ids, now_millis(), material_id)?;
     let mut list: Vec<KpMasteryMetric> = metrics.into_values().collect();
     list.sort_by(|a, b| {
-        a.mastery_score
-            .partial_cmp(&b.mastery_score)
-            .unwrap_or(std::cmp::Ordering::Equal)
+        a.study_priority()
+            .cmp(&b.study_priority())
+            .then_with(|| a.mastery_score.total_cmp(&b.mastery_score))
             .then_with(|| b.open_mistake_count.cmp(&a.open_mistake_count))
             .then_with(|| b.importance.cmp(&a.importance))
             .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.kp_id.cmp(&b.kp_id))
     });
     Ok(list)
 }
@@ -1283,6 +1409,12 @@ mod tests {
         assert!(!metrics.contains_key("kp_c1_null"));
         let c2_metric = metrics.get("kp_c2_null").unwrap();
         assert_eq!(c2_metric.chunk_ids, vec!["ch_act".to_string()]);
+        assert_eq!(c2_metric.section_ids, HashSet::from(["s_act".to_string()]));
+        assert_eq!(
+            collect_scoped_kp_ids(&conn, None, Some("m_c2_act"), None).unwrap(),
+            vec!["kp_c2_null"]
+        );
+        assert!(collect_scoped_kp_ids(&conn, None, Some("m_c2_del"), None).unwrap().is_empty());
     }
 
     #[test]

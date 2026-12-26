@@ -11,6 +11,8 @@ import i18n from "@/i18n";
 import { api, type ImportEvent, type Material } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 import { MaterialImportPanel } from "./MaterialImportPanel";
+import { TaskDrawer } from "./TaskDrawer";
+import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
 const SAMPLE_MAT: Material = {
   id: "mat_imported",
@@ -31,10 +33,89 @@ const SAMPLE_MAT: Material = {
 
 describe("MaterialImportPanel", () => {
   afterEach(async () => {
+    useTaskDrawerStore.getState().closeDrawer();
     vi.restoreAllMocks();
     await act(async () => {
       await i18n.changeLanguage("zh-CN");
     });
+  });
+
+  it("clears a mounted panel's error and shows the result when retried from Tasks", async () => {
+    vi.spyOn(api, "taskList").mockResolvedValue([]);
+    vi.spyOn(api, "materialScanPaths").mockResolvedValue(["A.pdf"]);
+    const submit = vi.spyOn(api, "materialImport")
+      .mockRejectedValueOnce(new Error("Original import failed"))
+      .mockResolvedValue(SAMPLE_MAT);
+    const onComplete = vi.fn();
+    renderWithProviders(<>
+      <MaterialImportPanel courseId="c1" onBatchComplete={onComplete} />
+      <TaskDrawer />
+    </>);
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "A.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    expect(await screen.findByTestId("import-error")).toHaveTextContent("Original import failed");
+    act(() => useTaskDrawerStore.getState().openDrawer());
+    fireEvent.click(await screen.findByRole("button", { name: /重试失败文件/ }));
+    expect(await screen.findByTestId("import-ready")).toHaveTextContent(SAMPLE_MAT.title);
+    expect(screen.queryByTestId("import-error")).toBeNull();
+    expect(screen.getByLabelText("文件路径")).toHaveValue("");
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(onComplete).toHaveBeenCalledWith([SAMPLE_MAT]);
+  });
+
+  it("continues importing after an observer throws or rejects without misreporting a failed file", async () => {
+    vi.spyOn(api, "taskList").mockResolvedValue([]);
+    vi.spyOn(api, "materialScanPaths").mockResolvedValue(["A.pdf", "B.pdf"]);
+    const submit = vi.spyOn(api, "materialImport").mockResolvedValue(SAMPLE_MAT);
+    const failure = new Error("Panel failed");
+    const completionFailure = new Error("Completion failed");
+    const observer = vi.fn(() => { throw failure; });
+    const onComplete = vi.fn().mockRejectedValue(completionFailure);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    renderWithProviders(<>
+      <MaterialImportPanel courseId="c1" onImported={observer} onBatchComplete={onComplete} />
+      <TaskDrawer />
+    </>);
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "A.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
+    expect(observer).toHaveBeenCalledTimes(2);
+    act(() => useTaskDrawerStore.getState().openDrawer());
+    await screen.findByTestId("import-task-list");
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(logged).toHaveBeenCalledWith("Material import observer failed", failure);
+    expect(logged).toHaveBeenCalledWith("Material import observer failed", completionFailure);
+    expect(screen.queryByRole("button", { name: /重试失败文件/ })).toBeNull();
+    expect(screen.queryByTestId("import-error")).toBeNull();
+  });
+
+  it("keeps the original course and queued files across navigation; retries only failed files from Tasks", async () => {
+    let finish!: (m: Material) => void;
+    vi.spyOn(api, "taskList").mockResolvedValue([]);
+    vi.spyOn(api, "materialScanPaths").mockResolvedValue(["A.pdf", "B.pdf", "C.pdf"]);
+    const submit = vi.spyOn(api, "materialImport")
+      .mockImplementationOnce(() => new Promise<Material>((resolve) => { finish = resolve; }))
+      .mockRejectedValueOnce(new Error("Cannot open B"))
+      .mockResolvedValue({ ...SAMPLE_MAT, id: "C" });
+    const { rerender } = renderWithProviders(<MaterialImportPanel courseId="c1" />);
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "A.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    rerender(<MaterialImportPanel courseId="c2" />);
+    expect(screen.queryByTestId("import-batch-progress")).not.toBeInTheDocument();
+    rerender(<MaterialImportPanel courseId="c1" />);
+    expect(screen.getByTestId("import-batch-progress")).toHaveTextContent("A.pdf");
+    rerender(<TaskDrawer />);
+    act(() => useTaskDrawerStore.getState().openDrawer());
+    await screen.findByTestId("import-task-list");
+    await act(async () => { finish(SAMPLE_MAT); });
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(3));
+    fireEvent.click(await screen.findByRole("button", { name: /重试失败文件/ }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(4));
+    expect(submit.mock.calls.map(([input]) => [input.courseId, input.path])).toEqual([
+      ["c1", "A.pdf"], ["c1", "B.pdf"], ["c1", "C.pdf"], ["c1", "B.pdf"],
+    ]);
+    await waitFor(() => expect(screen.queryByRole("button", { name: /重试失败文件/ })).toBeNull());
   });
 
   it("displays ImportEvent progress, deduplicated banner, and ready state", async () => {
@@ -74,6 +155,31 @@ describe("MaterialImportPanel", () => {
       resolveImport(SAMPLE_MAT);
     });
     await waitFor(() => expect(screen.queryByTestId("import-progress")).not.toBeInTheDocument());
+  });
+
+  it("serializes different courses and keeps their original destinations and vision settings", async () => {
+    let finishFirst!: (m: Material) => void;
+    vi.spyOn(api, "materialScanPaths").mockImplementation(async (paths) => paths);
+    const submit = vi.spyOn(api, "materialImport")
+      .mockImplementationOnce(() => new Promise<Material>((resolve) => { finishFirst = resolve; }))
+      .mockResolvedValueOnce({ ...SAMPLE_MAT, courseId: "c2", id: "m2" });
+    const { rerender } = renderWithProviders(<MaterialImportPanel key="c1" courseId="c1" />);
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "A.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
+    rerender(<MaterialImportPanel key="c2" courseId="c2" />);
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "B.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await screen.findByText(/已加入队列/);
+    expect(submit).toHaveBeenCalledTimes(1);
+    rerender(<div>Another route</div>);
+    await act(async () => { finishFirst(SAMPLE_MAT); });
+    await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
+    expect(submit.mock.calls.map(([input]) => input)).toEqual([
+      { courseId: "c1", path: "A.pdf", enableVision: false },
+      { courseId: "c2", path: "B.pdf", enableVision: true },
+    ]);
   });
 
   it("localizes Rust/sidecar 'parse' stage in both zh-CN and en-US", async () => {

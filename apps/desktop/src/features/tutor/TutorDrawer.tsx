@@ -6,7 +6,6 @@ import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
 import { ConfirmModal } from "@/components/ConfirmModal";
-import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
@@ -21,6 +20,7 @@ import {
 import { useUiStyleStore } from "@/stores/uiStyleStore";
 import { AgentMemoryModal } from "@/components/AgentMemoryModal";
 import { TutorChatPane, type QuickPromptItem } from "./TutorChatPane";
+import { useTutorModel } from "./useTutorModel";
 import {
   toAddonSelectorScopeKind,
   useDeleteTutorSessionMutation,
@@ -266,9 +266,9 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     return items;
   }, [context.artifactId, context.materialId, context.mistakeId, context.page, context.selectionText, t]);
 
+  const selection = useTutorModel(effectiveSessionId, scopeKey, settingsQuery.data?.roles.main);
+  const mainModel = selection.model;
   if (!isOpen) return null;
-
-  const mainModel = settingsQuery.data?.roles.main;
   const activeSession =
     sessionDetailQuery.data?.session ??
     matchingSessions.find((s) => s.id === effectiveSessionId) ??
@@ -305,6 +305,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
         if (!stillCurrent()) return false;
         targetSessionId = created.id;
+        selection.onCreated(created.id);
         setIsNewDraft(false);
         selectSession(created.id);
       } catch (err) {
@@ -347,6 +348,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   }
 
   function handleNewChat() {
+    selection.resetDraft();
     creatingSession.current = null;
     stream.resetStream();
     setIsNewDraft(true);
@@ -563,6 +565,9 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         lastUsage={stream.lastUsage}
         hasModel={Boolean(mainModel)}
         modelLabel={mainModel?.model ?? null}
+        modelProviderId={mainModel?.providerId}
+        modelPinned={selection.pinned}
+        onModelChange={selection.choose}
         emptyDesc={context.scopeType === "global" ? t("tutor.globalDesc") : undefined}
         quickPrompts={quickPrompts}
         smartSkillMode={smartSkillMode}
@@ -574,15 +579,11 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         onCancel={stream.cancelStream}
         onNavigateCitation={handleNavigateCitation}
         onBeforeNavigateSettings={closeTutor}
-        composerExtra={
-          <SkillAddonSelector
-            stage="tutor"
-            scopeKind={toAddonSelectorScopeKind(context.scopeType)}
-            selectedIds={addonSkillIds}
-            onChange={setAddonSkillIds}
-            compact
-          />
-        }
+        skills={{
+          scopeKind: toAddonSelectorScopeKind(context.scopeType),
+          selectedIds: addonSkillIds,
+          onChange: setAddonSkillIds,
+        }}
       />
 
       <ConfirmModal

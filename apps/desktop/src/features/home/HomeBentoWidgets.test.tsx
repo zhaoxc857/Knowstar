@@ -4,12 +4,15 @@ import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-libra
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HomeBentoWidgets } from "@/features/home/HomeBentoWidgets";
+import { PomodoroMini } from "@/features/pomodoro/PomodoroMini";
+import { hidePomodoroWindow, showPomodoroWindow } from "@/features/pomodoro/pomodoroWindow";
 import {
   completeExpiredPomodoroIfNeeded,
   computeFocusStreak,
   FOCUS_TELEMETRY_STORAGE_KEY,
   getFocusTelemetrySnapshot,
   parseFocusTelemetryState,
+  POMODORO_STORAGE_KEY,
   recordFocusSessionCompletion,
   selectPomodoroPreset,
   startPausePomodoro,
@@ -17,6 +20,11 @@ import {
 } from "@/stores/uiStyleStore";
 import type { PlanDailyTaskView } from "@/lib/ipc";
 import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
+
+vi.mock("@/features/pomodoro/pomodoroWindow", () => ({
+  showPomodoroWindow: vi.fn(async () => {}),
+  hidePomodoroWindow: vi.fn(async () => {}),
+}));
 
 function baseProps() {
   return {
@@ -42,10 +50,50 @@ describe("HomeBentoWidgets Pomodoro focus telemetry closure", () => {
     clearMocks();
     vi.useRealTimers();
     vi.restoreAllMocks();
+    vi.clearAllMocks();
     window.localStorage.removeItem(UI_STYLE_STORAGE_KEY);
+    window.localStorage.removeItem(POMODORO_STORAGE_KEY);
     window.localStorage.removeItem(FOCUS_TELEMETRY_STORAGE_KEY);
     delete document.documentElement.dataset.widgetStyle;
     delete document.documentElement.dataset.chromeLayout;
+  });
+
+  it("opens on a fresh focus session, never on resume, and mirrors both timer controls", () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(new Date(2026, 11, 13, 14));
+    renderWithProviders(<HomeBentoWidgets {...baseProps()} />);
+    expect(showPomodoroWindow).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("pomodoro-start-pause-btn"));
+    expect(showPomodoroWindow).toHaveBeenCalledTimes(1);
+    const mini = renderWithProviders(<PomodoroMini />);
+    act(() => { vi.advanceTimersByTime(30_000); });
+    expect(screen.getByTestId("pomodoro-mini-countdown")).toHaveTextContent("24:30");
+    fireEvent.click(screen.getByTestId("pomodoro-mini-start-pause-btn"));
+    expect(screen.getByTestId("pomodoro-start-pause-btn")).toHaveTextContent("继续");
+    fireEvent.click(screen.getByTestId("pomodoro-mini-hide"));
+    expect(hidePomodoroWindow).toHaveBeenCalledTimes(1);
+    mini.unmount();
+    fireEvent.click(screen.getByTestId("pomodoro-start-pause-btn"));
+    act(() => { vi.advanceTimersByTime(15_000); });
+    expect(showPomodoroWindow).toHaveBeenCalledTimes(1);
+    expect(screen.getByTestId("pomodoro-countdown")).toHaveTextContent("24:15");
+    fireEvent.click(screen.getByTestId("pomodoro-show-mini"));
+    expect(showPomodoroWindow).toHaveBeenCalledTimes(2);
+    renderWithProviders(<PomodoroMini />);
+    expect(screen.getByTestId("pomodoro-mini-countdown")).toHaveTextContent("24:15");
+    fireEvent.click(screen.getByTestId("pomodoro-mini-reset-btn"));
+    expect(screen.getByTestId("pomodoro-countdown")).toHaveTextContent("25:00");
+    fireEvent.click(screen.getByTestId("pomodoro-mini-break"));
+    expect(screen.getByTestId("pomodoro-countdown")).toHaveTextContent("05:00");
+    fireEvent.click(screen.getByTestId("pomodoro-start-pause-btn"));
+    act(() => { vi.advanceTimersByTime(300_000); });
+    expect(screen.getByTestId("pomodoro-mini-countdown")).toHaveTextContent("00:00");
+    expect(screen.getByTestId("pomodoro-start-pause-btn")).toHaveTextContent("开始专注");
+    expect(screen.queryByTestId("pomodoro-completion-banner")).toBeNull();
+    expect(showPomodoroWindow).toHaveBeenCalledTimes(2);
+    fireEvent.click(screen.getByTestId("pomodoro-start-pause-btn"));
+    expect(showPomodoroWindow).toHaveBeenCalledTimes(3);
+    expect(screen.getByTestId("pomodoro-mini-countdown")).toHaveTextContent("25:00");
   });
 
   it("computes consecutive focus streaks and recovers cleanly from corrupt telemetry JSON", () => {

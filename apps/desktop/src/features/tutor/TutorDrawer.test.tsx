@@ -198,6 +198,37 @@ describe("TutorDrawer", () => {
     expect(screen.getByRole("textbox")).toHaveValue("for the first session");
   });
 
+  it("can choose a model without a default, keeping the override local to the created chat", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue({ ...SETTINGS_WITH_MAIN, roles: {} });
+    vi.spyOn(api, "providersList").mockResolvedValue([{
+      id: "desktop", name: "Local", kind: "local", baseUrl: "http://localhost", hasKey: false,
+      models: [{ id: "local-model", caps: { vision: false, json: false, tools: true, reasoning: false } }],
+    }]);
+    const session = { id: "drawer-choice", title: "New chat", scopeType: "global" } as TutorSession;
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    vi.spyOn(api, "tutorSessionCreate").mockResolvedValue(session);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session, messages: [] });
+    const send = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "stream-drawer", userMessageId: "user", assistantMessageId: "assistant",
+    });
+    useTutorDrawerStore.getState().openTutor({ scopeType: "global" });
+    renderWithProviders(<TutorDrawer />);
+    const field = await screen.findByRole("textbox");
+    fireEvent.change(field, { target: { value: "/model" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: /local-model/ }));
+    expect(screen.getByTestId("tutor-model-trigger")).toHaveTextContent("local-model");
+    fireEvent.change(field, { target: { value: "Can you explain this?" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      providerId: "desktop", modelId: "local-model", sessionId: "drawer-choice",
+    })));
+    expect(screen.getByTestId("tutor-model-trigger")).toHaveTextContent("local-model");
+    fireEvent.change(screen.getByTestId("tutor-session-select"), { target: { value: "" } });
+    expect(screen.getByTestId("tutor-model-trigger")).not.toHaveTextContent("local-model");
+    localStorage.removeItem("knowstar.tutorModel.drawer-choice");
+  });
+
   it("limits retrieval to the reader page only for the explicit page summary action", async () => {
     vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
     vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
@@ -968,12 +999,13 @@ describe("TutorDrawer", () => {
     useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: "sess_smart" });
     renderWithProviders(<TutorDrawer />);
 
-    const toggle = await screen.findByTestId("smart-skill-toggle");
-    expect(toggle).not.toBeChecked();
-    fireEvent.click(toggle);
-    expect(toggle).toBeChecked();
-
     const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    expect(screen.queryByTestId("smart-skill-toggle")).toBeNull();
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
+    fireEvent.change(input, { target: { value: "/smart" } });
+    fireEvent.click(await screen.findByTestId("smart-skill-toggle"));
+    expect(screen.getByTestId("smart-skill-chip")).toBeInTheDocument();
+    expect(input).toHaveValue("");
     await screen.findByText("deepseek-chat");
     fireEvent.change(input, { target: { value: "Summarize using smart skills" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
@@ -1061,8 +1093,8 @@ describe("TutorDrawer", () => {
     useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: session.id });
     renderWithProviders(<TutorDrawer />);
 
-    const toggle = await screen.findByTestId("smart-skill-toggle");
-    expect(toggle).not.toBeChecked();
+    expect(screen.queryByTestId("smart-skill-toggle")).toBeNull();
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
 
     const badge = await screen.findByTestId("auto-selected-skills-badge");
     expect(badge).toHaveTextContent("community.brainstorming");
@@ -1231,9 +1263,11 @@ describe("TutorDrawer", () => {
     });
     renderWithProviders(<TutorDrawer />);
 
-    const chip = await screen.findByTestId("skill-addon-chip-community.obsidian-markdown");
-    fireEvent.click(chip);
-    expect(chip).toHaveAttribute("aria-pressed", "true");
+    const composer = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    fireEvent.change(composer, { target: { value: "/obsidian" } });
+    fireEvent.click(await screen.findByTestId("tutor-skill-community.obsidian-markdown"));
+    expect(screen.getByTestId("skill-addon-chip-community.obsidian-markdown")).toBeInTheDocument();
+    expect(composer).toHaveValue("");
 
     // Switch drawer context to Course B
     act(() => {
@@ -1341,14 +1375,14 @@ describe("TutorDrawer", () => {
       </QueryClientProvider>,
     );
 
-    const toggle = (await screen.findByTestId("smart-skill-toggle")) as HTMLInputElement;
-    expect(toggle.checked).toBe(true);
+    const chip = await screen.findByTestId("smart-skill-chip");
+    expect(chip).toBeVisible();
     expect(useTutorDrawerStore.getState().smartSkillMode).toBe(true);
 
     // Toggling inside TutorDrawer updates store & localStorage without firing any CustomEvent
     dispatchSpy.mockClear();
-    fireEvent.click(toggle);
-    expect(toggle.checked).toBe(false);
+    fireEvent.click(chip);
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
     expect(useTutorDrawerStore.getState().smartSkillMode).toBe(false);
     expect(window.localStorage.getItem("knowstar.smartSkillMode")).toBe("false");
     expect(
@@ -1361,7 +1395,7 @@ describe("TutorDrawer", () => {
     act(() => {
       useTutorDrawerStore.getState().setSmartSkillMode(true);
     });
-    expect(toggle.checked).toBe(true);
+    expect(screen.getByTestId("smart-skill-chip")).toBeVisible();
 
     // Cross-window StorageEvent hydrates store reactively
     act(() => {
@@ -1370,7 +1404,7 @@ describe("TutorDrawer", () => {
         new StorageEvent("storage", { key: "knowstar.smartSkillMode", newValue: "false" }),
       );
     });
-    expect(toggle.checked).toBe(false);
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
 
     // Saving Tutor session to note invalidates artifacts, researchArtifacts, AND homeDashboardSummary
     const saveBtn = await screen.findByTestId("tutor-save-to-note-btn");
@@ -1418,5 +1452,299 @@ describe("TutorDrawer", () => {
     fireEvent.doubleClick(handle);
     expect(useTutorDrawerStore.getState().panelWidth).toBe(DEFAULT_TUTOR_PANEL_WIDTH);
     expect(panel.style.width).toBe(`${DEFAULT_TUTOR_PANEL_WIDTH}px`);
+  });
+
+  it("isolates shared-paper sessions, new chat paperProjectId, AgentMemoryModal scope, and save-to-note across A -> B -> A project switches", async () => {
+    const { agentApi } = await import("@/lib/agentIpc");
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "skillList").mockResolvedValue([]);
+    vi.spyOn(api, "providersList").mockResolvedValue([]);
+    vi.spyOn(api, "researchProjectList").mockResolvedValue([]);
+    const memoryListSpy = vi.spyOn(agentApi, "agentMemoriesList").mockResolvedValue([]);
+
+    const sessA: TutorSession = {
+      id: "sess_proj_A",
+      title: "Project A Discussion",
+      scopeType: "paper",
+      scopeId: "paper_P",
+      paperProjectId: "proj_A",
+      materialId: "m_paper_P",
+      kpId: null,
+      mistakeId: null,
+      artifactId: null,
+      providerId: null,
+      modelId: null,
+      createdAt: "2026-12-03T10:00:00.000Z",
+      updatedAt: "2026-12-03T10:00:00.000Z",
+    };
+    const sessB: TutorSession = {
+      ...sessA,
+      id: "sess_proj_B",
+      title: "Project B Discussion",
+      paperProjectId: "proj_B",
+    };
+    const sessLib: TutorSession = {
+      ...sessA,
+      id: "sess_lib",
+      title: "Unbound Library Discussion",
+      paperProjectId: null,
+    };
+    const createdSessB2: TutorSession = {
+      ...sessB,
+      id: "sess_proj_B_new",
+      title: "Project B New Chat",
+    };
+
+    const messagesBySession: Record<string, TutorMessage[]> = {
+      sess_proj_A: [
+        {
+          id: "u_a1",
+          sessionId: "sess_proj_A",
+          role: "user",
+          content: "Summarize under Project A",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 0,
+          tokenOut: 0,
+          createdAt: "2026-12-03T10:00:00.000Z",
+        },
+        {
+          id: "a_a1",
+          sessionId: "sess_proj_A",
+          role: "assistant",
+          content: "Project A synthesis using ONLY_A hypothesis and GLOBAL rule.",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 10,
+          tokenOut: 14,
+          createdAt: "2026-12-03T10:00:01.000Z",
+        },
+      ],
+      sess_proj_B: [
+        {
+          id: "u_b1",
+          sessionId: "sess_proj_B",
+          role: "user",
+          content: "Summarize under Project B",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 0,
+          tokenOut: 0,
+          createdAt: "2026-12-03T10:00:00.000Z",
+        },
+        {
+          id: "a_b1",
+          sessionId: "sess_proj_B",
+          role: "assistant",
+          content: "Project B synthesis using ONLY_B hypothesis and GLOBAL rule.",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 10,
+          tokenOut: 14,
+          createdAt: "2026-12-03T10:00:01.000Z",
+        },
+      ],
+      sess_lib: [
+        {
+          id: "a_lib1",
+          sessionId: "sess_lib",
+          role: "assistant",
+          content: "Library synthesis using GLOBAL rule only.",
+          citations: [],
+          citationsJson: null,
+          contextSnippet: null,
+          tokenIn: 10,
+          tokenOut: 10,
+          createdAt: "2026-12-03T10:00:01.000Z",
+        },
+      ],
+      sess_proj_B_new: [],
+    };
+
+    const allSessions: TutorSession[] = [sessA, sessB, sessLib];
+    vi.spyOn(api, "tutorSessionList").mockImplementation(async () => [...allSessions]);
+    vi.spyOn(api, "tutorSessionGet").mockImplementation(async (id: string) => {
+      const found = [...allSessions, createdSessB2].find((s) => s.id === id) ?? sessA;
+      return { session: found, messages: messagesBySession[id] ?? [] };
+    });
+    const createSpy = vi.spyOn(api, "tutorSessionCreate").mockImplementation(async () => {
+      allSessions.unshift(createdSessB2);
+      return createdSessB2;
+    });
+    const sendSpy = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "st_b_new",
+      userMessageId: "u_b2",
+      assistantMessageId: "a_b2",
+    } as TutorSendResult);
+    const saveNoteSpy = vi.spyOn(api, "tutorSaveToNote").mockResolvedValue({
+      summary: {
+        id: "art_proj_A_note",
+        courseId: "__research_library__",
+        materialId: "m_paper_P",
+        planId: null,
+        taskId: null,
+        skillId: "tutor.note",
+        stage: "research",
+        outputType: "markdown",
+        title: "Shared Paper P Note (Project A)",
+        outLang: "en-US",
+        detailTier: "standard",
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      contentMd: "# Project A Note",
+      sectionIds: [],
+      citations: {},
+      metadataJson: JSON.stringify({ paperId: "paper_P", researchProjectId: "proj_A" }),
+    });
+
+    // 1. Open shared paper P in Project A -> selects sessA, hides sessB & sessLib
+    useTutorDrawerStore.getState().openTutor({
+      scopeType: "paper",
+      scopeId: "paper_P",
+      paperProjectId: "proj_A",
+      materialId: "m_paper_P",
+      label: "Shared Paper P",
+    });
+    renderWithProviders(<TutorDrawer />);
+
+    expect(await screen.findByText(/ONLY_A hypothesis/)).toBeInTheDocument();
+    expect(screen.queryByText(/ONLY_B hypothesis/)).not.toBeInTheDocument();
+    const selectA = screen.getByTestId("tutor-session-select") as HTMLSelectElement;
+    expect(selectA.value).toBe("sess_proj_A");
+    const optionTextsA = Array.from(selectA.options).map((o) => o.textContent);
+    expect(optionTextsA).toContain("Project A Discussion");
+    expect(optionTextsA).not.toContain("Project B Discussion");
+    expect(optionTextsA).not.toContain("Unbound Library Discussion");
+
+    // AgentMemoryModal defaults to research_project = proj_A
+    memoryListSpy.mockClear();
+    fireEvent.click(screen.getByTestId("tutor-memory-trigger-btn"));
+    await waitFor(() =>
+      expect(memoryListSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scopeKind: "research_project",
+          scopeId: "proj_A",
+          includeGlobal: true,
+        }),
+      ),
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // 2. Switch shared paper P to Project B -> selects sessB, hides sessA & sessLib
+    act(() => {
+      useTutorDrawerStore.getState().openTutor({
+        scopeType: "paper",
+        scopeId: "paper_P",
+        paperProjectId: "proj_B",
+        materialId: "m_paper_P",
+        label: "Shared Paper P",
+      });
+    });
+
+    expect(await screen.findByText(/ONLY_B hypothesis/)).toBeInTheDocument();
+    expect(screen.queryByText(/ONLY_A hypothesis/)).not.toBeInTheDocument();
+    const selectB = screen.getByTestId("tutor-session-select") as HTMLSelectElement;
+    expect(selectB.value).toBe("sess_proj_B");
+    const optionTextsB = Array.from(selectB.options).map((o) => o.textContent);
+    expect(optionTextsB).toContain("Project B Discussion");
+    expect(optionTextsB).not.toContain("Project A Discussion");
+    expect(optionTextsB).not.toContain("Unbound Library Discussion");
+
+    // AgentMemoryModal re-keys to research_project = proj_B
+    memoryListSpy.mockClear();
+    fireEvent.click(screen.getByTestId("tutor-memory-trigger-btn"));
+    await waitFor(() =>
+      expect(memoryListSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scopeKind: "research_project",
+          scopeId: "proj_B",
+          includeGlobal: true,
+        }),
+      ),
+    );
+    fireEvent.keyDown(window, { key: "Escape" });
+
+    // Starting a new session in Project B binds paperProjectId: "proj_B"
+    fireEvent.click(screen.getByTestId("tutor-new-session-btn"));
+    const composerB = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    fireEvent.change(composerB, { target: { value: "New question in Project B" } });
+    await waitFor(() => expect(screen.getByTestId("tutor-send-btn")).not.toBeDisabled());
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+
+    await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1));
+    expect(createSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        scopeType: "paper",
+        scopeId: "paper_P",
+        paperProjectId: "proj_B",
+        materialId: "m_paper_P",
+      }),
+    );
+    await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
+
+    // 3. Switch back to Project A (A -> B -> A) -> restores sessA and saves note bound to sessA
+    act(() => {
+      useTutorDrawerStore.getState().openTutor({
+        scopeType: "paper",
+        scopeId: "paper_P",
+        paperProjectId: "proj_A",
+        materialId: "m_paper_P",
+        label: "Shared Paper P",
+      });
+    });
+
+    expect(await screen.findByText(/ONLY_A hypothesis/)).toBeInTheDocument();
+    expect(screen.queryByText(/ONLY_B hypothesis/)).not.toBeInTheDocument();
+    expect((screen.getByTestId("tutor-session-select") as HTMLSelectElement).value).toBe(
+      "sess_proj_A",
+    );
+
+    const saveBtn = await screen.findByTestId("tutor-save-to-note-btn");
+    fireEvent.click(saveBtn);
+    await waitFor(() =>
+      expect(saveNoteSpy).toHaveBeenCalledWith({
+        sessionId: "sess_proj_A",
+        messageIds: null,
+      }),
+    );
+    expect(await screen.findByTestId("tutor-saved-note-banner")).toHaveTextContent(
+      "Shared Paper P Note (Project A)",
+    );
+
+    // 4. Unbound library context (paperProjectId: null) isolates sessLib and defaults memory scope to global
+    act(() => {
+      useTutorDrawerStore.getState().openTutor({
+        scopeType: "paper",
+        scopeId: "paper_P",
+        paperProjectId: null,
+        materialId: "m_paper_P",
+        label: "Shared Paper P",
+      });
+    });
+
+    expect(await screen.findByText(/Library synthesis using GLOBAL rule only/)).toBeInTheDocument();
+    const selectLib = screen.getByTestId("tutor-session-select") as HTMLSelectElement;
+    expect(selectLib.value).toBe("sess_lib");
+    const optionTextsLib = Array.from(selectLib.options).map((o) => o.textContent);
+    expect(optionTextsLib).toContain("Unbound Library Discussion");
+    expect(optionTextsLib).not.toContain("Project A Discussion");
+    expect(optionTextsLib).not.toContain("Project B Discussion");
+
+    memoryListSpy.mockClear();
+    fireEvent.click(screen.getByTestId("tutor-memory-trigger-btn"));
+    await waitFor(() =>
+      expect(memoryListSpy).toHaveBeenCalledWith(
+        expect.objectContaining({
+          scopeKind: "global",
+          scopeId: null,
+          includeGlobal: false,
+        }),
+      ),
+    );
   });
 });

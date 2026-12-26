@@ -31,7 +31,7 @@ pub fn course_create(
     title: String,
     description: Option<String>,
 ) -> AppResult<Course> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     materials::course_create(&conn, &title, description.as_deref())
 }
 
@@ -42,13 +42,13 @@ pub fn course_update(
     title: String,
     description: Option<String>,
 ) -> AppResult<Course> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     materials::course_update(&conn, &id, &title, description.as_deref())
 }
 
 #[tauri::command]
 pub fn course_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     materials::course_delete(&mut conn, &id)
 }
 
@@ -59,7 +59,7 @@ pub fn course_promote(
     title: String,
     description: Option<String>,
 ) -> AppResult<Course> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     materials::course_promote(&conn, &course_id, &title, description.as_deref())
 }
 
@@ -105,8 +105,18 @@ pub fn material_get(state: State<'_, Arc<AppState>>, id: String) -> AppResult<Ma
 }
 
 #[tauri::command]
+pub fn material_rename(
+    state: State<'_, Arc<AppState>>,
+    material_id: String,
+    title: String,
+) -> AppResult<Material> {
+    let mut conn = state.db_write()?;
+    materials::material_rename(&mut conn, &material_id, &title)
+}
+
+#[tauri::command]
 pub fn material_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     materials::material_delete(&mut conn, &id)
 }
 
@@ -116,7 +126,7 @@ pub fn material_move_to_course(
     material_id: String,
     target_course_id: String,
 ) -> AppResult<Material> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     materials::material_move_to_course(&mut conn, &material_id, &target_course_id)
 }
 
@@ -125,10 +135,13 @@ pub async fn material_read_bytes(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<tauri::ipc::Response> {
+    let lease = state.begin_workspace_lease()?;
     let st = Arc::clone(state.inner());
-    let bytes = tokio::task::spawn_blocking(move || materials::material_read_bytes_from_state(&st, &id))
-        .await
-        .map_err(|e| AppError::unknown(format!("Material read task failed: {e}")))??;
+    let bytes = tokio::task::spawn_blocking(move || {
+        lease.scope_sync(|| materials::material_read_bytes_from_state(&st, &id))
+    })
+    .await
+    .map_err(|e| AppError::unknown(format!("Material read task failed: {e}")))??;
     Ok(tauri::ipc::Response::new(bytes))
 }
 
@@ -138,9 +151,10 @@ pub async fn material_read_slide_image(
     material_id: String,
     page: i32,
 ) -> AppResult<String> {
+    let lease = state.begin_workspace_lease()?;
     let st = Arc::clone(state.inner());
     tokio::task::spawn_blocking(move || {
-        materials::material_read_slide_image_from_state(&st, &material_id, page)
+        lease.scope_sync(|| materials::material_read_slide_image_from_state(&st, &material_id, page))
     })
     .await
     .map_err(|e| AppError::unknown(format!("Slide image read task failed: {e}")))?
@@ -155,6 +169,7 @@ pub async fn rag_search(
     plan_id: Option<String>,
     limit: Option<u32>,
 ) -> AppResult<Vec<SearchHit>> {
+    let _lease = state.begin_workspace_lease()?;
     search::rag_search(state.inner(), query, course_id, material_id, plan_id, limit).await
 }
 
@@ -169,13 +184,13 @@ pub fn plan_upsert(
     state: State<'_, Arc<AppState>>,
     input: StudyPlanInput,
 ) -> AppResult<StudyPlan> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     materials::plan_upsert(&mut conn, input)
 }
 
 #[tauri::command]
 pub fn plan_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     materials::plan_delete(&mut conn, &id)
 }
 
@@ -186,6 +201,7 @@ pub async fn material_reindex(
     enable_vision: Option<bool>,
     on_event: Channel<ImportEvent>,
 ) -> AppResult<Material> {
+    let _lease = state.begin_workspace_lease()?;
     reindex_material(state.inner(), id, enable_vision, move |ev| {
         let _ = on_event.send(ev);
     })
@@ -197,6 +213,7 @@ pub async fn material_generate_outline(
     state: State<'_, Arc<AppState>>,
     id: String,
 ) -> AppResult<Vec<SectionNode>> {
+    let _lease = state.begin_workspace_lease()?;
     outline::regenerate_material_outline(state.inner(), id).await
 }
 
@@ -206,6 +223,7 @@ pub fn obsidian_vault_list_notes(
     vault_path: Option<String>,
     course_id: Option<String>,
 ) -> AppResult<Vec<ObsidianVaultNoteEntry>> {
+    let _lease = state.begin_workspace_lease()?;
     crate::materials::obsidian_sync::obsidian_vault_list_notes(state.inner(), vault_path, course_id)
 }
 
@@ -222,5 +240,6 @@ pub async fn material_quick_clip(
     state: State<'_, Arc<AppState>>,
     input: QuickClipInput,
 ) -> AppResult<Material> {
+    let _lease = state.begin_workspace_lease()?;
     crate::materials::clipper::material_quick_clip(state.inner(), input).await
 }

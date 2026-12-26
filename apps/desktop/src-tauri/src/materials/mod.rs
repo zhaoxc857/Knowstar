@@ -498,19 +498,20 @@ pub(crate) fn get_material(conn: &Connection, id: &str) -> AppResult<(Material, 
     row.ok_or_else(|| AppError::material_not_found(id))
 }
 
+const ACTIVE_MATERIAL_SUMMARY: &str =
+    "SELECT m.id, m.course_id, m.kind, m.title, m.file_path, m.sha256, m.page_count,
+            m.parse_status, m.lang, m.vision_used, m.vision_skipped_reason, m.warnings_json,
+            m.created_at, m.updated_at
+     FROM material m
+     JOIN course c ON c.id = m.course_id
+     WHERE m.deleted_at IS NULL AND c.deleted_at IS NULL";
+
 pub fn material_list(
     conn: &Connection,
     course_id: Option<&str>,
     only_implicit: bool,
 ) -> AppResult<Vec<Material>> {
-    let mut sql = String::from(
-        "SELECT m.id, m.course_id, m.kind, m.title, m.file_path, m.sha256, m.page_count,
-                m.parse_status, m.lang, m.vision_used, m.vision_skipped_reason, m.warnings_json,
-                m.created_at, m.updated_at
-         FROM material m
-         JOIN course c ON c.id = m.course_id
-         WHERE m.deleted_at IS NULL AND c.deleted_at IS NULL",
-    );
+    let mut sql = String::from(ACTIVE_MATERIAL_SUMMARY);
     let mut bind: Vec<SqlValue> = Vec::new();
     if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
         sql.push_str(" AND m.course_id = ?");
@@ -530,6 +531,71 @@ pub fn material_list(
         out.push(row?);
     }
     Ok(out)
+}
+
+// The display name lives only in material.title. This marker distinguishes a
+// manual rename from a title the parser or an external note may refresh.
+fn manual_title_key(material_id: &str) -> String {
+    format!("material.manual_title.{material_id}")
+}
+
+pub fn material_rename(
+    conn: &mut Connection,
+    material_id: &str,
+    title: &str,
+) -> AppResult<Material> {
+    let id = material_id.trim();
+    let title = title.trim();
+    if id.is_empty() {
+        return Err(AppError::invalid_input("Material ID cannot be empty"));
+    }
+    if title.is_empty()
+        || title.chars().count() > 200
+        || title
+            .chars()
+            .any(|c| c.is_control() || matches!(c, '\u{2028}' | '\u{2029}'))
+    {
+        return Err(AppError::invalid_input(
+            "Material title must be a single line of 1 to 200 characters",
+        ));
+    }
+
+    let tx = conn.transaction()?;
+    let mut material = tx
+        .query_row(
+            &format!("{ACTIVE_MATERIAL_SUMMARY} AND m.id = ?1"),
+            [id],
+            row_to_material_summary,
+        )
+        .optional()?
+        .ok_or_else(|| AppError::material_not_found(id))?;
+    if material.title == title {
+        return Ok(material);
+    }
+
+    let now = now_millis();
+    tx.execute(
+        "UPDATE material SET title = ?1, updated_at = ?2 WHERE id = ?3",
+        params![title, now, id],
+    )?;
+    tx.execute(
+        "INSERT INTO kv (key, value, updated_at) VALUES (?1, 'true', ?2)
+         ON CONFLICT(key) DO NOTHING",
+        params![manual_title_key(id), now],
+    )?;
+    // Only a single-file container that still mirrors this document should
+    // follow it. Never overwrite an independently named or shared course.
+    tx.execute(
+        "UPDATE course SET title = ?1, updated_at = ?2
+         WHERE id = ?3 AND is_implicit = 1 AND title = ?4
+           AND NOT EXISTS (SELECT 1 FROM material
+                           WHERE course_id = ?3 AND id <> ?5 AND deleted_at IS NULL)",
+        params![title, now, material.course_id, material.title, id],
+    )?;
+    tx.commit()?;
+    material.title = title.to_owned();
+    material.updated_at = now;
+    Ok(material)
 }
 
 pub fn material_get(conn: &Connection, id: &str) -> AppResult<MaterialDetail> {
@@ -1047,13 +1113,13 @@ pub fn material_move_to_course(
         }
     }
 
-    // 6. Flashcards tied to moved KPs, material-scoped tasks (when kp_id IS NULL), or sole implicit course.
+    // 6. Flashcards tied directly to the file, moved KPs, their source task, or a sole implicit course.
     let mut moved_flashcard_ids: Vec<String> = Vec::new();
     let mut moved_flashcard_set: HashSet<String> = HashSet::new();
     {
         let mut task_scope_cache: HashMap<String, bool> = HashMap::new();
         let mut fc_stmt = tx.prepare(
-            "SELECT id, kp_id, source_task_id
+            "SELECT id, kp_id, source_task_id, material_id
              FROM flashcard
              WHERE deleted_at IS NULL AND course_id = ?1",
         )?;
@@ -1067,11 +1133,13 @@ pub fn material_move_to_course(
                 r.get::<_, String>(0)?,
                 r.get::<_, Option<String>>(1)?,
                 r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?;
         for row in rows {
-            let (fc_id, kp_opt, task_opt) = row?;
+            let (fc_id, kp_opt, task_opt, direct_material) = row?;
             let should_move = if is_sole_implicit
+                || direct_material.as_deref() == Some(material_id)
                 || kp_opt.as_ref().is_some_and(|kid| moved_kp_set.contains(kid))
             {
                 true
@@ -1924,6 +1992,96 @@ mod tests {
         assert_eq!(err1.code, "invalid_input");
         let err2 = material_read_slide_image(&conn, dir.path(), &m_id, 2).unwrap_err();
         assert_eq!(err2.code, "invalid_input");
+    }
+
+    #[test]
+    fn material_rename_targets_one_id_and_keeps_files_and_search_hits() {
+        let mut conn = open_memory().unwrap();
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("original.pdf");
+        std::fs::write(&file, b"source bytes").unwrap();
+        let course = course_create(&conn, "Notes", None).unwrap();
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('a', ?1, 'pdf', 'Notes', ?2, 'a-sha', 'ready', 1, 1),
+                    ('b', ?1, 'pdf', '笔记', 'other.pdf', 'b-sha', 'ready', 2, 2)",
+            params![course.id, file.to_string_lossy()],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO section (id, material_id, ord, level, title, page_start, page_end)
+             VALUES ('section', 'a', 1, 1, 'Chapter', 1, 1);
+             INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+             VALUES ('chunk', 'section', 'a', 1, 'eigenvalue', 1, 1, 1);",
+        )
+        .unwrap();
+        let mut expected = material_get(&conn, "a").unwrap();
+        let other = material_get(&conn, "b").unwrap();
+        let renamed = material_rename(&mut conn, "a", "  笔记  ").unwrap();
+        expected.material.title = "笔记".into();
+        expected.material.updated_at = renamed.updated_at;
+        assert_eq!(renamed, expected.material);
+        assert_eq!(material_get(&conn, "a").unwrap(), expected);
+        assert_eq!(material_get(&conn, "b").unwrap(), other);
+        assert_eq!(get_course(&conn, &course.id).unwrap().title, "Notes");
+        assert_eq!(std::fs::read(file).unwrap(), b"source bytes");
+        let hit: String = conn
+            .query_row(
+                "SELECT c.id FROM chunk_fts JOIN chunk c ON c.rowid = chunk_fts.rowid
+                 WHERE chunk_fts MATCH 'eigenvalue' AND c.material_id = 'a'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(hit, "chunk");
+    }
+
+    #[test]
+    fn material_rename_validates_title_and_only_syncs_a_mirrored_single_file_course() {
+        let mut conn = open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO course (id, title, is_implicit, created_at, updated_at)
+             VALUES ('c', 'File', 1, 1, 1);
+             INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('a', 'c', 'pdf', 'File', 'a.pdf', 'a-sha', 'ready', 1, 1);",
+        )
+        .unwrap();
+        for title in ["  \n", "a\nb", "a\0b", "a\u{2028}b", &"字".repeat(201)] {
+            assert_eq!(
+                material_rename(&mut conn, "a", title).unwrap_err().code,
+                "invalid_input"
+            );
+        }
+        assert_eq!(material_get(&conn, "a").unwrap().material.title, "File");
+        let title = "字".repeat(200);
+        material_rename(&mut conn, "a", &title).unwrap();
+        assert_eq!(get_course(&conn, "c").unwrap().title, title);
+        course_update(&conn, "c", "Separate", None).unwrap();
+        material_rename(&mut conn, "a", "New").unwrap();
+        assert_eq!(get_course(&conn, "c").unwrap().title, "Separate");
+
+        course_update(&conn, "c", "New", None).unwrap();
+        conn.execute_batch(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+             VALUES ('b', 'c', 'pdf', 'Other', 'b.pdf', 'b-sha', 'ready', 2, 2);",
+        )
+        .unwrap();
+        material_rename(&mut conn, "a", "Shared").unwrap();
+        assert_eq!(get_course(&conn, "c").unwrap().title, "New");
+        conn.execute("UPDATE material SET deleted_at = 3 WHERE id = 'a'", [])
+            .unwrap();
+        assert_eq!(
+            material_rename(&mut conn, "a", "Hidden").unwrap_err().code,
+            "material_not_found"
+        );
+        conn.execute("UPDATE course SET deleted_at = 3 WHERE id = 'c'", [])
+            .unwrap();
+        for id in ["b", "missing"] {
+            assert_eq!(
+                material_rename(&mut conn, id, "Hidden").unwrap_err().code,
+                "material_not_found"
+            );
+        }
     }
 
     #[test]

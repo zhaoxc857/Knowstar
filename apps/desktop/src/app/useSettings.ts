@@ -1,6 +1,6 @@
 import { useEffect, useRef, useSyncExternalStore } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import i18n from "@/i18n";
+import { initI18n } from "@/i18n";
 import { api, type AppSettings } from "@/lib/ipc";
 
 const media = typeof window !== "undefined" ? window.matchMedia("(prefers-color-scheme: dark)") : null;
@@ -47,12 +47,10 @@ export function useSettings() {
     document.documentElement.classList.toggle("dark", resolvedTheme === "dark");
   }, [resolvedTheme]);
 
+  const uiLang = settings?.uiLang;
   useEffect(() => {
-    if (settings && i18n.language !== settings.uiLang) {
-      void i18n.changeLanguage(settings.uiLang);
-      document.documentElement.lang = settings.uiLang;
-    }
-  }, [settings]);
+    if (uiLang) void initI18n(uiLang);
+  }, [uiLang]);
 
   const update = (patch: Partial<AppSettings> | ((prev: AppSettings) => AppSettings)) => {
     const base = qc.getQueryData<AppSettings>(SETTINGS_KEY) ?? settings;

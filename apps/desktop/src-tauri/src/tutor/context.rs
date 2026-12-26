@@ -159,7 +159,7 @@ struct KpContextBlock {
     difficulty: i64,
     importance: i64,
     prereq_titles: Vec<String>,
-    linked_chunk_ids: Vec<String>,
+    linked_chunks: Vec<(String, String)>,
     course_id: String,
     material_id: Option<String>,
 }
@@ -201,15 +201,15 @@ fn load_kp_context(conn: &Connection, kp_id: &str) -> AppResult<Option<KpContext
         .collect::<Result<Vec<_>, _>>()?;
 
     let mut chunk_stmt = conn.prepare(
-        "SELECT kpc.chunk_id
+        "SELECT kpc.chunk_id, ch.material_id
          FROM knowledge_point_chunk kpc
          JOIN chunk ch ON ch.id = kpc.chunk_id
-         JOIN material m ON m.id = ch.material_id
-         WHERE kpc.kp_id = ?1 AND m.deleted_at IS NULL
-         ORDER BY ch.ord ASC",
+         JOIN material m ON m.id = ch.material_id AND m.course_id = ?2
+         WHERE kpc.kp_id = ?1 AND m.deleted_at IS NULL AND m.parse_status = 'ready'
+         ORDER BY kpc.relevance DESC, ch.ord ASC, ch.id ASC",
     )?;
-    let linked_chunk_ids: Vec<String> = chunk_stmt
-        .query_map([kp_id], |r| r.get(0))?
+    let linked_chunks = chunk_stmt
+        .query_map([kp_id, &course_id], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<Result<Vec<_>, _>>()?;
 
     Ok(Some(KpContextBlock {
@@ -218,7 +218,7 @@ fn load_kp_context(conn: &Connection, kp_id: &str) -> AppResult<Option<KpContext
         difficulty,
         importance,
         prereq_titles,
-        linked_chunk_ids,
+        linked_chunks,
         course_id,
         material_id,
     }))
@@ -624,19 +624,18 @@ fn format_deadline_label(deadline_ms: i64, now_ms: i64) -> String {
 
 fn build_learner_mastery_section(
     conn: &Connection,
-    scope_type: &str,
-    scope_id: Option<&str>,
+    params: &BuildTutorContextParams<'_>,
     material_id: Option<&str>,
     resolved_kp_id: Option<&str>,
     kp_course_id: Option<&str>,
     now_ms: i64,
 ) -> AppResult<Option<String>> {
+    let scope_type = params.session.scope_type.as_str();
+    let scope_id = params.session.scope_id.as_deref();
+    let zh = params.out_lang == "zh-CN";
     let is_plan_scope = matches!(scope_type, "plan" | "study_plan");
-    let is_kp_scope = matches!(scope_type, "kp" | "knowledge_point");
-    let is_learning_scope = matches!(
-        scope_type,
-        "course" | "plan" | "study_plan" | "material" | "kp" | "knowledge_point"
-    );
+    let focused = matches!(scope_type, "kp" | "knowledge_point" | "mistake");
+    let is_learning_scope = focused || is_plan_scope || matches!(scope_type, "course" | "material");
     if !is_learning_scope {
         return Ok(None);
     }
@@ -685,35 +684,31 @@ fn build_learner_mastery_section(
             return Ok(None);
         }
         scope_course_id = cid;
-    } else if is_kp_scope {
-        let cid = kp_course_id.map(str::trim).filter(|s| !s.is_empty());
-        if cid != Some(RESEARCH_LIBRARY_COURSE_ID) {
-            scope_course_id = cid;
+    }
+
+    // A focused chat only needs its own history. For broader chats take the
+    // focus from the already scoped list, never a second unscoped lookup.
+    let summary = if focused {
+        let Some(id) = resolved_kp_id else { return Ok(None) };
+        if kp_course_id.is_none() || kp_course_id == Some(RESEARCH_LIBRARY_COURSE_ID) {
+            return Ok(None);
         }
-    }
-
-    if let Some(kid) = resolved_kp_id.map(str::trim).filter(|s| !s.is_empty())
-        && let Ok(map) = learning::mastery::compute_kp_mastery_for_ids(
-            conn,
-            std::slice::from_ref(&kid.to_string()),
-            now_ms,
-        )
-        && let Some(m) = map.get(kid)
-    {
-        lines.push(format!(
-            "- Current KP mastery: {} — {}% ({}, attempts: {}, open mistakes: {}, due cards: {})",
-            m.title, m.mastery_pct, m.tier, m.attempt_count, m.open_mistake_count, m.due_card_count
-        ));
-    }
-
-    if scope_course_id.is_some() || scope_material_id.is_some() || scope_plan_id.is_some() {
-        let summary = learning::mastery::build_mastery_summary_sorted(
+        learning::mastery::compute_kp_mastery_for_ids(conn, &[id.to_owned()], now_ms)?
+            .into_values()
+            .collect::<Vec<_>>()
+    } else {
+        learning::mastery::build_mastery_summary_sorted(
             conn,
             scope_course_id,
             scope_material_id,
             scope_plan_id,
-        )?;
-        let scoped_open_mistakes = learning::mistakes_list(
+        )?
+    };
+    if !focused
+        && (scope_course_id.is_some() || scope_material_id.is_some() || scope_plan_id.is_some())
+    {
+        // Count a multi-KP mistake once, not once for every linked concept.
+        let open_mistakes = learning::mistakes::unresolved_mistake_count(
             conn,
             &learning::MistakeListFilter {
                 course_id: scope_course_id.map(ToOwned::to_owned),
@@ -721,41 +716,82 @@ fn build_learner_mastery_section(
                 plan_id: scope_plan_id.map(ToOwned::to_owned),
                 ..Default::default()
             },
-        )
-        .map(|items| items.iter().filter(|m| m.status != "resolved").count() as i64)
-        .unwrap_or(0);
-
-        if !summary.is_empty() || scoped_open_mistakes > 0 {
+        )?;
+        if !summary.is_empty() || open_mistakes > 0 {
             let total = summary.len();
-            let mastered = summary.iter().filter(|m| m.tier == "mastered").count();
-            let learning_cnt = summary.iter().filter(|m| m.tier == "learning").count();
-            let weak_cnt = summary.iter().filter(|m| m.tier == "weak").count();
-            let kp_open_mistakes: i64 = summary.iter().map(|m| m.open_mistake_count).sum();
-            let open_mistakes = scoped_open_mistakes.max(kp_open_mistakes);
-            let due_cards: i64 = summary.iter().map(|m| m.due_card_count).sum();
-
-            lines.push(format!(
-                "- Mastery overview: {total} KPs ({mastered} mastered, {learning_cnt} learning, {weak_cnt} weak) | Open mistakes: {open_mistakes} | Due review cards: {due_cards}"
-            ));
-
-            let weak_items: Vec<String> = summary
+            let untested = summary.iter().filter(|m| m.untested()).count();
+            let weak = summary
                 .iter()
-                .filter(|m| m.tier == "weak")
-                .take(8)
-                .map(|m| {
-                    if m.open_mistake_count > 0 {
-                        format!(
-                            "{} ({}%, {}, {} open mistakes)",
-                            m.title, m.mastery_pct, m.tier, m.open_mistake_count
-                        )
-                    } else {
-                        format!("{} ({}%, {})", m.title, m.mastery_pct, m.tier)
-                    }
-                })
-                .collect();
-            if !weak_items.is_empty() {
-                lines.push(format!("- Weak KPs needing focus: {}", weak_items.join("; ")));
-            }
+                .filter(|m| !m.untested() && m.tier == "weak")
+                .count();
+            let mastered = summary.iter().filter(|m| m.tier == "mastered").count();
+            let due: i64 = summary.iter().map(|m| m.due_card_count).sum();
+            lines.push(format!(
+                "- Mastery overview: {total} KPs ({mastered} mastered, {weak} weak, {untested} untested) | Open mistakes: {open_mistakes} | Due review cards: {due}"
+            ));
+        }
+    }
+    let current = summary
+        .iter()
+        .find(|m| Some(m.kp_id.as_str()) == resolved_kp_id);
+    if !summary.is_empty() {
+        lines.push(if zh {
+            "仅在与当前问题有关时参考以下学习记录。先回应用户的问题，不推断未记录的错因。".into()
+        } else {
+            "Use these study signals only if relevant. Address the request first. Do not infer unobserved causes.".into()
+        });
+    }
+    // Give one suggestion for a focused question. In broader scopes only
+    // suggest a diagnostic if the highest-priority topic has no history.
+    let suggestions = current.map(std::slice::from_ref).unwrap_or(&summary);
+    for (index, m) in suggestions.iter().enumerate().take(3) {
+        if index > 0 && m.untested() {
+            continue;
+        }
+        let title = truncate_to_tokens(&m.title, 30);
+        let label = if current.is_some() {
+            "Current KP mastery"
+        } else {
+            "Study focus"
+        };
+        let state = format!(
+            "{}, attempts: {}, open mistakes: {}, due cards: {}",
+            m.mastery_label(),
+            m.attempt_count,
+            m.open_mistake_count,
+            m.due_card_count
+        );
+        lines.push(format!(
+            "- {label}: {title} — {state}. {} {}",
+            m.guidance.advice(zh),
+            m.profile.summary(zh)
+        ));
+        let causes = m.root_cause_summary(zh);
+        if !causes.is_empty() {
+            lines.push(causes);
+        }
+        if index == 0
+            && let Some(rec) = learning::adaptive::recommend(std::slice::from_ref(m))
+        {
+            lines.push(if zh {
+                let tier = match rec.difficulty {
+                    "challenge" => "挑战",
+                    "intermediate" => "进阶",
+                    _ => "基础",
+                };
+                format!(
+                    "若用户要练习且未指定要求，可建议 {} 道{tier}题。{}",
+                    rec.count,
+                    rec.guidance(true)
+                )
+            } else {
+                format!(
+                    "Only for practice without explicit constraints, suggest {} {} items. {}",
+                    rec.count,
+                    rec.difficulty,
+                    rec.guidance(false)
+                )
+            });
         }
     }
 
@@ -950,7 +986,7 @@ fn format_paper_notes_budgeted(entries: &[NoteEntry], max_tokens: usize) -> Opti
     Some(lines.join("\n"))
 }
 
-fn build_system_prompt(
+pub fn build_system_prompt(
     out_lang: &str,
     has_chunks: bool,
     has_mistake_context: bool,
@@ -981,6 +1017,14 @@ fn build_system_prompt(
              {citation_rule}"
         )
     };
+
+    if has_chunks && !has_mistake_context {
+        prompt.push_str(if out_lang == "zh-CN" {
+            "\n请按问题分点回答。常规概念题用 3 至 5 个短句，每句说明一个要点，紧跟最直接的一条出处。先看原文实际说了什么，再用教材术语解释。若条件与教材例题相同，沿用其中的已知量和结果，简述它们如何验证或推翻猜测。不要添加与例解矛盾的算式，避免重复总结。用户要求证明或详细步骤时充分展开。"
+        } else {
+            "\nAnswer each part in order. For routine concepts use 3 to 5 short sentences, each stating one point followed by its most direct source. Check what the passage actually says before explaining it in the source terminology. If a worked example has the same conditions, use its givens and results to explain whether the conjecture holds. Avoid conflicting calculations or redundant summaries. Expand fully when asked for proofs or details."
+        });
+    }
 
     if has_mistake_context {
         if out_lang == "zh-CN" {
@@ -1127,7 +1171,13 @@ pub(super) async fn build_tutor_context_for_turn(
         let now = now_millis();
         let mut entity_sections: Vec<String> = Vec::new();
         let mut priority_chunk_ids: Vec<String> = Vec::new();
-        let mut resolved_kp_id = eff_kp_id.clone();
+        // A stale focus from a different chat cannot override the question's
+        // actual topic or contribute history if this mistake was deleted.
+        let mut resolved_kp_id = if session.scope_type == "mistake" {
+            None
+        } else {
+            eff_kp_id.clone()
+        };
         let mut resolved_kp_course_id: Option<String> = None;
         let mut has_mistake_context = session.scope_type == "mistake";
 
@@ -1327,8 +1377,13 @@ pub(super) async fn build_tutor_context_for_turn(
             && let Ok(mv) = learning::mistake_get(&conn, msid)
         {
             has_mistake_context = true;
-            if resolved_kp_id.is_none() {
-                resolved_kp_id = mv.kp_id.clone();
+            if session.scope_type == "mistake" || resolved_kp_id.is_none() {
+                resolved_kp_id = eff_kp_id
+                    .as_ref()
+                    .filter(|id| mv.kp_id.as_ref() == Some(*id) || mv.kp_ids.contains(id))
+                    .cloned()
+                    .or_else(|| mv.kp_id.clone())
+                    .or_else(|| mv.kp_ids.first().cloned());
             }
             if rag_material_id.is_none() && rag_course_id.is_none() && rag_plan_id.is_none() {
                 rag_course_id = Some(mv.course_id.clone());
@@ -1383,7 +1438,25 @@ pub(super) async fn build_tutor_context_for_turn(
                     rag_course_id = Some(kp.course_id.clone());
                 }
             }
-            priority_chunk_ids.extend(kp.linked_chunk_ids.into_iter().take(4));
+            // Linked sources bypass the search engine. Apply the same active
+            // course, book and plan filters before counting the four slots.
+            if !kp.linked_chunks.is_empty() {
+                let eligible: HashSet<_> = resolve_eligible_material_ids(
+                    &conn,
+                    rag_course_id.as_deref().or(Some(&kp.course_id)),
+                    rag_material_id.as_deref(),
+                    rag_plan_id.as_deref(),
+                    rag_material_ids.as_deref(),
+                )?
+                .into_iter()
+                .collect();
+                priority_chunk_ids.extend(
+                    kp.linked_chunks.into_iter()
+                        .filter(|(_, mid)| eligible.contains(mid))
+                        .take(4)
+                        .map(|(id, _)| id),
+                );
+            }
             let mut lines = vec![format!(
                 "### Knowledge Point Context\n- Title: {} (difficulty: {}/5, importance: {}/5)\n- Summary: {}",
                 kp.title, kp.difficulty, kp.importance, kp.summary
@@ -1396,8 +1469,7 @@ pub(super) async fn build_tutor_context_for_turn(
 
         if let Some(mastery_block) = build_learner_mastery_section(
             &conn,
-            &session.scope_type,
-            session.scope_id.as_deref(),
+            &params,
             rag_material_id.as_deref(),
             resolved_kp_id.as_deref(),
             resolved_kp_course_id.as_deref(),
@@ -1917,9 +1989,13 @@ mod addon_tests {
         let base_en = build_system_prompt("en-US", true, false, None);
         assert!(!base_en.contains("Optional Add-on Skill Guidelines"));
         assert!(!base_en.contains("Anti-Spoiler Socratic Rule"));
+        assert!(base_en.contains("most direct source"));
+        assert!(build_system_prompt("zh-CN", true, false, None).contains("最直接的一条出处"));
+        assert!(!build_system_prompt("zh-CN", false, false, None).contains("最直接的一条出处"));
 
         let mistake_en = build_system_prompt("en-US", true, true, None);
         assert!(mistake_en.contains("Anti-Spoiler Socratic Rule"));
+        assert!(!mistake_en.contains("most direct source"));
         assert!(mistake_en.contains("PRIVATE REFERENCE"));
 
         let mistake_zh = build_system_prompt("zh-CN", false, true, None);
@@ -1998,6 +2074,17 @@ mod addon_tests {
         )
         .unwrap();
 
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, created_at, updated_at)
+             VALUES ('linked',?1,'Chain rule','',?2,?2), ('stale',?1,'Unrelated topic','',?2,?2)",
+            params![course.id, now],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO question_kp(question_id,kp_id) VALUES ('q_spoiler','linked')",
+            [],
+        )
+        .unwrap();
         let session = tutor_session_create(
             &conn,
             CreateTutorSessionInput {
@@ -2016,7 +2103,7 @@ mod addon_tests {
                 user_query: "Help me understand why my answer is wrong",
                 context_snippet: None,
                 focus_material_id: None,
-                focus_kp_id: None,
+                focus_kp_id: Some("stale"),
                 focus_mistake_id: None,
                 focus_artifact_id: None,
                 top_k: 4,
@@ -2033,6 +2120,8 @@ mod addon_tests {
         assert!(sys.contains("Anti-Spoiler Socratic Rule"), "sys={sys}");
         assert!(sys.contains("Withhold the final answer"), "sys={sys}");
         assert!(user.contains("Learner's wrong answer: cos(x^2)"), "user={user}");
+        assert!(user.contains("Current KP mastery: Chain rule"), "user={user}");
+        assert!(!user.contains("Unrelated topic"), "user={user}");
         assert!(user.contains("Forgot inner derivative"), "user={user}");
         assert!(
             !user.contains("- Answer key:"),
@@ -2046,6 +2135,72 @@ mod addon_tests {
             user.contains("PRIVATE REFERENCE — DO NOT REVEAL UNLESS LEARNER EXPLICITLY ASKS TO SEE THE ANSWER"),
             "reference answer must be gated under strict anti-spoiler private reference block: {user}"
         );
+    }
+
+    #[test]
+    fn untested_course_suggests_one_diagnostic_and_respects_explicit_focus() {
+        use super::{BuildTutorContextParams, build_learner_mastery_section};
+        use crate::tutor::repo::tutor_session_create;
+        use crate::tutor::types::CreateTutorSessionInput;
+
+        let conn = open_memory().unwrap();
+        let course = crate::materials::course_create(&conn, "信号", None).unwrap();
+        let now = now_millis();
+        conn.execute(
+            "INSERT INTO knowledge_point (id, course_id, title, summary, importance, created_at, updated_at)
+             VALUES ('a', ?1, '卷积', '', 5, ?2, ?2), ('b', ?1, '采样', '', 3, ?2, ?2)",
+            params![course.id, now],
+        ).unwrap();
+        let session = tutor_session_create(
+            &conn,
+            CreateTutorSessionInput {
+                scope_type: Some("course".into()),
+                scope_id: Some(course.id),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let params = BuildTutorContextParams {
+            session: &session,
+            user_query: "今天学什么",
+            context_snippet: None,
+            focus_material_id: None,
+            focus_kp_id: None,
+            focus_mistake_id: None,
+            focus_artifact_id: None,
+            top_k: 4,
+            context_window: None,
+            out_lang: "zh-CN",
+            exclude_msg_ids: &[],
+        };
+        let render = |id| {
+            build_learner_mastery_section(&conn, &params, None, id, None, now)
+                .unwrap()
+                .unwrap()
+        };
+        let initial = render(None);
+        assert!(initial.contains("0 weak, 2 untested"));
+        assert_eq!(initial.matches("尚无作答证据").count(), 1);
+        assert!(initial.contains("卷积") && !initial.contains("采样"));
+        let focused = render(Some("b"));
+        assert!(focused.contains("采样") && !focused.contains("卷积"));
+        assert!(!focused.contains("0%"));
+
+        // The same session must see new evidence without a profile refresh job.
+        for (i, hints) in [2, 1, 0].into_iter().enumerate() {
+            conn.execute(
+                "INSERT INTO learning_evidence (id,kp_id,source_kind,score,difficulty_weight,hints_used,metadata_json,created_at)
+                 VALUES (?1,'a','scaffolding',0.9,1,?2,'{}',?3)",
+                params![i.to_string(), hints, now - 30_000 + i as i64],
+            ).unwrap();
+        }
+        let guided = render(Some("a"));
+        assert!(guided.contains("3 次引导练习中 2 次用了提示"), "{guided}");
+        assert!(guided.contains("3 道基础题"), "{guided}");
+        assert!(!render(Some("b")).contains("引导练习"));
+        conn.execute("DELETE FROM learning_evidence WHERE kp_id = 'a'", [])
+            .unwrap();
+        assert_eq!(render(None), initial);
     }
 
     #[tokio::test]
@@ -2174,6 +2329,7 @@ mod addon_tests {
         assert!(plan_user.contains("Plan deadline:"), "plan_user={plan_user}");
         assert!(plan_user.contains("SVD Decomposition"), "plan_user={plan_user}");
         assert!(plan_user.contains("Open mistakes: 1"), "plan_user={plan_user}");
+        assert!(plan_user.contains("Locate the failed step"), "plan_user={plan_user}");
 
         // Course, Material, and KP scopes all receive Learner Mastery Context
         for (label, sess) in [("course", &s_course), ("material", &s_mat), ("kp", &s_kp)] {
@@ -2509,7 +2665,7 @@ mod addon_tests {
     #[tokio::test]
     async fn page_summary_uses_only_the_requested_page_and_refuses_blank_scans() {
         use super::{BuildTutorContextParams, build_tutor_context_for_turn, load_page_summary};
-        use crate::tutor::citations::resolve_turn_citations;
+        use crate::tutor::citations::finalize_citations;
         use crate::tutor::repo::tutor_session_create;
         use crate::tutor::types::{CreateTutorSessionInput, TutorSendInput};
 
@@ -2607,12 +2763,15 @@ mod addon_tests {
         ] {
             assert!(!text.contains(excluded), "{text}");
         }
-        let (citations, _) = resolve_turn_citations(
+        let (body, citations, json) = finalize_citations(
             &state.db.lock().unwrap(),
-            "[[cite:span|p.3]] [[cite:first|p.1]] [[cite:other|p.3]]",
-            Some((page, &assembled.retrieved_chunk_ids)),
-        )
-        .unwrap();
+            "[[cite:span|p.1]] [[cite:first|p.1]] [[cite:other|p.3]]",
+            &assembled.retrieved_chunk_ids,
+            Some(page),
+            "en-US",
+        );
+        assert_eq!(body, "[[cite:span|p.3]] (unverified source) (unverified source)");
+        assert_eq!(json, serde_json::to_string(&citations).unwrap());
         assert_eq!(citations.len(), 1);
         assert_eq!(citations[0].chunk_id, "span");
         assert_eq!(citations[0].page_start, 3);

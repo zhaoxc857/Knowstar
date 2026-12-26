@@ -15,7 +15,7 @@ use crate::error::{AppError, AppResult};
 use crate::llm::{outline, vision_bridge};
 use crate::materials::{
     ImportEvent, Material, MaterialKind, ParseStatus, SlideImage, get_course, get_material,
-    row_to_material,
+    manual_title_key, row_to_material,
 };
 use crate::rag::chunker::{self, ChunkRow, SectionRow};
 use crate::sidecar::{DocSection, DocTree, EmbedParams, ParseParams, SidecarProgress};
@@ -1335,8 +1335,20 @@ fn remove_superseded_files(old: &SupersededFiles, new_dest_file: &Path) {
     }
 }
 
+/// PowerPoint exports commonly put a slide counter in the PDF title field.
+/// A real title such as "Slide 1: Logic" must still win over the filename.
+fn is_slide_counter(title: &str) -> bool {
+    let normalized = title.trim().to_ascii_lowercase();
+    ["幻灯片", "投影片", "幻燈片", "slide"].iter().any(|prefix| {
+        normalized.strip_prefix(prefix).is_some_and(|suffix| {
+            let number = suffix.trim();
+            !number.is_empty() && number.chars().all(|c| c.is_ascii_digit() || ('０'..='９').contains(&c))
+        })
+    })
+}
+
 fn normalize_doctree_run_id_titles(doctree: &mut DocTree, run_id: &str, file_stem: &str) {
-    if doctree.title.trim().is_empty() || doctree.title.trim() == run_id {
+    if doctree.title.trim().is_empty() || doctree.title.trim() == run_id || is_slide_counter(&doctree.title) {
         doctree.title = file_stem.to_string();
     }
     fn normalize_sections(sections: &mut [DocSection], run_id: &str, file_stem: &str) {
@@ -1533,7 +1545,8 @@ fn hydrate_from_cache(
             )?;
             tx.execute(
                 "UPDATE material
-                 SET title = ?1, file_path = ?2, page_count = ?3, parse_status = 'ready',
+                 SET title = CASE WHEN EXISTS (SELECT 1 FROM kv WHERE key = ?11) THEN title ELSE ?1 END,
+                     file_path = ?2, page_count = ?3, parse_status = 'ready',
                      lang = ?4, vision_used = ?5, vision_skipped_reason = ?6, warnings_json = ?7,
                      text_content = ?8, updated_at = ?9
                  WHERE id = ?10",
@@ -1548,6 +1561,7 @@ fn hydrate_from_cache(
                     cache.text_content,
                     now,
                     existing.id,
+                    manual_title_key(&existing.id),
                 ],
             )?;
             (
@@ -1715,7 +1729,7 @@ where
 {
     let emit = Arc::new(on_event);
     let (existing, path) = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, &material_id)?;
         let path = super::resolve_material_file_path(&conn, &state.data_dir, &material_id)?;
         (mat, path.to_string_lossy().into_owned())
@@ -1754,7 +1768,7 @@ where
 {
     let emit = Arc::new(on_event);
     let existing = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, &material_id)?;
         mat
     };
@@ -1812,6 +1826,44 @@ async fn import_material_inner<F>(
 where
     F: Fn(ImportEvent) + Send + Sync + 'static,
 {
+    let lease = state.begin_workspace_lease()?;
+    let generation = lease.generation();
+
+    lease
+        .scope(async {
+            import_material_leased(
+                state,
+                &lease,
+                generation,
+                path,
+                course_id,
+                enable_vision,
+                force_existing_id,
+                external_source_override,
+                bypass_cache,
+                emit,
+            )
+            .await
+        })
+        .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_material_leased<F>(
+    state: &Arc<AppState>,
+    lease: &crate::state::WorkspaceLease,
+    generation: u64,
+    path: String,
+    course_id: Option<String>,
+    enable_vision: Option<bool>,
+    force_existing_id: Option<String>,
+    external_source_override: Option<(String, Option<String>)>,
+    bypass_cache: bool,
+    emit: Arc<F>,
+) -> AppResult<Material>
+where
+    F: Fn(ImportEvent) + Send + Sync + 'static,
+{
     let requested_course_id = course_id
         .as_deref()
         .map(str::trim)
@@ -1819,7 +1871,7 @@ where
         .map(ToOwned::to_owned);
 
     let lock_key = if let Some(ref existing_id) = force_existing_id {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, existing_id)?;
         let scope_key = import_scope_lock_prefix(&conn, &mat.course_id)?;
         format!("{scope_key}:existing:{}", mat.id)
@@ -1836,7 +1888,7 @@ where
         let _ = MaterialKind::from_extension(&ext_pre)?;
 
         let scope_key = if let Some(ref cid) = requested_course_id {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             import_scope_lock_prefix(&conn, cid)?
         } else {
             "implicit".to_string()
@@ -1850,9 +1902,12 @@ where
     };
 
     let _import_guard = acquire_import_lock(state, &lock_key).await?;
+    if lease.is_cancelled() {
+        return Err(AppError::cancelled("Workspace restore in progress"));
+    }
 
     let force_existing = if let Some(ref existing_id) = force_existing_id {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, existing_id)?;
         Some(mat)
     } else {
@@ -1902,7 +1957,7 @@ where
         });
 
     if let Some(ref cid) = requested_course_id {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let conn = state.db_read()?;
         let _ = get_course(&conn, cid)?;
     }
 
@@ -1918,10 +1973,22 @@ where
     // 1. Check active duplicate in target scope (skip when explicitly re-indexing an existing material)
     if upgrading_existing.is_none() {
         let existing_opt = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             find_active_duplicate(&conn, requested_course_id.as_deref(), &sha256)?
         };
-        if let Some(existing) = existing_opt {
+        if let Some(mut existing) = existing_opt {
+            // Re-selecting an older import supplies the original filename again.
+            // The duplicate lookup already verified both the course and content hash.
+            if is_slide_counter(&existing.title) && !is_slide_counter(&file_stem) {
+                let conn = state.db_write_in_generation(generation)?;
+                conn.execute(
+                    "UPDATE material SET title = ?1, updated_at = ?2
+                     WHERE id = ?3 AND title = ?4 AND deleted_at IS NULL
+                       AND NOT EXISTS (SELECT 1 FROM kv WHERE key = ?5)",
+                    params![file_stem, now_millis(), existing.id, existing.title, manual_title_key(&existing.id)],
+                )?;
+                existing = get_material(&conn, &existing.id)?.0;
+            }
             if !needs_vision_upgrade(
                 want_vision,
                 existing.vision_used,
@@ -1937,7 +2004,7 @@ where
             }
 
             let cached_opt = {
-                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                let conn = state.db_read()?;
                 load_material_cache(&conn, &sha256)?
             };
             if let Some(cached) = cached_opt
@@ -1954,7 +2021,7 @@ where
         } else {
             // Repair an incomplete/failed duplicate in-place instead of leaving a broken row behind.
             let stale_opt = {
-                let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+                let conn = state.db_read()?;
                 find_incomplete_duplicate(&conn, requested_course_id.as_deref(), &sha256)?
             };
             if let Some(stale) = stale_opt {
@@ -1966,7 +2033,7 @@ where
     // 2. Check material_cache by sha256
     if !bypass_cache && cache_hit_for_hydration.is_none() && upgrading_existing.is_none() {
         let cached_opt = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             load_material_cache(&conn, &sha256)?
         };
 
@@ -1989,9 +2056,9 @@ where
         let slides_dir = asset_dir.join("slides");
 
         let hydrate_res: AppResult<Material> = (|| {
+            let mut conn = state.db_write_in_generation(generation)?;
             std::fs::create_dir_all(&materials_dir)?;
             std::fs::copy(&src_path, &dest_file)?;
-            let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
             hydrate_from_cache(
                 &mut conn,
                 CacheHydrationParams {
@@ -2051,7 +2118,7 @@ where
             return Ok((existing.course_id.clone(), None));
         }
 
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let now = now_millis();
         let tx = conn.transaction()?;
         let (cid, implicit_cid) = match requested_course_id {
@@ -2119,7 +2186,7 @@ where
             if prog.stage == "ocr" && !switched_to_ocr {
                 switched_to_ocr = true;
                 if let Some(ref mid) = mat_id_prog
-                    && let Ok(conn) = state_prog.db.lock()
+                    && let Ok(conn) = state_prog.db_write_in_generation(generation)
                 {
                     let _ = conn.execute(
                         "UPDATE material SET parse_status = 'ocr', updated_at = ?2 WHERE id = ?1",
@@ -2195,7 +2262,7 @@ where
             (parsed.doctree, parsed.pending_ocr_pages)
         }
         Err(err) => {
-            if let Ok(mut conn) = state.db.lock() {
+            if let Ok(mut conn) = state.db_write_in_generation(generation) {
                 cleanup_failed_import(
                     &mut conn,
                     db_mat_id_for_cleanup,
@@ -2210,9 +2277,24 @@ where
         }
     };
 
+    if lease.is_cancelled() {
+        if let Ok(mut conn) = state.db_write_in_generation(generation) {
+            cleanup_failed_import(
+                &mut conn,
+                db_mat_id_for_cleanup,
+                created_implicit_course_id.as_deref(),
+                Some(&dest_file),
+                Some(&asset_dir),
+            );
+        } else {
+            remove_import_files(Some(&dest_file), Some(&asset_dir));
+        }
+        return Err(AppError::cancelled("Workspace restore in progress"));
+    }
+
     if !pending_ocr_pages.is_empty() {
         if upgrading_existing.is_none()
-            && let Ok(conn) = state.db.lock()
+            && let Ok(conn) = state.db_write_in_generation(generation)
         {
             let _ = conn.execute(
                 "UPDATE material SET parse_status = 'ocr', updated_at = ?2 WHERE id = ?1",
@@ -2334,7 +2416,7 @@ where
 
     // Embedding
     if upgrading_existing.is_none()
-        && let Ok(conn) = state.db.lock()
+        && let Ok(conn) = state.db_write_in_generation(generation)
     {
         let _ = conn.execute(
             "UPDATE material SET parse_status = 'embedding', updated_at = ?2 WHERE id = ?1",
@@ -2351,6 +2433,20 @@ where
 
     let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(chunks.len());
     for batch in chunks.chunks(EMBED_BATCH_SIZE) {
+        if lease.is_cancelled() {
+            if let Ok(mut conn) = state.db_write_in_generation(generation) {
+                cleanup_failed_import(
+                    &mut conn,
+                    db_mat_id_for_cleanup,
+                    created_implicit_course_id.as_deref(),
+                    Some(&dest_file),
+                    Some(&asset_dir),
+                );
+            } else {
+                remove_import_files(Some(&dest_file), Some(&asset_dir));
+            }
+            return Err(AppError::cancelled("Workspace restore in progress"));
+        }
         let texts: Vec<String> = batch.iter().map(|c| c.text.clone()).collect();
         let embed_res = state
             .sidecar
@@ -2363,7 +2459,7 @@ where
         let resp = match embed_res {
             Ok(r) => r,
             Err(err) => {
-                if let Ok(mut conn) = state.db.lock() {
+                if let Ok(mut conn) = state.db_write_in_generation(generation) {
                     cleanup_failed_import(
                         &mut conn,
                         db_mat_id_for_cleanup,
@@ -2387,7 +2483,7 @@ where
                 resp.dim,
                 batch.len()
             ));
-            if let Ok(mut conn) = state.db.lock() {
+            if let Ok(mut conn) = state.db_write_in_generation(generation) {
                 cleanup_failed_import(
                     &mut conn,
                     db_mat_id_for_cleanup,
@@ -2412,7 +2508,7 @@ where
     let slides = collect_slides(&doctree);
     let text_content = build_text_content(&doctree);
     let page_count = doctree.page_count.max(1);
-    let final_title = if doctree.title.trim().is_empty() {
+    let final_title = if doctree.title.trim().is_empty() || is_slide_counter(&doctree.title) {
         file_stem.clone()
     } else {
         doctree.title.trim().to_string()
@@ -2435,7 +2531,7 @@ where
     // Precompute old -> new section/chunk similarity mappings OUTSIDE state.db.lock() and BEFORE opening the SQLite write transaction.
     let precomputed_remap = if upgrading_existing.is_some() {
         let (old_sections, old_chunks) = {
-            let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+            let conn = state.db_read()?;
             snapshot_old_material_rows(&conn, &target_material_id)?
         };
         let plan = compute_material_remap_plan(&old_sections, &old_chunks, &sections, &chunks);
@@ -2450,7 +2546,7 @@ where
         let chunks_json = serde_json::to_string(&chunks)?;
         let slides_json = serde_json::to_string(&cached_slides)?;
 
-        let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        let mut conn = state.db_write_in_generation(generation)?;
         let now = now_millis();
         let tx = conn.transaction()?;
 
@@ -2554,9 +2650,12 @@ where
             }
         }
 
+        // Parsing can outlive a rename. Consult the live marker inside this
+        // transaction, never a title captured before the sidecar started.
         tx.execute(
             "UPDATE material
-             SET title = ?1, file_path = ?2, sha256 = ?3, page_count = ?4, parse_status = ?5, lang = ?6,
+             SET title = CASE WHEN EXISTS (SELECT 1 FROM kv WHERE key = ?13) THEN title ELSE ?1 END,
+                 file_path = ?2, sha256 = ?3, page_count = ?4, parse_status = ?5, lang = ?6,
                  vision_used = ?7, vision_skipped_reason = ?8, warnings_json = ?9,
                  text_content = ?10, updated_at = ?11
              WHERE id = ?12",
@@ -2573,6 +2672,7 @@ where
                 text_content,
                 now,
                 target_material_id,
+                manual_title_key(&target_material_id),
             ],
         )?;
 
@@ -2624,7 +2724,7 @@ where
     let (material, old_files_opt) = match persist_res {
         Ok(res) => res,
         Err(err) => {
-            if let Ok(mut conn) = state.db.lock() {
+            if let Ok(mut conn) = state.db_write_in_generation(generation) {
                 cleanup_failed_import(
                     &mut conn,
                     db_mat_id_for_cleanup,
@@ -2661,7 +2761,9 @@ mod tests {
 
     use super::*;
     use crate::db::open_memory;
-    use crate::materials::{course_create, course_list, material_delete, material_get};
+    use crate::materials::{
+        course_create, course_list, material_delete, material_get, material_rename,
+    };
     use crate::secrets::MemoryStore;
     use crate::sidecar::{
         DocBlock, DocSection, DocTree, EmbedResponse, SidecarClient, SidecarInfo,
@@ -2716,7 +2818,11 @@ mod tests {
                     });
                 }
                 Ok(DocTree {
-                    title: "Eigenvalues Lecture".to_string(),
+                    title: if _params.title_hint.as_deref() == Some("N4_组合逻辑电路_P2") {
+                        "幻灯片 0".to_string()
+                    } else {
+                        "Eigenvalues Lecture".to_string()
+                    },
                     kind: "pdf".to_string(),
                     lang: Some("en".to_string()),
                     page_count: 3,
@@ -2776,6 +2882,29 @@ mod tests {
             resource_dir: None,
             app_version: "0.1.0".to_string(),
         })
+    }
+
+    #[tokio::test]
+    async fn import_ignores_slide_placeholder_and_repairs_existing_unedited_duplicates() {
+        let dir = tempdir().unwrap();
+        let pdf = dir.path().join("N4_组合逻辑电路_P2.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 slide placeholder").unwrap();
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), Arc::clone(&mock) as Arc<dyn SidecarClient>);
+        let path = pdf.to_string_lossy().into_owned();
+        let cid = course_create(&state.db.lock().unwrap(), "Logic", None).unwrap().id;
+        let import = || import_material(&state, path.clone(), Some(cid.clone()), Some(false), |_| {});
+        let original = import().await.unwrap();
+        assert_eq!(original.title, "N4_组合逻辑电路_P2");
+        state.db.lock().unwrap().execute(
+            "UPDATE material SET title = '幻灯片 0' WHERE id = ?1", [&original.id],
+        ).unwrap();
+        let repaired = import().await.unwrap();
+        assert_eq!(repaired.title, "N4_组合逻辑电路_P2");
+        assert_eq!(repaired.id, original.id);
+        material_rename(&mut state.db.lock().unwrap(), &original.id, "幻灯片 1").unwrap();
+        assert_eq!(import().await.unwrap().title, "幻灯片 1");
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -3644,10 +3773,26 @@ mod tests {
             (sec_id, chunk_id)
         };
 
-        // 2. Reindex material (replaces section & chunk UUIDs)
-        let _ = reindex_material(&state, mat.id.clone(), Some(false), |_| {})
-            .await
-            .unwrap();
+        // A display rename alone must leave all references intact. A later
+        // rename during reindex also wins over the in-flight parser result.
+        {
+            let mut conn = state.db.lock().unwrap();
+            material_rename(&mut conn, &mat.id, "My lecture").unwrap();
+            let original = artifact_get(&conn, "art-rx").unwrap();
+            assert!(original.citations.contains_key(&old_chunk_id));
+            assert_eq!(original.section_ids, vec![old_sec_id.clone()]);
+        }
+        let refresh_state = Arc::clone(&state);
+        let id = mat.id.clone();
+        let refreshed = reindex_material(&state, mat.id.clone(), Some(false), move |event| {
+            if matches!(event, ImportEvent::Progress { stage, done: 0, .. } if stage == "parse") {
+                let mut conn = refresh_state.db.lock().unwrap();
+                material_rename(&mut conn, &id, "During reindex").unwrap();
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(refreshed.title, "During reindex");
 
         let (rx_sec_id, rx_chunk_id) = {
             let conn = state.db.lock().unwrap();
@@ -3713,6 +3858,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(upgraded.id, mat.id);
+        assert_eq!(upgraded.title, "During reindex");
         assert!(upgraded.vision_used);
 
         {
@@ -3891,6 +4037,10 @@ mod tests {
         let parse_calls_before = mock.parse_calls.load(Ordering::SeqCst);
 
         // Re-import into C1 with vision=true -> hits hydrate_from_cache on existing m1!
+        {
+            let mut conn = state.db.lock().unwrap();
+            material_rename(&mut conn, &m1.id, "My cached copy").unwrap();
+        }
         let m1_up = import_material(
             &state,
             pdf.to_string_lossy().into_owned(),
@@ -3901,6 +4051,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(m1_up.id, m1.id);
+        assert_eq!(m1_up.title, "My cached copy");
         assert!(m1_up.vision_used);
         assert_eq!(mock.parse_calls.load(Ordering::SeqCst), parse_calls_before);
 

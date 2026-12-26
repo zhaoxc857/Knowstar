@@ -4,7 +4,7 @@ import { Route, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildPracticeTabSearchParams } from "@/components/learning/LearningWorkspaceTabs";
 import { QUICK_CLIP_PREFILL_EVENT } from "@/components/QuickClipModal";
-import { UI_STYLE_STORAGE_KEY } from "@/stores/uiStyleStore";
+import { POMODORO_STORAGE_KEY, UI_STYLE_STORAGE_KEY } from "@/stores/uiStyleStore";
 import { HomePage, formatLocalDateYmd } from "@/features/home/HomePage";
 import { OPEN_ONBOARDING_EVENT } from "@/features/onboarding/OnboardingModal";
 import { formatLocalDateYmd as formatPlanLocalDateYmd } from "@/features/plans/PlanSchedulePanel";
@@ -30,6 +30,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     window.localStorage.removeItem(UI_STYLE_STORAGE_KEY);
+    window.localStorage.removeItem(POMODORO_STORAGE_KEY);
     delete document.documentElement.dataset.widgetStyle;
     delete document.documentElement.dataset.chromeLayout;
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });

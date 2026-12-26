@@ -1494,12 +1494,45 @@ describe("Research Workbench Panels", () => {
       },
     ];
     const architectInputs: Array<Record<string, unknown>> = [];
+    const upsertCalls: Array<Record<string, unknown>> = [];
+    const unfreezeCalls: Array<Record<string, unknown>> = [];
 
     mockIPC((cmd, args) => {
       if (cmd === "research_dataset_specs_list") return specs;
+      if (cmd === "research_dataset_spec_unfreeze") {
+        const payload = (args ?? {}) as Record<string, unknown>;
+        unfreezeCalls.push(payload);
+        const targetIdx = specs.findIndex(
+          (s) => s.id === payload.id && s.projectId === payload.projectId && s.status === "frozen",
+        );
+        if (targetIdx < 0) {
+          throw {
+            code: "dataset_spec_conflict",
+            message: "dataset_spec_conflict: Dataset spec is not frozen",
+          };
+        }
+        const updated: ResearchDatasetSpec = {
+          ...specs[targetIdx],
+          status: "validated",
+          updatedAt: specs[targetIdx].updatedAt + 1000,
+        };
+        specs = specs.map((s, idx) => (idx === targetIdx ? updated : s));
+        return updated;
+      }
       if (cmd === "research_dataset_spec_upsert") {
         const { input } = args as { input: Record<string, unknown> };
-        const existingIdx = specs.findIndex((s) => s.id === input.id);
+        upsertCalls.push(input);
+        const existingIdx = specs.findIndex(
+          (s) =>
+            (typeof input.id === "string" && s.id === input.id) ||
+            (!input.id && s.name === String(input.name ?? "").trim()),
+        );
+        if (existingIdx >= 0 && specs[existingIdx].status === "frozen") {
+          throw {
+            code: "dataset_spec_frozen",
+            message: `dataset_spec_frozen: Dataset spec '${specs[existingIdx].name}' is frozen and cannot be overwritten until unfrozen`,
+          };
+        }
         const record: ResearchDatasetSpec = {
           id: typeof input.id === "string" ? input.id : `ds_${specs.length + 1}`,
           projectId: PROJECT_ID,
@@ -1595,9 +1628,31 @@ describe("Research Workbench Panels", () => {
     expect(await screen.findByTestId("dataset-frozen-guard-ds_frozen_1")).toBeInTheDocument();
     expect(screen.queryByTestId("dataset-edit-btn-ds_frozen_1")).not.toBeInTheDocument();
 
-    // Unfreeze to Validated -> edit button becomes available
+    // Clicking Unfreeze opens confirmation modal FIRST without making any write IPC calls
     fireEvent.click(screen.getByTestId("dataset-unfreeze-btn-ds_frozen_1"));
+    expect(await screen.findByTestId("confirm-modal")).toBeInTheDocument();
+    expect(unfreezeCalls).toHaveLength(0);
+    expect(upsertCalls).toHaveLength(0);
+    expect(screen.queryByTestId("dataset-edit-btn-ds_frozen_1")).not.toBeInTheDocument();
+
+    // Cancel confirmation -> 0 IPC writes, spec remains frozen
+    fireEvent.click(screen.getByTestId("confirm-modal-cancel"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("confirm-modal")).not.toBeInTheDocument();
+    });
+    expect(unfreezeCalls).toHaveLength(0);
+    expect(upsertCalls).toHaveLength(0);
+    expect(specs[0].status).toBe("frozen");
+    expect(screen.getByTestId("dataset-frozen-guard-ds_frozen_1")).toBeInTheDocument();
+    expect(screen.queryByTestId("dataset-edit-btn-ds_frozen_1")).not.toBeInTheDocument();
+
+    // Confirm unfreeze -> sends ONLY { projectId, id } via research_dataset_spec_unfreeze and reloads to Validated
+    fireEvent.click(screen.getByTestId("dataset-unfreeze-btn-ds_frozen_1"));
+    expect(await screen.findByTestId("confirm-modal")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("confirm-modal-confirm"));
     expect(await screen.findByTestId("dataset-edit-btn-ds_frozen_1")).toBeInTheDocument();
+    expect(unfreezeCalls).toEqual([{ projectId: PROJECT_ID, id: "ds_frozen_1" }]);
+    expect(upsertCalls).toHaveLength(0);
 
     // Run Dataset Architect specialized agent
     fireEvent.change(screen.getByTestId("dataset-architect-focus-input"), {
@@ -1634,6 +1689,111 @@ describe("Research Workbench Panels", () => {
     fireEvent.click(screen.getByTestId("dataset-save-btn"));
 
     await screen.findByText(/Dataset spec "SyntheticAblationSet" saved/i);
+  });
+
+  it("WorkbenchDatasetPanel dismisses stale open edit draft when freezing and surfaces dataset_spec_frozen on same-name New Spec conflict", async () => {
+    await i18n.changeLanguage("en-US");
+
+    const frozenOriginal: ResearchDatasetSpec = {
+      id: "ds_frozen_keep",
+      projectId: PROJECT_ID,
+      name: "GoldHoldout-v1",
+      role: "evaluation",
+      sourceProvenance: "Immutable holdout split",
+      schema: { id: "string", gold: "string" },
+      splitStrategy: { test: 1.0 },
+      leakageChecks: ["exact-match"],
+      biasNotes: "Original bias notes",
+      qualityRubric: "Human verified",
+      sampleSizeTarget: "1,000",
+      license: "MIT",
+      status: "frozen",
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+    };
+    const editableInitial: ResearchDatasetSpec = {
+      id: "ds_editable_1",
+      projectId: PROJECT_ID,
+      name: "WorkingCorpus-v1",
+      role: "primary",
+      sourceProvenance: "Initial working split",
+      schema: { prompt: "string" },
+      splitStrategy: { train: 1.0 },
+      leakageChecks: [],
+      biasNotes: "Editable note",
+      qualityRubric: null,
+      sampleSizeTarget: "5,000",
+      license: "Apache-2.0",
+      status: "validated",
+      createdAt: 1700000000000,
+      updatedAt: 1700000000000,
+    };
+    let specs: ResearchDatasetSpec[] = [frozenOriginal, editableInitial];
+    const freezeCalls: unknown[] = [];
+
+    mockIPC((cmd, args) => {
+      if (cmd === "research_dataset_specs_list") return specs;
+      if (cmd === "research_dataset_spec_freeze") {
+        freezeCalls.push(args);
+        const frozen = { ...specs[1], status: "frozen" as const };
+        specs = [specs[0], frozen];
+        return frozen;
+      }
+      if (cmd === "research_dataset_spec_upsert") {
+        const { input } = args as { input: Record<string, unknown> };
+        const trimmedName = String(input.name ?? "").trim();
+        const match = specs.find(
+          (s) =>
+            (typeof input.id === "string" && s.id === input.id) ||
+            (!input.id && s.name === trimmedName),
+        );
+        if (match && match.status === "frozen") {
+          throw {
+            code: "dataset_spec_frozen",
+            message: `dataset_spec_frozen: Dataset spec '${match.name}' is frozen and cannot be overwritten until unfrozen`,
+          };
+        }
+        const updated: ResearchDatasetSpec = {
+          ...(match ?? editableInitial),
+          name: trimmedName,
+          status: (input.status as ResearchDatasetSpec["status"]) ?? "draft",
+          updatedAt: 1700000005000,
+        };
+        specs = specs.map((s) => (s.id === updated.id ? updated : s));
+        return updated;
+      }
+      return undefined;
+    });
+
+    renderWithProviders(<WorkbenchDatasetPanel projectId={PROJECT_ID} />);
+
+    // 1. Open edit form on ds_editable_1, start editing, then click Freeze on the card -> stale form closes
+    fireEvent.click(await screen.findByTestId("dataset-edit-btn-ds_editable_1"));
+    expect(screen.getByTestId("dataset-spec-form")).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("dataset-name-input"), {
+      target: { value: "StaleEditedNameBeforeFreeze" },
+    });
+
+    // An agent saved newer content after the card rendered. Freeze must not replay the card.
+    specs = [frozenOriginal, { ...editableInitial, name: "Latest", biasNotes: "New findings" }];
+    fireEvent.click(screen.getByTestId("dataset-freeze-btn-ds_editable_1"));
+    await waitFor(() => {
+      expect(screen.getByTestId("dataset-frozen-guard-ds_editable_1")).toBeInTheDocument();
+    });
+    expect(freezeCalls).toEqual([{ projectId: PROJECT_ID, id: "ds_editable_1" }]);
+    expect(specs[1]).toMatchObject({ name: "Latest", biasNotes: "New findings", status: "frozen" });
+    expect(screen.queryByTestId("dataset-spec-form")).not.toBeInTheDocument();
+
+    // 2. Open New Dataset Spec with same name as frozen GoldHoldout-v1 -> rejected with dataset_spec_frozen banner
+    fireEvent.click(screen.getByTestId("dataset-new-spec-btn"));
+    fireEvent.change(screen.getByTestId("dataset-name-input"), {
+      target: { value: "GoldHoldout-v1" },
+    });
+    fireEvent.click(screen.getByTestId("dataset-save-btn"));
+
+    const errBanner = await screen.findByTestId("dataset-error-banner");
+    expect(errBanner).toHaveTextContent(/frozen/i);
+    expect(specs[0]).toEqual(frozenOriginal);
   });
 
   it("WorkbenchExperimentPanel binds SHA-256 result_fact chips and runs grounded Experiment Analyst", async () => {

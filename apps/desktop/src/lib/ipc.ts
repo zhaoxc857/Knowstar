@@ -127,7 +127,7 @@ export function getKsMediaUrl(
 }
 
 export type ModelRole = "main" | "reasoner" | "vision" | "fast";
-export type ProviderKind = "deepseek" | "openai_compatible" | "anthropic" | "gemini" | "local";
+export type ProviderKind = "deepseek" | "openai_compatible" | "anthropic" | "gemini" | "local" | "chatgpt";
 
 export interface ModelRef {
   providerId: string;
@@ -162,6 +162,7 @@ export interface ModelCaps {
 
 export interface ModelInfo {
   id: string;
+  displayName?: string;
   caps: ModelCaps;
 }
 
@@ -172,6 +173,7 @@ export interface ProviderView {
   baseUrl: string;
   hasKey: boolean;
   models: ModelInfo[];
+  chatgpt?: { email: string | null; connected: boolean; planEnabled: boolean } | null;
 }
 
 export interface ProviderInput {
@@ -257,6 +259,8 @@ export function isProviderReady(
 
 export const api = {
   appInfo: () => invoke<AppInfo>("app_info"),
+  pomodoroWindowSetVisible: (visible: boolean) =>
+    invoke<void>("pomodoro_window_set_visible", { visible }),
   settingsGet: () => invoke<AppSettings>("settings_get"),
   settingsSet: (settings: AppSettings) => invoke<void>("settings_set", { settings }),
   appearanceGet: () => invoke<AppearanceSettings>("appearance_get"),
@@ -272,6 +276,10 @@ export const api = {
       customDir: customDir ?? null,
     }),
   providersList: () => invoke<ProviderView[]>("providers_list"),
+  chatgptSignIn: (id?: string) => invoke<ProviderView>("chatgpt_sign_in", { id: id ?? null }),
+  chatgptCancelLogin: () => invoke<void>("chatgpt_cancel_login"),
+  chatgptSignOut: (id: string) => invoke<void>("chatgpt_sign_out", { id }),
+  chatgptManageUsage: () => invoke<void>("chatgpt_manage_usage"),
   providerUpsert: (input: ProviderInput) => invoke<ProviderView>("provider_upsert", { input }),
   providerDelete: (id: string) => invoke<void>("provider_delete", { id }),
   providerTest: (id: string) => invoke<TestResult>("provider_test", { id }),
@@ -324,6 +332,8 @@ export const api = {
       onlyImplicit: params?.onlyImplicit,
     }),
   materialGet: (id: string) => invoke<MaterialDetail>("material_get", { id }),
+  materialRename: (materialId: string, title: string) =>
+    invoke<Material>("material_rename", { materialId, title }),
   materialDelete: (id: string) => invoke<void>("material_delete", { id }),
   materialMoveToCourse: (materialId: string, targetCourseId: string) =>
     invoke<Material>("material_move_to_course", { materialId, targetCourseId }),
@@ -520,6 +530,7 @@ export const api = {
   // M3-B: Mistakes Notebook, Review/FSRS, Knowledge Graph, Daily Scheduler & Anki/Mindmap Export
   mistakesList: (params?: {
     courseId?: string | null;
+    materialId?: string | null;
     planId?: string | null;
     kpId?: string | null;
     status?: MistakeStatus | null;
@@ -527,13 +538,14 @@ export const api = {
   }) =>
     invoke<MistakeView[]>("mistakes_list", {
       courseId: params?.courseId ?? null,
+      materialId: params?.materialId ?? null,
       planId: params?.planId ?? null,
       kpId: params?.kpId ?? null,
       status: params?.status ?? null,
       errorType: params?.errorType ?? null,
     }),
-  mistakeCreateFromImage: (req: MistakeCreateFromImageRequest) =>
-    invoke<MistakeCreateFromImageResult>("mistake_create_from_image", { req }),
+  mistakeCreateFromImage: ({ materialId = null, ...req }: MistakeCreateFromImageRequest) =>
+    invoke<MistakeCreateFromImageResult>("mistake_create_from_image", { req, materialId }),
   mistakeUpdateStatus: (req: MistakeUpdateStatusRequest) =>
     invoke<MistakeView>("mistake_update_status", { req }),
   mistakeReadImage: (mistakeId: string) =>
@@ -584,25 +596,32 @@ export const api = {
     }
     return invoke<TaskView>("mistake_generate_variants", payload);
   },
-  mistakeExport: (req: MistakeExportRequest) =>
-    invoke<ExportResult>("mistake_export", { req }),
+  mistakeExport: ({ materialId = null, ...req }: MistakeExportRequest) =>
+    invoke<ExportResult>("mistake_export", { req, materialId }),
   reviewDueCards: (params?: {
     courseId?: string | null;
+    materialId?: string | null;
     planId?: string | null;
     limit?: number | null;
     includeUpcoming?: boolean | null;
   }) =>
     invoke<ReviewCardView[]>("review_due_cards", {
       courseId: params?.courseId ?? null,
+      materialId: params?.materialId ?? null,
       planId: params?.planId ?? null,
       limit: params?.limit ?? null,
       includeUpcoming: params?.includeUpcoming ?? null,
     }),
   reviewSubmitRating: (cardId: string, rating: FsrsRating) =>
     invoke<ReviewSubmitResult>("review_submit_rating", { cardId, rating }),
-  flashcardsList: (params?: { courseId?: string | null; planId?: string | null }) =>
+  flashcardsList: (params?: {
+    courseId?: string | null;
+    materialId?: string | null;
+    planId?: string | null;
+  }) =>
     invoke<FlashcardView[]>("flashcards_list", {
       courseId: params?.courseId ?? null,
+      materialId: params?.materialId ?? null,
       planId: params?.planId ?? null,
     }),
   knowledgeGraphGet: (
@@ -1589,6 +1608,7 @@ export interface MistakeView {
 
 export interface MistakeCreateFromImageRequest {
   courseId: string;
+  materialId?: string | null;
   imagePath: string;
   kpId?: string | null;
   notes?: string | null;
@@ -1613,6 +1633,7 @@ export interface MistakeUpdateStatusRequest {
 
 export interface MistakeExportRequest {
   courseId?: string | null;
+  materialId?: string | null;
   planId?: string | null;
   status?: MistakeStatus | null;
   errorType?: MistakeErrorType | null;
@@ -1746,6 +1767,7 @@ export type AnkiExportFormat = "apkg" | "csv";
 
 export interface ExportAnkiRequest {
   courseId?: string | null;
+  materialId?: string | null;
   planId?: string | null;
   kpId?: string | null;
   cardIds?: string[] | null;
@@ -2004,7 +2026,6 @@ export interface UpdateCheckResult {
     | "up_to_date"
     | "available"
     | "installed"
-    | "installer_launched"
     | "error"
     | string;
   currentVersion: string;
@@ -2019,7 +2040,7 @@ export interface UpdateCheckResult {
 }
 
 export interface UpdateProgressEvent {
-  stage: "checking" | "downloading" | "verifying" | "launching" | "installed" | string;
+  stage: "checking" | "downloading" | "verifying" | "installed" | string;
   downloadedBytes: number;
   totalBytes: number | null;
   percent: number | null;

@@ -92,7 +92,91 @@ function makeMessage(id: string, sessionId: string, role: "user" | "assistant", 
 }
 
 describe("PlaygroundPage", () => {
+  const caps = { vision: false, json: false, tools: true, reasoning: false };
+  function mockModels() {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "providersList").mockResolvedValue([
+      { id: "p1", name: "Cloud", kind: "deepseek", baseUrl: "", hasKey: true, models: [{ id: "deepseek-chat", caps }] },
+      { id: "offline", name: "Offline", kind: "local", baseUrl: "http://localhost", hasKey: false, models: [{ id: "deepseek-chat", caps }] },
+      {
+        id: "signed-out", name: "ChatGPT", kind: "chatgpt", hasKey: false, baseUrl: "",
+        chatgpt: { connected: false, planEnabled: false, email: null }, models: [{ id: "cached", caps }],
+      },
+      {
+        id: "plan", name: "ChatGPT", kind: "chatgpt", hasKey: true, baseUrl: "",
+        chatgpt: { connected: true, planEnabled: true, email: null },
+        models: [{ id: "plan-model", displayName: "Plan model", caps }],
+      },
+    ]);
+    return vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "stream", userMessageId: "user", assistantMessageId: "reply",
+    });
+  }
+
+  it("switches an existing chat via /model and keeps the draft, history and global role", async () => {
+    const send = mockModels();
+    const updateSettings = vi.spyOn(api, "settingsSet");
+    const session = makeSession("model-test", "Study");
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([session]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({
+      session, messages: [makeMessage("old", session.id, "user", "Earlier message")],
+    });
+    renderWithProviders(<PlaygroundPage />, { route: "/playground?sessionId=model-test", path: "/playground" });
+    const field = await screen.findByPlaceholderText(/Ask something|输入问题/);
+    await screen.findByText("Earlier message");
+    fireEvent.change(field, { target: { value: "Follow up\n/model" } });
+    fireEvent.keyDown(field, { key: "Enter" });
+    const menu = await screen.findByRole("dialog");
+    const search = within(menu).getByRole("combobox");
+    expect(search).toHaveFocus();
+    expect(within(menu).queryByText("cached")).toBeNull();
+    expect(within(menu).getAllByRole("option")).toHaveLength(3);
+    fireEvent.change(search, { target: { value: "offline" } });
+    fireEvent.keyDown(search, { key: "Enter" });
+    expect(screen.getByTestId("tutor-model-trigger")).toHaveTextContent("Offline · deepseek-chat");
+    expect(field).toHaveValue("Follow up\n");
+    expect(screen.getByText("Earlier message")).toBeInTheDocument();
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      providerId: "offline", modelId: "deepseek-chat", sessionId: session.id, content: "Follow up",
+    })));
+    expect(updateSettings).not.toHaveBeenCalled();
+  });
+
+  it("keeps the model across session creation and reopening, and supports reverting to the role", async () => {
+    const send = mockModels();
+    const session = makeSession("model-created", "New");
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session, messages: [] });
+    vi.spyOn(api, "tutorSessionCreate").mockResolvedValue(session);
+    const view = renderWithProviders(<PlaygroundPage />, { route: "/playground", path: "/playground" });
+    await screen.findByText("deepseek-chat");
+    const trigger = () => screen.getByTestId("tutor-model-trigger");
+    fireEvent.click(trigger());
+    fireEvent.click(await screen.findByRole("option", { name: /Plan model/ }));
+    expect(trigger()).toHaveTextContent("Plan model");
+    fireEvent.change(screen.getByPlaceholderText(/Ask something|输入问题/), { target: { value: "Hello" } });
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      sessionId: session.id, providerId: "plan", modelId: "plan-model",
+    })));
+    view.unmount();
+    renderWithProviders(<PlaygroundPage />, { route: "/playground?sessionId=model-created", path: "/playground" });
+    await waitFor(() => expect(trigger()).toHaveTextContent("Plan model"));
+    fireEvent.click(trigger());
+    fireEvent.keyDown(within(screen.getByRole("dialog")).getByRole("combobox"), { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(trigger()).toHaveTextContent("Plan model");
+    fireEvent.click(trigger());
+    fireEvent.click(screen.getByRole("button", { name: /Use role default|恢复默认模型/ }));
+    expect(trigger()).toHaveTextContent("deepseek-chat");
+    expect(localStorage.getItem("knowstar.tutorModel.model-created")).toBeNull();
+  });
+
   afterEach(() => {
+    localStorage.removeItem("knowstar.tutorModel.model-test");
+    localStorage.removeItem("knowstar.tutorModel.model-created");
     cleanup();
     vi.restoreAllMocks();
     eventHandlers.clear();
@@ -334,6 +418,11 @@ describe("PlaygroundPage", () => {
   it("supports smart-skill-toggle in PlaygroundPage and renders auto-selected-skills-badge", async () => {
     window.localStorage.removeItem("knowstar.smartSkillMode");
     vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "skillList").mockResolvedValue([{
+      id: "custom.tutor-helper", source: "custom", version: "1", stage: "tutor", scope: ["course"],
+      name: { "en-US": "Tutor Helper" }, description: { "en-US": "Explain examples" },
+      enabled: true, params: {}, outputType: "document",
+    }]);
     const s1 = makeSession("s_smart_pg", "Smart PG");
     vi.spyOn(api, "tutorSessionList").mockResolvedValue([s1]);
     vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session: s1, messages: [] });
@@ -348,11 +437,17 @@ describe("PlaygroundPage", () => {
       path: "/playground",
     });
 
-    const toggle = await screen.findByTestId("smart-skill-toggle");
-    fireEvent.click(toggle);
-    expect(toggle).toBeChecked();
-
     const textarea = await screen.findByPlaceholderText(/Ask something|输入问题/);
+    expect(screen.queryByTestId("smart-skill-toggle")).toBeNull();
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
+    fireEvent.change(textarea, { target: { value: "/smart" } });
+    fireEvent.click(await screen.findByTestId("smart-skill-toggle"));
+    expect(screen.getByTestId("smart-skill-chip")).toBeInTheDocument();
+    expect(textarea).toHaveValue("");
+    fireEvent.change(textarea, { target: { value: "/helper" } });
+    fireEvent.click(await screen.findByTestId("tutor-skill-custom.tutor-helper"));
+    expect(screen.getByTestId("skill-addon-chip-custom.tutor-helper")).toHaveTextContent("Tutor Helper");
+    expect(textarea).toHaveValue("");
     fireEvent.change(textarea, { target: { value: "Explain Bayes rule" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
 
@@ -361,6 +456,8 @@ describe("PlaygroundPage", () => {
         expect.objectContaining({
           sessionId: "s_smart_pg",
           smartSkillMode: true,
+          addonSkillIds: ["custom.tutor-helper"],
+          content: "Explain Bayes rule",
         }),
       ),
     );
@@ -452,9 +549,11 @@ describe("PlaygroundPage", () => {
     );
 
     // Select an addon skill on research_project session, then switch scope to global
-    const chip = await screen.findByTestId("skill-addon-chip-community.obsidian-markdown");
-    fireEvent.click(chip);
-    expect(chip).toHaveAttribute("aria-pressed", "true");
+    const composer = await screen.findByPlaceholderText(/Ask something|输入问题/);
+    fireEvent.change(composer, { target: { value: "/obsidian" } });
+    fireEvent.click(await screen.findByTestId("tutor-skill-community.obsidian-markdown"));
+    expect(screen.getByTestId("skill-addon-chip-community.obsidian-markdown")).toBeInTheDocument();
+    expect(composer).toHaveValue("");
 
     fireEvent.change(scopeSelect, { target: { value: "global" } });
     await waitFor(() => expect(scopeSelect.value).toBe("global"));
@@ -632,26 +731,21 @@ describe("PlaygroundPage", () => {
     const drawer = await screen.findByTestId("tutor-drawer");
     await screen.findByPlaceholderText(/Ask something|输入问题/);
     await within(drawer).findByText("deepseek-chat");
-    const toggles = await screen.findAllByTestId("smart-skill-toggle");
-    expect(toggles).toHaveLength(2);
-    const drawerToggle = within(drawer).getByTestId("smart-skill-toggle") as HTMLInputElement;
-    const pgToggle = toggles.find((el) => el !== drawerToggle) as HTMLInputElement;
+    // Pre-mount localStorage value ("true") hydrated immediately on both surfaces.
+    expect(await screen.findAllByTestId("smart-skill-chip")).toHaveLength(2);
 
-    // Pre-mount localStorage value ("true") hydrated immediately on both surfaces
-    expect(pgToggle.checked).toBe(true);
-    expect(drawerToggle.checked).toBe(true);
-
-    // Toggle off in TutorDrawer while PlaygroundPage stays mounted -> instant sync, zero CustomEvent
+    // Toggle off in TutorDrawer while PlaygroundPage stays mounted -> instant sync, zero CustomEvent.
     dispatchSpy.mockClear();
-    fireEvent.click(drawerToggle);
-    expect(drawerToggle.checked).toBe(false);
-    expect(pgToggle.checked).toBe(false);
+    fireEvent.click(within(drawer).getByTestId("smart-skill-chip"));
+    expect(screen.queryAllByTestId("smart-skill-chip")).toHaveLength(0);
     expect(window.localStorage.getItem("knowstar.smartSkillMode")).toBe("false");
 
-    // Toggle on in PlaygroundPage while TutorDrawer stays open -> instant sync, zero CustomEvent
-    fireEvent.click(pgToggle);
-    expect(pgToggle.checked).toBe(true);
-    expect(drawerToggle.checked).toBe(true);
+    // Toggle on in PlaygroundPage while TutorDrawer stays open -> instant sync, zero CustomEvent.
+    const composer = screen.getByPlaceholderText(/Ask something|输入问题/);
+    fireEvent.change(composer, { target: { value: "/smart" } });
+    fireEvent.click(await screen.findByTestId("smart-skill-toggle"));
+    expect(screen.getAllByTestId("smart-skill-chip")).toHaveLength(2);
+    expect(within(drawer).getByTestId("smart-skill-chip")).toBeVisible();
     expect(window.localStorage.getItem("knowstar.smartSkillMode")).toBe("true");
     expect(
       dispatchSpy.mock.calls.some(

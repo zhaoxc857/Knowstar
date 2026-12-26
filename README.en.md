@@ -86,17 +86,17 @@ Starts Vite HMR, the Tauri 2 Rust core, and the Python compute sidecar together.
 </td>
 <td width="50%" valign="top">
 
-**Download prebuilt desktop installers** (v0.6.0 provides Lite installers with the Python sidecar)
+**Download prebuilt desktop installers** (v0.6.1 provides Lite installers with the Python sidecar)
 
 Download directly from [**GitHub Releases**](https://github.com/zhaoxc857/Knowstar/releases/latest):
 
-- Windows 10 / 11: NSIS `KnowStar_x64-setup.exe`
+- Windows 10 / 11: NSIS `KnowStar_0.6.1_x64-setup.exe`
 - macOS 12+: `.dmg` (Apple Silicon `aarch64` &amp; Intel `x64`)
-- Linux x86_64: `knowstar_amd64.deb`
+- Linux x86_64: `KnowStar_0.6.1_amd64.deb`
 
 Lite installers do not bundle the `bge-m3` model or Pandoc / Typst export tools. These are downloaded on demand when needed; the first download requires an internet connection.
 
-**Upgrade note:** v0.6.0 migrates the local database on first launch. Keep a separate backup of your existing workspace before upgrading; use the pre-upgrade copy if you need to roll back.
+**Upgrade note:** v0.6.1 migrates the local database on first launch. Export a `.ksbackup` file outside your workspace before upgrading. To roll back, restore that backup into an empty workspace with the older app. See the [release notes in Chinese](docs/releases/v0.6.1.md).
 
 Multi-platform releases are triggered by a `v*` version tag or by manually dispatching the Release workflow. You can also initiate a release with `pnpm release`.
 
@@ -229,7 +229,25 @@ Defaults to **DeepSeek** and supports **Anthropic Claude**, **Google Gemini**, *
   <img src="https://img.shields.io/badge/LM_Studio-10A37F?style=flat-square" alt="LM Studio">
 </p>
 
+### Connect a ChatGPT plan
+
+Choose **ChatGPT** during setup or open the ChatGPT plan card in model settings. Select **Continue with ChatGPT**, choose an account and workspace in your browser, and separately allow plan usage. In KnowStar, choose a model for one tutor conversation or set it as the main model for the app. Signing in leaves your existing model choices intact.
+
+Eligible requests use your plan allowance or credits. Check [ChatGPT usage](https://chatgpt.com/settings/usage) for usage and limits. KnowStar excludes these requests from API price estimates and disables automatic provider failover for plan connections. Prompts, selections and relevant material included in a request are sent to OpenAI. The OS credential store keeps credentials outside workspace backups. Reconnect after signing out or add a connection on a new device.
+
+See the [OpenAI open-source integration guide](https://developers.openai.com/siwc/token-sharing-open-source) and [preview limitations](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) for availability and supported capabilities.
+
 Defense-in-depth boundaries include **OS Keychain API secret storage**, **hard RBAC per-agent tool allowlists**, **frozen dataset write locks**, **zero-IPC `ks-sandbox://` widget isolation**, **TOCTOU-safe `ks-media://` canonical path containment**, and **per-hop DNS-pinned SSRF protection** for OA PDF downloads.
+
+### Switch models and skills in the tutor
+
+In the tutor drawer or Playground, click the model name under the message box, or type `/model` on a new line and press Enter. Search by model or provider, use ↑ and ↓ to navigate, then press Enter to select or Esc to cancel. The next message uses that model. Your history and draft stay in place. KnowStar saves the choice for this chat on this device. Select **Use role default** to follow Settings again.
+
+Type `/` at the start of a line to browse commands and skills. Use `/smart` to toggle automatic skill selection, or choose up to four skills by name. Click a selected skill above the message box to remove it.
+
+### Use the floating timer
+
+Choose a 15, 25 or 45 minute focus session on the home screen. Starting a session opens a draggable, always-on-top clock. Closing it keeps the timer running. Click the countdown in the top bar or the window button on the home card to bring it back. After a focus session, you can start a five-minute break.
 
 <a id="repository-layout--development"></a>
 ## Repository Layout &amp; Development

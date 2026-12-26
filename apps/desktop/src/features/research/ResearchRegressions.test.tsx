@@ -3,13 +3,17 @@ import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, Route } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { MaterialReaderPage } from "@/features/reader/MaterialReaderPage";
 import i18n from "@/i18n";
-import type {
-  ArtifactSummary,
-  CitationGraphViewData,
-  PaperView,
-  ResearchProjectView,
+import {
+  api,
+  type ArtifactSummary,
+  type CitationGraphViewData,
+  type Material,
+  type PaperView,
+  type ResearchProjectView,
 } from "@/lib/ipc";
+import { materialAnnotationsApi } from "@/lib/materialAnnotationsIpc";
 import type {
   ClaimAudit,
   ManuscriptSection,
@@ -18,6 +22,7 @@ import type {
   ResultFact,
   WorkbenchTaskView,
 } from "@/lib/researchWorkbenchIpc";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 import {
   CitationGraphView,
@@ -29,8 +34,10 @@ import {
   compareMatrixCells,
   extractComparableNumber,
 } from "./CompareMatrixView";
-import { ReproChecklistPanel } from "./ReproChecklistPanel";
 import { PaperImportModal } from "./PaperImportModal";
+import { ResearchProjectPapersTab } from "./project/ResearchProjectPapersTab";
+import { ResearchProjectReadingTab } from "./project/ResearchProjectReadingTab";
+import { ReproChecklistPanel } from "./ReproChecklistPanel";
 import { ResearchPage } from "./ResearchPage";
 import { ResearchProjectPage } from "./ResearchProjectPage";
 import { WorkbenchDatasetPanel } from "./WorkbenchDatasetPanel";
@@ -97,7 +104,25 @@ describe("W2-S8 Research Workbench & Hub Regressions", () => {
   afterEach(async () => {
     cleanup();
     clearMocks();
+    vi.restoreAllMocks();
     vi.clearAllMocks();
+    useTutorDrawerStore.setState({
+      isOpen: false,
+      selectedSessionId: null,
+      draftPrompt: "",
+      context: {
+        scopeType: "global",
+        scopeId: null,
+        materialId: null,
+        kpId: null,
+        mistakeId: null,
+        artifactId: null,
+        page: null,
+        sectionTitle: null,
+        selectionText: null,
+        label: null,
+      },
+    });
     await i18n.changeLanguage("en-US");
   });
 
@@ -1059,5 +1084,156 @@ describe("W2-S8 Research Workbench & Hub Regressions", () => {
     await screen.findByTestId("claim-open-scout-C1");
     fireEvent.click(screen.getByTestId("claim-open-scout-C1"));
     expect(await screen.findByTestId("workbench-scout-panel")).toBeInTheDocument();
+  });
+
+  it("propagates ?projectId= from ResearchProjectPapersTab and ResearchProjectReadingTab into MaterialReaderPage openTutor context", async () => {
+    const sharedPaperMat: Material = {
+      id: "m_shared_paper",
+      courseId: "__research_library__",
+      kind: "md",
+      title: "SharedAttention.md",
+      filePath: "/tmp/shared-attention.md",
+      sha256: "abc",
+      pageCount: 3,
+      parseStatus: "ready",
+      lang: "en-US",
+      visionUsed: false,
+      visionSkippedReason: null,
+      warnings: [],
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+    const sharedPaper: PaperView = {
+      id: "paper_shared",
+      materialId: "m_shared_paper",
+      materialParseStatus: "ready",
+      title: "Shared Attention Paper",
+      authors: ["Ashish Vaswani"],
+      year: 2017,
+      venue: "NeurIPS",
+      abstractText: "Transformers across dual projects",
+      doi: null,
+      arxivId: "1706.03762",
+      s2Id: null,
+      openalexId: null,
+      url: null,
+      pdfUrl: null,
+      isOpenAccess: true,
+      citationCount: 1000,
+      referenceCount: 40,
+      bibtexRaw: null,
+      tags: [],
+      readStatus: "reading",
+      rating: 0,
+      tldrJson: null,
+      reproChecklistJson: null,
+      sourceProvider: "arxiv",
+      projectIds: ["proj_A", "proj_B"],
+      noteCount: 0,
+      createdAt: 1000,
+      updatedAt: 1000,
+    };
+
+    vi.spyOn(api, "materialGet").mockResolvedValue({
+      material: sharedPaperMat,
+      sections: [
+        {
+          id: "sec_intro",
+          materialId: "m_shared_paper",
+          parentId: null,
+          ord: 0,
+          level: 1,
+          title: "Introduction",
+          pageStart: 1,
+          pageEnd: 2,
+        },
+      ],
+      textContent: "Scaled dot-product attention computes compatibility weights.",
+      slideImages: [],
+    });
+    vi.spyOn(api, "courseList").mockResolvedValue([]);
+    vi.spyOn(api, "skillList").mockResolvedValue([]);
+    vi.spyOn(api, "researchPaperGetByMaterial").mockResolvedValue(sharedPaper);
+    vi.spyOn(api, "researchNoteList").mockResolvedValue([]);
+    vi.spyOn(materialAnnotationsApi, "list").mockResolvedValue([
+      {
+        id: "ann_shared_1",
+        materialId: "m_shared_paper",
+        page: 1,
+        kind: "highlight",
+        color: "amber",
+        quoteText: "Scaled dot-product attention",
+        noteText: "Check project A framing",
+        rectsJson: null,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+    ]);
+
+    // 1. Verify ResearchProjectReadingTab links to /reader/:materialId?projectId=proj_B
+    const readingView = renderWithProviders(
+      <ResearchProjectReadingTab
+        projectId="proj_B"
+        projectPapers={[sharedPaper]}
+        readingPaper={sharedPaper}
+        readingDetail="standard"
+        readingAddons={[]}
+        readingArtifacts={[]}
+        effectiveSelectedArtifactId={null}
+        activeArtifactDetail={undefined}
+        startingSkill={null}
+        onReadingPaperIdChange={() => {}}
+        onReadingDetailChange={() => {}}
+        onReadingAddonsChange={() => {}}
+        onSelectArtifact={() => {}}
+        onRunSkill={() => {}}
+        onOpenExportModal={() => {}}
+      />,
+      { route: "/research/proj_B", path: "/research/:projectId" },
+    );
+    expect(screen.getByTestId("reading-open-reader-link")).toHaveAttribute(
+      "href",
+      "/reader/m_shared_paper?projectId=proj_B",
+    );
+    readingView.unmount();
+
+    // 2. Navigate from ResearchProjectPapersTab (proj_A) -> Open Reader -> MaterialReaderPage
+    renderWithProviders(
+      <ResearchProjectPapersTab
+        projectId="proj_A"
+        projectPapers={[sharedPaper]}
+        availableToAdd={[]}
+        addLibraryPaperId=""
+        addRole="core"
+        paperRoles={{ paper_shared: "core" }}
+        isAddingPaper={false}
+        ingestingPaperId={null}
+        onAddLibraryPaperIdChange={() => {}}
+        onAddRoleChange={() => {}}
+        onAddPaper={() => {}}
+        onRemovePaper={() => {}}
+        onIngestPaperPdf={() => {}}
+      />,
+      {
+        route: "/research/proj_A",
+        path: "/research/:projectId",
+        extraRoutes: [
+          <Route key="reader" path="/reader/:materialId" element={<MaterialReaderPage />} />,
+        ],
+      },
+    );
+
+    const openReaderLink = screen.getByRole("link");
+    expect(openReaderLink).toHaveAttribute("href", "/reader/m_shared_paper?projectId=proj_A");
+    fireEvent.click(openReaderLink);
+
+    await screen.findByTestId("reader-tab-notes");
+    fireEvent.click(screen.getByTestId("reader-ask-tutor-btn"));
+    expect(useTutorDrawerStore.getState().context).toMatchObject({
+      scopeType: "paper",
+      scopeId: "paper_shared",
+      paperProjectId: "proj_A",
+      materialId: "m_shared_paper",
+    });
   });
 });

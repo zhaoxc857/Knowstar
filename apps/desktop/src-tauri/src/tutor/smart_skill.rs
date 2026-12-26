@@ -54,9 +54,27 @@ pub fn resolve_smart_skill_router_target(
     secrets: &dyn SecretStore,
     llm: &LlmGateway,
 ) -> Option<(String, String, ModelRole, Arc<dyn ChatProvider>)> {
+    router_for_chat(conn, secrets, llm, None)
+}
+
+pub(super) fn router_for_chat(
+    conn: &Connection,
+    secrets: &dyn SecretStore,
+    llm: &LlmGateway,
+    chat: Option<providers::ProviderKind>,
+) -> Option<(String, String, ModelRole, Arc<dyn ChatProvider>)> {
+    use providers::ProviderKind::{Chatgpt, Deepseek, Local, OpenaiCompatible};
     let target = resolve_role_target(conn, secrets, ModelRole::Fast)
         .or_else(|_| resolve_role_target(conn, secrets, ModelRole::Main))
         .ok()?;
+    // A stale Fast assignment must not send the learner's query and selection
+    // to a local chat service when the active conversation uses a cloud model.
+    let local = target.config.kind == Local
+        || (target.config.kind == OpenaiCompatible
+            && providers::is_loopback_base_url(&target.config.base_url));
+    if local && matches!(chat, Some(Chatgpt | Deepseek)) {
+        return None;
+    }
     let provider = llm.provider_for(&target.config, target.model_caps);
     Some((target.config.id, target.model, target.role, provider))
 }
@@ -1025,6 +1043,19 @@ mod tests {
                 resolve_smart_skill_router_target(&db, state.secrets.as_ref(), &state.llm).unwrap();
             assert_eq!(r2, ModelRole::Fast);
             assert_eq!(m2, "fast-model");
+            // This fixture exposes an OpenAI-compatible local endpoint.
+            for kind in [ProviderKind::Chatgpt, ProviderKind::Deepseek] {
+                assert!(router_for_chat(&db, state.secrets.as_ref(), &state.llm, Some(kind)).is_none());
+            }
+            db.execute(
+                "UPDATE provider SET base_url='https://cloud.example/v1' WHERE id=?1",
+                [&prov.id],
+            ).unwrap();
+            let (_, model, role, _) = router_for_chat(
+                &db, state.secrets.as_ref(), &state.llm, Some(ProviderKind::Chatgpt),
+            ).unwrap();
+            assert_eq!(role, ModelRole::Fast);
+            assert_eq!(model, "fast-model");
         }
     }
 }

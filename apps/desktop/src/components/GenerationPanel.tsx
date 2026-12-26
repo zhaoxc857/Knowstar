@@ -28,6 +28,7 @@ import {
   type TaskView,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { duplicateMaterialNumbers, materialLabel } from "@/lib/materialLabels";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 
 export interface GenerationPanelProps {
@@ -126,6 +127,7 @@ export function GenerationPanel({
   const selectedSkill = availableSkills.find((s) => s.id === selectedSkillId);
   const detailValues = useMemo(() => getDetailParamValues(selectedSkill), [selectedSkill]);
 
+  const numbers = duplicateMaterialNumbers(materials);
   const materialDetailQueries = useQueries({
     queries: readyMaterials.map((m) => ({
       queryKey: ["material", m.id],
@@ -524,7 +526,9 @@ export function GenerationPanel({
                             ) : (
                               <ChevronDown className="size-3.5 shrink-0" />
                             )}
-                            <span className="truncate">{material.title}</span>
+                            <span className="truncate">
+                              {materialLabel(material, numbers, t("common.pages", { count: material.pageCount }))}
+                            </span>
                           </button>
                           {allSections.length > 0 && (
                             <button

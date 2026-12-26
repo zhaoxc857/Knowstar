@@ -805,6 +805,7 @@ pub(crate) async fn run_scenario(
                 state,
                 ExportAnkiRequest {
                     course_id: Some(course.id.clone()),
+                    material_id: None,
                     plan_id: None,
                     kp_id: None,
                     card_ids: None,
@@ -820,6 +821,7 @@ pub(crate) async fn run_scenario(
                 state,
                 ExportAnkiRequest {
                     course_id: Some(course.id.clone()),
+                    material_id: None,
                     plan_id: None,
                     kp_id: None,
                     card_ids: None,
@@ -985,6 +987,7 @@ pub(crate) async fn run_scenario(
                 state,
                 ExportAnkiRequest {
                     course_id: Some(course.id.clone()),
+                    material_id: None,
                     plan_id: None,
                     kp_id: None,
                     card_ids: None,

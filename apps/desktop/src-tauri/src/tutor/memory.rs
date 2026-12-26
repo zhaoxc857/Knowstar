@@ -479,16 +479,20 @@ pub fn resolve_memory_scope_for_context(
                 || meta.get("paperId").is_some()
                 || meta.get("paperIds").is_some();
             if is_research {
-                for key in ["researchProjectId", "projectId"] {
-                    if let Some(rpid) = meta
-                        .get(key)
-                        .and_then(|v| v.as_str())
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        && is_research_project_active(conn, rpid)
-                    {
-                        return (AgentMemoryScope::ResearchProject, rpid.to_string());
-                    }
+                let explicit_proj = ["researchProjectId", "projectId"]
+                    .into_iter()
+                    .find_map(|key| {
+                        meta.get(key)
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                    });
+                if let Some(rpid) = explicit_proj {
+                    return if is_research_project_active(conn, rpid) {
+                        (AgentMemoryScope::ResearchProject, rpid.to_string())
+                    } else {
+                        (AgentMemoryScope::Global, String::new())
+                    };
                 }
                 if let Some(pid) = meta
                     .get("paperId")

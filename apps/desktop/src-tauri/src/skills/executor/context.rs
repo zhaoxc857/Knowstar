@@ -1,8 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
+use serde::Deserialize;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
 
 use crate::error::{AppError, AppResult};
+use crate::learning::mastery::{Guidance, LearningProfile, RootCause, root_cause_summary};
+use crate::learning::mistakes::MISTAKE_MATERIAL_SQL;
 use crate::llm::{ChatMessage, ChatRole};
 use crate::providers;
 use crate::rag::chunker::estimate_tokens;
@@ -176,9 +179,9 @@ pub fn resolve_scope_context_with_options_and_papers(
             }
         }
         "mistake" => {
-            let row: Option<(String, String)> = conn
+            let row: Option<(String, String, Option<String>)> = conn
                 .query_row(
-                    "SELECT m.course_id, m.stem
+                    &format!("SELECT m.course_id, m.stem, {MISTAKE_MATERIAL_SQL}
                      FROM mistake m
                      JOIN course c ON c.id = m.course_id
                      LEFT JOIN knowledge_point kp ON kp.id = m.kp_id AND kp.deleted_at IS NULL
@@ -191,13 +194,15 @@ pub fn resolve_scope_context_with_options_and_papers(
                        AND c.deleted_at IS NULL
                        AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
                        AND (q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)
-                       AND (kp.id IS NOT NULL OR q_raw.material_id IS NOT NULL OR m.question_id IS NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = m.question_id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = m.question_id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))",
+                       AND (kp.id IS NOT NULL OR q_raw.material_id IS NOT NULL OR m.question_id IS NULL OR NOT EXISTS (SELECT 1 FROM question_kp qk_all WHERE qk_all.question_id = m.question_id) OR EXISTS (SELECT 1 FROM question_kp qk_act JOIN knowledge_point kp_act ON kp_act.id = qk_act.kp_id AND kp_act.deleted_at IS NULL LEFT JOIN material km_act ON km_act.id = kp_act.material_id WHERE qk_act.question_id = m.question_id AND (kp_act.material_id IS NULL OR km_act.deleted_at IS NULL)))"),
                     [scope_id],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()?;
-            let (cid, stem) = row.ok_or_else(|| AppError::mistake_not_found(scope_id))?;
+            let (cid, stem, source_file) =
+                row.ok_or_else(|| AppError::mistake_not_found(scope_id))?;
             course_id = Some(cid.clone());
+            material_id = source_file;
             let truncated: String = stem.chars().take(40).collect();
             default_title = if truncated.trim().is_empty() {
                 "Mistake Analysis".to_string()
@@ -208,9 +213,10 @@ pub fn resolve_scope_context_with_options_and_papers(
                 "SELECT id, course_id, title, page_count
                  FROM material
                  WHERE course_id = ?1 AND deleted_at IS NULL AND parse_status = 'ready'
+                   AND (?2 IS NULL OR id = ?2)
                  ORDER BY created_at ASC, id ASC",
             )?;
-            let rows = stmt.query_map([&cid], |r| {
+            let rows = stmt.query_map(params![&cid, &material_id], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -953,6 +959,7 @@ pub(crate) fn inject_adaptive_learner_context(
         return;
     }
 
+    let is_zh = out_lang == Some("zh-CN");
     let mut weak_lines: Vec<String> = Vec::new();
     if let Some(arr) = ctx_val.get("masterySummary").and_then(|v| v.as_array()) {
         for kp in arr {
@@ -963,10 +970,31 @@ pub(crate) fn inject_adaptive_learner_context(
                 .unwrap_or(0);
             let due_cards = kp.get("dueCardCount").and_then(|v| v.as_i64()).unwrap_or(0);
             let tier = kp.get("tier").and_then(|v| v.as_str()).unwrap_or("");
-            if attempts == 0 && open_mistakes == 0 && due_cards == 0 {
+            let guidance = kp
+                .get("guidance")
+                .and_then(|v| Guidance::deserialize(v).ok());
+            let profile = kp
+                .get("profile")
+                .and_then(|v| LearningProfile::deserialize(v).ok());
+            let causes = kp.get("rootCauses")
+                .and_then(|v| Vec::<RootCause>::deserialize(v).ok())
+                .unwrap_or_default();
+            // One baseline question suffices in a cold start. Do not crowd
+            // mixed scopes with an identical suggestion for every unseen topic.
+            if guidance == Some(Guidance::Diagnose) && !weak_lines.is_empty() {
                 continue;
             }
-            if tier == "mastered" && open_mistakes == 0 {
+            if guidance.is_none() && attempts == 0 && open_mistakes == 0 && due_cards == 0 {
+                continue;
+            }
+            if tier == "mastered"
+                && open_mistakes == 0
+                && causes.is_empty()
+                && matches!(guidance, None | Some(Guidance::Practice))
+                && !profile
+                    .as_ref()
+                    .is_some_and(|p| p.hint_dependent() || p.recall_risk())
+            {
                 continue;
             }
             let title = kp.get("title").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -974,9 +1002,18 @@ pub(crate) fn inject_adaptive_learner_context(
                 continue;
             }
             let pct = kp.get("masteryPct").and_then(|v| v.as_i64()).unwrap_or(0);
-            weak_lines.push(format!(
-                "- {title} (tier={tier}, mastery={pct}%, openMistakes={open_mistakes}, dueCards={due_cards})"
-            ));
+            let title = truncate_inline_note(title, 70);
+            let detail = if guidance == Some(Guidance::Diagnose) {
+                "untested".to_string()
+            } else {
+                format!(
+                    "tier={tier}, mastery={pct}%, openMistakes={open_mistakes}, dueCards={due_cards}"
+                )
+            };
+            let advice = guidance.map(|g| g.advice(is_zh)).unwrap_or_default();
+            let history = profile.map(|p| p.summary(is_zh)).unwrap_or_default();
+            let check = root_cause_summary(&causes, is_zh);
+            weak_lines.push(format!("- {title} ({detail}) {advice} {history} {check}"));
             if weak_lines.len() >= 6 {
                 break;
             }
@@ -1012,18 +1049,17 @@ pub(crate) fn inject_adaptive_learner_context(
         return;
     }
 
-    let is_zh = out_lang == Some("zh-CN");
     let mut parts = Vec::new();
     if is_zh {
         parts.push("### 学习者掌握度与未解决错题上下文".to_string());
         parts.push(
-            "请结合以下薄弱知识点与高频错题，在讲解或出题时重点强化易错辨析与针对性练习（同时保持课程内容完整、严格遵循原文引用与输出格式）："
+            "在指定知识点、难度和数量范围内，参考以下学习记录设计讲解或练习。未测不代表薄弱。保留原文引用和输出格式，不在题干中提示答案。"
                 .to_string(),
         );
     } else {
         parts.push("### Learner Mastery & Open Mistakes Context".to_string());
         parts.push(
-            "Adapt explanations and practice items to reinforce the learner's weak knowledge points and recurring open mistakes below while preserving required structure, citations, and output schema:"
+            "Adapt examples to the evidence below within the requested topics, difficulty and count. Untested does not imply weak. Preserve citations and output schema. Do not give away answers in the stem."
                 .to_string(),
         );
     }

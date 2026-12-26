@@ -851,7 +851,7 @@ pub fn save_tutor_to_note(
     }
 
     let (course_id, material_id, plan_id) = resolve_tutor_note_scope(conn, &detail.session);
-    let cited_ids = tasks::repo::extract_citation_chunk_ids(&content_md);
+    let cited_ids = crate::tutor::citations::extract_citation_ids(&content_md);
     let mut meta = serde_json::json!({
         "sessionId": detail.session.id,
         "messageIds": saved_message_ids,
@@ -939,14 +939,26 @@ pub struct InsertAgentMessageParams<'a> {
     pub visibility: &'a str,
 }
 
+fn extract_paper_project_id_from_state(state_json: &str) -> Option<String> {
+    serde_json::from_str::<serde_json::Value>(state_json)
+        .ok()?
+        .get("paperProjectId")?
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
 fn map_agent_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgentSessionRow> {
+    let state_json: String = r.get(13)?;
+    let paper_project_id = extract_paper_project_id_from_state(&state_json);
     Ok(StoredAgentSessionRow {
         session: TutorSession {
             id: r.get(0)?,
             title: r.get(1)?,
             scope_type: r.get(2)?,
             scope_id: r.get(3)?,
-            paper_project_id: None,
+            paper_project_id,
             material_id: r.get(4)?,
             kp_id: r.get(5)?,
             mistake_id: r.get(6)?,
@@ -957,7 +969,7 @@ fn map_agent_session_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<StoredAgentS
             updated_at: r.get(11)?,
         },
         agent_id: r.get(12)?,
-        state_json: r.get(13)?,
+        state_json,
     })
 }
 
@@ -1220,7 +1232,8 @@ mod tests {
         .unwrap();
         conn.execute(
             "INSERT INTO chunk (id, material_id, section_id, ord, text, token_count, page_start, page_end)
-             VALUES ('ck_t1', 'mat_t1', 'sec_t1', 0, 'Merge sort runs in O(n log n) time.', 10, 12, 12)",
+             VALUES ('ck_t1', 'mat_t1', 'sec_t1', 0, 'Merge sort runs in O(n log n) time.', 10, 11, 13),
+                    ('ck_t2', 'mat_t1', 'sec_t1', 1, 'Code example only', 5, 14, 14)",
             [],
         )
         .unwrap();
@@ -1269,7 +1282,7 @@ mod tests {
                 id: "m_a1",
                 session_id: &session.id,
                 role: "assistant",
-                content: "By Master Theorem [[cite:ck_t1|p.12]].",
+                content: "By Master Theorem [[cite:ck_t1|p.12]]. Example \x60[[cite:ck_t2|p.14]]\x60.",
                 citations_json: None,
                 context_snippet: None,
                 created_at: "2026-01-01T00:00:02.000Z",
@@ -1304,7 +1317,15 @@ mod tests {
         assert_eq!(note.summary.material_id.as_deref(), Some("mat_t1"));
         assert!(!note.content_md.contains("internal system prompt"));
         assert!(note.content_md.contains("[[cite:ck_t1|p.12]]"));
-        assert!(note.citations.contains_key("ck_t1"));
+        assert_eq!(note.citations.len(), 1);
+        assert_eq!(note.citations["ck_t1"].page_start, 12);
+        assert!(!note.metadata_json.contains("ck_t2"));
+        let reopened = tasks::artifact_get(&conn, &note.summary.id).unwrap();
+        assert_eq!(reopened.citations, note.citations);
+        let stale = crate::tutor::citations::resolve_note_citations(
+            &conn, "[[cite:ck_t1|p.401]]",
+        ).unwrap();
+        assert_eq!((stale[0].page_start, stale[0].page_end), (11, 13));
     }
 
     #[test]

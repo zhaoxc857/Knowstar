@@ -4,6 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::V
 
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
+use crate::learning::mastery::MATERIAL_KP_IDS_SQL;
 use crate::tasks::types::{
     ArtifactDetail, ArtifactSummary, KnowledgePointView, ResolvedChunk, TaskDetailView, TaskStatus,
     TaskStepStatus, TaskStepView, TaskView,
@@ -723,8 +724,9 @@ pub fn knowledge_points_list(
         sql.push_str(" AND kp.course_id = ?");
         bind.push(SqlValue::Text(cid.to_string()));
     }
-    if let Some(mid) = material_id.map(str::trim).filter(|s| !s.is_empty()) {
-        sql.push_str(" AND kp.material_id = ?");
+    let file = material_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(mid) = file {
+        sql.push_str(&format!(" AND kp.id IN ({MATERIAL_KP_IDS_SQL})"));
         bind.push(SqlValue::Text(mid.to_string()));
     }
     sql.push_str(" ORDER BY kp.created_at ASC, kp.id ASC");
@@ -754,6 +756,7 @@ pub fn knowledge_points_list(
          JOIN material chm ON chm.id = ch.material_id
          WHERE kpc.kp_id = ?1
            AND chm.deleted_at IS NULL
+           AND (?2 IS NULL OR ch.material_id = ?2)
          ORDER BY kpc.relevance DESC, kpc.chunk_id ASC",
     )?;
     let mut prereq_stmt = conn.prepare(
@@ -774,7 +777,7 @@ pub fn knowledge_points_list(
         let tags: Vec<String> = serde_json::from_str(&tags_json).unwrap_or_default();
 
         let chunk_ids: Vec<String> = chunk_stmt
-            .query_map([&id], |r| r.get(0))?
+            .query_map(params![&id, file], |r| r.get(0))?
             .collect::<Result<Vec<_>, _>>()?;
         let prereq_ids: Vec<String> = prereq_stmt
             .query_map([&id], |r| r.get(0))?
@@ -797,6 +800,12 @@ pub fn knowledge_points_list(
         });
     }
 
+    if file.is_some() {
+        let visible: HashSet<_> = kps.iter().map(|kp| kp.id.clone()).collect();
+        for kp in &mut kps {
+            kp.prereq_ids.retain(|id| visible.contains(id));
+        }
+    }
     Ok(kps)
 }
 
@@ -888,24 +897,36 @@ pub fn research_artifacts_list(
         sql.push_str(
             " AND (
                  (t.scope_kind = 'research_project' AND t.scope_id = ?)
-                 OR json_extract(a.metadata_json, '$.researchProjectId') = ?
-                 OR EXISTS (
-                     SELECT 1 FROM research_project_paper rpp
-                     WHERE rpp.project_id = ?
-                       AND (
-                           (t.scope_kind = 'paper' AND t.scope_id = rpp.paper_id)
-                           OR json_extract(a.metadata_json, '$.paperId') = rpp.paper_id
-                           OR (
-                               json_type(a.metadata_json, '$.paperIds') = 'array'
-                               AND EXISTS (
-                                   SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
-                                   WHERE je.value = rpp.paper_id
+                 OR (CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json, '$.researchProjectId') END) = ?
+                 OR (CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json, '$.projectId') END) = ?
+                 OR (
+                     (t.scope_kind IS NULL OR t.scope_kind != 'research_project')
+                     AND NULLIF(TRIM(COALESCE(
+                         CASE WHEN json_valid(a.metadata_json) THEN COALESCE(
+                             json_extract(a.metadata_json, '$.researchProjectId'),
+                             json_extract(a.metadata_json, '$.projectId')
+                         ) END,
+                         ''
+                     )), '') IS NULL
+                     AND EXISTS (
+                         SELECT 1 FROM research_project_paper rpp
+                         WHERE rpp.project_id = ?
+                           AND (
+                               (t.scope_kind = 'paper' AND t.scope_id = rpp.paper_id)
+                               OR (CASE WHEN json_valid(a.metadata_json) THEN json_extract(a.metadata_json, '$.paperId') END) = rpp.paper_id
+                               OR (
+                                   CASE WHEN json_valid(a.metadata_json) THEN json_type(a.metadata_json, '$.paperIds') END = 'array'
+                                   AND EXISTS (
+                                       SELECT 1 FROM json_each(a.metadata_json, '$.paperIds') je
+                                       WHERE je.value = rpp.paper_id
+                                   )
                                )
                            )
-                       )
+                     )
                  )
              )",
         );
+        bind.push(SqlValue::Text(proj.to_string()));
         bind.push(SqlValue::Text(proj.to_string()));
         bind.push(SqlValue::Text(proj.to_string()));
         bind.push(SqlValue::Text(proj.to_string()));
@@ -995,8 +1016,11 @@ pub fn artifact_get(conn: &Connection, artifact_id: &str) -> AppResult<ArtifactD
         .query_map([artifact_id], |r| r.get(0))?
         .collect::<Result<Vec<_>, _>>()?;
 
-    let cited_ids = extract_citation_chunk_ids(&content_md);
-    let resolved = chunks_resolve(conn, &cited_ids)?;
+    let resolved = if summary.skill_id == "tutor.note" {
+        crate::tutor::citations::resolve_note_citations(conn, &content_md)?
+    } else {
+        chunks_resolve(conn, &extract_citation_chunk_ids(&content_md))?
+    };
     let citations: HashMap<String, ResolvedChunk> = resolved
         .into_iter()
         .map(|c| (c.chunk_id.clone(), c))

@@ -23,6 +23,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { pauseAppearanceForRestore } from "@/app/useAppearance";
+import { materialImportQueue } from "@/lib/materialImportQueue";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -333,12 +335,24 @@ export function BackupSyncSettings() {
       setTransferSuccess(null);
     }
 
+    const releaseImports = materialImportQueue(qc).beginRestore();
+    if (!releaseImports) {
+      const message = t("errors.backup_busy");
+      if (restoreModalMode === "local") setRestoreError(message);
+      else setTransferError(message);
+      setRestoreModalMode(null);
+      setRestoring(false);
+      return;
+    }
+    const releaseAppearance = pauseAppearanceForRestore(qc);
+    let didApply = false;
     try {
       if (restoreModalMode === "local") {
         const res = await backupSyncApi.restoreSnapshot(
           inspectPath.trim(),
           inspectPassphrase,
         );
+        didApply = true;
         setRestoreSuccess(
           t("settings.backupSync.restoreSuccess", {
             files: res.restoredFiles,
@@ -347,18 +361,26 @@ export function BackupSyncSettings() {
         );
       } else {
         const res = await backupSyncApi.syncPullSnapshot(syncPassphrase, false);
+        didApply = res.applied;
         setRemotePreview(res);
-        setTransferSuccess(
-          t("settings.backupSync.pullRestoreSuccess", {
-            files: res.manifest.files.length,
-            safetyPath: res.safetyBackupPath ?? ".restore-safety",
-          }),
-        );
+        if (res.applied) {
+          setTransferSuccess(
+            t("settings.backupSync.pullRestoreSuccess", {
+              files: res.manifest.files.length,
+              safetyPath: res.safetyBackupPath ?? ".restore-safety",
+            }),
+          );
+        }
       }
       setRestoreModalMode(null);
       setRestoreAckChecked(false);
       setRestoreKeyword("");
-      await qc.invalidateQueries();
+      if (didApply) {
+        setSyncDraft(null);
+        setSecretInput("");
+        // Invalidation alone reuses unfinished initial reads and retains inactive data.
+        await qc.resetQueries();
+      }
     } catch (err) {
       if (restoreModalMode === "local") {
         setRestoreError(formatBackupError(err));
@@ -367,6 +389,8 @@ export function BackupSyncSettings() {
       }
       setRestoreModalMode(null);
     } finally {
+      releaseAppearance(didApply);
+      releaseImports(didApply);
       setRestoring(false);
     }
   };

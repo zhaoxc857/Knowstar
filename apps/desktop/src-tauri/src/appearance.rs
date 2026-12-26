@@ -41,6 +41,12 @@ pub(crate) fn invalidate_appearance_cache(conn: &Connection) {
     }
 }
 
+pub(crate) fn clear_all_appearance_caches() {
+    if let Ok(mut cache) = appearance_cache().lock() {
+        cache.clear();
+    }
+}
+
 fn appearance_cache() -> &'static Mutex<HashMap<String, AppearanceSettings>> {
     APPEARANCE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -1025,6 +1031,12 @@ fn workshop_asset_cache() -> &'static Mutex<HashMap<String, VerifiedWorkshopAsse
     WORKSHOP_ASSET_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+pub(crate) fn clear_workshop_asset_cache() {
+    if let Ok(mut cache) = workshop_asset_cache().lock() {
+        cache.clear();
+    }
+}
+
 pub fn parse_vdf_library_paths(vdf_text: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let mut seen = HashSet::new();
@@ -1766,6 +1778,13 @@ pub fn handle_ks_media_request(
     state: &AppState,
     req: &tauri::http::Request<Vec<u8>>,
 ) -> tauri::http::Response<Vec<u8>> {
+    state.with_uri_asset_read(|| handle_ks_media_request_inner(state, req))
+}
+
+fn handle_ks_media_request_inner(
+    state: &AppState,
+    req: &tauri::http::Request<Vec<u8>>,
+) -> tauri::http::Response<Vec<u8>> {
     let Ok(cors_origin) = resolve_ks_media_cors_origin(req) else {
         return build_ks_media_error_response(None, 403, "Disallowed ks-media request origin");
     };
@@ -1790,7 +1809,7 @@ pub fn handle_ks_media_request(
     let resolved: Result<(PathBuf, &'static str), (u16, &'static str)> = match route {
         KsMediaRoute::Local { id } => {
             let record = {
-                let Ok(conn) = state.db.lock() else {
+                let Ok(conn) = state.db_read() else {
                     return build_ks_media_error_response(
                         Some(cors_origin),
                         500,

@@ -25,7 +25,7 @@
 {% if masterySummary and masterySummary | length > 0 %}
 知识点掌握度摘要（按掌握度从低到高排序，请优先覆盖薄弱项）：
 {% for kp in masterySummary %}
-- {{ kp.title }} | 掌握度={{ kp.masteryPct }}% | 等级={{ kp.tier }} | 未解决错题={{ kp.openMistakeCount }} | 摘要={{ kp.summary }}
+- {{ kp.title }} | 掌握度={% if kp.tier == "untested" %}未测{% else %}{{ kp.masteryPct }}%{% endif %} | 等级={{ kp.tier }} | 未解决错题={{ kp.openMistakeCount }} | 摘要={{ kp.summary }}
 {% endfor %}
 {% endif %}
 

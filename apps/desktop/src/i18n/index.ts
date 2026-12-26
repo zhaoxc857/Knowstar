@@ -34,27 +34,43 @@ export function detectLang(): Lang {
   return nav.toLowerCase().startsWith("zh") ? "zh-CN" : "en-US";
 }
 
-export async function initI18n(lang: Lang) {
-  if (i18n.isInitialized) {
-    if (i18n.language !== lang) {
-      await i18n.changeLanguage(lang);
-    }
-    return i18n;
+let initialization: Promise<unknown> | undefined;
+let requestedLang: Lang;
+
+function syncDocumentLang(code: string) {
+  const lang = normalizeLang(code);
+  if (typeof document !== "undefined" && document.documentElement.lang !== lang) {
+    document.documentElement.lang = lang;
   }
-  await i18n
-    .use(lazyLocaleBackend)
-    .use(initReactI18next)
-    .init({
-      lng: lang,
-      supportedLngs: [...SUPPORTED_LANGS],
-      load: "currentOnly",
-      fallbackLng: (code) =>
-        code === "zh-CN" || code === "en-US" ? [] : ["zh-CN"],
-      ns: ["translation"],
-      defaultNS: "translation",
-      interpolation: { escapeValue: false },
-      returnNull: false,
-    });
+}
+
+export async function initI18n(lang: Lang) {
+  const resolved = normalizeLang(lang);
+  syncDocumentLang(resolved);
+  if (!initialization) {
+    i18n.on("languageChanged", syncDocumentLang);
+    requestedLang = resolved;
+    initialization = i18n
+      .use(lazyLocaleBackend)
+      .use(initReactI18next)
+      .init({
+        lng: resolved,
+        supportedLngs: [...SUPPORTED_LANGS],
+        load: "currentOnly",
+        fallbackLng: (code) =>
+          code === "zh-CN" || code === "en-US" ? [] : ["zh-CN"],
+        ns: ["translation"],
+        defaultNS: "translation",
+        interpolation: { escapeValue: false },
+        returnNull: false,
+      });
+  }
+  if (!i18n.isInitialized) await initialization;
+  // Returning to the current language must supersede an in-flight lazy load.
+  if (requestedLang !== resolved || i18n.language !== resolved) {
+    requestedLang = resolved;
+    await i18n.changeLanguage(resolved);
+  }
   return i18n;
 }
 

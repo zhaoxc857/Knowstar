@@ -185,7 +185,9 @@ export function HomePage() {
   const progressPct =
     todayTasks.length > 0 ? Math.round((completedCount / todayTasks.length) * 100) : 0;
 
-  const activeMainModel = settingsQuery.data?.roles?.main?.model?.trim() || null;
+  const main = settingsQuery.data?.roles?.main;
+  const plan = providersQuery.data?.find((p) => p.kind === "chatgpt" && p.id === main?.providerId);
+  const activeMainModel = plan?.models.find((m) => m.id === main?.model)?.displayName || main?.model?.trim() || null;
 
   const activeTaskCount = useMemo(() => {
     if (summary) {
@@ -268,6 +270,7 @@ export function HomePage() {
         completedTodayCount={completedCount}
         totalTodayCount={todayTasks.length}
         activeMainModel={activeMainModel}
+        plan={plan}
         onOpenQuickClip={handleOpenQuickClip}
       />
 

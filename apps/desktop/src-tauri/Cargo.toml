@@ -1,6 +1,6 @@
 [package]
 name = "knowstar"
-version = "0.6.0"
+version = "0.6.1"
 description = "KnowStar – AI-powered full-cycle learning desktop app"
 authors = ["KnowStar contributors"]
 license = "AGPL-3.0-only"
@@ -30,10 +30,11 @@ pbkdf2 = { version = "0.12", features = ["simple"] }
 hmac = "0.12"
 getrandom = "0.2"
 base64 = "0.23"
-uuid = { version = "1", features = ["v7", "serde"] }
-reqwest = { version = "0.13", default-features = false, features = ["json", "stream", "rustls-no-provider", "http2"] }
+uuid = { version = "1", features = ["v4", "v7", "serde"] }
+jsonwebtoken = "9.3"
+reqwest = { version = "0.13", default-features = false, features = ["form", "json", "stream", "rustls-no-provider", "http2"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
-tokio = { version = "1", features = ["fs", "process", "io-util", "sync", "time", "macros", "rt"] }
+tokio = { version = "1", features = ["fs", "process", "io-util", "net", "sync", "time", "macros", "rt"] }
 tokio-util = "0.7"
 futures-util = "0.3"
 sys-locale = "0.3"

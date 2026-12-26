@@ -3,7 +3,7 @@ use std::sync::Arc;
 use tauri::{Emitter, State};
 use tauri::ipc::Channel;
 
-use crate::error::{AppError, AppResult};
+use crate::error::AppResult;
 use crate::interactive::{
     self, CreateInteractiveArtifactInput, InteractiveRepairResult, InteractiveTemplateDetail,
     InteractiveTemplateView, SandboxRuntimeError, SaveInteractiveTemplateInput,
@@ -78,7 +78,7 @@ pub fn question_get(state: State<'_, Arc<AppState>>, question_id: String) -> App
 
 #[tauri::command]
 pub fn question_delete(state: State<'_, Arc<AppState>>, question_id: String) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     learning::question_delete(&conn, &question_id)
 }
 
@@ -88,6 +88,7 @@ pub async fn question_submit_attempt(
     question_id: String,
     answer_json: String,
 ) -> AppResult<AttemptView> {
+    let _lease = state.begin_workspace_lease()?;
     learning::question_submit_attempt(
         state.inner(),
         QuestionSubmitRequest {
@@ -104,6 +105,7 @@ pub async fn attempt_appeal(
     attempt_id: String,
     reason: String,
 ) -> AppResult<AttemptView> {
+    let _lease = state.begin_workspace_lease()?;
     learning::attempt_appeal(state.inner(), AttemptAppealRequest { attempt_id, reason }).await
 }
 
@@ -122,6 +124,7 @@ pub async fn practice_import_exam(
     state: State<'_, Arc<AppState>>,
     req: PracticeImportExamRequest,
 ) -> AppResult<ExamImportResult> {
+    let _lease = state.begin_workspace_lease()?;
     learning::practice_import_exam(state.inner(), req).await
 }
 
@@ -132,6 +135,7 @@ pub async fn practice_generate(
     req: PracticeGenerateRequest,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
+    let _lease = state.begin_workspace_lease()?;
     let state_arc = Arc::clone(state.inner());
     let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     learning::practice_generate(state_arc, req, emit).await
@@ -143,6 +147,7 @@ pub async fn practice_generate(
 pub fn mistakes_list(
     state: State<'_, Arc<AppState>>,
     course_id: Option<String>,
+    material_id: Option<String>,
     plan_id: Option<String>,
     kp_id: Option<String>,
     status: Option<String>,
@@ -153,7 +158,7 @@ pub fn mistakes_list(
         &conn,
         &MistakeListFilter {
             course_id,
-            material_id: None,
+            material_id,
             plan_id,
             kp_id,
             status,
@@ -166,8 +171,11 @@ pub fn mistakes_list(
 pub async fn mistake_create_from_image(
     state: State<'_, Arc<AppState>>,
     req: MistakeCreateFromImageRequest,
+    material_id: Option<String>,
 ) -> AppResult<MistakeCreateFromImageResult> {
-    learning::mistake_create_from_image(state.inner(), req).await
+    let _lease = state.begin_workspace_lease()?;
+    learning::mistakes::mistake_create_from_image_scoped(state.inner(), req, material_id.as_deref())
+        .await
 }
 
 #[tauri::command]
@@ -175,7 +183,7 @@ pub fn mistake_update_status(
     state: State<'_, Arc<AppState>>,
     req: MistakeUpdateStatusRequest,
 ) -> AppResult<MistakeView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     learning::mistake_update_status(&conn, req)
 }
 
@@ -184,6 +192,7 @@ pub async fn mistake_read_image(
     state: State<'_, Arc<AppState>>,
     mistake_id: String,
 ) -> AppResult<String> {
+    let _lease = state.begin_workspace_lease()?;
     learning::mistakes::mistake_read_image_from_state(state.inner(), &mistake_id)
 }
 
@@ -196,6 +205,7 @@ pub async fn mistake_classify(
     addon_skill_ids: Option<Vec<String>>,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
+    let _lease = state.begin_workspace_lease()?;
     let state_arc = Arc::clone(state.inner());
     let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     learning::mistake_classify(state_arc, mistake_id, out_lang, addon_skill_ids, emit).await
@@ -214,6 +224,7 @@ pub async fn mistake_generate_variants(
     addon_skill_ids: Option<Vec<String>>,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
+    let _lease = state.begin_workspace_lease()?;
     let state_arc = Arc::clone(state.inner());
     let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     learning::mistake_generate_variants(
@@ -233,8 +244,10 @@ pub async fn mistake_generate_variants(
 pub async fn mistake_export(
     state: State<'_, Arc<AppState>>,
     req: MistakeExportRequest,
+    material_id: Option<String>,
 ) -> AppResult<crate::export::ExportResult> {
-    learning::mistake_export(state.inner(), req).await
+    let _lease = state.begin_workspace_lease()?;
+    learning::mistakes::mistake_export_scoped(state.inner(), req, material_id).await
 }
 
 #[tauri::command]
@@ -242,14 +255,16 @@ pub fn review_due_cards(
     state: State<'_, Arc<AppState>>,
     course_id: Option<String>,
     plan_id: Option<String>,
+    material_id: Option<String>,
     limit: Option<u32>,
     include_upcoming: Option<bool>,
 ) -> AppResult<Vec<ReviewCardView>> {
     let conn = state.db_read()?;
-    learning::review_due_cards(
+    learning::review::review_due_cards_scoped(
         &conn,
         course_id.as_deref(),
         plan_id.as_deref(),
+        material_id.as_deref(),
         limit,
         include_upcoming,
     )
@@ -261,7 +276,7 @@ pub fn review_submit_rating(
     card_id: String,
     rating: i32,
 ) -> AppResult<ReviewSubmitResult> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     learning::review_submit_rating(&mut conn, &card_id, rating)
 }
 
@@ -270,9 +285,15 @@ pub fn flashcards_list(
     state: State<'_, Arc<AppState>>,
     course_id: Option<String>,
     plan_id: Option<String>,
+    material_id: Option<String>,
 ) -> AppResult<Vec<FlashcardView>> {
     let conn = state.db_read()?;
-    learning::flashcards_list(&conn, course_id.as_deref(), plan_id.as_deref())
+    learning::review::flashcards_list_scoped(
+        &conn,
+        course_id.as_deref(),
+        plan_id.as_deref(),
+        material_id.as_deref(),
+    )
 }
 
 #[tauri::command]
@@ -297,7 +318,7 @@ pub fn plan_generate_schedule(
     plan_id: String,
     locale: Option<String>,
 ) -> AppResult<Vec<PlanDailyTaskView>> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     learning::plan_generate_schedule_with_locale(&mut conn, &plan_id, locale.as_deref())
 }
 
@@ -316,7 +337,7 @@ pub fn plan_daily_task_update_status(
     task_id: String,
     completed: bool,
 ) -> AppResult<PlanDailyTaskView> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     learning::plan_daily_task_update_status(&conn, &task_id, completed)
 }
 
@@ -346,7 +367,7 @@ pub fn tutor_session_create(
     state: State<'_, Arc<AppState>>,
     input: CreateTutorSessionInput,
 ) -> AppResult<TutorSession> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     tutor::tutor_session_create(&conn, input)
 }
 
@@ -364,7 +385,7 @@ pub fn tutor_session_delete(
     state: State<'_, Arc<AppState>>,
     session_id: String,
 ) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     tutor::tutor_session_delete(&conn, &session_id)
 }
 
@@ -413,13 +434,13 @@ pub fn interactive_template_save(
     state: State<'_, Arc<AppState>>,
     input: SaveInteractiveTemplateInput,
 ) -> AppResult<InteractiveTemplateDetail> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     interactive::save_template(&conn, input)
 }
 
 #[tauri::command]
 pub fn interactive_template_delete(state: State<'_, Arc<AppState>>, id: String) -> AppResult<()> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     interactive::delete_template(&conn, &id)
 }
 
@@ -428,6 +449,7 @@ pub async fn interactive_artifact_create(
     state: State<'_, Arc<AppState>>,
     input: CreateInteractiveArtifactInput,
 ) -> AppResult<ArtifactDetail> {
+    let _lease = state.begin_workspace_lease()?;
     interactive::create_interactive_artifact(state.inner(), input).await
 }
 
@@ -437,6 +459,7 @@ pub async fn interactive_artifact_repair(
     artifact_id: String,
     error_report: SandboxRuntimeError,
 ) -> AppResult<InteractiveRepairResult> {
+    let _lease = state.begin_workspace_lease()?;
     interactive::repair_interactive_artifact(state.inner(), &artifact_id, error_report).await
 }
 
@@ -445,7 +468,7 @@ pub fn tutor_save_to_note(
     state: State<'_, Arc<AppState>>,
     input: TutorSaveToNoteInput,
 ) -> AppResult<ArtifactDetail> {
-    let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let conn = state.db_write()?;
     save_tutor_to_note(&conn, input)
 }
 
@@ -454,6 +477,6 @@ pub fn flashcard_create(
     state: State<'_, Arc<AppState>>,
     input: CreateFlashcardInput,
 ) -> AppResult<FlashcardView> {
-    let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+    let mut conn = state.db_write()?;
     learning::create_flashcard(&mut conn, input)
 }

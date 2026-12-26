@@ -4,6 +4,7 @@ import {
   BookOpen,
   BookOpenCheck,
   CalendarCheck,
+  Coffee,
   ChevronDown,
   ChevronRight,
   Eye,
@@ -28,14 +29,17 @@ import {
   Timer,
   X,
 } from "lucide-react";
-import { NavLink, Outlet, useLocation, useMatch, useNavigate } from "react-router";
+import { showPomodoroWindow } from "@/features/pomodoro/pomodoroWindow";
+import { NavLink, Outlet, useLocation, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useStore } from "zustand";
+import { materialImportQueue } from "@/lib/materialImportQueue";
 import { AppearanceProvider } from "@/app/AppearanceProvider";
 import { preloadRouteForPathname } from "@/app/router";
 import { reconcileIncompatiblePresetPatch, useAppearance } from "@/app/useAppearance";
 import { useSettings } from "@/app/useSettings";
-import { AppUpdateModal } from "@/components/AppUpdateSection";
+import { AppUpdateModal, sanitizeCachedUpdateResult } from "@/components/AppUpdateSection";
 import { BrandLogo } from "@/components/BrandLogo";
 import { ModelQuotaCard } from "@/components/ModelQuotaCard";
 import { QuickAppearancePopover } from "@/components/QuickAppearancePopover";
@@ -136,7 +140,6 @@ const viewportWidth = () => window.innerWidth;
 export function AppShell() {
   const { t } = useTranslation();
   const location = useLocation();
-  const navigate = useNavigate();
   const { settings, update, resolvedTheme } = useSettings();
   const { appearance, updateAppearance } = useAppearance();
   const uiStyle = useUiStyleStore();
@@ -172,7 +175,7 @@ export function AppShell() {
 
   const updateQuery = useQuery({
     queryKey: ["appUpdateCheck"],
-    queryFn: async () => (await api.appCheckUpdate()) ?? null,
+    queryFn: async () => sanitizeCachedUpdateResult(await api.appCheckUpdate()),
     staleTime: 60 * 60 * 1000,
     retry: false,
     refetchOnWindowFocus: false,
@@ -236,7 +239,10 @@ export function AppShell() {
     queryKey: ["tasks"],
     queryFn: async () => (await api.taskList()) ?? [],
   });
-  const activeTaskCount = (tasksQuery.data ?? []).filter(
+  const pendingImports = useStore(materialImportQueue(useQueryClient()).batches, (batches) =>
+    batches.filter((batch) => batch.state !== "completed").length,
+  );
+  const activeTaskCount = pendingImports + (tasksQuery.data ?? []).filter(
     (task) =>
       task.status === "running" ||
       task.status === "paused" ||
@@ -568,7 +574,7 @@ export function AppShell() {
             </div>
           )}
 
-        <ModelQuotaCard compact={collapsed} />
+        <ModelQuotaCard compact={collapsed} mainProviderId={settings?.roles?.main?.providerId} />
 
         <div
           data-testid="sidebar-footer"
@@ -662,11 +668,15 @@ export function AppShell() {
               <button
                 type="button"
                 data-testid="topbar-pomodoro-pill"
-                title={t("home.bento.pomodoroTitle")}
-                onClick={() => navigate("/")}
+                title={t("home.bento.pomodoroShowMini")}
+                onClick={() => void showPomodoroWindow()}
                 className="ks-glass-surface inline-flex h-8 items-center gap-1.5 rounded-full border border-amber-500/35 bg-amber-500/10 px-2.5 text-xs font-semibold text-amber-700 transition-colors hover:bg-amber-500/20 dark:text-amber-300"
               >
-                <Timer className="size-3.5 text-amber-500" />
+                {pomodoroCountdown.pomodoro.phase === "break" ? (
+                  <Coffee className="size-3.5" />
+                ) : (
+                  <Timer className="size-3.5 text-amber-500" />
+                )}
                 <span className="font-mono tabular-nums">
                   {pomodoroCountdown.formattedClock}
                 </span>

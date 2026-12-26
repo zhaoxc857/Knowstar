@@ -808,11 +808,13 @@ describe("M5 Skills Manager & SKILL.md Frontend E2E (M5-01, M5-02, M5-03)", () =
     await initI18n("en-US");
     await renderApp("/playground");
 
-    const toggle = await screen.findByTestId("smart-skill-toggle");
-    fireEvent.click(toggle);
-    expect(toggle).toBeChecked();
-
     const textarea = await screen.findByPlaceholderText(/Ask something/i);
+    expect(screen.queryByTestId("smart-skill-toggle")).toBeNull();
+    expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
+    fireEvent.change(textarea, { target: { value: "/smart" } });
+    fireEvent.click(await screen.findByTestId("smart-skill-toggle"));
+    expect(screen.getByTestId("smart-skill-chip")).toBeInTheDocument();
+    expect(textarea).toHaveValue("");
     fireEvent.change(textarea, { target: { value: "Explain DP memoization" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
 

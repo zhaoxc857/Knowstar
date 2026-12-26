@@ -42,6 +42,7 @@
 生成要求：
 - 目标难度：{{ eff_diff }}
 - 题量：{{ count | default(5) }}
+{% if practiceGuidance is defined and practiceGuidance %}- 遵守指定难度和题量。{{ practiceGuidance }}{% endif %}
 {% if subjectProfileLabel is defined and subjectProfileLabel %}- 学科出题画像：{{ subjectProfileLabel }}{% if subjectAutoDetected %}（自动识别）{% endif %}
 - 学科命题导向：{{ subjectGuidance }}{% endif %}
 {% if typeAllocation is defined and typeAllocation | length > 0 %}

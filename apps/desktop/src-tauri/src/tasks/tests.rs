@@ -3535,19 +3535,27 @@ async fn learn_and_practice_skills_inject_mastery_summary_and_open_mistakes() {
     .unwrap();
     conn.execute(
         "INSERT INTO section (id, material_id, parent_id, ord, level, title, page_start, page_end)
-         VALUES ('sec_bayes', 'mat_prob', NULL, 0, 1, 'Bayes Theorem', 1, 5)",
+         VALUES ('sec_intro', 'mat_prob', NULL, 0, 1, 'Conditional Probability', 1, 2),
+                ('sec_bayes', 'mat_prob', 'sec_intro', 1, 2, 'Bayes Theorem', 1, 1),
+                ('sec_extra', 'mat_prob', NULL, 2, 1, 'Expectations', 3, 3),
+                ('sec_markov', 'mat_prob', NULL, 3, 1, 'Markov Chains', 4, 5)",
         [],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO chunk (id, material_id, section_id, ord, page_start, page_end, text, token_count)
-         VALUES ('chk_bayes_1', 'mat_prob', 'sec_bayes', 0, 1, 1, 'Bayes theorem relates conditional probabilities P(A|B) = P(B|A)P(A)/P(B).', 20)",
+         VALUES ('chk_bayes_1', 'mat_prob', 'sec_bayes', 0, 1, 1, 'Bayes theorem relates conditional probabilities P(A|B) = P(B|A)P(A)/P(B).', 20),
+                ('chk_extra', 'mat_prob', 'sec_extra', 1, 3, 3, 'Expectation is linear.', 10),
+                ('chk_markov', 'mat_prob', 'sec_markov', 2, 4, 4, 'A chain moves between states.', 9000)",
         [],
     )
     .unwrap();
     conn.execute(
         "INSERT INTO knowledge_point (id, course_id, material_id, section_id, title, summary, difficulty, importance, created_at, updated_at)
-         VALUES ('kp_bayes', ?1, 'mat_prob', 'sec_bayes', 'Bayes Posterior Updating', 'Posterior probability computation', 2, 3, ?2, ?2)",
+         VALUES ('kp_bayes', ?1, 'mat_prob', 'sec_bayes', 'Bayes Posterior Updating', 'Posterior probability computation', 2, 3, ?2, ?2),
+                ('kp_peer', ?1, 'mat_prob', 'sec_bayes', 'Marginal distribution', '', 2, 3, ?2, ?2),
+                ('kp_extra', ?1, 'mat_prob', 'sec_extra', 'Linearity of expectation', '', 2, 3, ?2, ?2),
+                ('kp_markov', ?1, 'mat_prob', 'sec_markov', 'Markov transition matrix', '', 2, 3, ?2, ?2)",
         params![course.id, now],
     )
     .unwrap();
@@ -3557,6 +3565,14 @@ async fn learn_and_practice_skills_inject_mastery_summary_and_open_mistakes() {
         params![course.id, now],
     )
     .unwrap();
+    // More than a full prompt of newer mistakes in a different chapter.
+    for i in 1..=21 {
+        conn.execute(
+            "INSERT INTO mistake (id, course_id, kp_id, stem, error_type, status, created_at, updated_at)
+             VALUES (?1, ?2, 'kp_markov', ?3, 'concept_unclear', 'open', ?4, ?4)",
+            params![format!("mis_markov_{i}"), course.id, format!("Swapped states #{i}"), now + i],
+        ).unwrap();
+    }
 
     let server = MockServer::start().await;
     let captured: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
@@ -3599,8 +3615,8 @@ async fn learn_and_practice_skills_inject_mastery_summary_and_open_mistakes() {
         Arc::clone(&state),
         RunSkillRequest {
             skill_id: "ks.learn.lecture-notes".to_string(),
-            scope_kind: "material".to_string(),
-            scope_id: "mat_prob".to_string(),
+            scope_kind: "section".to_string(),
+            scope_id: "sec_intro".to_string(),
             section_ids: None,
             detail: Some("brief".to_string()),
             out_lang: Some("en-US".to_string()),
@@ -3613,15 +3629,34 @@ async fn learn_and_practice_skills_inject_mastery_summary_and_open_mistakes() {
     .unwrap();
     assert_eq!(learn_task.status, TaskStatus::Completed);
 
-    let practice_task = run_skill_task_to_completion(
+    let practice_task = crate::tasks::runner::run_skill_task_to_completion_with_params(
         Arc::clone(&state),
         RunSkillRequest {
             skill_id: "ks.practice.generate".to_string(),
             scope_kind: "material".to_string(),
             scope_id: "mat_prob".to_string(),
-            section_ids: None,
+            section_ids: Some(vec!["sec_intro".to_string()]),
             detail: Some("standard".to_string()),
             out_lang: Some("en-US".to_string()),
+            custom_prompt: None,
+            title: None,
+        },
+        serde_json::json!({ "kpIds": ["kp_markov", "kp_bayes"] }),
+        noop_emitter(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(practice_task.status, TaskStatus::Completed);
+
+    let review_task = run_skill_task_to_completion(
+        Arc::clone(&state),
+        RunSkillRequest {
+            skill_id: "ks.review.study-guide".into(),
+            scope_kind: "material".into(),
+            scope_id: "mat_prob".into(),
+            section_ids: None,
+            detail: Some("standard".into()),
+            out_lang: Some("en-US".into()),
             custom_prompt: None,
             title: None,
         },
@@ -3629,11 +3664,15 @@ async fn learn_and_practice_skills_inject_mastery_summary_and_open_mistakes() {
     )
     .await
     .unwrap();
-    assert_eq!(practice_task.status, TaskStatus::Completed);
+    assert_eq!(review_task.status, TaskStatus::Completed);
 
     let reqs = captured.lock().unwrap();
-    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs.len(), 5);
+    assert!(reqs[1].contains("kp_bayes"));
+    assert!(!reqs[1].contains("kp_markov") && !reqs[1].contains("Marginal distribution"));
     for (label, body) in [("learn", &reqs[0]), ("practice", &reqs[1])] {
+        assert!(!body.contains("Markov transition matrix") && !body.contains("Swapped states"));
+        assert!(!body.contains("Linearity of expectation"));
         assert!(
             body.contains("Bayes Posterior Updating"),
             "expected {label} prompt to include weak KP from masterySummary"
@@ -3643,10 +3682,264 @@ async fn learn_and_practice_skills_inject_mastery_summary_and_open_mistakes() {
             "expected {label} prompt to include open mistake stem"
         );
         assert!(
+            body.contains("Locate the failed step"),
+            "expected {label} prompt to convert a mistake into a targeted verification step"
+        );
+        assert!(
             body.contains("Forgot base-rate prior"),
             "expected {label} prompt to include open mistake diagnosis"
         );
     }
+    // A merged batch covers both roots and the first root's descendant.
+    let units: Vec<_> = reqs
+        .iter()
+        .filter(|s| s.contains("Current Review Unit:"))
+        .collect();
+    assert_eq!(units.len(), 2);
+    let first = units
+        .iter()
+        .find(|s| s.contains("Conditional Probability"))
+        .unwrap();
+    assert!(
+        first.contains("Bayes Posterior Updating") && first.contains("Linearity of expectation")
+    );
+    assert!(first.contains("Confused P(A|B) with P(B|A)"));
+    assert!(!first.contains("Markov transition matrix") && !first.contains("Swapped states"));
+    let next = units.iter().find(|s| s.contains("Markov Chains")).unwrap();
+    assert!(next.contains("Markov transition matrix") && next.contains("Swapped states #21"));
+    assert_eq!(next.matches("Swapped states #").count(), 20);
+    assert!(!next.contains("Bayes Posterior Updating") && !next.contains("Confused P(A|B)"));
+}
+
+#[tokio::test]
+async fn adaptive_practice_uses_filtered_history_and_allocates_final_quotas() {
+    use crate::learning::practice_generate;
+    use crate::materials::{StudyPlanInput, plan_upsert};
+    use serde_json::json;
+
+    let dir = tempdir().unwrap();
+    let mut conn = open_memory().unwrap();
+    seed_builtin_skills(&conn).unwrap();
+    let now = now_millis();
+    // The two courses deliberately point to opposite recommendations.
+    for (id, title, correct) in [
+        ("ready", "Matrix rank", true),
+        ("repair", "Bayes formula", false),
+    ] {
+        let course = course_create(&conn, title, None).unwrap();
+        conn.execute(
+            "INSERT INTO material(id,course_id,kind,title,file_path,sha256,page_count,parse_status,created_at,updated_at)
+             VALUES (?1,?2,'pdf',?3,?1,?1,1,'ready',?4,?4)",
+            params![id,course.id,title,now],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO section(id,material_id,ord,level,title,page_start,page_end)
+            VALUES (?1,?1,0,1,?2,1,1)",
+            params![id, title],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk(id,material_id,section_id,ord,page_start,page_end,text,token_count)
+            VALUES (?1,?1,?1,0,1,1,?2,10)",
+            params![id, format!("Source body {title}")],
+        )
+        .unwrap();
+        conn.execute("INSERT INTO knowledge_point(id,course_id,material_id,section_id,title,summary,created_at,updated_at)
+            VALUES (?1,?2,?1,?1,?3,'',?4,?4)",params![id,course.id,format!("Topic {title}"),now]).unwrap();
+        for n in 0..4 {
+            let q = format!("prior-{id}-{n}");
+            conn.execute("INSERT INTO question(id,course_id,material_id,kind,difficulty,stem,options_json,answer_key,created_at,updated_at)
+                VALUES (?1,?2,?3,'single_choice','intermediate',?1,'[]','A',?4,?4)",params![q,course.id,id,now]).unwrap();
+            conn.execute(
+                "INSERT INTO question_kp(question_id,kp_id) VALUES (?1,?2)",
+                params![q, id],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO attempt(id,question_id,answer_json,is_correct,score,max_score,created_at,updated_at)
+                VALUES (?1,?1,'private-response',?2,?2,1,?3,?3)",params![q,correct,now]).unwrap();
+        }
+    }
+    let plan = plan_upsert(
+        &mut conn,
+        StudyPlanInput {
+            id: None,
+            title: "Mixed".into(),
+            course_id: None,
+            goal: None,
+            deadline: None,
+            material_ids: vec!["ready".into(), "repair".into()],
+        },
+    )
+    .unwrap();
+    let server = MockServer::start().await;
+    let calls = AtomicUsize::new(0);
+    Mock::given(method("POST")).and(path("/chat/completions"))
+        .respond_with(move |request:&Request| {
+            let pass = calls.fetch_add(1, Ordering::SeqCst);
+            let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
+            let text = body["messages"].as_array().unwrap().iter().filter_map(|m| m["content"].as_str()).collect::<Vec<_>>().join("\n");
+            let field = |prefix: &str| text.lines().find_map(|line| line.strip_prefix(prefix)).unwrap_or_default().trim();
+            // The first draft violates both adaptive fields. A separate case
+            // below keeps failing only the difficulty check on every retry.
+            let bad = pass == 0 || text.contains("force persistent violation");
+            let count = if pass == 0 {1} else {field("- Question count: ").parse::<usize>().unwrap_or(1)};
+            let difficulty = if bad {"basic"} else {field("- Target difficulty: ")};
+            let draft = if bad { "discard" } else { "accepted" };
+            let kp_id = if text.contains("Topic Matrix rank") { "ready" } else { "repair" };
+            let questions: Vec<_> = (0..count).map(|i| json!({
+                "kind":"single_choice","kp_id":kp_id,"difficulty":difficulty,"stem":format!("{draft} {pass}: Which statement holds in case {i}?"),
+                "options":["always","never"],"answer_key":"A","explanation":"Apply the definition."
+            })).collect();
+            ResponseTemplate::new(200).set_body_json(json!({
+                "choices":[{"message":{"content":json!({"questions":questions}).to_string()}}],
+                "usage":{"prompt_tokens":40,"completion_tokens":30}
+            }))
+        }).mount(&server).await;
+    let state = build_state(conn, dir.path());
+    configure_deepseek_roles(&state, &server.uri(), None, "en-US", Some("en-US"));
+    let mut task_ids = Vec::new();
+    // Cover auto, explicit frontend defaults, and omitted controls on the real background entry.
+    for mut input in [
+        json!({"kpIds":["ready"],"difficulty":"auto","count":"auto"}),
+        json!({"kpIds":["ready"],"difficulty":"basic","count":5}),
+        json!({"kpIds":["repair"]}),
+    ] {
+        input["scopeKind"] = json!("plan");
+        input["scopeId"] = json!(plan.id);
+        input["outLang"] = json!("en-US");
+        input["questionTypes"] = json!(["single_choice"]);
+        input["subjectProfile"] = json!("auto");
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let notify: TaskEmitter = Arc::new(move |event| match event {
+            TaskEvent::Completed { .. } => {
+                let _ = tx.send(Ok(()));
+            }
+            TaskEvent::Failed { message, .. } => {
+                let _ = tx.send(Err(message));
+            }
+            _ => {}
+        });
+        let task = practice_generate(
+            Arc::clone(&state),
+            serde_json::from_value(input).unwrap(),
+            notify,
+        )
+        .await
+        .unwrap();
+        tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        task_ids.push(task.id);
+    }
+    // The generic skill also adapts, without requiring a matrix or a card request.
+    let request = |id: &str, detail: Option<&str>| RunSkillRequest {
+        skill_id: "ks.practice.generate".into(),
+        scope_kind: "plan".into(),
+        scope_id: plan.id.clone(),
+        section_ids: Some(vec![id.into()]),
+        detail: detail.map(str::to_owned),
+        out_lang: Some("en-US".into()),
+        custom_prompt: None,
+        title: None,
+    };
+    for (id, detail) in [("ready", None), ("repair", Some("auto"))] {
+        let task =
+            run_skill_task_to_completion(Arc::clone(&state), request(id, detail), noop_emitter())
+                .await
+                .unwrap();
+        assert_eq!(task.status, TaskStatus::Completed);
+        task_ids.push(task.id);
+    }
+
+    let rejected = crate::tasks::runner::run_skill_task_to_completion_with_params(
+        Arc::clone(&state),
+        request("repair", None),
+        json!({"kpIds":["ready"]}),
+        noop_emitter(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(rejected.code, "invalid_input");
+    assert!(rejected.message.contains("knowledge point"));
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        6,
+        "five tasks, one repair, no fallback to all topics"
+    );
+    let repair = String::from_utf8_lossy(&requests[1].body);
+    assert!(repair.contains("Return exactly 4 questions"));
+    assert!(repair.contains("difficulty 'challenge'"));
+    for (i, (tier, n)) in [
+        ("challenge", 4),
+        ("basic", 5),
+        ("basic", 3),
+        ("challenge", 4),
+        ("basic", 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = String::from_utf8_lossy(&requests[if i == 0 { 0 } else { i + 1 }].body);
+        let stored: (i64, i64) = state.db.lock().unwrap().query_row(
+            "SELECT count(*), coalesce(sum(difficulty=?2),0) FROM question WHERE source_task_id=?1",
+            params![task_ids[i], tier], |r| Ok((r.get(0)?, r.get(1)?))
+        ).unwrap();
+        assert_eq!(stored, (n, n), "persisted output for task {i}");
+        assert!(
+            body.contains(&format!("Target difficulty: {tier}")),
+            "request {i}"
+        );
+        assert!(
+            body.contains(&format!("Question count: {n}")),
+            "request {i}"
+        );
+        assert!(!body.contains("private-response"));
+        if i < 3 {
+            assert!(
+                body.contains(&format!("(`single_choice`): {n} (weight")),
+                "request {i}"
+            );
+        }
+        if i == 2 || i == 4 {
+            assert!(body.contains("Vary one critical condition"));
+            assert!(!body.contains("Topic Matrix rank"));
+            assert!(body.contains("Source body Bayes formula"));
+            assert!(!body.contains("Source body Matrix rank"));
+        } else {
+            assert!(body.contains("Test transfer in an unfamiliar setting"));
+            assert!(!body.contains("Topic Bayes formula"));
+            assert!(body.contains("Source body Matrix rank"));
+            assert!(!body.contains("Source body Bayes formula"));
+        }
+    }
+    let mut bad = request("ready", None);
+    bad.custom_prompt = Some("force persistent violation".into());
+    let err = run_skill_task_to_completion(Arc::clone(&state), bad, noop_emitter())
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, "json_invalid");
+    assert!(err.message.contains("difficulty 'challenge'"));
+    assert_eq!(
+        server.received_requests().await.unwrap().len(),
+        requests.len() + 1 + crate::llm::repair::MAX_REPAIR_RETRIES
+    );
+    let discarded: i64 = state
+        .db
+        .lock()
+        .unwrap()
+        .query_row(
+            "SELECT count(*) FROM question WHERE stem LIKE 'discard%'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        discarded, 0,
+        "drafts must not be persisted, even after retries run out"
+    );
 }
 
 #[tokio::test]
