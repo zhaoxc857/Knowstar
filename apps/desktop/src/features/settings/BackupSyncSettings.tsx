@@ -23,6 +23,8 @@ import {
   Trash2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { pauseAppearanceForRestore } from "@/app/useAppearance";
+import { materialImportQueue } from "@/lib/materialImportQueue";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -333,8 +335,18 @@ export function BackupSyncSettings() {
       setTransferSuccess(null);
     }
 
+    const releaseImports = materialImportQueue(qc).beginRestore();
+    if (!releaseImports) {
+      const message = t("errors.backup_busy");
+      if (restoreModalMode === "local") setRestoreError(message);
+      else setTransferError(message);
+      setRestoreModalMode(null);
+      setRestoring(false);
+      return;
+    }
+    const releaseAppearance = pauseAppearanceForRestore(qc);
+    let didApply = false;
     try {
-      let didApply = false;
       if (restoreModalMode === "local") {
         const res = await backupSyncApi.restoreSnapshot(
           inspectPath.trim(),
@@ -364,7 +376,10 @@ export function BackupSyncSettings() {
       setRestoreAckChecked(false);
       setRestoreKeyword("");
       if (didApply) {
-        await qc.invalidateQueries();
+        setSyncDraft(null);
+        setSecretInput("");
+        // Invalidation alone reuses unfinished initial reads and retains inactive data.
+        await qc.resetQueries();
       }
     } catch (err) {
       if (restoreModalMode === "local") {
@@ -374,6 +389,8 @@ export function BackupSyncSettings() {
       }
       setRestoreModalMode(null);
     } finally {
+      releaseAppearance(didApply);
+      releaseImports(didApply);
       setRestoring(false);
     }
   };

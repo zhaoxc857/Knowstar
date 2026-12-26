@@ -40,6 +40,55 @@ describe("MaterialImportPanel", () => {
     });
   });
 
+  it("clears a mounted panel's error and shows the result when retried from Tasks", async () => {
+    vi.spyOn(api, "taskList").mockResolvedValue([]);
+    vi.spyOn(api, "materialScanPaths").mockResolvedValue(["A.pdf"]);
+    const submit = vi.spyOn(api, "materialImport")
+      .mockRejectedValueOnce(new Error("Original import failed"))
+      .mockResolvedValue(SAMPLE_MAT);
+    const onComplete = vi.fn();
+    renderWithProviders(<>
+      <MaterialImportPanel courseId="c1" onBatchComplete={onComplete} />
+      <TaskDrawer />
+    </>);
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "A.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    expect(await screen.findByTestId("import-error")).toHaveTextContent("Original import failed");
+    act(() => useTaskDrawerStore.getState().openDrawer());
+    fireEvent.click(await screen.findByRole("button", { name: /重试失败文件/ }));
+    expect(await screen.findByTestId("import-ready")).toHaveTextContent(SAMPLE_MAT.title);
+    expect(screen.queryByTestId("import-error")).toBeNull();
+    expect(screen.getByLabelText("文件路径")).toHaveValue("");
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(onComplete).toHaveBeenCalledWith([SAMPLE_MAT]);
+  });
+
+  it("continues importing after an observer throws or rejects without misreporting a failed file", async () => {
+    vi.spyOn(api, "taskList").mockResolvedValue([]);
+    vi.spyOn(api, "materialScanPaths").mockResolvedValue(["A.pdf", "B.pdf"]);
+    const submit = vi.spyOn(api, "materialImport").mockResolvedValue(SAMPLE_MAT);
+    const failure = new Error("Panel failed");
+    const completionFailure = new Error("Completion failed");
+    const observer = vi.fn(() => { throw failure; });
+    const onComplete = vi.fn().mockRejectedValue(completionFailure);
+    const logged = vi.spyOn(console, "error").mockImplementation(() => {});
+    renderWithProviders(<>
+      <MaterialImportPanel courseId="c1" onImported={observer} onBatchComplete={onComplete} />
+      <TaskDrawer />
+    </>);
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "A.pdf" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    await waitFor(() => expect(onComplete).toHaveBeenCalledTimes(1));
+    expect(observer).toHaveBeenCalledTimes(2);
+    act(() => useTaskDrawerStore.getState().openDrawer());
+    await screen.findByTestId("import-task-list");
+    expect(submit).toHaveBeenCalledTimes(2);
+    expect(logged).toHaveBeenCalledWith("Material import observer failed", failure);
+    expect(logged).toHaveBeenCalledWith("Material import observer failed", completionFailure);
+    expect(screen.queryByRole("button", { name: /重试失败文件/ })).toBeNull();
+    expect(screen.queryByTestId("import-error")).toBeNull();
+  });
+
   it("keeps the original course and queued files across navigation; retries only failed files from Tasks", async () => {
     let finish!: (m: Material) => void;
     vi.spyOn(api, "taskList").mockResolvedValue([]);

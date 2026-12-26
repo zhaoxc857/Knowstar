@@ -253,6 +253,8 @@ export function applyAppearanceToDocument(appearance: AppearanceSettings): void 
 interface AppearanceSyncState {
   seq: number;
   timer: ReturnType<typeof setTimeout> | null;
+  pending: (() => void) | null;
+  paused: boolean;
   inflight: number;
   listeners: Set<() => void>;
 }
@@ -265,6 +267,8 @@ function getAppearanceSyncState(qc: QueryClient): AppearanceSyncState {
     state = {
       seq: 0,
       timer: null,
+      pending: null,
+      paused: false,
       inflight: 0,
       listeners: new Set(),
     };
@@ -277,6 +281,24 @@ function notifyAppearanceSync(state: AppearanceSyncState): void {
   for (const listener of state.listeners) {
     listener();
   }
+}
+
+// A debounced slider write can outlive its route and the workspace it belongs to.
+export function pauseAppearanceForRestore(qc: QueryClient) {
+  const state = getAppearanceSyncState(qc);
+  state.paused = true;
+  if (state.timer !== null) clearTimeout(state.timer);
+  state.timer = null;
+  return (applied: boolean) => {
+    state.paused = false;
+    if (applied) {
+      state.seq++;
+      state.pending = null;
+    } else {
+      state.pending?.();
+    }
+    notifyAppearanceSync(state);
+  };
 }
 
 export interface UpdateAppearanceOptions {
@@ -294,7 +316,7 @@ export function useAppearance() {
         syncState.listeners.delete(cb);
       };
     },
-    () => syncState.inflight > 0 || syncState.timer !== null,
+    () => syncState.inflight > 0 || syncState.pending !== null,
   );
 
   const query = useQuery({
@@ -346,12 +368,14 @@ export function useAppearance() {
       options?: UpdateAppearanceOptions,
     ) => {
       const state = getAppearanceSyncState(qc);
+      if (state.paused) return appearance;
       state.seq += 1;
       const writeSeq = state.seq;
 
       if (state.timer !== null) {
         clearTimeout(state.timer);
         state.timer = null;
+        state.pending = null;
       }
 
       void qc.cancelQueries({ queryKey: APPEARANCE_KEY });
@@ -365,13 +389,13 @@ export function useAppearance() {
         notifyAppearanceSync(state);
         void Promise.resolve(api.appearanceSet(payload))
           .then((saved) => {
-            if (seqAtWrite !== state.seq) return;
+            if (state.paused || seqAtWrite !== state.seq) return;
             const authoritative = saved ?? payload;
             qc.setQueryData(APPEARANCE_KEY, authoritative);
             applyAppearanceToDocument(authoritative);
           })
           .catch(() => {
-            if (seqAtWrite === state.seq) {
+            if (!state.paused && seqAtWrite === state.seq) {
               void qc.invalidateQueries({ queryKey: APPEARANCE_KEY });
             }
           })
@@ -383,11 +407,12 @@ export function useAppearance() {
 
       const debounceMs = options?.debounceMs ?? 0;
       if (debounceMs > 0) {
-        state.timer = setTimeout(() => {
+        state.pending = () => {
           state.timer = null;
-          notifyAppearanceSync(state);
+          state.pending = null;
           flushPersist(next, writeSeq);
-        }, debounceMs);
+        };
+        state.timer = setTimeout(state.pending, debounceMs);
         notifyAppearanceSync(state);
       } else {
         flushPersist(next, writeSeq);

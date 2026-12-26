@@ -42,7 +42,13 @@ interface MaterialImportPanelProps {
   generateReviewLabel?: string;
 }
 
-export function MaterialImportPanel({
+export function MaterialImportPanel(props: MaterialImportPanelProps) {
+  const queue = materialImportQueue(useQueryClient());
+  const generation = useStore(queue.workspace, (state) => state.generation);
+  return <ImportPanelContents key={generation} {...props} />;
+}
+
+function ImportPanelContents({
   courseId = null,
   compact = false,
   prominentActions = false,
@@ -68,7 +74,8 @@ export function MaterialImportPanel({
     batches.find((b) => b.courseId === courseId && b.state === "running")
       ?? batches.find((b) => b.courseId === courseId && b.state === "queued"),
   );
-  const importing = Boolean(active);
+  const restoring = useStore(queue.workspace, (state) => state.restoring);
+  const importing = restoring || Boolean(active);
   const progress = active?.progress;
   const [importedBatch, setImportedBatch] = useState<Material[]>([]);
   const [warnings, setWarnings] = useState<{ code: string; message: string }[]>([]);
@@ -87,14 +94,17 @@ export function MaterialImportPanel({
 
   useEffect(() => {
     mountedRef.current = true;
-    return () => { mountedRef.current = false; };
-  }, []);
+    return () => {
+      mountedRef.current = false;
+      queue.detach(mountedRef);
+    };
+  }, [queue]);
 
   const enqueueImports = useCallback(
-    async (
+    (
       rawPaths: string[],
       options?: { expandDirectories?: boolean; sourceDir?: string | null },
-    ) => {
+    ) => queue.prepare(async () => {
       const request = latestContextRef.current;
       const normalizedPaths = rawPaths.map((p) => p.trim()).filter(Boolean);
       if (normalizedPaths.length === 0) return;
@@ -140,6 +150,7 @@ export function MaterialImportPanel({
       };
       if (mountedRef.current) setImportedBatch([]);
       queue.submit({
+        owner: mountedRef,
         paths: resolvedPaths,
         courseId: destination,
         enableVision: request.enableVision,
@@ -164,15 +175,15 @@ export function MaterialImportPanel({
           if (!visible()) return;
           setReadyMaterial(material);
           setFilePath("");
-          latestContextRef.current.onImported?.(material);
+          return latestContextRef.current.onImported?.(material);
         },
         onComplete(materials) {
           if (!visible()) return;
           setImportedBatch(materials);
-          latestContextRef.current.onBatchComplete?.(materials);
+          return latestContextRef.current.onBatchComplete?.(materials);
         },
       });
-    },
+    }),
     [queue, t, errorText],
   );
 
@@ -225,7 +236,7 @@ export function MaterialImportPanel({
     void enqueueImports([filePath], { expandDirectories: true });
   };
 
-  const handleBrowse = async () => {
+  const handleBrowse = () => queue.prepare(async () => {
     if (importing) return;
     setErrorMsg(null);
     try {
@@ -245,14 +256,14 @@ export function MaterialImportPanel({
           : [];
       if (pickedList.length > 0) {
         setFilePath(pickedList[0]);
-        void enqueueImports(pickedList);
+        await enqueueImports(pickedList);
       }
     } catch (err) {
       setErrorMsg(errorText(err));
     }
-  };
+  });
 
-  const handleBrowseFolder = async () => {
+  const handleBrowseFolder = () => queue.prepare(async () => {
     if (importing) return;
     setErrorMsg(null);
     try {
@@ -266,7 +277,7 @@ export function MaterialImportPanel({
           ? selected.trim()
           : null;
       if (pickedDir) {
-        void enqueueImports([pickedDir], {
+        await enqueueImports([pickedDir], {
           expandDirectories: true,
           sourceDir: pickedDir,
         });
@@ -274,7 +285,7 @@ export function MaterialImportPanel({
     } catch (err) {
       setErrorMsg(errorText(err));
     }
-  };
+  });
 
   const pct =
     progress && progress.total > 0

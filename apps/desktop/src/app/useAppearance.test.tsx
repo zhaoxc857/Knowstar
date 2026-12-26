@@ -9,6 +9,7 @@ import {
   BUILTIN_WALLPAPERS,
   DEFAULT_APPEARANCE,
   isPresetIncompatibleWithTheme,
+  pauseAppearanceForRestore,
   THEME_PRESETS,
   useAppearance,
 } from "./useAppearance";
@@ -121,6 +122,52 @@ describe("useAppearance", () => {
     await waitFor(() => expect(stored.glassOpacity).toBe(0.62));
     expect(stored.accentColor).toBe("#0ea5e9");
     expect(document.documentElement.style.getPropertyValue("--primary")).toBe("#0ea5e9");
+  });
+
+  it("pauses debounced writes during restore, resumes on failure and drops old writes on success", async () => {
+    const client = createTestQueryClient();
+    const writes: number[] = [];
+    let finish!: (appearance: AppearanceSettings) => void;
+    mockIPC((cmd, args) => {
+      if (cmd === "appearance_get") return DEFAULT_APPEARANCE;
+      if (cmd === "wallpaper_list") return [];
+      if (cmd === "appearance_set") {
+        writes.push((args as { appearance: AppearanceSettings }).appearance.glassOpacity);
+        return new Promise<AppearanceSettings>((resolve) => { finish = resolve; });
+      }
+    });
+    const { result } = renderHook(() => useAppearance(), {
+      wrapper: ({ children }) => <QueryClientProvider client={client}>{children}</QueryClientProvider>,
+    });
+    await waitFor(() => expect(result.current.isLoading).toBe(false));
+    vi.useFakeTimers();
+    try {
+      act(() => {
+        result.current.updateAppearance({ glassOpacity: 0.4 }, { debounceMs: 50 });
+        const resume = pauseAppearanceForRestore(client);
+        vi.advanceTimersByTime(100);
+        expect(writes).toEqual([]);
+        resume(false);
+        expect(writes).toEqual([0.4]);
+        const commit = pauseAppearanceForRestore(client);
+        client.setQueryData(["appearance"], DEFAULT_APPEARANCE);
+        commit(true);
+      });
+      await act(async () => finish({ ...DEFAULT_APPEARANCE, glassOpacity: 0.4 }));
+      expect(client.getQueryData(["appearance"])).toEqual(DEFAULT_APPEARANCE);
+      act(() => {
+        result.current.updateAppearance({ glassOpacity: 0.5 }, { debounceMs: 50 });
+        const commit = pauseAppearanceForRestore(client);
+        client.setQueryData(["appearance"], DEFAULT_APPEARANCE);
+        commit(true);
+        vi.advanceTimersByTime(100);
+      });
+      expect(writes).toEqual([0.4]);
+      expect(client.getQueryData(["appearance"])).toEqual(DEFAULT_APPEARANCE);
+      expect(result.current.isSaving).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("respects OS prefers-reduced-transparency and discards stale out-of-order debounced IPC responses", async () => {

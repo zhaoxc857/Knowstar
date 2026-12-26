@@ -464,6 +464,7 @@ function ImportTaskList({ standalone }: { standalone: boolean }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const queue = materialImportQueue(useQueryClient());
+  const restoring = useStore(queue.workspace, (state) => state.restoring);
   const batches = useStore(queue.batches);
   const courses = useQuery({
     queryKey: ["courses", { includeImplicit: false }],
@@ -528,7 +529,7 @@ function ImportTaskList({ standalone }: { standalone: boolean }) {
                     </div>
                   ))}
                   {finished && (
-                    <Button type="button" size="sm" variant="outline" onClick={() => queue.retry(batch.id)}>
+                    <Button type="button" size="sm" variant="outline" disabled={restoring} onClick={() => queue.retry(batch.id)}>
                       <RotateCcw />{t("import.retryFailed")}
                     </Button>
                   )}

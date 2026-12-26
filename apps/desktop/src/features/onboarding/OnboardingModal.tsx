@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChatGptSettings } from "@/features/settings/ChatGptSettings";
 import { open } from "@tauri-apps/plugin-dialog";
+import { materialImportQueue } from "@/lib/materialImportQueue";
 import {
   CheckCircle2,
   Download,
@@ -498,7 +499,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
     setStep(3);
   };
 
-  const handleImportFirstMaterial = async () => {
+  const handleImportFirstMaterial = () => materialImportQueue(qc).prepare(async () => {
     if (importingMaterial) return;
     setImportError(null);
     setImportProgress(null);
@@ -539,7 +540,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
       setImportingMaterial(false);
       setImportProgress(null);
     }
-  };
+  });
 
   return (
     <div
