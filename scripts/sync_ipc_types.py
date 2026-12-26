@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Automated Rust <-> TypeScript Tauri IPC command registry generator & parity checker.
 
-Uses Python 3.12 stdlib only.
+Uses Python 3.12 stdlib only. The generated input types are checked against
+the real frontend wrappers by tsc as part of pnpm ipc:check and pnpm typecheck.
 
 Scans:
   1. All `#[tauri::command]` functions across `apps/desktop/src-tauri/src/**/*.rs`
@@ -37,18 +38,10 @@ _CHAR_LITERAL_RE = re.compile(
 )
 _RAW_STR_RE = re.compile(r'(?:b|c)?r(#*)"')
 
-_TAURI_INJECTED_TYPE_PREFIXES = (
-    "State<",
-    "tauri::State<",
-    "AppHandle",
-    "tauri::AppHandle",
-    "Window",
-    "tauri::Window",
-    "WebviewWindow",
-    "tauri::WebviewWindow",
-    "tauri::ipc::Request",
-    "tauri::Runtime",
-)
+_TAURI_INJECTED_TYPES = {
+    "State", "AppHandle", "Window", "WebviewWindow", "Webview",
+    "tauri::ipc::Request", "tauri::Runtime",
+}
 
 
 @dataclass(frozen=True)
@@ -59,6 +52,7 @@ class CommandSignature:
     rust_params: tuple[str, ...]
     ipc_params: tuple[str, ...]
     rust_return_type: str
+    param_types: tuple[str, ...] = ()
 
 
 def strip_rust_comments(text: str, *, blank_strings: bool = False) -> str:
@@ -251,13 +245,16 @@ def _normalize_whitespace(raw: str) -> str:
 
 
 def _is_tauri_injected_param(type_expr: str) -> bool:
-    norm = re.sub(r"\s+", "", type_expr)
-    return any(norm.startswith(prefix) for prefix in _TAURI_INJECTED_TYPE_PREFIXES)
+    base = _normalize_whitespace(type_expr).partition("<")[0]
+    return base in _TAURI_INJECTED_TYPES or base.removeprefix("tauri::") in _TAURI_INJECTED_TYPES
 
 
-def _parse_params(params_blob: str, *, snake_case: bool) -> tuple[tuple[str, ...], tuple[str, ...]]:
+def _parse_params(
+    params_blob: str, *, snake_case: bool
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
     rust_params: list[str] = []
     ipc_params: list[str] = []
+    param_types: list[str] = []
     for raw_item in _split_top_level_commas(params_blob):
         item = raw_item.strip()
         if not item:
@@ -270,17 +267,18 @@ def _parse_params(params_blob: str, *, snake_case: bool) -> tuple[tuple[str, ...
             item = item[end_attr + 1 :].strip()
         colon_idx = item.find(":")
         if colon_idx == -1:
-            continue
+            raise ValueError(f"Expected named IPC parameter: {item}")
         raw_name = item[:colon_idx].strip()
-        raw_name = re.sub(r"^mut\s+", "", raw_name).strip()
+        raw_name = re.sub(r"^mut\s+", "", raw_name).strip().removeprefix("r#")
         type_expr = item[colon_idx + 1 :].strip()
-        if not re.match(r"^[a-zA-Z_][a-zA-Z0-9_]*$", raw_name):
-            continue
         if _is_tauri_injected_param(type_expr):
             continue
+        if not re.fullmatch(r"[a-zA-Z_][a-zA-Z0-9_]*", raw_name):
+            raise ValueError(f"Unsupported IPC parameter pattern: {item}")
         rust_params.append(raw_name)
         ipc_params.append(raw_name if snake_case else _snake_to_camel(raw_name))
-    return tuple(rust_params), tuple(ipc_params)
+        param_types.append(_normalize_whitespace(type_expr))
+    return tuple(rust_params), tuple(ipc_params), tuple(param_types)
 
 
 _CMD_HEAD_RE = re.compile(
@@ -323,7 +321,7 @@ def scan_rust_commands(src_root: Path, repo_root: Path) -> tuple[dict[str, Comma
             if depth != 0:
                 raise RuntimeError(f"Unterminated parameter list for #[tauri::command] {name} in {rel_source}")
             params_blob = cleaned[match.end() : pos - 1]
-            rust_params, ipc_params = _parse_params(params_blob, snake_case=snake_case)
+            rust_params, ipc_params, param_types = _parse_params(params_blob, snake_case=snake_case)
 
             # Extract return type between `)` and `{` (stopping before `where` if present)
             brace_idx = cleaned.find("{", pos)
@@ -347,6 +345,7 @@ def scan_rust_commands(src_root: Path, repo_root: Path) -> tuple[dict[str, Comma
                 rust_params=rust_params,
                 ipc_params=ipc_params,
                 rust_return_type=rust_return_type,
+                param_types=param_types,
             )
 
     return commands, duplicates
@@ -386,7 +385,156 @@ def scan_ts_invoked_commands(ts_lib_dir: Path) -> set[str]:
     return invoked
 
 
-def render_command_registry_ts(commands: dict[str, CommandSignature]) -> str:
+# Only the reachable subset of Serde is needed here: named structs, unit
+# enums, and standard containers. Never silently substitute an untyped object
+# when a command starts using a new Rust type.
+_DATA_TYPE = re.compile(
+    r"^[ \t]*(?P<attrs>(?:#\[[^\]]*\]\s*)*)"
+    r"pub\s+(?P<kind>struct|enum)\s+(?P<name>\w+)\s*\{(?P<body>[^{}]*)\}",
+    re.MULTILINE,
+)
+_ATTR = re.compile(r"#\[[^\]]*\]")
+
+
+def _serde_attr(attrs: str, key: str) -> str | None:
+    match = re.search(rf'\b{key}\s*=\s*"([^"]+)"', attrs)
+    return match.group(1) if match else None
+
+
+def _wire_name(name: str, attrs: str, casing: str | None, *, variant: bool) -> str:
+    if renamed := _serde_attr(attrs, "rename"):
+        return renamed
+    if not casing:
+        return name
+    if casing == "camelCase":
+        return name[0].lower() + name[1:] if variant else _snake_to_camel(name)
+    if casing == "lowercase":
+        return name.lower()
+    if casing == "snake_case":
+        return re.sub(r"(?<!^)([A-Z])", r"_\1", name).lower() if variant else name
+    raise ValueError(f"Unsupported Serde rename_all={casing!r} on {name}")
+
+
+class InputSchema:
+    def __init__(self, src_root: Path):
+        self.declarations: dict[str, list[dict[str, str]]] = {}
+        self.used: set[str] = set()
+        self.channels = False
+        for path in sorted(src_root.rglob("*.rs")):
+            raw = path.read_text(encoding="utf-8")
+            if "pub struct" not in raw and "pub enum" not in raw:
+                continue
+            for match in _DATA_TYPE.finditer(strip_rust_comments(raw)):
+                self.declarations.setdefault(match["name"], []).append(match.groupdict())
+
+    def ts_type(self, rust: str) -> str:
+        base, sep, inner = rust.partition("<")
+        name = base.split("::")[-1]
+        if sep and inner.endswith(">"):
+            item = inner[:-1]
+            if name == "Option":
+                return f"{self.ts_type(item)} | null"
+            if name == "Vec":
+                return f"Array<{self.ts_type(item)}>"
+            if name in ("HashMap", "BTreeMap"):
+                key, value = _split_top_level_commas(item)
+                key_type = self.ts_type(key.strip())
+                record = f"Record<{key_type}, {self.ts_type(value.strip())}>"
+                return record if key_type == "string" else f"Partial<{record}>"
+            if name == "Channel":
+                self.channels = True
+                event = item.split("::")[-1]
+                return f'Channel<import("../ipc").{event}>'
+            raise ValueError(f"Unsupported IPC container: {rust}")
+        if name == "String":
+            return "string"
+        if name == "bool":
+            return "boolean"
+        if re.fullmatch(r"[iu](?:8|16|32|64|size)|f(?:32|64)", name):
+            return "number"
+        if rust == "serde_json::Value":
+            return "unknown"
+        if len(self.declarations.get(name, [])) != 1:
+            raise ValueError(f"Unknown or ambiguous IPC input type: {rust}")
+        self.used.add(name)
+        return name
+
+    def field(self, name: str, rust: str, default: bool = False) -> str:
+        optional = default or rust.startswith("Option<")
+        return f"{name}{'?' if optional else ''}: {self.ts_type(rust)};"
+
+    def declaration(self, name: str) -> str:
+        (decl,) = self.declarations[name]
+        attrs = decl["attrs"]
+        casing = _serde_attr(attrs, "rename_all")
+        is_enum = decl["kind"] == "enum"
+        if re.search(r"\b(?:untagged|tag|from|try_from|transparent)\b", attrs):
+            raise ValueError(f"Unsupported Serde representation on {name}")
+        members: list[str] = []
+        flattened: list[str] = []
+        for member in _split_top_level_commas(decl["body"]):
+            if not member.strip():
+                continue
+            field_attrs = " ".join(_ATTR.findall(member))
+            if re.search(r"\b(?:skip|skip_deserializing)\b", field_attrs):
+                continue
+            item = _ATTR.sub("", member).strip()
+            if is_enum:
+                if not re.fullmatch(r"\w+", item):
+                    raise ValueError(f"Unsupported IPC enum variant: {name}::{item}")
+                members.append(json.dumps(_wire_name(item, field_attrs, casing, variant=True)))
+                continue
+            field = re.fullmatch(r"(?:pub(?:\([^)]*\))?\s+)?(?:r#)?(\w+)\s*:\s*(.+)", item, re.S)
+            if not field:
+                raise ValueError(f"Unsupported IPC field on {name}: {item}")
+            rust = _normalize_whitespace(field[2])
+            if re.search(r"\bflatten\b", field_attrs):
+                flattened.append(self.ts_type(rust))
+                continue
+            key = _wire_name(field[1], field_attrs, casing, variant=False)
+            default = bool(re.search(r"\bdefault\b", attrs + field_attrs))
+            members.append("  " + self.field(key, rust, default))
+        if is_enum:
+            return f"type {name} = {' | '.join(members)};"
+        body = "\n".join(members)
+        parents = "".join(f"{parent} & " for parent in flattened)
+        return f"type {name} = {parents}{{\n{body}\n}};"
+
+    def render(self, commands: dict[str, CommandSignature]) -> list[str]:
+        rows = []
+        for name, cmd in sorted(commands.items()):
+            fields = [
+                self.field(key, rust)
+                for key, rust in zip(cmd.ipc_params, cmd.param_types, strict=True)
+            ]
+            args = "{ " + " ".join(fields) + " }" if fields else "never"
+            rows.append(f"  {name}: {args};")
+        definitions = {}
+        while pending := self.used - definitions.keys():
+            for name in sorted(pending):
+                definitions[name] = self.declaration(name)
+        lines = ['import type { Channel } from "@tauri-apps/api/core";', ""] if self.channels else []
+        for name in sorted(definitions):
+            lines.extend([definitions[name], ""])
+        return lines + [
+            "export interface TauriCommandArgs {",
+            *rows,
+            "}",
+            "",
+            "export type TauriCommandCall = {",
+            "  [K in TauriCommandName]: [TauriCommandArgs[K]] extends [never]",
+            "    ? [cmd: K]",
+            "    : object extends TauriCommandArgs[K]",
+            "      ? [cmd: K, args?: TauriCommandArgs[K]]",
+            "      : [cmd: K, args: TauriCommandArgs[K]];",
+            "}[TauriCommandName];",
+            "",
+        ]
+
+
+def render_command_registry_ts(
+    commands: dict[str, CommandSignature], src_root: Path = SRC_TAURI_SRC
+) -> str:
     """Render deterministic TypeScript command registry module."""
     ordered_names = sorted(commands.keys())
     lines: list[str] = [
@@ -405,6 +553,7 @@ def render_command_registry_ts(commands: dict[str, CommandSignature]) -> str:
             "",
         ]
     )
+    lines.extend(InputSchema(src_root).render(commands))
     return "\n".join(lines)
 
 

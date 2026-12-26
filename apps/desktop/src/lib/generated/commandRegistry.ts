@@ -208,3 +208,999 @@ export const TAURI_COMMANDS = [
 ] as const;
 
 export type TauriCommandName = (typeof TAURI_COMMANDS)[number];
+
+import type { Channel } from "@tauri-apps/api/core";
+
+type AcademicProviderId = "arxiv" | "dblp" | "openalex" | "semantic_scholar" | "crossref" | "pubmed" | "biorxiv";
+
+type AcademicVenue = "generic" | "neurips" | "iclr" | "acl" | "ieee";
+
+type AgentMemoryListFilter = {
+  scopeKind?: string | null;
+  scopeId?: string | null;
+  category?: string | null;
+  query?: string | null;
+  includeGlobal?: boolean | null;
+  pinnedOnly?: boolean | null;
+  limit?: number | null;
+};
+
+type AgentMemoryUpsertInput = {
+  id?: string | null;
+  scopeKind: string;
+  scopeId?: string | null;
+  category?: string | null;
+  memoryKey?: string | null;
+  content: string;
+  sourceAgentId?: string | null;
+  confidence?: number | null;
+  pinned?: boolean | null;
+};
+
+type AgentSessionSendInput = {
+  sessionId: string;
+  content: string;
+  requestReveal?: boolean | null;
+  finishAudit?: boolean | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+};
+
+type AgentSessionStartInput = {
+  agentId: string;
+  sessionId?: string | null;
+  scopeKind?: string | null;
+  scopeId?: string | null;
+  questionId?: string | null;
+  kpId?: string | null;
+  mistakeId?: string | null;
+  selectedText?: string | null;
+  learnerDraft?: string | null;
+  defenseMode?: boolean | null;
+  transferContext?: string | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+  providerId?: string | null;
+  modelId?: string | null;
+  resumeExisting?: boolean | null;
+  generateOpening?: boolean | null;
+};
+
+type AnkiExportFormat = "apkg" | "csv";
+
+type AnnotationKind = "highlight" | "note" | "bookmark";
+
+type AppSettings = {
+  uiLang: string;
+  outputLang?: string | null;
+  theme: Theme;
+  roles?: Partial<Record<ModelRole, ModelRef>>;
+  pandocPath?: string | null;
+  typstPath?: string | null;
+  onboardingCompleted?: boolean;
+  obsidianVaultPath?: string | null;
+  obsidianAssetsDir?: string | null;
+  zoteroDataDir?: string | null;
+  roleFallbacks?: Record<string, ModelRef>;
+  monthlyBudgetCny?: number | null;
+  budgetHardStop?: boolean;
+};
+
+type AppearanceSettings = {
+  themePreset?: ThemePresetId;
+  wallpaperKind?: WallpaperKind;
+  wallpaperId?: string | null;
+  wallpaperFit?: WallpaperFit;
+  glassOpacity?: number;
+  glassBlurPx?: number;
+  glassSaturatePct?: number;
+  wallpaperDim?: number;
+  wallpaperBlurPx?: number;
+  accentColor?: string | null;
+  highContrastText?: boolean;
+  reducedTransparency?: boolean;
+  workshopCustomDir?: string | null;
+  wallpaperVideoMuted?: boolean;
+  wallpaperPlaybackRate?: number;
+};
+
+type ApproveScoutCheckpointInput = {
+  taskId: string;
+  projectId: string;
+  decisions: Array<ScreeningDecisionItem>;
+  note?: string | null;
+};
+
+type BibImportInput = {
+  content: string;
+  formatHint?: string | null;
+  projectId?: string | null;
+  importAttachedPdfs?: boolean | null;
+  baseDir?: string | null;
+};
+
+type CharterStatus = "draft" | "locked";
+
+type CitationExportFormat = "bibtex" | "ris" | "apa" | "gbt7714";
+
+type CitationExportInput = {
+  paperIds: Array<string>;
+  format: CitationExportFormat;
+  outputPath?: string | null;
+  includeNotes?: boolean | null;
+};
+
+type CitationGraphFetchInput = {
+  paperId?: string | null;
+  projectId?: string | null;
+  forceRefresh?: boolean | null;
+};
+
+type ClaimAuditsListInput = {
+  projectId: string;
+  sectionId?: string | null;
+};
+
+type CompileManuscriptInput = {
+  projectId: string;
+  title?: string | null;
+  resolveFacts?: boolean | null;
+  includeGlossary?: boolean | null;
+};
+
+type CreateFlashcardInput = {
+  courseId?: string | null;
+  materialId?: string | null;
+  planId?: string | null;
+  kpId?: string | null;
+  front: string;
+  back: string;
+  tags?: Array<string> | null;
+};
+
+type CreateInteractiveArtifactInput = {
+  courseId?: string | null;
+  materialId?: string | null;
+  planId?: string | null;
+  kpId?: string | null;
+  templateSlug?: string | null;
+  title: string;
+  ksDataJson?: string | null;
+  rawHtml?: string | null;
+  prompt?: string | null;
+  outLang?: string | null;
+};
+
+type CreateTutorSessionInput = {
+  title?: string | null;
+  scopeType?: string | null;
+  scopeId?: string | null;
+  paperProjectId?: string | null;
+  materialId?: string | null;
+  kpId?: string | null;
+  mistakeId?: string | null;
+  artifactId?: string | null;
+  providerId?: string | null;
+  modelId?: string | null;
+};
+
+type DatasetRole = "primary" | "benchmark" | "synthetic" | "evaluation";
+
+type DatasetSpecStatus = "draft" | "validated" | "frozen";
+
+type DesignAdvisorMode = "scoping" | "red_team";
+
+type EpistemicMode = "exploration" | "grounded";
+
+type EpistemicValidateInput = {
+  projectId?: string | null;
+  courseId?: string | null;
+  mode?: EpistemicMode;
+  text: string;
+  outLang?: string | null;
+  observedIdentifiers?: Array<string>;
+};
+
+type ExperimentPlanStatus = "planned" | "running" | "analyzed" | "verified";
+
+type ExportAnkiRequest = {
+  courseId?: string | null;
+  materialId?: string | null;
+  planId?: string | null;
+  kpId?: string | null;
+  cardIds?: Array<string> | null;
+  format: AnkiExportFormat;
+  outputPath: string;
+  title?: string | null;
+  deckName?: string | null;
+};
+
+type ExportArtifactRequest = {
+  artifactIds: Array<string>;
+  format: ExportFormat;
+  outputPath: string;
+  includeCitations?: boolean;
+  title?: string | null;
+  venue?: AcademicVenue | null;
+  projectId?: string | null;
+};
+
+type ExportFormat = "markdown" | "markdown_zip" | "docx" | "pdf" | "html" | "latex_zip";
+
+type ExportMindmapRequest = {
+  courseId?: string | null;
+  materialId?: string | null;
+  planId?: string | null;
+  format: MindmapFormat;
+  outputPath: string;
+  title?: string | null;
+};
+
+type ImportResultFactsFileInput = {
+  projectId: string;
+  filePath: string;
+};
+
+type ImportResultFactsTextInput = {
+  projectId: string;
+  format: string;
+  text: string;
+  sourceFile?: string | null;
+};
+
+type ManuscriptSectionStatus = "outline" | "draft" | "audited" | "locked";
+
+type ManuscriptSectionUpsertInput = {
+  id?: string | null;
+  projectId: string;
+  expectedVersion?: number | null;
+  parentId?: string | null;
+  ord?: number | null;
+  slug: string;
+  title: string;
+  outline?: unknown | null;
+  draftMd?: string | null;
+  glossary?: Record<string, string> | null;
+  status?: ManuscriptSectionStatus | null;
+};
+
+type MaterialAnnotationCreateInput = {
+  materialId: string;
+  page: number;
+  kind: AnnotationKind;
+  color?: string | null;
+  quoteText?: string | null;
+  noteText?: string | null;
+  rectsJson?: string | null;
+};
+
+type MaterialAnnotationUpdateInput = {
+  id: string;
+  color?: string | null;
+  quoteText?: string | null;
+  noteText?: string | null;
+  rectsJson?: string | null;
+  page?: number | null;
+};
+
+type MindmapFormat = "markmap_html" | "xmind" | "opml";
+
+type MistakeCreateFromImageRequest = {
+  courseId: string;
+  imagePath: string;
+  kpId?: string | null;
+  notes?: string | null;
+};
+
+type MistakeExportRequest = {
+  courseId?: string | null;
+  planId?: string | null;
+  status?: string | null;
+  errorType?: string | null;
+  mistakeIds?: Array<string> | null;
+  format: ExportFormat;
+  outputPath: string;
+  includeCitations?: boolean;
+  title?: string | null;
+};
+
+type MistakeUpdateStatusRequest = {
+  mistakeId: string;
+  status?: string | null;
+  notes?: string | null;
+  errorType?: string | null;
+  errorReason?: string | null;
+  diagnosis?: string | null;
+  kpId?: string | null;
+};
+
+type ModelCaps = {
+  vision: boolean;
+  json: boolean;
+  tools: boolean;
+  reasoning: boolean;
+  contextWindow?: number | null;
+};
+
+type ModelRef = {
+  providerId: string;
+  model: string;
+};
+
+type ModelRole = "main" | "reasoner" | "vision" | "fast";
+
+type ObsidianPushRequest = {
+  artifactIds: Array<string>;
+  vaultPath?: string | null;
+  subfolder?: string | null;
+  assetsDir?: string | null;
+  includeCitations?: boolean | null;
+  useWikilinkEmbeds?: boolean | null;
+  tags?: Array<string> | null;
+  projectId?: string | null;
+};
+
+type ObsidianVaultSyncRequest = {
+  vaultPath?: string | null;
+  relativePaths: Array<string>;
+  courseId?: string | null;
+  enableVision?: boolean | null;
+};
+
+type PaperCreateInput = {
+  projectId?: string | null;
+  role?: ProjectPaperRole | null;
+  title: string;
+  authors?: Array<string> | null;
+  abstractText?: string | null;
+  year?: number | null;
+  venue?: string | null;
+  doi?: string | null;
+  arxivId?: string | null;
+  openalexId?: string | null;
+  s2Id?: string | null;
+  url?: string | null;
+  pdfUrl?: string | null;
+  isOpenAccess?: boolean | null;
+  citationCount?: number | null;
+  referenceCount?: number | null;
+  bibtexRaw?: string | null;
+  tags?: Array<string> | null;
+  sourceProvider?: string | null;
+};
+
+type PaperEvidenceUpsertInput = {
+  id?: string | null;
+  projectId: string;
+  paperId: string;
+  problem?: string | null;
+  method?: string | null;
+  assumptions?: string | null;
+  datasets?: string | null;
+  baselines?: string | null;
+  metrics?: unknown | null;
+  limitations?: string | null;
+  riskOfBias?: string | null;
+  verifiedByHuman?: boolean | null;
+};
+
+type PaperListFilter = {
+  projectId?: string | null;
+  readStatus?: PaperReadStatus | null;
+  tag?: string | null;
+  search?: string | null;
+  hasPdf?: boolean | null;
+  limit?: number | null;
+  offset?: number | null;
+};
+
+type PaperNoteKind = "insight" | "method" | "question" | "critique" | "equation" | "todo";
+
+type PaperNoteUpsertInput = {
+  id?: string | null;
+  paperId: string;
+  pageNumber?: number | null;
+  quoteText?: string | null;
+  contentMd: string;
+  noteKind?: PaperNoteKind | null;
+};
+
+type PaperReadStatus = "unread" | "skimming" | "reading" | "finished" | "revisit";
+
+type PaperSearchInput = {
+  query: string;
+  providers?: Array<AcademicProviderId> | null;
+  yearFrom?: number | null;
+  yearTo?: number | null;
+  openAccessOnly?: boolean | null;
+  sortBy?: string | null;
+  limit?: number | null;
+};
+
+type PaperUpdateInput = {
+  id: string;
+  title?: string | null;
+  authors?: Array<string> | null;
+  abstractText?: string | null;
+  year?: number | null;
+  venue?: string | null;
+  readStatus?: PaperReadStatus | null;
+  rating?: number | null;
+  tags?: Array<string> | null;
+  tldrJson?: string | null;
+  reproChecklistJson?: string | null;
+};
+
+type PolishManuscriptSectionInput = {
+  projectId: string;
+  sectionId: string;
+  targetVenue?: string | null;
+  customPrompt?: string | null;
+  outLang?: string | null;
+};
+
+type PracticeGenerateRequest = {
+  scopeKind: string;
+  scopeId: string;
+  sectionIds?: Array<string> | null;
+  difficulty?: string | null;
+  count?: number | null;
+  questionTypes?: Array<string> | null;
+  kpIds?: Array<string> | null;
+  subjectProfile?: string | null;
+  weightMatrix?: SubjectWeightMatrixInput | null;
+  outLang?: string | null;
+  customPrompt?: string | null;
+  title?: string | null;
+  addonSkillIds?: Array<string> | null;
+};
+
+type PracticeImportExamRequest = {
+  filePath?: string | null;
+  materialId?: string | null;
+  courseId?: string | null;
+  planId?: string | null;
+  outLang?: string | null;
+};
+
+type ProjectPaperRole = "core" | "baseline" | "survey" | "related";
+
+type ProviderInput = {
+  id?: string | null;
+  name: string;
+  kind: ProviderKind;
+  baseUrl: string;
+  apiKey?: string | null;
+};
+
+type ProviderKind = "chatgpt" | "deepseek" | "openai_compatible" | "anthropic" | "gemini" | "local";
+
+type QuickClipInput = {
+  title?: string | null;
+  markdown?: string | null;
+  url?: string | null;
+  courseId?: string | null;
+};
+
+type RemoteSyncConfigInput = {
+  provider: RemoteSyncProvider;
+  endpointUrl?: string;
+  remotePath?: string;
+  username?: string;
+  authMode?: WebDavAuthMode;
+  bucket?: string;
+  region?: string;
+  accessKeyId?: string;
+  secret?: string | null;
+  clearSecret?: boolean | null;
+};
+
+type RemoteSyncProvider = "disabled" | "webdav" | "s3";
+
+type ResearchCharterUpsertInput = {
+  projectId: string;
+  rq?: string | null;
+  subQuestions?: Array<string> | null;
+  scopeIn?: string | null;
+  scopeOut?: string | null;
+  screeningCriteria?: unknown | null;
+  hypotheses?: unknown | null;
+  protocol?: unknown | null;
+  targetVenue?: string | null;
+  status?: CharterStatus | null;
+  epistemicMode?: EpistemicMode | null;
+};
+
+type ResearchDatasetSpecUpsertInput = {
+  id?: string | null;
+  projectId: string;
+  name: string;
+  role?: DatasetRole | null;
+  sourceProvenance?: string | null;
+  schema?: unknown | null;
+  schemaJson?: string | null;
+  splitStrategy?: unknown | null;
+  splitStrategyJson?: string | null;
+  leakageChecks?: unknown | null;
+  leakageChecksJson?: string | null;
+  biasNotes?: string | null;
+  qualityRubric?: string | null;
+  sampleSizeTarget?: string | null;
+  license?: string | null;
+  status?: DatasetSpecStatus | null;
+};
+
+type ResearchExperimentPlanUpsertInput = {
+  id?: string | null;
+  projectId: string;
+  title: string;
+  hypothesisRef?: string | null;
+  baselines?: unknown | null;
+  baselinesJson?: string | null;
+  ablations?: unknown | null;
+  ablationsJson?: string | null;
+  metrics?: unknown | null;
+  metricsJson?: string | null;
+  statisticalTests?: unknown | null;
+  statisticalTestsJson?: string | null;
+  boundFactCodes?: Array<string> | null;
+  boundFactCodesJson?: string | null;
+  interpretationMd?: string | null;
+  anomalyNotes?: string | null;
+  status?: ExperimentPlanStatus | null;
+};
+
+type ResearchProjectInput = {
+  id?: string | null;
+  title: string;
+  description?: string | null;
+  field?: string | null;
+  tags?: Array<string> | null;
+  status?: ResearchProjectStatus | null;
+};
+
+type ResearchProjectStatus = "active" | "archived" | "completed";
+
+type ResultFactStatus = "observed" | "null" | "pending";
+
+type ResultFactUpsertInput = {
+  id?: string | null;
+  projectId: string;
+  factCode?: string | null;
+  metric: string;
+  value: string;
+  uncertainty?: string | null;
+  unit?: string | null;
+  condition?: string | null;
+  sourceFile?: string | null;
+  locator?: string | null;
+  sha256?: string | null;
+  status?: ResultFactStatus | null;
+};
+
+type ReviewSkillRecommendRequest = {
+  scopeKind: string;
+  scopeId: string;
+  outLang?: string | null;
+  goalHint?: string | null;
+};
+
+type RunClaimAuditorInput = {
+  projectId: string;
+  sectionIds?: Array<string> | null;
+  forceRecheck?: boolean;
+  customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+};
+
+type RunDatasetArchitectInput = {
+  projectId: string;
+  focus?: string | null;
+  taskGoal?: string | null;
+  datasetName?: string | null;
+  customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+};
+
+type RunDesignAdvisorInput = {
+  projectId: string;
+  mode?: DesignAdvisorMode;
+  question?: string | null;
+  customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+};
+
+type RunExperimentAnalystInput = {
+  projectId: string;
+  planId?: string | null;
+  focus?: string | null;
+  taskGoal?: string | null;
+  customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+};
+
+type RunLiteratureScoutInput = {
+  projectId: string;
+  taskGoal?: string | null;
+  customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+};
+
+type RunManuscriptDrafterInput = {
+  projectId: string;
+  sectionId: string;
+  userFocus?: string | null;
+  customPrompt?: string | null;
+  epistemicMode?: EpistemicMode | null;
+  outLang?: string | null;
+  maxTurns?: number | null;
+  maxToolCalls?: number | null;
+};
+
+type RunSkillCommandInput = RunSkillRequest & {
+  addonSkillIds?: Array<string> | null;
+  paperIds?: Array<string> | null;
+  paperId?: string | null;
+  citationStyle?: string | null;
+};
+
+type RunSkillRequest = {
+  skillId: string;
+  scopeKind: string;
+  scopeId: string;
+  sectionIds?: Array<string> | null;
+  detail?: string | null;
+  outLang?: string | null;
+  customPrompt?: string | null;
+  title?: string | null;
+};
+
+type SandboxRuntimeError = {
+  artifactId: string;
+  message: string;
+  line?: number | null;
+  col?: number | null;
+  stack?: string | null;
+};
+
+type SaveCustomSkillInput = {
+  slug?: string | null;
+  id?: string | null;
+  version?: string | null;
+  stage?: string | null;
+  scope?: Array<string> | null;
+  name?: Record<string, string> | null;
+  description?: Record<string, string> | null;
+  detailEnabled?: boolean | null;
+  outputType?: string | null;
+  definitionYaml?: string | null;
+  promptTemplates?: Record<string, string>;
+  enabled?: boolean | null;
+  skillMd?: string | null;
+};
+
+type SaveInteractiveTemplateInput = {
+  id?: string | null;
+  slug?: string | null;
+  name: Record<string, string>;
+  description?: Record<string, string> | null;
+  category: string;
+  htmlTemplate: string;
+  jsonSchema?: string | null;
+};
+
+type ScreeningDecideInput = {
+  projectId: string;
+  decisions: Array<ScreeningDecisionItem>;
+};
+
+type ScreeningDecisionItem = {
+  screeningId: string;
+  stage: ScreeningStage;
+  reason?: string | null;
+  decidedBy?: string | null;
+};
+
+type ScreeningListInput = {
+  projectId: string;
+  stage?: ScreeningStage | null;
+};
+
+type ScreeningStage = "candidate" | "ta_in" | "ta_out" | "ft_in" | "ft_out";
+
+type SkillImportMdOptions = {
+  stageOverride?: string | null;
+  scopeOverride?: Array<string> | null;
+  overwrite?: boolean | null;
+};
+
+type StudyPlanInput = {
+  id?: string | null;
+  title: string;
+  goal?: string | null;
+  deadline?: number | null;
+  courseId?: string | null;
+  materialIds: Array<string>;
+};
+
+type SubjectWeightMatrixInput = {
+  questionTypeWeights?: Record<string, number>;
+  focusDimensionWeights?: Record<string, number>;
+};
+
+type Theme = "light" | "dark" | "system";
+
+type ThemePresetId = "ios26-frost" | "midnight-aurora" | "warm-parchment" | "ocean-glass" | "nebula-amethyst" | "pure-minimal" | "custom";
+
+type TutorSaveToNoteInput = {
+  sessionId: string;
+  messageIds?: Array<string> | null;
+  title?: string | null;
+};
+
+type TutorSendInput = {
+  sessionId: string;
+  content: string;
+  targetPage?: number | null;
+  contextSnippet?: string | null;
+  outLang?: string | null;
+  role?: ModelRole | null;
+  providerId?: string | null;
+  modelId?: string | null;
+  materialId?: string | null;
+  kpId?: string | null;
+  mistakeId?: string | null;
+  artifactId?: string | null;
+  topK?: number | null;
+  addonSkillIds?: Array<string> | null;
+  smartSkillMode?: boolean | null;
+};
+
+type WallpaperFit = "cover" | "contain" | "fill";
+
+type WallpaperKind = "none" | "builtin" | "local" | "workshop";
+
+type WebDavAuthMode = "basic" | "bearer";
+
+type ZoteroPushInput = {
+  paperIds: Array<string>;
+  includeNotes?: boolean | null;
+};
+
+type ZoteroScanInput = {
+  zoteroDir: string;
+  projectId?: string | null;
+  importPdfs?: boolean | null;
+  collectionName?: string | null;
+  collectionId?: number | null;
+  importNotes?: boolean | null;
+};
+
+export interface TauriCommandArgs {
+  agent_memories_clear: { scopeKind: string; scopeId?: string | null; keepPinned?: boolean | null; };
+  agent_memories_list: { filter?: AgentMemoryListFilter | null; };
+  agent_memory_delete: { id: string; };
+  agent_memory_upsert: { input: AgentMemoryUpsertInput; };
+  agent_session_send: { input: AgentSessionSendInput; };
+  agent_session_start: { input: AgentSessionStartInput; };
+  app_check_update: never;
+  app_info: never;
+  app_install_update: { onEvent: Channel<import("../ipc").UpdateProgressEvent>; };
+  app_restart: never;
+  appearance_get: never;
+  appearance_set: { appearance: AppearanceSettings; };
+  artifact_delete: { artifactId: string; };
+  artifact_get: { artifactId: string; };
+  artifacts_list: { courseId?: string | null; materialId?: string | null; planId?: string | null; stage?: string | null; };
+  attempt_appeal: { attemptId: string; reason: string; };
+  attempts_list: { questionId?: string | null; courseId?: string | null; };
+  backup_export_snapshot: { outputPath: string; password: string; includeWallpapers: boolean; };
+  backup_inspect_snapshot: { inputPath: string; password: string; };
+  backup_restore_snapshot: { inputPath: string; password: string; };
+  chatgpt_cancel_login: never;
+  chatgpt_manage_usage: never;
+  chatgpt_sign_in: { id?: string | null; };
+  chatgpt_sign_out: { id: string; };
+  chunks_resolve: { chunkIds: Array<string>; };
+  course_create: { title: string; description?: string | null; };
+  course_delete: { id: string; };
+  course_list: { includeImplicit?: boolean | null; };
+  course_promote: { courseId: string; title: string; description?: string | null; };
+  course_update: { id: string; title: string; description?: string | null; };
+  diagnostics_export_bundle: { outputPath: string; };
+  export_anki: { req: ExportAnkiRequest; };
+  export_artifact: { req: ExportArtifactRequest; mermaidImages?: Record<string, string> | null; };
+  export_cancel_download: never;
+  export_check_tools: never;
+  export_download_tools: { tools?: Array<string> | null; force?: boolean | null; onEvent: Channel<import("../ipc").ExportToolDownloadProgress>; };
+  export_mindmap: { req: ExportMindmapRequest; locale?: string | null; };
+  flashcard_create: { input: CreateFlashcardInput; };
+  flashcards_list: { courseId?: string | null; planId?: string | null; materialId?: string | null; };
+  home_dashboard_summary: { recentLimit?: number | null; };
+  home_today_tasks: { date?: string | null; };
+  interactive_artifact_create: { input: CreateInteractiveArtifactInput; };
+  interactive_artifact_repair: { artifactId: string; errorReport: SandboxRuntimeError; };
+  interactive_template_delete: { id: string; };
+  interactive_template_list: never;
+  interactive_template_save: { input: SaveInteractiveTemplateInput; };
+  knowledge_graph_get: { courseId?: string | null; planId?: string | null; materialId?: string | null; };
+  knowledge_points_list: { courseId?: string | null; materialId?: string | null; };
+  material_annotation_create: { input: MaterialAnnotationCreateInput; };
+  material_annotation_delete: { id: string; };
+  material_annotation_update: { input: MaterialAnnotationUpdateInput; };
+  material_annotations_list: { materialId: string; };
+  material_delete: { id: string; };
+  material_generate_outline: { id: string; };
+  material_get: { id: string; };
+  material_import: { path: string; courseId?: string | null; enableVision?: boolean | null; onEvent: Channel<import("../ipc").ImportEvent>; };
+  material_list: { courseId?: string | null; onlyImplicit?: boolean | null; };
+  material_move_to_course: { materialId: string; targetCourseId: string; };
+  material_quick_clip: { input: QuickClipInput; };
+  material_read_bytes: { id: string; };
+  material_read_slide_image: { materialId: string; page: number; };
+  material_reindex: { id: string; enableVision?: boolean | null; onEvent: Channel<import("../ipc").ImportEvent>; };
+  material_rename: { materialId: string; title: string; };
+  material_scan_paths: { paths: Array<string>; };
+  mistake_classify: { mistakeId: string; outLang?: string | null; addonSkillIds?: Array<string> | null; onEvent: Channel<import("../ipc").TaskEvent>; };
+  mistake_create_from_image: { req: MistakeCreateFromImageRequest; materialId?: string | null; };
+  mistake_export: { req: MistakeExportRequest; materialId?: string | null; };
+  mistake_generate_variants: { mistakeId: string; count?: number | null; difficulty?: string | null; outLang?: string | null; customPrompt?: string | null; addonSkillIds?: Array<string> | null; onEvent: Channel<import("../ipc").TaskEvent>; };
+  mistake_read_image: { mistakeId: string; };
+  mistake_update_status: { req: MistakeUpdateStatusRequest; };
+  mistakes_list: { courseId?: string | null; materialId?: string | null; planId?: string | null; kpId?: string | null; status?: string | null; errorType?: string | null; };
+  obsidian_push_artifacts: { req: ObsidianPushRequest; };
+  obsidian_vault_list_notes: { vaultPath?: string | null; courseId?: string | null; };
+  obsidian_vault_sync_notes: { req: ObsidianVaultSyncRequest; };
+  plan_daily_task_update_status: { taskId: string; completed: boolean; };
+  plan_daily_tasks_list: { planId: string; };
+  plan_delete: { id: string; };
+  plan_generate_schedule: { planId: string; locale?: string | null; };
+  plan_list: never;
+  plan_upsert: { input: StudyPlanInput; };
+  pomodoro_window_set_visible: { visible: boolean; };
+  practice_generate: { req: PracticeGenerateRequest; onEvent: Channel<import("../ipc").TaskEvent>; };
+  practice_import_exam: { req: PracticeImportExamRequest; };
+  preview_prereq_check: { courseId?: string | null; materialId?: string | null; planId?: string | null; sectionIds?: Array<string> | null; };
+  provider_balance: { id: string; };
+  provider_delete: { id: string; };
+  provider_fetch_models: { id: string; };
+  provider_set_model_caps: { providerId: string; modelId: string; caps: ModelCaps; };
+  provider_test: { id: string; };
+  provider_upsert: { input: ProviderInput; };
+  providers_list: never;
+  question_delete: { questionId: string; };
+  question_get: { questionId: string; };
+  question_submit_attempt: { questionId: string; answerJson: string; };
+  questions_list: { courseId?: string | null; materialId?: string | null; planId?: string | null; kpId?: string | null; difficulty?: string | null; kind?: string | null; source?: string | null; };
+  rag_search: { query: string; courseId?: string | null; materialId?: string | null; planId?: string | null; limit?: number | null; };
+  research_approve_scout_checkpoint: { input: ApproveScoutCheckpointInput; onEvent: Channel<import("../ipc").TaskEvent>; };
+  research_artifacts_list: { projectId?: string | null; paperId?: string | null; };
+  research_charter_get: { projectId: string; };
+  research_charter_upsert: { input: ResearchCharterUpsertInput; };
+  research_citation_graph_fetch: { input: CitationGraphFetchInput; };
+  research_citation_graph_get: { paperId?: string | null; projectId?: string | null; };
+  research_citations_export: { input: CitationExportInput; };
+  research_claim_audits_list: { input: ClaimAuditsListInput; };
+  research_compare_matrix_export_csv: { artifactId: string; outputPath: string; };
+  research_dataset_spec_delete: { projectId: string; id: string; };
+  research_dataset_spec_freeze: { projectId: string; id: string; };
+  research_dataset_spec_unfreeze: { projectId: string; id: string; };
+  research_dataset_spec_upsert: { input: ResearchDatasetSpecUpsertInput; };
+  research_dataset_specs_list: { projectId: string; };
+  research_evidence_list: { projectId: string; };
+  research_evidence_upsert: { input: PaperEvidenceUpsertInput; };
+  research_experiment_plan_delete: { projectId: string; id: string; };
+  research_experiment_plan_upsert: { input: ResearchExperimentPlanUpsertInput; };
+  research_experiment_plans_list: { projectId: string; };
+  research_manuscript_compile_artifact: { input: CompileManuscriptInput; };
+  research_manuscript_delete: { projectId: string; sectionId: string; };
+  research_manuscript_lint: { projectId: string; };
+  research_manuscript_list: { projectId: string; };
+  research_manuscript_upsert: { input: ManuscriptSectionUpsertInput; };
+  research_note_delete: { id: string; };
+  research_note_export_md: { paperId: string; outputPath: string; };
+  research_note_list: { paperId: string; noteKind?: string | null; };
+  research_note_upsert: { input: PaperNoteUpsertInput; };
+  research_paper_create: { input: PaperCreateInput; };
+  research_paper_delete: { id: string; };
+  research_paper_get: { id: string; };
+  research_paper_get_by_material: { materialId: string; };
+  research_paper_import_bib: { input: BibImportInput; };
+  research_paper_import_by_identifier: { identifier: string; projectId?: string | null; downloadPdf?: boolean | null; onEvent: Channel<import("../ipc").PaperIngestEvent>; };
+  research_paper_import_local_pdf: { path: string; projectId?: string | null; paperId?: string | null; enableVision?: boolean | null; onEvent: Channel<import("../ipc").PaperIngestEvent>; };
+  research_paper_ingest_pdf: { paperId: string; pdfUrl?: string | null; enableVision?: boolean | null; onEvent: Channel<import("../ipc").PaperIngestEvent>; };
+  research_paper_list: { filter?: PaperListFilter | null; };
+  research_paper_search: { input: PaperSearchInput; };
+  research_paper_update: { input: PaperUpdateInput; };
+  research_polish_manuscript_section: { input: PolishManuscriptSectionInput; };
+  research_project_add_paper: { projectId: string; paperId: string; role?: string | null; };
+  research_project_delete: { id: string; };
+  research_project_list: never;
+  research_project_remove_paper: { projectId: string; paperId: string; };
+  research_project_upsert: { input: ResearchProjectInput; };
+  research_result_facts_import_file: { input: ImportResultFactsFileInput; };
+  research_result_facts_import_text: { input: ImportResultFactsTextInput; };
+  research_result_facts_list: { projectId: string; };
+  research_result_facts_upsert: { input: ResultFactUpsertInput; };
+  research_run_claim_auditor: { input: RunClaimAuditorInput; onEvent: Channel<import("../ipc").TaskEvent>; };
+  research_run_dataset_architect: { input: RunDatasetArchitectInput; onEvent: Channel<import("../ipc").TaskEvent>; };
+  research_run_design_advisor: { input: RunDesignAdvisorInput; onEvent: Channel<import("../ipc").TaskEvent>; };
+  research_run_experiment_analyst: { input: RunExperimentAnalystInput; onEvent: Channel<import("../ipc").TaskEvent>; };
+  research_run_literature_scout: { input: RunLiteratureScoutInput; onEvent: Channel<import("../ipc").TaskEvent>; };
+  research_run_manuscript_drafter: { input: RunManuscriptDrafterInput; onEvent: Channel<import("../ipc").TaskEvent>; };
+  research_s2_key_set: { apiKey?: string | null; };
+  research_s2_key_status: never;
+  research_screening_decide: { input: ScreeningDecideInput; };
+  research_screening_list: { input: ScreeningListInput; };
+  research_validate_epistemic: { input: EpistemicValidateInput; };
+  research_zotero_inspect: { zoteroDir?: string | null; };
+  research_zotero_push_papers: { input: ZoteroPushInput; };
+  research_zotero_scan_import: { input: ZoteroScanInput; };
+  review_due_cards: { courseId?: string | null; planId?: string | null; materialId?: string | null; limit?: number | null; includeUpcoming?: boolean | null; };
+  review_submit_rating: { cardId: string; rating: number; };
+  settings_get: never;
+  settings_set: { settings: AppSettings; };
+  sidecar_download_models: { only?: string | null; force?: boolean | null; onEvent: Channel<import("../ipc").SidecarProgress>; };
+  sidecar_ping: never;
+  skill_delete_custom: { slug: string; };
+  skill_estimate_cost: { req: RunSkillCommandInput; };
+  skill_export_custom_bundle: { outputPath: string; };
+  skill_export_ksskill: { slug: string; outputPath: string; };
+  skill_get: { slug: string; };
+  skill_import_folder: { folderPath: string; overwrite?: boolean | null; };
+  skill_import_from_url: { url: string; options?: SkillImportMdOptions | null; };
+  skill_import_ksskill: { archivePath: string; overwrite?: boolean | null; };
+  skill_import_md: { markdown: string; filename?: string | null; options?: SkillImportMdOptions | null; };
+  skill_list: never;
+  skill_recommend_for_review: { req: ReviewSkillRecommendRequest; };
+  skill_save_custom: { input: SaveCustomSkillInput; };
+  skill_toggle: { slug: string; enabled: boolean; };
+  sync_config_get: never;
+  sync_config_set: { input: RemoteSyncConfigInput; };
+  sync_pull_snapshot: { passphrase: string; dryRun: boolean; };
+  sync_push_snapshot: { passphrase: string; includeWallpapers: boolean; };
+  sync_test_connection: never;
+  task_approve_checkpoint: { taskId: string; stepId: string; onEvent: Channel<import("../ipc").TaskEvent>; };
+  task_cancel: { taskId: string; };
+  task_get: { taskId: string; };
+  task_list: { scopeKind?: string | null; scopeId?: string | null; };
+  task_resume: { taskId: string; onEvent: Channel<import("../ipc").TaskEvent>; };
+  task_retry_failed: { taskId: string; onEvent: Channel<import("../ipc").TaskEvent>; };
+  task_start_skill: { req: RunSkillCommandInput; onEvent: Channel<import("../ipc").TaskEvent>; };
+  tutor_cancel: { streamId: string; };
+  tutor_save_to_note: { input: TutorSaveToNoteInput; };
+  tutor_send: { input: TutorSendInput; };
+  tutor_session_create: { input: CreateTutorSessionInput; };
+  tutor_session_delete: { sessionId: string; };
+  tutor_session_get: { sessionId: string; };
+  tutor_session_list: { scopeType?: string | null; scopeId?: string | null; };
+  usage_summary: { sinceMs?: number | null; };
+  wallpaper_delete: { id: string; };
+  wallpaper_engine_scan: { customDir?: string | null; };
+  wallpaper_import: { path: string; };
+  wallpaper_list: never;
+  wallpaper_read_bytes: { id: string; };
+}
+
+export type TauriCommandCall = {
+  [K in TauriCommandName]: [TauriCommandArgs[K]] extends [never]
+    ? [cmd: K]
+    : object extends TauriCommandArgs[K]
+      ? [cmd: K, args?: TauriCommandArgs[K]]
+      : [cmd: K, args: TauriCommandArgs[K]];
+}[TauriCommandName];

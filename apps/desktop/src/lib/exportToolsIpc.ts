@@ -1,4 +1,5 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel } from "@tauri-apps/api/core";
+import { invokeCommand as invoke } from "./invoke";
 import type { ExportToolsStatus } from "@/lib/ipc";
 
 export type ExportToolName = "pandoc" | "typst";
