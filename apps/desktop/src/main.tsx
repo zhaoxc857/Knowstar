@@ -1,10 +1,9 @@
 import { StrictMode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import { getCurrentWindow } from "@tauri-apps/api/window";
-import { firstUnsavedMaterial, flushNotes } from "@/features/quickNotes/noteSession";
+import { QuickNoteExitGuard } from "@/features/quickNotes/QuickNoteExitGuard";
 import { createRoot } from "react-dom/client";
 import "./index.css";
-import i18n, { detectLang, initI18n } from "@/i18n";
+import { detectLang, initI18n } from "@/i18n";
 import { initPomodoroAppearance, isPomodoroWindow } from "@/features/pomodoro/pomodoroWindow";
 
 async function start() {
@@ -27,16 +26,6 @@ async function start() {
       import("katex/dist/katex.min.css"),
       initI18n(detectLang()),
     ]);
-  if (isTauri()) {
-    await getCurrentWindow().onCloseRequested(async event => {
-      if (await flushNotes()) return;
-      event.preventDefault();
-      const id = firstUnsavedMaterial();
-      if (id && window.confirm(i18n.t("quickNotes.exitWarning"))) {
-        window.location.hash = "/notes?material=" + encodeURIComponent(id);
-      }
-    }).catch(error => console.error("Could not register the quick note close handler", error));
-  }
   const queryClient = new QueryClient({
     defaultOptions: {
       queries: {
@@ -51,6 +40,7 @@ async function start() {
     <StrictMode>
       <QueryClientProvider client={queryClient}>
         <RouterProvider router={router} />
+        {isTauri() && <QuickNoteExitGuard />}
         <PomodoroOverlay />
       </QueryClientProvider>
     </StrictMode>,

@@ -299,8 +299,8 @@ R2_TESTS: List[TestEntry] = [
         1,
         "frontend",
         "frontend/r2_polish.test.tsx",
-        "T1-R2-10-2 PlaygroundPage avatar self-start Clear cancels stream and auto-scroll",
-        "PlaygroundPage aligns avatars self-start, cancels stream on Clear, and auto-scrolls",
+        "T1-R2-10-2 PlaygroundPage right-aligns questions, auto-scrolls and cancels streams on New chat",
+        "PlaygroundPage right-aligns user questions, follows streaming replies and cancels the active stream on New chat",
         milestone="r2",
     ),
     TestEntry(

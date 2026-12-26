@@ -181,6 +181,8 @@ def test_m4b_sandbox_csp_and_capabilities_isolation() -> None:
     assert cap["windows"] == ["main"]
     assert set(cap["permissions"]) == {
         "core:default",
+        # Tauri's onCloseRequested calls destroy() after quick notes are saved.
+        "core:window:allow-destroy",
         "dialog:default",
         "opener:default",
         "log:default",
