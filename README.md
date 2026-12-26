@@ -85,7 +85,7 @@ pnpm dev
 </td>
 <td width="50%" valign="top">
 
-**下载预编译桌面安装包**（开箱即用，内置 Python Sidecar 与离线模型）
+**下载预编译桌面安装包**（v0.6.0 提供 Lite 版，内置 Python Sidecar）
 
 前往 [**GitHub Releases**](https://github.com/zhaoxc857/Knowstar/releases/latest) 直接下载对应平台安装包：
 
@@ -93,7 +93,11 @@ pnpm dev
 - macOS 12+：`.dmg`（Apple Silicon `aarch64` & Intel `x64`）
 - Linux x86_64：`knowstar_amd64.deb`
 
-也可以在本地一键同步推送代码并触发多端自动发版：`pnpm release`。
+Lite 安装包不内置 `bge-m3` 模型及 Pandoc / Typst 导出工具，使用相关功能时按需下载，首次下载需要联网。
+
+**升级提示：** v0.6.0 首次启动会迁移本地数据库。升级前请单独备份现有工作区；如需回退旧版，请使用升级前的副本。
+
+多端发布由 `v*` 版本标签或手动触发 Release 工作流启动，也可以通过 `pnpm release` 发起发布。
 
 </td>
 </tr>
