@@ -91,7 +91,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     hex
 }
 
-pub fn get_or_create_device_id(conn: &Connection) -> AppResult<String> {
+pub(super) fn read_device_id(conn: &Connection) -> AppResult<Option<String>> {
     let existing: Option<String> = conn
         .query_row(
             "SELECT value FROM kv WHERE key = ?1",
@@ -100,17 +100,27 @@ pub fn get_or_create_device_id(conn: &Connection) -> AppResult<String> {
         )
         .optional()?;
 
-    if let Some(id) = existing.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()) {
-        return Ok(id);
-    }
+    Ok(existing
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty()))
+}
 
-    let id = format!("ks-{}", Uuid::now_v7());
+pub(super) fn save_device_id(conn: &Connection, id: &str) -> AppResult<()> {
     let now = now_millis();
     conn.execute(
         "INSERT INTO kv (key, value, updated_at) VALUES (?1, ?2, ?3)
          ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
         params![KV_DEVICE_ID_KEY, id, now],
     )?;
+    Ok(())
+}
+
+pub fn get_or_create_device_id(conn: &Connection) -> AppResult<String> {
+    if let Some(id) = read_device_id(conn)? {
+        return Ok(id);
+    }
+    let id = format!("ks-{}", Uuid::now_v7());
+    save_device_id(conn, &id)?;
     Ok(id)
 }
 
@@ -795,18 +805,6 @@ fn ensure_no_symlink_components(root: &Path, target_dir: &Path) -> AppResult<()>
     Ok(())
 }
 
-struct DirCleanupGuard {
-    path: PathBuf,
-}
-
-impl Drop for DirCleanupGuard {
-    fn drop(&mut self) {
-        if self.path.exists() {
-            let _ = fs::remove_dir_all(&self.path);
-        }
-    }
-}
-
 fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
     let src_meta = fs::symlink_metadata(src)?;
     if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
@@ -871,6 +869,51 @@ fn restore_dir_from_safety(
     }
     if target.try_exists()? {
         fs::remove_dir_all(target)?;
+    }
+    Ok(())
+}
+
+fn pending_recovery_marker(safety_root: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !safety_root.try_exists()? {
+        return Ok(None);
+    }
+    for copy in fs::read_dir(safety_root)? {
+        let copy = copy?;
+        if copy.file_type()?.is_dir() {
+            let marker = copy.path().join(INCOMPLETE_ROLLBACK_MARKER);
+            if marker.try_exists()? {
+                return Ok(Some(marker));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Must run before opening SQLite. Even startup migrations or task recovery
+/// would write to a workspace whose files and DB might no longer match.
+pub(crate) fn ensure_workspace_recovered(data_dir: &Path) -> AppResult<()> {
+    let safety_root = data_dir.join(".restore-safety");
+    let marker = pending_recovery_marker(&safety_root).map_err(|err| {
+        let path = safety_root.display();
+        AppError::new(
+            "backup_recovery_check_failed",
+            format!(
+                "无法检查恢复状态。请核对以下目录及其读取权限后重试。\n\
+                 Cannot check recovery status. Check the folder and its read permissions, then retry.\n\
+                 {path}\n{err}"
+            ),
+        )
+    })?;
+    if let Some(marker) = marker {
+        let path = marker.display();
+        return Err(AppError::backup_rollback_incomplete(format!(
+            "上次恢复未完成，KnowStar 未打开数据库。请先将下方标记所在的安全副本目录复制到工作区外。\
+             手动恢复并核对数据库和资料文件后，将标记改名为 .rollback-resolved，再启动 KnowStar。\n\n\
+             A previous restore was interrupted. KnowStar left the database closed. \
+             Copy the folder containing this marker outside the workspace. \
+             After manually recovering and verifying the database and files, \
+             rename the marker to .rollback-resolved and restart KnowStar.\n\n{path}"
+        )));
     }
     Ok(())
 }
@@ -964,6 +1007,8 @@ pub fn restore_workspace_from_zip_bytes(
 }
 
 pub(crate) type PostDirSwapHook<'a> = Option<&'a dyn Fn() -> AppResult<()>>;
+pub(super) type RestoreDbHook<'a> =
+    Option<&'a dyn Fn(&Connection, &BackupManifest) -> AppResult<()>>;
 
 pub(crate) fn restore_workspace_from_zip_bytes_with_hook(
     writer_conn: &mut Connection,
@@ -972,22 +1017,59 @@ pub(crate) fn restore_workspace_from_zip_bytes_with_hook(
     preserve_kv_keys: &[&str],
     post_dir_swap_hook: PostDirSwapHook<'_>,
 ) -> AppResult<BackupRestoreResult> {
+    let staged = stage_workspace_restore(data_dir, zip_bytes)?;
+    apply_staged_workspace_restore(
+        writer_conn,
+        data_dir,
+        staged,
+        preserve_kv_keys,
+        post_dir_swap_hook,
+        None,
+    )
+}
+
+pub(super) struct StagedWorkspaceRestore {
+    directory: tempfile::TempDir,
+    manifest: BackupManifest,
+}
+
+/// Extract once, on the same volume as the workspace, before cancelling active
+/// operations. Dropping this value also cleans up rejected or timed-out restores.
+pub(super) fn stage_workspace_restore(
+    data_dir: &Path,
+    zip_bytes: &[u8],
+) -> AppResult<StagedWorkspaceRestore> {
     fs::create_dir_all(data_dir)?;
+    let directory = tempfile::Builder::new()
+        .prefix(".restore-staging-")
+        .tempdir_in(data_dir)?;
+    let manifest = validate_and_inspect_zip_internal(zip_bytes, Some(directory.path()))?;
+    verify_staged_sqlite_db(
+        &directory.path().join("knowstar.db"),
+        manifest.schema_version,
+    )?;
+    Ok(StagedWorkspaceRestore {
+        directory,
+        manifest,
+    })
+}
 
-    let staging_dir = data_dir.join(format!(".restore-staging-{}", Uuid::now_v7()));
-    fs::create_dir_all(&staging_dir)?;
-    let _staging_guard = DirCleanupGuard {
-        path: staging_dir.clone(),
-    };
-
-    // 1. Validate checksums, zip-slip, symlinks, schema version, and extract into staging dir.
-    let manifest = validate_and_inspect_zip_internal(zip_bytes, Some(&staging_dir))?;
-
-    // 2. Verify staged SQLite DB integrity & schema before touching live data.
+pub(super) fn apply_staged_workspace_restore(
+    writer_conn: &mut Connection,
+    data_dir: &Path,
+    staged: StagedWorkspaceRestore,
+    preserve_kv_keys: &[&str],
+    post_dir_swap_hook: PostDirSwapHook<'_>,
+    restore_db_hook: RestoreDbHook<'_>,
+) -> AppResult<BackupRestoreResult> {
+    let StagedWorkspaceRestore {
+        directory,
+        manifest,
+    } = staged;
+    let staging_dir = directory.path();
     let staged_db = staging_dir.join("knowstar.db");
-    verify_staged_sqlite_db(&staged_db, manifest.schema_version)?;
 
-    // 3. Preserve caller-requested local kv entries (e.g. local deviceId & sync config on remote pull).
+    // Preserve caller-requested local kv entries.
     let mut preserved_kv: Vec<(String, String)> = Vec::new();
     for key in preserve_kv_keys {
         let val: Option<String> = writer_conn
@@ -998,7 +1080,7 @@ pub(crate) fn restore_workspace_from_zip_bytes_with_hook(
         }
     }
 
-    // 4. Create pre-restore safety copy in data_dir/.restore-safety/
+    // Create the pre-restore safety copy in data_dir/.restore-safety/.
     let safety_root = data_dir.join(".restore-safety");
     fs::create_dir_all(&safety_root)?;
     let stamp = Utc::now().format("%Y%m%dT%H%M%SZ");
@@ -1037,7 +1119,16 @@ pub(crate) fn restore_workspace_from_zip_bytes_with_hook(
     // Use the original workspace language even if the database is replaced.
     let english = crate::settings::get_settings(writer_conn).is_ok_and(|s| s.ui_lang == "en-US");
 
-    // 5. Apply the filesystem and SQLite restore, keeping the safety copy intact.
+    // Record the unfinished operation *before* the first swap. A crash or
+    // full disk during rollback must not silently reopen a mixed workspace.
+    let marker = safety_dir.join(INCOMPLETE_ROLLBACK_MARKER);
+    let sync_result = File::create_new(&marker)?.sync_all();
+    if let Err(err) = sync_result {
+        // No live data has changed yet.
+        fs::remove_file(&marker)?;
+        return Err(err.into());
+    }
+
     let apply_result: AppResult<()> = (|| {
         replace_dir_from(&live_materials, &staging_dir.join("materials"))?;
         replace_dir_from(&live_mistakes, &staging_dir.join("mistakes"))?;
@@ -1063,7 +1154,13 @@ pub(crate) fn restore_workspace_from_zip_bytes_with_hook(
                 params![key, value, now],
             )?;
         }
+        // Metadata belongs to the same restore. Failures must roll back both the
+        // database and asset directories before any readers are admitted.
+        if let Some(hook) = restore_db_hook {
+            hook(&tx, &manifest)?;
+        }
         tx.commit()?;
+        fs::remove_file(&marker)?;
         Ok(())
     })();
 
@@ -1098,13 +1195,13 @@ pub(crate) fn restore_workspace_from_zip_bytes_with_hook(
                 .and_then(|()| restore_sqlite_from_file(&safety_db, writer_conn)),
         );
         if failures.is_empty() {
-            return Err(apply_err);
+            match fs::remove_file(&marker) {
+                Ok(()) => return Err(apply_err),
+                Err(err) => failures.push(format!("Clearing the recovery marker ({err})")),
+            }
         }
 
-        // Do not age out a copy still required for manual recovery.
-        if let Err(err) = File::create_new(safety_dir.join(INCOMPLETE_ROLLBACK_MARKER)) {
-            failures.push(format!("Marking the safety copy for retention ({err})"));
-        }
+        // Retain the marker until the user has verified manual recovery.
         let path = safety_dir.display();
         let details = failures.join(" / ");
         log::error!("Incomplete rollback at {path}: {details}");
@@ -1161,6 +1258,40 @@ fn write_limited_backup(output_path: &Path, data: &[u8], max_bytes: u64) -> AppR
 mod tests {
     use super::*;
     use crate::db::open_db;
+
+    #[test]
+    fn startup_recovery_guard_allows_only_resolved_safety_copies() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        ensure_workspace_recovered(root).unwrap();
+        let copies = root.join(".restore-safety");
+        let interrupted = copies.join("pre-restore-older");
+        fs::create_dir_all(&interrupted).unwrap();
+        fs::create_dir(copies.join("pre-restore-recent")).unwrap();
+        ensure_workspace_recovered(root).unwrap();
+
+        let marker = interrupted.join(INCOMPLETE_ROLLBACK_MARKER);
+        fs::write(&marker, b"pending").unwrap();
+        let err = ensure_workspace_recovered(root).unwrap_err();
+        assert_eq!(err.code, "backup_rollback_incomplete");
+        assert!(err.message.contains(marker.to_string_lossy().as_ref()));
+        assert!(err.message.contains(".rollback-resolved"));
+        assert_eq!(fs::read(&marker).unwrap(), b"pending");
+        assert!(!root.join("knowstar.db").exists());
+
+        fs::rename(marker, interrupted.join(".rollback-resolved")).unwrap();
+        ensure_workspace_recovered(root).unwrap();
+    }
+
+    #[test]
+    fn startup_recovery_guard_rejects_unreadable_safety_root() {
+        let dir = tempdir().unwrap();
+        let copies = dir.path().join(".restore-safety");
+        fs::write(&copies, b"not a directory").unwrap();
+        let err = ensure_workspace_recovered(dir.path()).unwrap_err();
+        assert_eq!(err.code, "backup_recovery_check_failed");
+        assert!(err.message.contains(copies.to_string_lossy().as_ref()));
+    }
 
     fn make_malicious_zip(entries: &[(&str, &[u8], Option<u32>)]) -> Vec<u8> {
         let mut cursor = Cursor::new(Vec::new());

@@ -92,6 +92,23 @@ pub fn run() {
                 _ => app.path().app_data_dir()?,
             };
             std::fs::create_dir_all(&data_dir)?;
+            if let Err(err) = backup::snapshot::ensure_workspace_recovered(&data_dir) {
+                use tauri_plugin_dialog::{DialogExt, MessageDialogKind};
+
+                log::error!("{err}");
+                if let Some(window) = app.get_webview_window("main") {
+                    let _ = window.hide();
+                }
+                // Keep the event loop available for the native dialog. No
+                // database, startup jobs, or workspace state are initialized.
+                let handle = app.handle().clone();
+                app.dialog()
+                    .message(err.message)
+                    .title("KnowStar · 工作区恢复 / Workspace recovery")
+                    .kind(MessageDialogKind::Error)
+                    .show(move |_| handle.exit(1));
+                return Ok(());
+            }
             diagnostics::install_panic_hook(data_dir.clone());
             let startup_app_log_dir = app.path().app_log_dir().ok();
             diagnostics::rotate_startup_logs(&data_dir, startup_app_log_dir.as_deref());

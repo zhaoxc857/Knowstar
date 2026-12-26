@@ -1,4 +1,3 @@
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
 use std::ops::{Deref, DerefMut};
@@ -22,18 +21,11 @@ use crate::sidecar::SidecarClient;
 pub const DEFAULT_MAINTENANCE_DRAIN_TIMEOUT: Duration = Duration::from_secs(15);
 
 tokio::task_local! {
-    static LEASE_GENERATION_ASYNC: u64;
-}
-
-thread_local! {
-    static LEASE_GENERATION_SYNC: Cell<Option<u64>> = const { Cell::new(None) };
+    static LEASE_GENERATION: u64;
 }
 
 fn current_scoped_generation() -> Option<u64> {
-    LEASE_GENERATION_ASYNC
-        .try_with(|g| *g)
-        .ok()
-        .or_else(|| LEASE_GENERATION_SYNC.with(Cell::get))
+    LEASE_GENERATION.try_with(|g| *g).ok()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -190,28 +182,20 @@ impl WorkspaceLease {
         self.cancel.is_cancelled()
     }
 
+    /// Move the lease into the blocking job so cancelling its caller cannot
+    /// release the workspace while the worker still owns file handles.
+    pub(crate) fn scope_sync<T>(&self, job: impl FnOnce() -> T) -> T {
+        LEASE_GENERATION.sync_scope(self.generation, job)
+    }
+
     /// Runs an async operation with this lease's workspace generation bound in task-local context.
     pub async fn scope<F: Future>(&self, fut: F) -> F::Output {
-        LEASE_GENERATION_ASYNC.scope(self.generation, fut).await
+        LEASE_GENERATION.scope(self.generation, fut).await
     }
 }
 
 impl Drop for WorkspaceLease {
     fn drop(&mut self) {
-        let mut st = self.barrier.lock_state();
-        st.active_leases = st.active_leases.saturating_sub(1);
-        self.barrier.cvar.notify_all();
-    }
-}
-
-struct SyncGenerationScopeGuard {
-    prev: Option<u64>,
-    barrier: Arc<WorkspaceMaintenanceBarrier>,
-}
-
-impl Drop for SyncGenerationScopeGuard {
-    fn drop(&mut self) {
-        LEASE_GENERATION_SYNC.with(|c| c.set(self.prev));
         let mut st = self.barrier.lock_state();
         st.active_leases = st.active_leases.saturating_sub(1);
         self.barrier.cvar.notify_all();
@@ -275,13 +259,13 @@ impl AppState {
             .unwrap_or(false)
     }
 
-    /// Fast-fails with `backup_busy` if a workspace restore is already draining or applying,
-    /// or `backup_rollback_incomplete` if a previous restore left an incomplete rollback.
-    pub fn ensure_restore_not_active(&self) -> AppResult<()> {
+    /// Remember which workspace requested the restore without blocking normal work
+    /// during downloads, decryption or staging. Recheck under the drain lock.
+    pub(crate) fn restore_preflight_generation(&self) -> AppResult<u64> {
         let barrier = self.maintenance_barrier();
         let st = barrier.lock_state();
         match &st.lifecycle {
-            WorkspaceLifecycle::Open => Ok(()),
+            WorkspaceLifecycle::Open => Ok(st.generation),
             WorkspaceLifecycle::Draining | WorkspaceLifecycle::Restoring => {
                 Err(AppError::backup_busy("Workspace restore already in progress"))
             }
@@ -324,7 +308,7 @@ impl AppState {
     /// the post-restore DB + filesystem atomically and never hold open Windows file handles during directory replacement.
     pub fn with_uri_asset_read<R>(&self, f: impl FnOnce() -> R) -> R {
         let barrier = self.maintenance_barrier();
-        let generation = {
+        let (generation, cancel) = {
             let mut st = barrier.lock_state();
             if current_scoped_generation().is_none() {
                 while matches!(
@@ -338,15 +322,14 @@ impl AppState {
                 }
             }
             st.active_leases += 1;
-            st.generation
+            (st.generation, st.drain_cancel.clone())
         };
-        let prev = LEASE_GENERATION_SYNC.with(|c| {
-            let old = c.get();
-            c.set(Some(generation));
-            old
-        });
-        let _scope = SyncGenerationScopeGuard { prev, barrier };
-        f()
+        WorkspaceLease {
+            barrier,
+            generation,
+            cancel,
+        }
+        .scope_sync(f)
     }
 
     /// Verifies that any ambient task-local workspace generation has not been superseded by a
@@ -379,7 +362,8 @@ impl AppState {
 
     /// Borrows a concurrent read-only WAL connection for file-backed DBs (never touching
     /// the writer mutex on the hot path), transparently falling back to `self.db.lock()`
-    /// for `:memory:` test databases. Blocks while a workspace restore is draining/applying.
+    /// for `:memory:` test databases. While draining, only scoped reads may finish.
+    /// During the actual swap, unscoped readers wait for the new snapshot.
     pub fn db_read(&self) -> AppResult<DbReadGuard<'_>> {
         let barrier = self.maintenance_barrier();
         let scoped_gen = current_scoped_generation();
@@ -392,14 +376,16 @@ impl AppState {
                     ));
                 }
             } else {
-                while matches!(
-                    st.lifecycle,
-                    WorkspaceLifecycle::Draining | WorkspaceLifecycle::Restoring
-                ) {
+                while matches!(st.lifecycle, WorkspaceLifecycle::Restoring) {
                     st = match barrier.cvar.wait(st) {
                         Ok(g) => g,
                         Err(p) => p.into_inner(),
                     };
+                }
+                // A caller may already hold a lease but not yet have entered its
+                // task-local scope. Waiting here would make drain wait on itself.
+                if matches!(st.lifecycle, WorkspaceLifecycle::Draining) {
+                    return Err(AppError::backup_busy("Workspace restore is draining"));
                 }
             }
             st.active_db_ops += 1;
@@ -410,36 +396,24 @@ impl AppState {
         Ok(guard.with_release_hook(move || drop(op_guard)))
     }
 
-    /// Acquires the exclusive SQLite writer connection lock, blocking while a workspace
-    /// restore is draining/applying and refusing writes if an incomplete rollback occurred
-    /// or if called from a superseded task-local workspace generation.
+    /// Existing scoped operations may finish while draining. Reject other writes
+    /// rather than replaying a pre-restore edit against a different workspace.
     pub fn db_write(&self) -> AppResult<DbWriteGuard<'_>> {
         let barrier = self.maintenance_barrier();
         let scoped_gen = current_scoped_generation();
         {
             let mut st = barrier.lock_state();
+            if let WorkspaceLifecycle::RollbackIncomplete { ref message } = st.lifecycle {
+                return Err(AppError::backup_rollback_incomplete(message.clone()));
+            }
             if let Some(g) = scoped_gen {
-                if let WorkspaceLifecycle::RollbackIncomplete { ref message } = st.lifecycle {
-                    return Err(AppError::backup_rollback_incomplete(message.clone()));
-                }
                 if st.generation != g || matches!(st.lifecycle, WorkspaceLifecycle::Restoring) {
                     return Err(AppError::cancelled(
                         "Workspace restored during active operation",
                     ));
                 }
-            } else {
-                while matches!(
-                    st.lifecycle,
-                    WorkspaceLifecycle::Draining | WorkspaceLifecycle::Restoring
-                ) {
-                    st = match barrier.cvar.wait(st) {
-                        Ok(g) => g,
-                        Err(p) => p.into_inner(),
-                    };
-                }
-                if let WorkspaceLifecycle::RollbackIncomplete { ref message } = st.lifecycle {
-                    return Err(AppError::backup_rollback_incomplete(message.clone()));
-                }
+            } else if !matches!(st.lifecycle, WorkspaceLifecycle::Open) {
+                return Err(AppError::backup_busy("Workspace restore is in progress"));
             }
             st.active_db_ops += 1;
         }
@@ -490,6 +464,7 @@ impl AppState {
     ///    in-memory caches, and re-opens `DbReadPool` BEFORE reopening the workspace to waiting readers.
     pub(crate) fn run_workspace_restore_maintenance<T, F>(
         &self,
+        expected_generation: u64,
         drain_timeout: Duration,
         apply_fn: F,
     ) -> AppResult<T>
@@ -512,6 +487,11 @@ impl AppState {
                     ));
                 }
                 WorkspaceLifecycle::Open => {
+                    if st.generation != expected_generation {
+                        return Err(AppError::backup_busy(
+                            "Workspace changed while preparing the restore. Retry with the current workspace.",
+                        ));
+                    }
                     st.lifecycle = WorkspaceLifecycle::Draining;
                     st.drain_cancel.clone()
                 }

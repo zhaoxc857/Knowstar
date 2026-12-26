@@ -14,17 +14,17 @@ use chrono::Utc;
 use tauri::State;
 
 use crate::backup::remote::{
-    KV_REMOTE_SYNC_CONFIG_KEY, RemoteSyncConfigInput, RemoteSyncConfigView, RemoteSyncProvider,
-    RemoteSyncTestResult, RemoteSyncTransferResult, active_download_policy,
+    RemoteSyncConfigInput, RemoteSyncConfigView, RemoteSyncProvider, RemoteSyncTestResult,
+    RemoteSyncTransferResult, StoredRemoteSyncConfig, active_download_policy,
     evaluate_remote_conflict, get_sync_config_view, load_stored_sync_config,
     pull_remote_snapshot_bytes, push_remote_snapshot_bytes, save_stored_sync_config,
     set_sync_config, sync_not_configured, test_remote_connection,
 };
 use crate::backup::snapshot::{
-    BackupExportResult, BackupManifest, BackupRestoreResult, KV_DEVICE_ID_KEY,
-    MAX_TOTAL_UNCOMPRESSED_BYTES, PostDirSwapHook, build_workspace_snapshot_zip,
-    get_or_create_device_id, inspect_snapshot_zip_bytes,
-    restore_workspace_from_zip_bytes_with_hook, write_atomic_file,
+    BackupExportResult, BackupManifest, BackupRestoreResult, MAX_TOTAL_UNCOMPRESSED_BYTES,
+    PostDirSwapHook, apply_staged_workspace_restore, build_workspace_snapshot_zip,
+    get_or_create_device_id, inspect_snapshot_zip_bytes, read_device_id, save_device_id,
+    stage_workspace_restore, write_atomic_file,
 };
 use crate::error::{AppError, AppResult};
 use crate::research::download::DownloadPolicy;
@@ -89,34 +89,44 @@ pub fn inspect_snapshot_blocking(input_path: &Path, password: &str) -> AppResult
     inspect_snapshot_zip_bytes(&zip_bytes)
 }
 
-type PostRestoreDbHook<'a> =
-    Option<&'a dyn Fn(&rusqlite::Connection, &BackupRestoreResult) -> AppResult<()>>;
-
-/// Unified workspace restore barrier shared by local `restore_snapshot_blocking` and remote
-/// `pull_snapshot_with_policy(..., dry_run = false)`.
-///
-/// Caller must have already decrypted `zip_bytes` and passed `inspect_snapshot_zip_bytes(&zip_bytes)?`
-/// BEFORE invoking this barrier so corrupt archives or wrong passphrases never interrupt active tasks.
-fn apply_verified_snapshot_with_barrier(
+/// Local and remote restores share preflight, drain, swap and rollback.
+fn restore_snapshot_with_barrier(
     state: &AppState,
+    expected_generation: u64,
     zip_bytes: &[u8],
-    preserve_kv_keys: &[&str],
     drain_timeout: Duration,
     post_dir_swap_hook: PostDirSwapHook<'_>,
-    post_restore_db_hook: PostRestoreDbHook<'_>,
+    remote: Option<(&StoredRemoteSyncConfig, &str)>,
 ) -> AppResult<BackupRestoreResult> {
-    state.run_workspace_restore_maintenance(drain_timeout, |writer| {
-        let restore_res = restore_workspace_from_zip_bytes_with_hook(
+    let staged = stage_workspace_restore(&state.data_dir, zip_bytes)?;
+    state.run_workspace_restore_maintenance(expected_generation, drain_timeout, |writer| {
+        if let Some((config, device_id)) = remote
+            && (load_stored_sync_config(writer)? != *config
+                || read_device_id(writer)?.is_some_and(|id| id != device_id))
+        {
+            return Err(AppError::backup_busy(
+                "Local sync settings changed during the download. Retry the pull.",
+            ));
+        }
+        let save_local_sync = |conn: &rusqlite::Connection, manifest: &BackupManifest| {
+            if let Some((config, device_id)) = remote {
+                save_device_id(conn, device_id)?;
+                let mut updated = config.clone();
+                updated.last_pulled_at = Some(Utc::now().to_rfc3339());
+                updated.last_remote_device_id = Some(manifest.device_id.clone());
+                updated.last_remote_created_at = Some(manifest.created_at.clone());
+                save_stored_sync_config(conn, &updated)?;
+            }
+            Ok(())
+        };
+        apply_staged_workspace_restore(
             writer,
             &state.data_dir,
-            zip_bytes,
-            preserve_kv_keys,
+            staged,
+            &[],
             post_dir_swap_hook,
-        )?;
-        if let Some(after_db_hook) = post_restore_db_hook {
-            after_db_hook(writer, &restore_res)?;
-        }
-        Ok(restore_res)
+            Some(&save_local_sync),
+        )
     })
 }
 
@@ -142,17 +152,14 @@ pub(crate) fn restore_snapshot_blocking_with_options(
     post_dir_swap_hook: PostDirSwapHook<'_>,
 ) -> AppResult<BackupRestoreResult> {
     crypto::validate_passphrase(password)?;
-    state.ensure_restore_not_active()?;
+    let generation = state.restore_preflight_generation()?;
     let encrypted = read_encrypted_backup_file(input_path)?;
     let (_, zip_bytes) = crypto::decrypt_bytes(&encrypted, password)?;
 
-    // Step 1: Preflight archive integrity & schema compatibility outside the barrier.
-    inspect_snapshot_zip_bytes(&zip_bytes)?;
-
-    apply_verified_snapshot_with_barrier(
+    restore_snapshot_with_barrier(
         state,
+        generation,
         &zip_bytes,
-        &[],
         drain_timeout,
         post_dir_swap_hook,
         None,
@@ -272,12 +279,14 @@ pub(crate) async fn pull_snapshot_with_policy_and_timeout(
     policy: DownloadPolicy,
     drain_timeout: Duration,
 ) -> AppResult<RemoteSyncTransferResult> {
-    use rusqlite::OptionalExtension;
-
     crypto::validate_passphrase(passphrase)?;
 
-    let (cfg, local_device_id) = if dry_run {
-        // Pure read-only lookup for dry-run preview: zero DB mutation, zero barrier entry.
+    let generation = if dry_run {
+        None
+    } else {
+        Some(state.restore_preflight_generation()?)
+    };
+    let (cfg, local_device_id) = {
         let conn = state.db_read()?;
         let cfg = load_stored_sync_config(&conn)?;
         if cfg.provider == RemoteSyncProvider::Disabled {
@@ -285,28 +294,14 @@ pub(crate) async fn pull_snapshot_with_policy_and_timeout(
                 "Remote sync is disabled; configure WebDAV or S3 before pulling",
             ));
         }
-        let existing_dev: Option<String> = conn
-            .query_row(
-                "SELECT value FROM kv WHERE key = ?1",
-                [KV_DEVICE_ID_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let dev = existing_dev
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "ks-preview-device".to_string());
-        (cfg, dev)
-    } else {
-        state.ensure_restore_not_active()?;
-        let conn = state.db_write()?;
-        let cfg = load_stored_sync_config(&conn)?;
-        if cfg.provider == RemoteSyncProvider::Disabled {
-            return Err(sync_not_configured(
-                "Remote sync is disabled; configure WebDAV or S3 before pulling",
-            ));
-        }
-        let dev = get_or_create_device_id(&conn)?;
+        // A failed pull or preview must not create a persistent device ID.
+        let dev = read_device_id(&conn)?.unwrap_or_else(|| {
+            if dry_run {
+                "ks-preview-device".to_string()
+            } else {
+                format!("ks-{}", uuid::Uuid::now_v7())
+            }
+        });
         (cfg, dev)
     };
 
@@ -317,55 +312,34 @@ pub(crate) async fn pull_snapshot_with_policy_and_timeout(
     let state_clone = Arc::clone(state);
     let pw = passphrase.to_string();
     let local_dev_clone = local_device_id.clone();
-    let last_pushed_clone = cfg.last_pushed_at.clone();
 
     let (manifest, conflict_detected, conflict_reason, safety_backup_path, applied) =
         tokio::task::spawn_blocking(move || {
-            // Step 1: Decrypt & preflight outside the workspace restore barrier.
             let (_, zip_bytes) = crypto::decrypt_bytes(&encrypted_bytes, &pw)?;
-            let manifest = inspect_snapshot_zip_bytes(&zip_bytes)?;
+            let (manifest, safety_backup_path) = if let Some(generation) = generation {
+                let restored = restore_snapshot_with_barrier(
+                    &state_clone,
+                    generation,
+                    &zip_bytes,
+                    drain_timeout,
+                    None,
+                    Some((&cfg, &local_dev_clone)),
+                )?;
+                (restored.manifest, Some(restored.safety_backup_path))
+            } else {
+                (inspect_snapshot_zip_bytes(&zip_bytes)?, None)
+            };
             let (conflict_detected, conflict_reason) = evaluate_remote_conflict(
                 &local_dev_clone,
-                last_pushed_clone.as_deref(),
+                cfg.last_pushed_at.as_deref(),
                 &manifest,
             );
-
-            if dry_run {
-                return Ok::<_, AppError>((
-                    manifest,
-                    conflict_detected,
-                    conflict_reason,
-                    None,
-                    false,
-                ));
-            }
-
-            let update_sync_meta =
-                |writer: &rusqlite::Connection, restore_res: &BackupRestoreResult| -> AppResult<()> {
-                    let mut updated_cfg = load_stored_sync_config(writer)?;
-                    updated_cfg.last_pulled_at = Some(Utc::now().to_rfc3339());
-                    updated_cfg.last_remote_device_id = Some(restore_res.manifest.device_id.clone());
-                    updated_cfg.last_remote_created_at =
-                        Some(restore_res.manifest.created_at.clone());
-                    save_stored_sync_config(writer, &updated_cfg)?;
-                    Ok(())
-                };
-
-            let restore_res = apply_verified_snapshot_with_barrier(
-                &state_clone,
-                &zip_bytes,
-                &[KV_DEVICE_ID_KEY, KV_REMOTE_SYNC_CONFIG_KEY],
-                drain_timeout,
-                None,
-                Some(&update_sync_meta),
-            )?;
-
-            Ok((
-                restore_res.manifest,
+            Ok::<_, AppError>((
+                manifest,
                 conflict_detected,
                 conflict_reason,
-                Some(restore_res.safety_backup_path),
-                true,
+                safety_backup_path,
+                !dry_run,
             ))
         })
         .await
@@ -620,6 +594,7 @@ mod tests {
             restore_snapshot_blocking(&state, &backup_path, "top-secret-pass").unwrap();
         assert_eq!(restored.restored_files, 2);
         assert!(Path::new(&restored.safety_backup_path).join("knowstar.db").is_file());
+        snapshot::ensure_workspace_recovered(dir.path()).unwrap();
 
         // Verify both pooled reader AND writer see the restored state!
         {
@@ -1225,6 +1200,158 @@ mod tests {
                 .code,
             "backup_busy"
         );
+
+        // Phase C: A slow download can also outlive the entire winning restore.
+        // It must not overwrite edits made after that workspace reopens.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (allow_tx, allow_rx) = std::sync::mpsc::sync_channel(1);
+        *get_gate.lock().unwrap() = Some((started_tx, allow_rx));
+        let pending = Arc::clone(&state);
+        let pull = tokio::spawn(async move {
+            pull_snapshot_with_policy(&pending, "conc-pass", false, policy).await
+        });
+        started_rx.await.unwrap();
+        restore_snapshot_blocking(&state, &local_backup, "conc-pass").unwrap();
+        let edit = dir.path().join("materials").join("a.txt");
+        fs::write(&edit, b"post-restore edit").unwrap();
+        allow_tx.send(()).unwrap();
+        assert_eq!(pull.await.unwrap().unwrap_err().code, "backup_busy");
+        assert_eq!(fs::read(edit).unwrap(), b"post-restore edit");
+    }
+
+    #[tokio::test]
+    async fn restore_drain_rejects_unscoped_edits_but_allows_lease_cleanup() {
+        let dir = tempdir().unwrap();
+        let state = make_file_backed_state(dir.path());
+        let lease = state.begin_workspace_lease().unwrap();
+        let generation = lease.generation();
+        let cancel = lease.cancel_token();
+        let restoring = Arc::clone(&state);
+        let (swapping_tx, swapping_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = std::sync::mpsc::sync_channel(1);
+        let restore = tokio::task::spawn_blocking(move || {
+            restoring.run_workspace_restore_maintenance(generation, Duration::from_secs(5), |db| {
+                assert_eq!(read_device_id(db)?.as_deref(), Some("lease-cleanup"));
+                swapping_tx.send(()).unwrap();
+                finish_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                Ok(())
+            })
+        });
+        cancel.cancelled().await;
+        assert_eq!(state.db_write().err().unwrap().code, "backup_busy");
+        assert_eq!(state.db_read().err().unwrap().code, "backup_busy");
+        lease
+            .scope(async {
+                save_device_id(&state.db_write().unwrap(), "lease-cleanup").unwrap();
+                let id = read_device_id(&state.db_read().unwrap()).unwrap();
+                assert_eq!(id.as_deref(), Some("lease-cleanup"));
+            })
+            .await;
+        // A blocking worker holds its own generation even when the async
+        // IPC caller is dropped while waiting for the worker.
+        let worker = Arc::clone(&state);
+        tokio::task::spawn_blocking(move || {
+            lease.scope_sync(|| {
+                assert_eq!(
+                    read_device_id(&worker.db_read().unwrap()).unwrap().as_deref(),
+                    Some("lease-cleanup")
+                );
+            });
+        })
+        .await
+        .unwrap();
+        swapping_rx.await.unwrap();
+        assert_eq!(state.db_write().err().unwrap().code, "backup_busy");
+        finish_tx.send(()).unwrap();
+        restore.await.unwrap().unwrap();
+        assert!(state.db_write().is_ok());
+    }
+
+    #[test]
+    fn restore_invalid_staged_db_never_cancels_active_work() {
+        let dir = tempdir().unwrap();
+        let state = make_file_backed_state(dir.path());
+        let lease = state.begin_workspace_lease().unwrap();
+        // Only main is backed up. A temporary kv lets the test build an archive
+        // with a valid header and checksums but no persistent KnowStar schema.
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "PRAGMA user_version = 1;
+             CREATE TEMP TABLE kv (key TEXT PRIMARY KEY, value TEXT, updated_at INTEGER);",
+        )
+        .unwrap();
+        let (zip, _) = build_workspace_snapshot_zip(&db, dir.path(), "0.6.0", false).unwrap();
+        inspect_snapshot_zip_bytes(&zip).unwrap();
+        let err = restore_snapshot_with_barrier(
+            &state,
+            lease.generation(),
+            &zip,
+            Duration::from_millis(50),
+            None,
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "backup_corrupt");
+        assert!(!lease.is_cancelled());
+        assert!(!dir.path().join(".restore-safety").exists());
+        assert!(fs::read_dir(dir.path()).unwrap().all(|item| {
+            !item
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".restore-staging-")
+        }));
+    }
+
+    #[test]
+    fn remote_metadata_failure_rolls_back_sqlite_and_assets() {
+        let dir = tempdir().unwrap();
+        let state = make_file_backed_state(dir.path());
+        let material = dir.path().join("materials").join("doc.txt");
+        fs::create_dir_all(material.parent().unwrap()).unwrap();
+        let config = StoredRemoteSyncConfig {
+            provider: RemoteSyncProvider::S3,
+            ..Default::default()
+        };
+        let (zip, _) = {
+            let db = state.db_write().unwrap();
+            fs::write(&material, b"remote").unwrap();
+            // Inject a failure only when writing final pull metadata.
+            db.execute_batch(
+                r#"CREATE TRIGGER fail_sync_metadata BEFORE INSERT ON kv
+                   WHEN NEW.key = 'remote_sync_config' AND NEW.value LIKE '%"lastPulledAt":"%'
+                   BEGIN SELECT RAISE(ABORT, 'simulated sync metadata error'); END;"#,
+            )
+            .unwrap();
+            let snapshot = build_workspace_snapshot_zip(&db, dir.path(), "0.6.0", false).unwrap();
+            db.execute_batch("DROP TRIGGER fail_sync_metadata;")
+                .unwrap();
+            save_device_id(&db, "local").unwrap();
+            save_stored_sync_config(&db, &config).unwrap();
+            fs::write(&material, b"local").unwrap();
+            snapshot
+        };
+        let error = restore_snapshot_with_barrier(
+            &state,
+            state.restore_preflight_generation().unwrap(),
+            &zip,
+            Duration::from_secs(5),
+            None,
+            Some((&config, "local")),
+        )
+        .unwrap_err();
+        assert!(
+            error.message.contains("simulated sync metadata error"),
+            "{error}"
+        );
+        assert_eq!(fs::read(material).unwrap(), b"local");
+        {
+            let db = state.db_read().unwrap();
+            assert!(db.is_pooled());
+            assert_eq!(read_device_id(&db).unwrap().as_deref(), Some("local"));
+            assert_eq!(load_stored_sync_config(&db).unwrap(), config);
+        }
+        assert!(state.db_write().is_ok());
     }
 
     #[test]
@@ -1598,7 +1725,11 @@ mod tests {
         fs::write(root.join("materials").join("doc.txt"), b"LIVE_B").unwrap();
 
         // Part A: Mid-apply failure with COMPLETE rollback -> restores Live State B and reopens workspace!
-        let fail_clean = || Err(AppError::unknown("simulated mid-apply error"));
+        let fail_clean = || {
+            let pending = snapshot::ensure_workspace_recovered(root).unwrap_err();
+            assert_eq!(pending.code, "backup_rollback_incomplete");
+            Err(AppError::unknown("simulated mid-apply error"))
+        };
         let err_a = restore_snapshot_blocking_with_options(
             &state,
             &backup_path,
@@ -1608,6 +1739,7 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(err_a.code, "unknown");
+        snapshot::ensure_workspace_recovered(root).unwrap();
 
         {
             let reader = state.db_read().unwrap();
@@ -1673,6 +1805,13 @@ mod tests {
             Err(e) => e,
         };
         assert_eq!(lease_err.code, "backup_rollback_incomplete");
+
+        // Simulate a fresh process: the in-memory maintenance registry is gone.
+        drop(state);
+        let pending = snapshot::ensure_workspace_recovered(root).unwrap_err();
+        assert_eq!(pending.code, "backup_rollback_incomplete");
+        assert!(pending.message.contains(snapshot::INCOMPLETE_ROLLBACK_MARKER));
+        assert!(pending.message.contains(".rollback-resolved"));
     }
 
     #[test]
