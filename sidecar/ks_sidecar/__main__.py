@@ -51,7 +51,7 @@ def main() -> int:
     active_futures: set[Future[None]] = set()
     # Cap worker concurrency to 2 so heavy PDF/embedding jobs never multiply peak RAM 4x.
     executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ks-rpc")
-    explicit_shutdown = False
+    shutdown_request = None
 
     def _has_active_jobs() -> bool:
         with futures_lock:
@@ -86,14 +86,7 @@ def main() -> int:
                 continue
 
             if parsed.method == "shutdown":
-                explicit_shutdown = True
-                with futures_lock:
-                    pending = set(active_futures)
-                if pending:
-                    wait(pending, timeout=1.5)
-                response, _ = execute_parsed_request(parsed, notify=emit)
-                if response is not None:
-                    emit(response)
+                shutdown_request = parsed
                 break
 
             if is_inline_method(parsed.method):
@@ -112,21 +105,23 @@ def main() -> int:
 
             future.add_done_callback(_cleanup)
     finally:
+        # Treat a disconnected parent like an explicit shutdown. Stop queued
+        # work before waiting, outside futures_lock because cancellation runs
+        # the done callbacks synchronously.
+        executor.shutdown(wait=False, cancel_futures=True)
         reaper.stop()
         with futures_lock:
             remaining = set(active_futures)
-        if remaining:
-            _, not_done = wait(remaining, timeout=1.5)
-        else:
-            not_done = set()
+        _, not_done = wait(remaining, timeout=1.5)
 
-        if explicit_shutdown and not_done:
-            executor.shutdown(wait=False, cancel_futures=True)
-            try:
-                rpc_stdout.flush()
-                sys.stderr.flush()
-            except Exception:  # noqa: BLE001
-                pass
+        if shutdown_request is not None:
+            response, _ = execute_parsed_request(shutdown_request, notify=emit)
+            if response is not None:
+                emit(response)
+
+        if not_done:
+            # Returning normally would join hung native workers indefinitely.
+            # JSON-RPC frames are flushed individually by emit().
             os._exit(0)
 
         executor.shutdown(wait=True)
