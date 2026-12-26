@@ -12,7 +12,6 @@ use knowstar_lib::settings::{
     AppSettings, ModelRef, ModelRole, Theme, get_settings, set_settings,
 };
 use knowstar_lib::sidecar::SidecarManager;
-use reqwest::Client;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::TcpListener;
@@ -226,7 +225,7 @@ async fn t1_m0_08_and_t2_m0_01_02_wiremock_sse_utf8_crlf_errors_and_cancel() {
         .mount(&server)
         .await;
 
-    let http = Client::new();
+    let http = knowstar_lib::http_client();
     let msgs = vec![ChatMessage {
         role: ChatRole::User,
         content: "Hi".to_string(),
