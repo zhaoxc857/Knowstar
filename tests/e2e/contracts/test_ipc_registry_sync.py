@@ -56,10 +56,7 @@ def test_ipc_registry_sync_check() -> None:
     assert "export type TauriCommandName = (typeof TAURI_COMMANDS)[number];" in registry_text
     assert "TAURI_COMMAND_META" not in registry_text
 
-    ipc_ts_text = (REPO_ROOT / "apps" / "desktop" / "src" / "lib" / "ipc.ts").read_text(
-        encoding="utf-8"
-    )
-    assert "TauriCommandName" in ipc_ts_text
+    assert "export type TauriCommandCall" in registry_text
 
 
 @pytest.mark.baseline
@@ -98,3 +95,58 @@ def test_ipc_registry_validator_detects_drift() -> None:
     assert "cmd_unregistered" in joined
     assert "cmd_phantom_lib" in joined
     assert "cmd_phantom_ts" in joined
+
+
+@pytest.mark.contracts
+@pytest.mark.tier1
+def test_command_schema_tracks_wire_names_types_and_serde_defaults(tmp_path: Path) -> None:
+    mod = _load_sync_module()
+    src = tmp_path / "src"
+    src.mkdir()
+    rust = src / "lib.rs"
+    rust.write_text(
+        """
+        #[serde(rename_all = "camelCase")]
+        pub struct Input {
+            pub item_id: String,
+            #[serde(default)]
+            pub overwrite: bool,
+            pub labels: Option<Vec<String>>,
+        }
+        #[tauri::command]
+        pub async fn save(state: State<'_, Arc<AppState>>, user_id: i64, input: Input,
+            flags: Option<HashMap<String, bool>>, on_event: tauri::ipc::Channel<Progress>) {}
+        #[tauri::command(rename_all = "snake_case")]
+        fn load(app: tauri::AppHandle, item_id: Option<String>) {}
+        """,
+        encoding="utf-8",
+    )
+    commands, duplicates = mod.scan_rust_commands(src, tmp_path)
+    assert not duplicates
+    assert commands["save"].ipc_params == ("userId", "input", "flags", "onEvent")
+    assert commands["load"].ipc_params == ("item_id",)
+    schema = mod.render_command_registry_ts(commands, src)
+    assert "userId: number" in schema
+    assert "item_id?: string | null" in schema
+    assert "itemId: string" in schema
+    assert "overwrite?: boolean;" in schema
+    assert "labels?: Array<string> | null" in schema
+    assert "flags?: Record<string, boolean> | null" in schema
+    assert "onEvent: Channel<" in schema
+    assert "AppState" not in schema
+    # A changed DTO with exactly the same command names must stale the registry.
+    rust.write_text(rust.read_text(encoding="utf-8").replace("item_id: String", "item_id: bool"), encoding="utf-8")
+    changed, _ = mod.scan_rust_commands(src, tmp_path)
+    assert "itemId: boolean" in mod.render_command_registry_ts(changed, src)
+
+
+@pytest.mark.contracts
+@pytest.mark.tier1
+def test_unknown_input_is_not_silently_dropped_or_widened(tmp_path: Path) -> None:
+    mod = _load_sync_module()
+    (tmp_path / "lib.rs").write_text(
+        "#[tauri::command] fn edit(input: WindowOptions) {}", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="WindowOptions"):
+        commands, _ = mod.scan_rust_commands(tmp_path, tmp_path)
+        mod.render_command_registry_ts(commands, tmp_path)

@@ -2,6 +2,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{BufReader, BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::time::Duration;
 
 use flate2::read::GzDecoder;
 use serde::{Deserialize, Serialize};
@@ -674,6 +675,47 @@ fn normalize_requested_tools(tools: Vec<ExportToolKind>) -> Vec<ExportToolKind> 
     ordered
 }
 
+async fn install_staged_binary(
+    staged_bin: &Path,
+    dest_bin: &Path,
+    tool: ExportToolKind,
+    cancel: &CancellationToken,
+) -> AppResult<()> {
+    // Windows can keep the just-probed executable locked briefly after --version exits.
+    // Both paths are in the same directory. Never unlink a working tool to force a rename.
+    let mut delays_ms = [50, 100, 200, 400, 800, 1000, 1000, 1000].into_iter();
+    let failure = loop {
+        if cancel.is_cancelled() {
+            break AppError::cancelled("Download cancelled");
+        }
+        let Err(err) = tokio::fs::rename(staged_bin, dest_bin).await else {
+            return Ok(());
+        };
+        // A locked source returns ERROR_SHARING_VIOLATION or ERROR_LOCK_VIOLATION.
+        // Replacing a locked destination can instead return ERROR_ACCESS_DENIED.
+        if !cfg!(windows) || !matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+            break AppError::export_failed(format!(
+                "Failed to install {} to {}: {err}",
+                tool.as_str(),
+                dest_bin.display()
+            ));
+        }
+        let Some(delay) = delays_ms.next() else {
+            break AppError::export_tool_busy(format!(
+                "Cannot replace {} at {}: {err}",
+                tool.as_str(),
+                dest_bin.display()
+            ));
+        };
+        tokio::select! {
+            _ = cancel.cancelled() => break AppError::cancelled("Download cancelled"),
+            _ = tokio::time::sleep(Duration::from_millis(delay)) => {}
+        }
+    };
+    let _ = tokio::fs::remove_file(staged_bin).await;
+    Err(failure)
+}
+
 pub async fn download_export_tool_specs(
     data_dir: &Path,
     items: &[(ExportToolArchiveSpec, Vec<String>)],
@@ -783,6 +825,11 @@ pub async fn download_export_tool_specs(
             return Err(err);
         }
 
+        if cancel.is_cancelled() {
+            let _ = tokio::fs::remove_file(&staged_bin).await;
+            return Err(AppError::cancelled("Download cancelled"));
+        }
+
         let Some(version) = probe_version(&staged_bin).await else {
             let _ = tokio::fs::remove_file(&staged_bin).await;
             return Err(AppError::export_failed(format!(
@@ -791,26 +838,7 @@ pub async fn download_export_tool_specs(
             )));
         };
 
-        if let Err(first_err) = tokio::fs::rename(&staged_bin, &dest_bin).await {
-            if tokio::fs::try_exists(&dest_bin).await.unwrap_or(false) {
-                let _ = tokio::fs::remove_file(&dest_bin).await;
-                if let Err(second_err) = tokio::fs::rename(&staged_bin, &dest_bin).await {
-                    let _ = tokio::fs::remove_file(&staged_bin).await;
-                    return Err(AppError::export_failed(format!(
-                        "Failed to install {} to {}: {second_err}",
-                        spec.tool.as_str(),
-                        dest_bin.display()
-                    )));
-                }
-            } else {
-                let _ = tokio::fs::remove_file(&staged_bin).await;
-                return Err(AppError::export_failed(format!(
-                    "Failed to install {} to {}: {first_err}",
-                    spec.tool.as_str(),
-                    dest_bin.display()
-                )));
-            }
-        }
+        install_staged_binary(&staged_bin, &dest_bin, spec.tool, &cancel).await?;
 
         on_progress(ExportToolDownloadProgress {
             tool: tool_name,
@@ -852,6 +880,114 @@ mod tests {
 
     fn sha256_hex(data: &[u8]) -> String {
         encode_hex_lower(&Sha256::digest(data))
+    }
+
+    #[tokio::test]
+    async fn install_missing_stage_never_deletes_working_binary() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("pandoc");
+        fs::write(&dest, b"working").unwrap();
+        let err = install_staged_binary(
+            &dir.path().join("missing"),
+            &dest,
+            ExportToolKind::Pandoc,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, "export_failed");
+        assert_eq!(fs::read(dest).unwrap(), b"working");
+    }
+
+    #[tokio::test]
+    async fn install_cancelled_after_verification_discards_only_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("typst");
+        let staged = dir.path().join(".typst.tmp");
+        fs::write(&dest, b"working").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let err = install_staged_binary(&staged, &dest, ExportToolKind::Typst, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "cancelled");
+        assert_eq!(fs::read(dest).unwrap(), b"working");
+        assert!(!staged.exists());
+    }
+
+    #[cfg(windows)]
+    fn deny_rename(path: &Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+        File::options().read(true).share_mode(3).open(path).unwrap()
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn install_retries_windows_sharing_violation_on_newly_probed_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("typst.exe");
+        let staged = dir.path().join(".typst.tmp.exe");
+        fs::write(&staged, b"verified").unwrap();
+        let lock = deny_rename(&staged);
+        assert_eq!(
+            fs::rename(&staged, &dest).unwrap_err().raw_os_error(),
+            Some(32)
+        );
+        let cancel = CancellationToken::new();
+        let install = install_staged_binary(&staged, &dest, ExportToolKind::Typst, &cancel);
+        tokio::pin!(install);
+        tokio::select! {
+            result = &mut install => panic!("install finished while locked: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => {}
+        }
+        drop(lock);
+        install.await.unwrap();
+        assert_eq!(fs::read(&dest).unwrap(), b"verified");
+        assert!(!staged.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn install_cancel_during_windows_retry_preserves_previous_version() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("typst.exe");
+        let staged = dir.path().join(".typst.tmp.exe");
+        fs::write(&dest, b"working").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        let lock = deny_rename(&dest);
+        let cancel = CancellationToken::new();
+        let install = install_staged_binary(&staged, &dest, ExportToolKind::Typst, &cancel);
+        tokio::pin!(install);
+        tokio::select! {
+            result = &mut install => panic!("install finished while locked: {result:?}"),
+            _ = tokio::time::sleep(Duration::from_millis(150)) => cancel.cancel(),
+        }
+        let err = install.await.unwrap_err();
+        drop(lock);
+        assert_eq!(err.code, "cancelled");
+        assert_eq!(fs::read(&dest).unwrap(), b"working");
+        assert!(!staged.exists());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn install_busy_windows_target_keeps_old_tool_and_reports_occupancy() {
+        let dir = tempfile::tempdir().unwrap();
+        let dest = dir.path().join("typst.exe");
+        let staged = dir.path().join(".typst.tmp.exe");
+        fs::write(&dest, b"working").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        let _lock = deny_rename(&dest);
+        let cancel = CancellationToken::new();
+        let err = install_staged_binary(&staged, &dest, ExportToolKind::Typst, &cancel)
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "export_tool_busy");
+        assert!(err.message.contains("typst"), "{err:?}");
+        assert_eq!(fs::read(&dest).unwrap(), b"working");
+        assert!(!staged.exists());
     }
 
     /// Compiles a tiny real native executable once per test process so `--version` smoke

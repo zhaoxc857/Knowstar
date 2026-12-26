@@ -313,11 +313,11 @@ def test_m2d_export_ipc_assets_and_license_compliance() -> None:
             f"M2-D struct parity mismatch for {struct_name}: ts={sorted(ts_fields)} vs rs={sorted(rs_fields)}"
         )
 
-    assert '"export_tool_missing"' in error_rs, "Error code 'export_tool_missing' missing in error.rs"
-    assert '"export_failed"' in error_rs, "Error code 'export_failed' missing in error.rs"
     en_flat = _flatten_keys(json.loads((DESKTOP_DIR / "src" / "locales" / "en-US.json").read_text(encoding="utf-8")))
     zh_flat = _flatten_keys(json.loads((DESKTOP_DIR / "src" / "locales" / "zh-CN.json").read_text(encoding="utf-8")))
-    for err_key in ("errors.export_tool_missing", "errors.export_failed"):
+    for code in ("export_tool_missing", "export_tool_busy", "export_failed"):
+        assert f'"{code}"' in error_rs, f"Error code '{code}' missing in error.rs"
+        err_key = f"errors.{code}"
         assert err_key in en_flat, f"Missing {err_key} in en-US.json"
         assert err_key in zh_flat, f"Missing {err_key} in zh-CN.json"
 

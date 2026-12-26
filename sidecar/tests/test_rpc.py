@@ -7,6 +7,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from ks_sidecar.rpc import METHODS
 
 
@@ -36,6 +38,58 @@ def _send(proc: subprocess.Popen[str], payload: str) -> dict:
 
 def test_only_minimal_pdf_and_bge_m3_rpc_methods_registered() -> None:
     assert set(METHODS.keys()) == {"ping", "shutdown", "parse", "embed"}
+
+
+@pytest.mark.parametrize("explicit", [False, True], ids=["stdin-eof", "shutdown"])
+def test_sidecar_exit_cancels_queued_jobs_and_bounds_running_work(
+    tmp_path: Path,
+    explicit: bool,
+) -> None:
+    script = """
+import threading, time, sys
+from pathlib import Path
+import ks_sidecar.rpc as rpc
+import ks_sidecar.__main__ as m
+
+started = threading.Event()
+
+def parse(params, progress):
+    job = params['job']
+    if job == 3:
+        Path(sys.argv[1]).touch()
+    elif job == 2:
+        time.sleep(0.5)
+    else:
+        started.set()
+        threading.Event().wait(30)
+    return {}
+
+# Bound the test to the worker lifecycle, excluding cold native library imports.
+m._prewarm_sidecar_modules = lambda: None
+rpc.METHODS['parse'] = parse
+rpc.METHODS['ping'] = lambda params, progress: {"running": started.wait(3)}
+raise SystemExit(m.main())
+"""
+    queued = tmp_path / "queued-ran"
+    requests = [
+        {"id": i, "method": "parse", "params": {"job": i}} for i in (1, 2, 3)
+    ]
+    requests.insert(1, {"id": 0, "method": "ping"})
+    if explicit:
+        requests.append({"id": 4, "method": "shutdown"})
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(queued)],
+        input="".join(json.dumps(req) + "\n" for req in requests),
+        capture_output=True,
+        encoding="utf-8",
+        timeout=8,
+        check=True,
+    )
+    replies = [json.loads(line) for line in result.stdout.splitlines()]
+    assert {"jsonrpc": "2.0", "id": 0, "result": {"running": True}} in replies
+    assert not queued.exists(), "shutdown started another queued task"
+    if explicit:
+        assert {"jsonrpc": "2.0", "id": 4, "result": {"ok": True}} in replies
 
 
 def test_ping_unknown_invalid_and_shutdown() -> None:

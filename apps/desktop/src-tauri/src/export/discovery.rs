@@ -541,10 +541,10 @@ pub async fn check_tools_with_data_dir(
     let (pandoc_res, typst_res, cjk_fonts) = tokio::join!(pandoc_probe, typst_probe, fonts_probe);
 
     ExportToolsStatus {
-        pandoc_available: pandoc_res.is_some(),
+        pandoc_available: pandoc_res.as_ref().is_some_and(|r| r.version.is_some()),
         pandoc_path: pandoc_res.as_ref().map(|r| r.path.to_string_lossy().into_owned()),
         pandoc_version: pandoc_res.and_then(|r| r.version),
-        typst_available: typst_res.is_some(),
+        typst_available: typst_res.as_ref().is_some_and(|r| r.version.is_some()),
         typst_path: typst_res.as_ref().map(|r| r.path.to_string_lossy().into_owned()),
         typst_version: typst_res.and_then(|r| r.version),
         fonts_available: !cjk_fonts.is_empty(),
@@ -670,12 +670,15 @@ mod tests {
 
         let status =
             check_tools_with_data_dir(&default_settings, Some(&res_dir), Some(&data_dir)).await;
-        assert!(status.pandoc_available);
+        // Discovery preserves the path for diagnostics, but neither file can run --version.
+        assert!(!status.pandoc_available);
+        assert!(status.pandoc_version.is_none());
         assert_eq!(
             status.pandoc_path.as_deref(),
             Some(data_pandoc.to_string_lossy().as_ref())
         );
-        assert!(status.typst_available);
+        assert!(!status.typst_available);
+        assert!(status.typst_version.is_none());
         assert_eq!(
             status.typst_path.as_deref(),
             Some(data_typst.to_string_lossy().as_ref())

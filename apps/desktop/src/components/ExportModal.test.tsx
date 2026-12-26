@@ -682,6 +682,93 @@ describe("ExportModal", () => {
     }
   }, 20_000);
 
+  it("explains a busy export tool in English and forgets the error after recovery", async () => {
+    await i18n.changeLanguage("en-US");
+    const missingPandoc: ExportToolsStatus = {
+      ...ALL_TOOLS_READY,
+      pandocAvailable: false,
+      pandocPath: null,
+      pandocVersion: null,
+    };
+    let status = missingPandoc;
+    mockIPC((cmd) => {
+      if (cmd === "export_check_tools") return status;
+      if (cmd === "export_download_tools") {
+        throw { code: "export_tool_busy", message: "pandoc (os error 5)" };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <ExportModal isOpen onClose={vi.fn()} artifacts={[SAMPLE_ARTIFACT]} />,
+    );
+    fireEvent.click(screen.getByTestId("export-format-pdf"));
+    fireEvent.click(await screen.findByTestId("export-download-tools-btn"));
+    const alert = await screen.findByTestId("export-download-tools-error");
+    expect.soft(alert).toHaveTextContent("Close any programs using the export tools");
+    expect.soft(alert).toHaveTextContent("write access");
+    expect.soft(alert).not.toHaveTextContent("os error");
+    expect(screen.getByTestId("export-retry-download-btn")).toBeEnabled();
+
+    status = ALL_TOOLS_READY;
+    fireEvent.click(screen.getByTestId("export-recheck-tools"));
+    await waitFor(() => expect(screen.getByTestId("export-submit-btn")).toBeEnabled());
+    expect(screen.queryByTestId("export-download-tools-error")).not.toBeInTheDocument();
+
+    status = missingPandoc;
+    fireEvent.click(screen.getByTestId("export-recheck-tools"));
+    await screen.findByTestId("export-download-tools-btn");
+    expect(screen.queryByTestId("export-download-tools-error")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("export-retry-download-btn")).not.toBeInTheDocument();
+  });
+
+  it("forgets a DOCX download error when Pandoc recovers while Typst is still missing", async () => {
+    const pandocOnly: ExportToolsStatus = {
+      ...ALL_TOOLS_READY,
+      typstAvailable: false,
+      typstPath: null,
+      typstVersion: null,
+    };
+    const bothMissing: ExportToolsStatus = {
+      ...pandocOnly,
+      pandocAvailable: false,
+      pandocPath: null,
+      pandocVersion: null,
+    };
+    let status = bothMissing;
+    mockIPC((cmd) => {
+      if (cmd === "export_check_tools") return status;
+      if (cmd === "export_download_tools") {
+        throw { code: "export_tool_busy", message: "pandoc (os error 32)" };
+      }
+      return undefined;
+    });
+
+    renderWithProviders(
+      <ExportModal isOpen onClose={vi.fn()} artifacts={[SAMPLE_ARTIFACT]} />,
+    );
+    fireEvent.click(screen.getByTestId("export-format-docx"));
+    fireEvent.click(await screen.findByTestId("export-download-tools-btn"));
+    await screen.findByTestId("export-download-tools-error");
+
+    status = pandocOnly;
+    fireEvent.click(screen.getByTestId("export-recheck-tools"));
+    await waitFor(() => expect(screen.getByTestId("export-submit-btn")).toBeEnabled());
+
+    // A later change in availability must not resurrect the previous error.
+    status = bothMissing;
+    fireEvent.click(screen.getByTestId("export-recheck-tools"));
+    await screen.findByTestId("export-download-tools-btn");
+    expect(screen.queryByTestId("export-download-tools-error")).not.toBeInTheDocument();
+
+    status = pandocOnly;
+    fireEvent.click(screen.getByTestId("export-recheck-tools"));
+    await waitFor(() => expect(screen.getByTestId("export-submit-btn")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("export-format-pdf"));
+    expect(screen.getByTestId("export-download-tools-btn")).toHaveTextContent("Typst");
+    expect(screen.queryByTestId("export-retry-download-btn")).not.toBeInTheDocument();
+  });
+
   it("supports 1-click export toolchain download with live MB/% progress, cancel, error retry, and auto-enables submit", async () => {
     let status: ExportToolsStatus = {
       pandocAvailable: false,

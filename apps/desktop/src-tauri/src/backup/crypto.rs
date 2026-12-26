@@ -2,14 +2,17 @@
 //!
 //! Binary container layout (all header bytes are bound as AES-256-GCM AAD):
 //! - `[0..4]`   magic: `b"KSBK"`
-//! - `[4..6]`   format version: `u16` big-endian (`1`)
+//! - `[4..6]`   format version: `u16` big-endian (1 = single message, 2 = STREAM)
 //! - `[6..8]`   flags: `u16` big-endian (`0`)
 //! - `[8..12]`  PBKDF2-HMAC-SHA256 iterations: `u32` big-endian (`600_000` in production)
 //! - `[12..28]` salt: 16 random bytes (OS CSPRNG via `getrandom`)
-//! - `[28..40]` nonce: 12 random bytes (OS CSPRNG via `getrandom`)
-//! - `[40..]`   AES-256-GCM ciphertext || 16-byte authentication tag
+//! - `[28..40]` v1 nonce or v2 STREAM nonce prefix plus reserved bytes
+//! - `[40..]`   one v1 ciphertext + tag, or v2 records (see `stream`)
 
-use aes_gcm::aead::{Aead, Payload};
+mod stream;
+pub(super) use stream::{decrypt_file, encrypt_stream};
+
+use aes_gcm::aead::{Aead, AeadInPlace, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use pbkdf2::pbkdf2_hmac;
 use sha2::Sha256;
@@ -18,6 +21,7 @@ use crate::error::{AppError, AppResult};
 
 pub const MAGIC: &[u8; 4] = b"KSBK";
 pub const FORMAT_VERSION: u16 = 1;
+const STREAM_VERSION: u16 = 2;
 pub const FLAGS_DEFAULT: u16 = 0;
 pub const SALT_LEN: usize = 16;
 pub const NONCE_LEN: usize = 12;
@@ -42,6 +46,48 @@ pub struct BackupHeader {
     pub iterations: u32,
     pub salt: [u8; SALT_LEN],
     pub nonce: [u8; NONCE_LEN],
+}
+
+impl BackupHeader {
+    fn fresh(version: u16, iterations: u32) -> AppResult<Self> {
+        validate_iterations(iterations, cfg!(not(test)))?;
+        let mut salt = [0u8; SALT_LEN];
+        let mut nonce = [0u8; NONCE_LEN];
+        getrandom::getrandom(&mut salt)
+            .map_err(|e| AppError::unknown(format!("OS CSPRNG failed generating salt: {e}")))?;
+        let prefix_len = if version == STREAM_VERSION {
+            stream::PREFIX_LEN
+        } else {
+            NONCE_LEN
+        };
+        getrandom::getrandom(&mut nonce[..prefix_len])
+            .map_err(|e| AppError::unknown(format!("OS CSPRNG failed generating nonce: {e}")))?;
+        Ok(Self {
+            version,
+            flags: FLAGS_DEFAULT,
+            iterations,
+            salt,
+            nonce,
+        })
+    }
+
+    fn cipher(&self, password: &str) -> Aes256Gcm {
+        let mut key = derive_key(password, &self.salt, self.iterations);
+        let cipher = Aes256Gcm::new((&key).into());
+        wipe_key(&mut key);
+        cipher
+    }
+
+    fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut header = [0u8; HEADER_LEN];
+        header[0..4].copy_from_slice(MAGIC);
+        header[4..6].copy_from_slice(&self.version.to_be_bytes());
+        header[6..8].copy_from_slice(&self.flags.to_be_bytes());
+        header[8..12].copy_from_slice(&self.iterations.to_be_bytes());
+        header[12..28].copy_from_slice(&self.salt);
+        header[28..40].copy_from_slice(&self.nonce);
+        header
+    }
 }
 
 pub fn backup_auth_failed(message: impl Into<String>) -> AppError {
@@ -97,7 +143,7 @@ fn parse_header_with_policy(
     }
 
     let version = u16::from_be_bytes([data[4], data[5]]);
-    if version != FORMAT_VERSION {
+    if !matches!(version, FORMAT_VERSION | STREAM_VERSION) {
         return Err(backup_auth_failed(format!(
             "Unsupported .ksbackup format version: {version}"
         )));
@@ -118,6 +164,9 @@ fn parse_header_with_policy(
 
     let mut nonce = [0u8; NONCE_LEN];
     nonce.copy_from_slice(&data[28..40]);
+    if version == STREAM_VERSION && nonce[stream::PREFIX_LEN..].iter().any(|&b| b != 0) {
+        return Err(backup_auth_failed("Invalid .ksbackup STREAM header"));
+    }
 
     Ok(BackupHeader {
         version,
@@ -143,47 +192,19 @@ fn wipe_key(key: &mut [u8; 32]) {
     std::hint::black_box(key);
 }
 
-fn encode_header(
-    version: u16,
-    flags: u16,
-    iterations: u32,
-    salt: &[u8; SALT_LEN],
-    nonce: &[u8; NONCE_LEN],
-) -> [u8; HEADER_LEN] {
-    let mut header = [0u8; HEADER_LEN];
-    header[0..4].copy_from_slice(MAGIC);
-    header[4..6].copy_from_slice(&version.to_be_bytes());
-    header[6..8].copy_from_slice(&flags.to_be_bytes());
-    header[8..12].copy_from_slice(&iterations.to_be_bytes());
-    header[12..28].copy_from_slice(salt);
-    header[28..40].copy_from_slice(nonce);
-    header
-}
-
 fn encrypt_bytes_internal(
     plaintext: &[u8],
     password: &str,
     iterations: u32,
 ) -> AppResult<Vec<u8>> {
     validate_passphrase(password)?;
-    validate_iterations(iterations, false)?;
-
-    let mut salt = [0u8; SALT_LEN];
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    getrandom::getrandom(&mut salt)
-        .map_err(|e| AppError::unknown(format!("OS CSPRNG failed generating salt: {e}")))?;
-    getrandom::getrandom(&mut nonce_bytes)
-        .map_err(|e| AppError::unknown(format!("OS CSPRNG failed generating nonce: {e}")))?;
-
-    let header = encode_header(FORMAT_VERSION, FLAGS_DEFAULT, iterations, &salt, &nonce_bytes);
-    let mut key = derive_key(password, &salt, iterations);
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|e| AppError::unknown(format!("Failed to initialize AES-256-GCM: {e}")))?;
-    wipe_key(&mut key);
+    let fields = BackupHeader::fresh(FORMAT_VERSION, iterations)?;
+    let header = fields.encode();
+    let cipher = fields.cipher(password);
 
     let ciphertext = cipher
         .encrypt(
-            Nonce::from_slice(&nonce_bytes),
+            Nonce::from_slice(&fields.nonce),
             Payload {
                 msg: plaintext,
                 aad: &header,
@@ -227,29 +248,34 @@ fn decrypt_bytes_with_policy(
     validate_passphrase(password)?;
     let header = parse_header_with_policy(data, enforce_production_floor)?;
 
-    let header_bytes = &data[..HEADER_LEN];
-    let ciphertext = &data[HEADER_LEN..];
-
-    let mut key = derive_key(password, &header.salt, header.iterations);
-    let cipher = Aes256Gcm::new_from_slice(&key)
-        .map_err(|e| AppError::unknown(format!("Failed to initialize AES-256-GCM: {e}")))?;
-    wipe_key(&mut key);
-
-    let plaintext = cipher
-        .decrypt(
-            Nonce::from_slice(&header.nonce),
-            Payload {
-                msg: ciphertext,
-                aad: header_bytes,
-            },
-        )
-        .map_err(|_| {
-            backup_auth_failed(
-                "Decryption failed: wrong passphrase or corrupted/tampered .ksbackup archive",
-            )
-        })?;
+    let payload = &data[HEADER_LEN..];
+    let plaintext = if header.version == FORMAT_VERSION {
+        decrypt_v1(&header, payload.to_vec(), password)?
+    } else {
+        let mut out = Vec::new();
+        stream::decrypt_records(&header, payload, &mut out, password)?;
+        out
+    };
 
     Ok((header, plaintext))
+}
+
+fn decrypt_v1(header: &BackupHeader, mut payload: Vec<u8>, password: &str) -> AppResult<Vec<u8>> {
+    header
+        .cipher(password)
+        .decrypt_in_place(
+            Nonce::from_slice(&header.nonce),
+            &header.encode(),
+            &mut payload,
+        )
+        .map_err(|_| auth_error())?;
+    Ok(payload)
+}
+
+fn auth_error() -> AppError {
+    backup_auth_failed(
+        "Decryption failed: wrong passphrase or corrupted/tampered .ksbackup archive",
+    )
 }
 
 #[cfg(test)]

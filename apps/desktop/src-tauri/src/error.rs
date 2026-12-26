@@ -143,6 +143,10 @@ impl AppError {
         Self::new("export_failed", message)
     }
 
+    pub fn export_tool_busy(message: impl Into<String>) -> Self {
+        Self::new("export_tool_busy", message)
+    }
+
     pub fn question_not_found(id: &str) -> Self {
         Self::new("question_not_found", format!("Question not found: {id}"))
     }

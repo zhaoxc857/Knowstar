@@ -1,9 +1,10 @@
 /**
  * Typed wrappers around Tauri commands. Keep in sync with `src-tauri/src/commands`.
  */
-import { Channel, invoke as tauriInvoke } from "@tauri-apps/api/core";
+import { Channel } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
-import type { TauriCommandName } from "@/lib/generated/commandRegistry";
+import type { TauriCommandArgs } from "@/lib/generated/commandRegistry";
+import { invokeCommand as invoke } from "./invoke";
 import {
   exportCancelDownload,
   exportDownloadTools,
@@ -19,16 +20,7 @@ export {
   type ExportToolName,
 };
 
-export function invokeCommand<T>(
-  cmd: TauriCommandName,
-  args?: Record<string, unknown>,
-): Promise<T> {
-  return args === undefined ? tauriInvoke<T>(cmd) : tauriInvoke<T>(cmd, args);
-}
-
-function invoke<T>(cmd: TauriCommandName, args?: Record<string, unknown>): Promise<T> {
-  return invokeCommand<T>(cmd, args);
-}
+export { invokeCommand } from "./invoke";
 
 export function buildKsProtocolUrl(scheme: string, path: string): string {
   const isWindows = typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
@@ -560,7 +552,7 @@ export const api = {
   ) => {
     const channel = new Channel<TaskEvent>();
     channel.onmessage = onEvent;
-    const payload: Record<string, unknown> = {
+    const payload: TauriCommandArgs["mistake_classify"] = {
       mistakeId: params.mistakeId,
       outLang: params.outLang ?? null,
       onEvent: channel,
@@ -583,7 +575,7 @@ export const api = {
   ) => {
     const channel = new Channel<TaskEvent>();
     channel.onmessage = onEvent;
-    const payload: Record<string, unknown> = {
+    const payload: TauriCommandArgs["mistake_generate_variants"] = {
       mistakeId: params.mistakeId,
       count: params.count ?? null,
       difficulty: params.difficulty ?? null,
@@ -636,7 +628,7 @@ export const api = {
     if (typeof params === "string") {
       return invoke<KnowledgeGraph>("knowledge_graph_get", { courseId: params });
     }
-    const payload: Record<string, string> = {};
+    const payload: TauriCommandArgs["knowledge_graph_get"] = {};
     if (params.planId) {
       payload.planId = params.planId;
     } else if (params.materialId) {

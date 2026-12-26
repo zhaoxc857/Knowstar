@@ -6,6 +6,7 @@ pub mod remote;
 pub mod snapshot;
 
 use std::fs;
+use std::io::{Cursor, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -21,10 +22,10 @@ use crate::backup::remote::{
     set_sync_config, sync_not_configured, test_remote_connection,
 };
 use crate::backup::snapshot::{
-    BackupExportResult, BackupManifest, BackupRestoreResult, MAX_TOTAL_UNCOMPRESSED_BYTES,
-    PostDirSwapHook, apply_staged_workspace_restore, build_workspace_snapshot_zip,
-    get_or_create_device_id, inspect_snapshot_zip_bytes, read_device_id, save_device_id,
-    stage_workspace_restore, write_atomic_file,
+    BackupExportResult, BackupManifest, BackupRestoreResult, PostDirSwapHook,
+    apply_staged_workspace_restore, build_workspace_snapshot_zip, get_or_create_device_id,
+    inspect_snapshot_zip_bytes, read_device_id, save_device_id, stage_workspace_restore,
+    write_atomic_backup, write_workspace_snapshot_zip,
 };
 use crate::error::{AppError, AppResult};
 use crate::research::download::DownloadPolicy;
@@ -43,17 +44,11 @@ fn validate_local_file_path(raw: &str, field_name: &str) -> AppResult<PathBuf> {
     Ok(PathBuf::from(trimmed))
 }
 
-fn read_encrypted_backup_file(path: &Path) -> AppResult<Vec<u8>> {
+fn open_snapshot_zip(path: &Path, password: &str) -> AppResult<fs::File> {
     if !path.is_file() {
         return Err(AppError::file_not_found(&path.to_string_lossy()));
     }
-    let meta = fs::metadata(path)?;
-    if meta.len() > MAX_TOTAL_UNCOMPRESSED_BYTES {
-        return Err(AppError::invalid_input(
-            "Backup file exceeds maximum supported size (2 GiB)",
-        ));
-    }
-    Ok(fs::read(path)?)
+    crypto::decrypt_file(fs::File::open(path)?, password)
 }
 
 pub fn export_snapshot_blocking(
@@ -65,13 +60,22 @@ pub fn export_snapshot_blocking(
     crypto::validate_passphrase(password)?;
     let lease = state.begin_workspace_lease()?;
 
-    let (zip_bytes, manifest) = {
+    let mut zip = tempfile::tempfile()?;
+    let manifest = {
         let conn = state.db_write_in_generation(lease.generation())?;
-        build_workspace_snapshot_zip(&conn, &state.data_dir, &state.app_version, include_wallpapers)?
+        write_workspace_snapshot_zip(
+            &conn,
+            &state.data_dir,
+            &state.app_version,
+            include_wallpapers,
+            &mut zip,
+        )?
     };
 
-    let encrypted = crypto::encrypt_bytes(&zip_bytes, password)?;
-    let bytes_written = write_atomic_file(output_path, &encrypted)?;
+    zip.rewind()?;
+    let bytes_written = write_atomic_backup(output_path, |file| {
+        crypto::encrypt_stream(zip, file, password)
+    })?;
     let file_count = manifest.files.len();
 
     Ok(BackupExportResult {
@@ -84,21 +88,19 @@ pub fn export_snapshot_blocking(
 
 pub fn inspect_snapshot_blocking(input_path: &Path, password: &str) -> AppResult<BackupManifest> {
     crypto::validate_passphrase(password)?;
-    let encrypted = read_encrypted_backup_file(input_path)?;
-    let (_, zip_bytes) = crypto::decrypt_bytes(&encrypted, password)?;
-    inspect_snapshot_zip_bytes(&zip_bytes)
+    snapshot::inspect_snapshot_zip(open_snapshot_zip(input_path, password)?)
 }
 
 /// Local and remote restores share preflight, drain, swap and rollback.
 fn restore_snapshot_with_barrier(
     state: &AppState,
     expected_generation: u64,
-    zip_bytes: &[u8],
+    input: impl Read + Seek,
     drain_timeout: Duration,
     post_dir_swap_hook: PostDirSwapHook<'_>,
     remote: Option<(&StoredRemoteSyncConfig, &str)>,
 ) -> AppResult<BackupRestoreResult> {
-    let staged = stage_workspace_restore(&state.data_dir, zip_bytes)?;
+    let staged = stage_workspace_restore(&state.data_dir, input)?;
     state.run_workspace_restore_maintenance(expected_generation, drain_timeout, |writer| {
         if let Some((config, device_id)) = remote
             && (load_stored_sync_config(writer)? != *config
@@ -153,13 +155,12 @@ pub(crate) fn restore_snapshot_blocking_with_options(
 ) -> AppResult<BackupRestoreResult> {
     crypto::validate_passphrase(password)?;
     let generation = state.restore_preflight_generation()?;
-    let encrypted = read_encrypted_backup_file(input_path)?;
-    let (_, zip_bytes) = crypto::decrypt_bytes(&encrypted, password)?;
+    let zip = open_snapshot_zip(input_path, password)?;
 
     restore_snapshot_with_barrier(
         state,
         generation,
-        &zip_bytes,
+        zip,
         drain_timeout,
         post_dir_swap_hook,
         None,
@@ -320,7 +321,7 @@ pub(crate) async fn pull_snapshot_with_policy_and_timeout(
                 let restored = restore_snapshot_with_barrier(
                     &state_clone,
                     generation,
-                    &zip_bytes,
+                    Cursor::new(zip_bytes),
                     drain_timeout,
                     None,
                     Some((&cfg, &local_dev_clone)),
@@ -572,6 +573,11 @@ mod tests {
             export_snapshot_blocking(&state, &backup_path, "top-secret-pass", false).unwrap();
         assert_eq!(exported.file_count, 2);
         assert!(exported.bytes_written > crypto::MIN_ENCRYPTED_LEN as u64);
+        assert_eq!(
+            exported.bytes_written,
+            fs::metadata(&backup_path).unwrap().len()
+        );
+        assert_eq!(&fs::read(&backup_path).unwrap()[..6], b"KSBK\0\x02");
 
         // Wrong password fails inspect & restore with backup_auth_failed
         let err = inspect_snapshot_blocking(&backup_path, "wrong-pass").unwrap_err();
@@ -608,6 +614,98 @@ mod tests {
             fs::read(dir.path().join("materials").join("qm.pdf")).unwrap(),
             b"%PDF-1.7-qm"
         );
+    }
+
+    #[test]
+    #[ignore = "run in an isolated process to measure peak memory for large local archives"]
+    fn profile_local_backup_memory() {
+        use std::io::Write;
+
+        let mib: u64 = std::env::var("KNOWSTAR_BACKUP_MIB")
+            .unwrap_or_else(|_| "8".to_string())
+            .parse()
+            .unwrap();
+        assert!((1..=1024).contains(&mib));
+        let dir = tempdir().unwrap();
+        let state = make_file_backed_state(dir.path());
+        let material = dir.path().join("materials/entropy.bin");
+        fs::create_dir_all(material.parent().unwrap()).unwrap();
+        {
+            let mut buf = [0u8; 64 * 1024];
+            let mut source = fs::File::create(&material).unwrap();
+            for _ in 0..mib * 16 {
+                getrandom::getrandom(&mut buf).unwrap();
+                source.write_all(&buf).unwrap();
+            }
+        }
+        let path = dir.path().join("profile.ksbackup");
+        let exported = export_snapshot_blocking(&state, &path, "profile", false).unwrap();
+        let inspected = inspect_snapshot_blocking(&path, "profile").unwrap();
+        assert_eq!(inspected, exported.manifest);
+        let bytes = fs::metadata(material).unwrap().len();
+        assert_eq!(bytes, mib * 1024 * 1024);
+        println!(
+            "material_bytes={bytes} encrypted_bytes={}",
+            exported.bytes_written
+        );
+    }
+
+    #[test]
+    fn local_v2_rejects_incomplete_or_reordered_records_before_draining_live_workspace() {
+        let dir = tempdir().unwrap();
+        let state = make_file_backed_state(dir.path());
+        let material = dir.path().join("materials/payload.bin");
+        fs::create_dir_all(material.parent().unwrap()).unwrap();
+        // Incompressible input ensures the ZIP spans two full records and a final short one.
+        let mut original = vec![0; 2 * 1024 * 1024 + 8192];
+        getrandom::getrandom(&mut original).unwrap();
+        fs::write(&material, &original).unwrap();
+        let path = dir.path().join("archive.ksbackup");
+        let result = export_snapshot_blocking(&state, &path, "pw", false).unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[..6], b"KSBK\0\x02");
+        let full_record = 1024 * 1024 + 16;
+        let last_start = 40 + 2 * full_record;
+        assert!(bytes.len() > last_start + 16);
+        fs::write(&material, b"live").unwrap();
+        let lease = state.begin_workspace_lease().unwrap();
+        let reject = |payload: &[u8]| {
+            fs::write(&path, payload).unwrap();
+            let err = restore_snapshot_blocking_with_options(
+                &state,
+                &path,
+                "pw",
+                Duration::from_millis(50),
+                None,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, "backup_auth_failed");
+            assert!(!lease.is_cancelled());
+            assert_eq!(fs::read(&material).unwrap(), b"live");
+            assert!(!dir.path().join(".restore-safety").exists());
+        };
+        reject(&bytes[..last_start]);
+        reject(&bytes[..bytes.len() - 1]);
+        let mut changed = bytes.clone();
+        changed[40..last_start].rotate_left(full_record);
+        reject(&changed);
+        changed.copy_from_slice(&bytes);
+        changed[39] ^= 1;
+        reject(&changed);
+        changed.copy_from_slice(&bytes);
+        changed[last_start] ^= 1;
+        reject(&changed);
+        changed.copy_from_slice(&bytes);
+        changed.push(0);
+        reject(&changed);
+        drop(lease);
+        fs::write(&path, &bytes).unwrap();
+        assert_eq!(
+            inspect_snapshot_blocking(&path, "pw").unwrap(),
+            result.manifest
+        );
+        restore_snapshot_blocking(&state, &path, "pw").unwrap();
+        assert_eq!(fs::read(material).unwrap(), original);
     }
 
     #[tokio::test]
@@ -678,7 +776,7 @@ mod tests {
 
         // Verify uploaded bytes are genuinely encrypted (.ksbackup magic, plaintext NOT exposed!)
         let uploaded = stored_blob.lock().unwrap().clone().unwrap();
-        assert_eq!(&uploaded[0..4], b"KSBK");
+        assert_eq!(&uploaded[0..6], b"KSBK\0\x01", "remote peers still read v1");
         assert!(!uploaded.windows(19).any(|w| w == b"Distributed Systems"));
 
         // Device B configures its own sync credentials and pulls with dry_run = true first
@@ -1287,7 +1385,7 @@ mod tests {
         let err = restore_snapshot_with_barrier(
             &state,
             lease.generation(),
-            &zip,
+            Cursor::new(zip),
             Duration::from_millis(50),
             None,
             None,
@@ -1336,7 +1434,7 @@ mod tests {
         let error = restore_snapshot_with_barrier(
             &state,
             state.restore_preflight_generation().unwrap(),
-            &zip,
+            Cursor::new(zip),
             Duration::from_secs(5),
             None,
             Some((&config, "local")),
@@ -1867,7 +1965,8 @@ mod tests {
             assert_eq!(v16_manifest.schema_version, 16);
             assert_eq!(v16_manifest.app_version, "0.6.0");
             let encrypted = crypto::encrypt_bytes(&zip_bytes, passphrase).unwrap();
-            write_atomic_file(&v16_backup_path, &encrypted).unwrap();
+            assert_eq!(&encrypted[..6], b"KSBK\0\x01");
+            snapshot::write_atomic_file(&v16_backup_path, &encrypted).unwrap();
         }
 
         let inspected = inspect_snapshot_blocking(&v16_backup_path, passphrase).unwrap();

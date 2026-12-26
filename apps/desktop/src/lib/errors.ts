@@ -17,6 +17,7 @@ export function useErrorText() {
       if (isAppError(e)) {
         const key = `errors.${e.code}`;
         const base = i18n.exists(key) ? t(key) : t("errors.unknown");
+        if (e.code === "export_tool_busy") return base;
         if (e.code.startsWith("chatgpt_") && i18n.exists(key)) return base;
         const sep = language.startsWith("zh") ? "：" : ": ";
         return e.message ? `${base}${sep}${e.message}` : base;

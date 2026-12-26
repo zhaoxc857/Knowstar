@@ -10,7 +10,7 @@
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",
     "ipc:sync": "python scripts/sync_ipc_types.py --write",
-    "ipc:check": "python scripts/sync_ipc_types.py --check",
+    "ipc:check": "python scripts/sync_ipc_types.py --check && pnpm --dir apps/desktop exec tsc -p tsconfig.ipc.json",
     "release": "python scripts/release.py"
   }
 }

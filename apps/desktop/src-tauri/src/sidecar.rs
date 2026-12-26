@@ -14,6 +14,9 @@ use tokio::sync::{Mutex, Notify, mpsc, oneshot};
 
 use crate::error::{AppError, AppResult};
 
+mod process;
+use process::{PendingDropGuard, ProcessState, WritePhase};
+
 const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(30);
 const LONG_RPC_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
@@ -275,14 +278,15 @@ mod win_job {
 
 struct SidecarProcess {
     generation: u64,
-    stdin: ChildStdin,
+    stdin: Arc<Mutex<ChildStdin>>,
     child: Child,
+    pending: HashMap<u64, PendingEntry>,
+    retire_when_idle: bool,
     #[cfg(windows)]
     _job: Option<win_job::WinJobHandle>,
 }
 
 struct PendingEntry {
-    generation: u64,
     method: String,
     tx: oneshot::Sender<AppResult<Value>>,
     progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
@@ -314,11 +318,9 @@ pub struct SidecarManager {
     data_dir: Option<PathBuf>,
     #[cfg(test)]
     command_builder: Option<CommandBuilder>,
-    active: Arc<Mutex<Option<SidecarProcess>>>,
-    pending: Arc<Mutex<HashMap<u64, PendingEntry>>>,
+    state: Arc<ProcessState>,
     next_id: AtomicU64,
     next_gen: AtomicU64,
-    embed_epoch: AtomicU64,
 }
 
 fn map_rpc_error(method: &str, err: RpcError) -> AppError {
@@ -395,22 +397,6 @@ fn classify_sidecar_stderr_line(line: &str, in_traceback: &mut bool) -> Option<l
     }
 }
 
-struct PendingDropGuard<'a> {
-    pending: &'a Mutex<HashMap<u64, PendingEntry>>,
-    id: u64,
-    armed: bool,
-}
-
-impl Drop for PendingDropGuard<'_> {
-    fn drop(&mut self) {
-        if self.armed
-            && let Ok(mut guard) = self.pending.try_lock()
-        {
-            guard.remove(&self.id);
-        }
-    }
-}
-
 impl SidecarManager {
     pub fn new(resource_dir: Option<PathBuf>) -> Self {
         Self::with_dirs(resource_dir, None)
@@ -422,25 +408,17 @@ impl SidecarManager {
             data_dir,
             #[cfg(test)]
             command_builder: None,
-            active: Arc::new(Mutex::new(None)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
+            state: Arc::default(),
             next_id: AtomicU64::new(1),
             next_gen: AtomicU64::new(1),
-            embed_epoch: AtomicU64::new(0),
         }
     }
 
     #[cfg(test)]
     pub fn with_command_builder(builder: CommandBuilder) -> Self {
         Self {
-            resource_dir: None,
-            data_dir: None,
             command_builder: Some(builder),
-            active: Arc::new(Mutex::new(None)),
-            pending: Arc::new(Mutex::new(HashMap::new())),
-            next_id: AtomicU64::new(1),
-            next_gen: AtomicU64::new(1),
-            embed_epoch: AtomicU64::new(0),
+            ..Self::new(None)
         }
     }
 
@@ -476,174 +454,97 @@ impl SidecarManager {
         let (tx, mut rx) = oneshot::channel();
         let activity = Arc::new(Notify::new());
 
-        let (proc_generation, write_result) = {
-            let mut guard = self.active.lock().await;
-            if guard.is_none() {
-                match self.spawn_locked() {
-                    Ok(proc) => *guard = Some(proc),
-                    Err(err) => {
-                        return Err(err);
-                    }
-                }
+        let (generation, stdin) = {
+            let mut slot = self.state.lock();
+            if slot.active.is_none() {
+                slot.active = Some(self.spawn_locked()?);
+                slot.embed_epoch = slot.embed_epoch.wrapping_add(1);
             }
-
-            let proc = guard.as_mut().expect("sidecar process initialized");
-            let proc_generation = proc.generation;
-            {
-                let mut pending = self.pending.lock().await;
-                pending.insert(
-                    id,
-                    PendingEntry {
-                        generation: proc_generation,
-                        method: method.to_string(),
-                        tx,
-                        progress_tx,
-                        activity: Arc::clone(&activity),
-                    },
-                );
-            }
-
-            let res = match proc.stdin.write_all(line.as_bytes()).await {
-                Ok(()) => proc.stdin.flush().await,
-                Err(e) => Err(e),
-            }
-            .map_err(|e| AppError::sidecar_unavailable(format!("Failed writing to sidecar: {e}")));
-            (proc_generation, res)
+            let process = slot.active.as_mut().expect("sidecar initialized");
+            process.pending.insert(
+                id,
+                PendingEntry {
+                    method: method.to_string(),
+                    tx,
+                    progress_tx,
+                    activity: Arc::clone(&activity),
+                },
+            );
+            (process.generation, Arc::clone(&process.stdin))
         };
 
-        if let Err(err) = write_result {
-            self.reset_process(proc_generation, &err.message).await;
-            return Err(err);
-        }
-
-        let mut drop_guard = PendingDropGuard {
-            pending: &self.pending,
+        // Declare the writer first so cancellation retires a partial frame
+        // before the next writer can acquire the same pipe.
+        let mut writer;
+        let mut guard = PendingDropGuard {
+            state: &self.state,
+            generation,
             id,
-            armed: true,
+            phase: WritePhase::Queued,
         };
-
         let start = tokio::time::Instant::now();
+        let write_timeout = || {
+            AppError::sidecar_unavailable(format!("Sidecar RPC '{method}' timed out writing"))
+        };
+        writer = tokio::time::timeout(idle_timeout, stdin.lock())
+            .await
+            .map_err(|_| write_timeout())?;
+        if self.state.lock().current(generation).is_none() {
+            return Err(AppError::sidecar_unavailable("Sidecar stopped before writing"));
+        }
+        guard.phase = WritePhase::Writing;
+        tokio::time::timeout(idle_timeout.saturating_sub(start.elapsed()), async {
+            writer.write_all(line.as_bytes()).await?;
+            writer.flush().await
+        })
+        .await
+        .map_err(|_| write_timeout())?
+        .map_err(|e| AppError::sidecar_unavailable(format!("Failed writing to sidecar: {e}")))?;
+        guard.phase = WritePhase::Sent;
+        drop(writer);
+
         let max_total = idle_timeout.saturating_mul(10);
-
         loop {
-            let elapsed = start.elapsed();
-            if elapsed >= max_total {
-                drop_guard.armed = false;
-                let has_other_active = {
-                    let mut pending_guard = self.pending.lock().await;
-                    pending_guard.remove(&id);
-                    pending_guard.retain(|_, e| !e.tx.is_closed());
-                    pending_guard
-                        .values()
-                        .any(|e| e.generation == proc_generation)
-                };
-                let msg = format!("Sidecar RPC '{method}' exceeded maximum duration");
-                if !has_other_active {
-                    self.reset_process(proc_generation, &msg).await;
-                } else {
-                    log::warn!("{msg}; keeping sidecar alive because other RPCs are active");
-                }
-                return Err(AppError::sidecar_unavailable(msg));
+            let remaining = max_total.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(AppError::sidecar_unavailable(format!(
+                    "Sidecar RPC '{method}' exceeded maximum duration"
+                )));
             }
-            let step = idle_timeout.min(max_total - elapsed);
-            let notified = activity.notified();
-            tokio::pin!(notified);
-            let timer = tokio::time::sleep(step);
-            tokio::pin!(timer);
-
             tokio::select! {
                 biased;
                 res = &mut rx => {
-                    drop_guard.armed = false;
-                    return match res {
-                        Ok(inner) => inner,
-                        Err(_) => {
-                            let msg = "Sidecar closed before responding";
-                            self.reset_process(proc_generation, msg).await;
-                            Err(AppError::sidecar_unavailable(msg))
-                        }
-                    };
+                    return res.unwrap_or_else(|_| {
+                        Err(AppError::sidecar_unavailable("Sidecar closed before responding"))
+                    });
                 }
-                _ = &mut notified => {
-                    continue;
-                }
-                _ = &mut timer => {
-                    drop_guard.armed = false;
-                    let has_other_active = {
-                        let mut pending_guard = self.pending.lock().await;
-                        pending_guard.remove(&id);
-                        pending_guard.retain(|_, e| !e.tx.is_closed());
-                        pending_guard
-                            .values()
-                            .any(|e| e.generation == proc_generation)
-                    };
-                    let msg = format!("Sidecar RPC '{method}' timed out");
-                    if !has_other_active {
-                        self.reset_process(proc_generation, &msg).await;
-                    } else {
-                        log::warn!("{msg}; keeping sidecar alive because other RPCs are active");
-                    }
-                    return Err(AppError::sidecar_unavailable(msg));
+                _ = activity.notified() => continue,
+                _ = tokio::time::sleep(idle_timeout.min(remaining)) => {
+                    return Err(AppError::sidecar_unavailable(format!(
+                        "Sidecar RPC '{method}' timed out"
+                    )));
                 }
             }
         }
     }
 
     pub async fn shutdown(&self) -> AppResult<()> {
-        let gen_opt = {
-            let guard = self.active.lock().await;
-            guard.as_ref().map(|p| p.generation)
-        };
-        let Some(generation) = gen_opt else {
+        // Take exactly the current generation. A concurrent restart must not
+        // receive an old shutdown request, and idle shutdown must never spawn.
+        let Some(mut process) = self.state.lock().detach("Sidecar shutting down") else {
             return Ok(());
         };
-        let _ = self
-            .call_with_options(
-                "shutdown",
-                Value::Object(Default::default()),
-                Duration::from_secs(2),
-                None,
-            )
+        if let Ok(mut stdin) = process.stdin.try_lock() {
+            let _ = tokio::time::timeout(Duration::from_secs(2), async {
+                stdin
+                    .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":0,\"method\":\"shutdown\"}\n")
+                    .await?;
+                stdin.flush().await?;
+                process.child.wait().await
+            })
             .await;
-        self.reset_process(generation, "Sidecar shutting down").await;
+        }
         Ok(())
-    }
-
-    async fn reset_process(&self, expected_generation: u64, reason: &str) {
-        self.embed_epoch.fetch_add(1, Ordering::Relaxed);
-        let removed = {
-            let mut guard = self.active.lock().await;
-            if guard
-                .as_ref()
-                .is_some_and(|p| p.generation == expected_generation)
-            {
-                guard.take()
-            } else {
-                None
-            }
-        };
-        {
-            let mut pending_guard = self.pending.lock().await;
-            let matching_ids: Vec<u64> = pending_guard
-                .iter()
-                .filter(|(_, e)| e.generation == expected_generation)
-                .map(|(&id, _)| id)
-                .collect();
-            for pid in matching_ids {
-                if let Some(entry) = pending_guard.remove(&pid) {
-                    let _ = entry.tx.send(Err(AppError::sidecar_unavailable(reason)));
-                }
-            }
-        }
-        if let Some(mut proc) = removed {
-            drop(proc.stdin);
-            if tokio::time::timeout(Duration::from_millis(300), proc.child.wait())
-                .await
-                .is_err()
-            {
-                let _ = proc.child.kill().await;
-            }
-        }
     }
 
     fn spawn_locked(&self) -> AppResult<SidecarProcess> {
@@ -694,9 +595,8 @@ impl SidecarManager {
         })?;
 
         let generation = self.next_gen.fetch_add(1, Ordering::Relaxed);
-        self.embed_epoch.fetch_add(1, Ordering::Relaxed);
-        let active = Arc::clone(&self.active);
-        let pending = Arc::clone(&self.pending);
+        // Reader tasks must not keep the manager (and its child) alive.
+        let state = Arc::downgrade(&self.state);
 
         tokio::spawn(async move {
             let mut lines = BufReader::new(stderr).lines();
@@ -728,7 +628,9 @@ impl SidecarManager {
                         match serde_json::from_str::<RpcResponse>(trimmed) {
                             Ok(msg) => {
                                 if let Some(id) = msg.id.as_ref().and_then(parse_rpc_id) {
-                                    let entry = pending.lock().await.remove(&id);
+                                    let entry = state.upgrade().and_then(|state| {
+                                        state.lock().current(generation)?.pending.remove(&id)
+                                    });
                                     if let Some(entry) = entry {
                                         if let Some(err) = msg.error {
                                             let app_err = map_rpc_error(&entry.method, err);
@@ -744,22 +646,14 @@ impl SidecarManager {
                                 {
                                     match serde_json::from_value::<SidecarProgress>(params) {
                                         Ok(progress) => {
-                                            let (progress_tx, activity) = {
-                                                let guard = pending.lock().await;
-                                                if let Some(entry) = guard.get(&progress.id) {
-                                                    (
-                                                        entry.progress_tx.clone(),
-                                                        Some(Arc::clone(&entry.activity)),
-                                                    )
-                                                } else {
-                                                    (None, None)
+                                            if let Some(state) = state.upgrade()
+                                                && let Some(process) = state.lock().current(generation)
+                                                && let Some(entry) = process.pending.get(&progress.id)
+                                            {
+                                                entry.activity.notify_one();
+                                                if let Some(tx) = &entry.progress_tx {
+                                                    let _ = tx.send(progress);
                                                 }
-                                            };
-                                            if let Some(act) = activity {
-                                                act.notify_one();
-                                            }
-                                            if let Some(ptx) = progress_tx {
-                                                let _ = ptx.send(progress);
                                             }
                                         }
                                         Err(err) => {
@@ -784,31 +678,20 @@ impl SidecarManager {
                 }
             }
 
-            {
-                let mut guard = active.lock().await;
-                if guard.as_ref().is_some_and(|p| p.generation == generation) {
-                    *guard = None;
-                }
-            }
-            let mut pending_guard = pending.lock().await;
-            let matching_ids: Vec<u64> = pending_guard
-                .iter()
-                .filter(|(_, e)| e.generation == generation)
-                .map(|(&id, _)| id)
-                .collect();
-            for pid in matching_ids {
-                if let Some(entry) = pending_guard.remove(&pid) {
-                    let _ = entry.tx.send(Err(AppError::sidecar_unavailable(
-                        "Sidecar process exited unexpectedly",
-                    )));
+            if let Some(state) = state.upgrade() {
+                let mut slot = state.lock();
+                if slot.current(generation).is_some() {
+                    slot.detach("Sidecar process exited unexpectedly");
                 }
             }
         });
 
         Ok(SidecarProcess {
             generation,
-            stdin,
+            stdin: Arc::new(Mutex::new(stdin)),
             child,
+            pending: HashMap::new(),
+            retire_when_idle: false,
             #[cfg(windows)]
             _job: job,
         })
@@ -875,15 +758,6 @@ impl SidecarManager {
     }
 }
 
-impl Drop for SidecarManager {
-    fn drop(&mut self) {
-        if let Ok(mut guard) = self.active.try_lock()
-            && let Some(mut proc) = guard.take()
-        {
-            let _ = proc.child.start_kill();
-        }
-    }
-}
 
 impl SidecarClient for SidecarManager {
     fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
@@ -932,9 +806,12 @@ impl SidecarClient for SidecarManager {
     }
 
     fn embed_cache_epoch(&self) -> u64 {
-        self.embed_epoch.load(Ordering::Relaxed)
+        self.state.lock().embed_epoch
     }
 }
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {
@@ -951,7 +828,7 @@ mod tests {
         }
     }
 
-    fn python_script_command(script: &str) -> Command {
+    pub(super) fn python_script_command(script: &str) -> Command {
         let mut cmd = Command::new(python_executable());
         cmd.arg("-u").arg("-c").arg(script);
         cmd

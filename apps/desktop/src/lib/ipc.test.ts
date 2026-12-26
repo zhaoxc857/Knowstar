@@ -197,6 +197,9 @@ describe("M1 IPC contract & PDF/error helpers", () => {
     expect(enResult.current({ code: "file_not_found", message: "/missing.pdf" })).toBe(
       "File not found: /missing.pdf",
     );
+    expect(enResult.current({ code: "export_failed", message: "Invalid input" })).toBe(
+      "Export failed: Invalid input",
+    );
 
     await act(async () => {
       await i18n.changeLanguage("zh-CN");

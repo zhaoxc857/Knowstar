@@ -71,7 +71,7 @@ function defaultSnapshotFilename(): string {
   const y = d.getFullYear();
   const m = String(d.getMonth() + 1).padStart(2, "0");
   const day = String(d.getDate()).padStart(2, "0");
-  return `knowstar-backup-${y}${m}${day}.ksbackup`;
+  return `knowstar-backup-v2-${y}${m}${day}.ksbackup`;
 }
 
 function ManifestSummaryBox({
