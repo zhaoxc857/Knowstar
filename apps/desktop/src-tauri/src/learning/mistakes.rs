@@ -12,6 +12,7 @@ use uuid::Uuid;
 use crate::db::now_millis;
 use crate::error::{AppError, AppResult};
 use crate::export::{ExportFormat, ExportResult, docx, html, markdown, pdf};
+use crate::learning::mastery::MATERIAL_KP_IDS_SQL;
 #[cfg(test)]
 use crate::learning::practice::{QuestionView, question_get};
 use crate::llm::vision_bridge::analyze_mistake_image_with_sidecar;
@@ -152,6 +153,13 @@ pub struct MistakeListFilter {
 
 const MISTAKES_BATCH_SIZE: usize = 200;
 
+// Bind the selector's file ID to an existing numbered parameter, preserving
+// the positions of any anonymous placeholders that follow in batch queries.
+fn material_kp_filter(index: usize) -> String {
+    let ids = MATERIAL_KP_IDS_SQL.replace('?', &format!("?{index}"));
+    format!("(?{index} IS NULL OR kp.id IN ({ids}))")
+}
+
 // Bind the optional file scope once (?1) before the batch's anonymous placeholders.
 fn scoped_batch_params<'a>(
     material_id: Option<&'a str>,
@@ -230,6 +238,7 @@ fn load_mistake_kp_ids(
     raw: &[RawMistakeRow],
     material_id: Option<&str>,
 ) -> AppResult<HashMap<String, Vec<String>>> {
+    let kp_filter = material_kp_filter(1);
     let mut question_ids: Vec<String> = Vec::new();
     let mut seen_q = HashSet::new();
     for r in raw {
@@ -248,7 +257,7 @@ fn load_mistake_kp_ids(
              FROM question_kp qk
              JOIN knowledge_point kp ON kp.id = qk.kp_id
              LEFT JOIN material km ON km.id = kp.material_id
-             WHERE (?1 IS NULL OR kp.material_id = ?1)
+             WHERE {kp_filter}
                AND qk.question_id IN ({placeholders})
                AND kp.deleted_at IS NULL
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
@@ -285,14 +294,14 @@ fn load_mistake_kp_ids(
              FROM knowledge_point kp
              JOIN course c ON c.id = kp.course_id
              LEFT JOIN material km ON km.id = kp.material_id
-             WHERE kp.id IN ({placeholders})
+             WHERE {kp_filter}
+               AND kp.id IN ({placeholders})
                AND kp.deleted_at IS NULL
                AND c.deleted_at IS NULL
                AND (kp.material_id IS NULL OR km.deleted_at IS NULL)"
         );
-        let bind: Vec<SqlValue> = batch.iter().cloned().map(SqlValue::Text).collect();
         let mut stmt = conn.prepare(&sql)?;
-        let rows = stmt.query_map(params_from_iter(bind), |r| r.get::<_, String>(0))?;
+        let rows = stmt.query_map(scoped_batch_params(material_id, batch), |r| r.get::<_, String>(0))?;
         for row in rows {
             active_direct_kps.insert(row?);
         }
@@ -333,6 +342,7 @@ fn hydrate_mistake_views(
     for row in raw {
         let variant_question_ids = variants_map.remove(&row.id).unwrap_or_default();
         let kp_ids = kps_map.remove(&row.id).unwrap_or_default();
+        let show_kp = row.kp_id.as_ref().is_some_and(|id| kp_ids.contains(id));
         let variant_count = variant_question_ids.len() as i64;
         let normalized_type = normalize_error_type(&row.error_type)
             .unwrap_or("knowledge_gap")
@@ -342,9 +352,9 @@ fn hydrate_mistake_views(
             course_id: row.course_id,
             question_id: row.question_id,
             attempt_id: row.attempt_id,
-            kp_id: row.kp_id,
+            kp_id: if show_kp { row.kp_id } else { None },
             kp_ids,
-            kp_title: row.kp_title,
+            kp_title: if show_kp { row.kp_title } else { None },
             status: row.status,
             error_type: normalized_type,
             error_reason: row.error_reason,
@@ -578,7 +588,7 @@ fn load_mistakes(
                 m.status, m.error_type, m.error_reason, m.diagnosis,
                 m.flawed_rule, m.invariant_rule, m.verified_by_attempt_id,
                 m.source_image_path, m.stem, m.notes, q.answer_key, q.explanation,
-                m.created_at, m.updated_at, kp.material_id
+                m.created_at, m.updated_at
          {scope}
          ORDER BY m.updated_at DESC, m.created_at DESC, m.id DESC"
     );
@@ -586,15 +596,13 @@ fn load_mistakes(
     let mut stmt = conn.prepare(&sql)?;
     let raw = stmt
         .query_map(params_from_iter(bind), |r| {
-            let show_kp =
-                material_id.is_none() || r.get::<_, Option<String>>(20)?.as_deref() == material_id;
             Ok(RawMistakeRow {
                 id: r.get(0)?,
                 course_id: r.get(1)?,
                 question_id: r.get(2)?,
                 attempt_id: r.get(3)?,
-                kp_id: if show_kp { r.get(4)? } else { None },
-                kp_title: if show_kp { r.get(5)? } else { None },
+                kp_id: r.get(4)?,
+                kp_title: r.get(5)?,
                 status: r.get(6)?,
                 error_type: r.get(7)?,
                 error_reason: r.get(8)?,
@@ -692,14 +700,15 @@ fn validate_photo_scope(
         }
     }
     if let Some(kid) = kp_id {
+        let kp_filter = material_kp_filter(3);
         let belongs: bool = conn.query_row(
-            "SELECT EXISTS(
+            &format!("SELECT EXISTS(
                 SELECT 1 FROM knowledge_point kp
                 LEFT JOIN material km ON km.id = kp.material_id
                 WHERE kp.id = ?1 AND kp.course_id = ?2 AND kp.deleted_at IS NULL
                   AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
-                  AND (?3 IS NULL OR kp.material_id = ?3)
-            )",
+                  AND {kp_filter}
+            )"),
             params![kid, course_id, material_id],
             |r| r.get(0),
         )?;
@@ -926,16 +935,17 @@ pub(crate) async fn mistake_create_from_image_scoped(
         let resolved_kp_id = if explicit_kp.is_some() {
             explicit_kp
         } else if let Some(ref title) = suggested_kp_title {
+            let kp_filter = material_kp_filter(3);
             tx.query_row(
-                "SELECT kp.id
+                &format!("SELECT kp.id
                  FROM knowledge_point kp
                  LEFT JOIN material km ON km.id = kp.material_id
                  WHERE kp.course_id = ?1
                    AND kp.deleted_at IS NULL
                    AND (kp.material_id IS NULL OR km.deleted_at IS NULL)
                    AND LOWER(TRIM(kp.title)) = LOWER(TRIM(?2))
-                   AND (?3 IS NULL OR kp.material_id = ?3)
-                 LIMIT 1",
+                   AND {kp_filter}
+                 LIMIT 1"),
                 params![&course_id, title, material_id],
                 |r| r.get::<_, String>(0),
             )
@@ -1777,6 +1787,48 @@ mod tests {
     use crate::materials::course_create;
     use crate::secrets::MemoryStore;
     use crate::sidecar::SidecarManager;
+
+    #[test]
+    fn photo_scope_keeps_chunk_linked_topics_and_rejects_other_files() {
+        let conn = crate::db::open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO course (id, title, created_at, updated_at) VALUES ('c', 'Course', 1, 1);
+             INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+                 VALUES ('a', 'c', 'pdf', 'A', 'a.pdf', 'sha_a', 'ready', 1, 1),
+                        ('b', 'c', 'pdf', 'B', 'b.pdf', 'sha_b', 'ready', 1, 1);
+             INSERT INTO section (id, material_id, ord, level, title, page_start, page_end)
+                 VALUES ('sec', 'a', 0, 1, 'Limits', 1, 1);
+             INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+                 VALUES ('ch', 'sec', 'a', 0, 'Limits', 1, 1, 1);
+             INSERT INTO knowledge_point (id, course_id, material_id, title, created_at, updated_at)
+                 VALUES ('old', 'c', NULL, 'Limits', 1, 1),
+                        ('other', 'c', 'b', 'Limits', 1, 1),
+                        ('orphan', 'c', NULL, 'Unrelated', 1, 1);
+             INSERT INTO knowledge_point_chunk (kp_id, chunk_id)
+                 VALUES ('old', 'ch'), ('other', 'ch');
+             INSERT INTO question (id, course_id, material_id, kind, difficulty, stem, options_json, answer_key, created_at, updated_at)
+                 VALUES ('q', 'c', 'a', 'short_answer', 'basic', 'Question', '[]', '', 1, 1);
+             INSERT INTO question_kp (question_id, kp_id, weight)
+                 VALUES ('q', 'old', 1), ('q', 'other', 1), ('q', 'orphan', 1);
+             INSERT INTO mistake (id, course_id, question_id, kp_id, status, error_type, stem, created_at, updated_at)
+                 VALUES ('photo', 'c', 'q', 'old', 'open', 'knowledge_gap', 'Question', 1, 1);",
+        )
+        .unwrap();
+        validate_photo_scope(&conn, "c", Some("a"), Some("old")).unwrap();
+        validate_photo_scope(&conn, "c", None, Some("orphan")).unwrap();
+        for (file, kp) in [("a", "other"), ("a", "orphan"), ("b", "old")] {
+            let err = validate_photo_scope(&conn, "c", Some(file), Some(kp)).unwrap_err();
+            assert_eq!(err.code, "invalid_input");
+        }
+        let view = mistake_get_scoped(&conn, "photo", Some("a")).unwrap();
+        assert_eq!(view.kp_id.as_deref(), Some("old"));
+        assert_eq!(view.kp_title.as_deref(), Some("Limits"));
+        assert_eq!(view.kp_ids, ["old"]);
+        conn.execute("DELETE FROM knowledge_point_chunk WHERE kp_id = 'old'", []).unwrap();
+        assert!(validate_photo_scope(&conn, "c", Some("a"), Some("old")).is_err());
+        let view = mistake_get_scoped(&conn, "photo", Some("a")).unwrap();
+        assert!(view.kp_id.is_none() && view.kp_title.is_none() && view.kp_ids.is_empty());
+    }
 
     #[test]
     fn unresolved_count_excludes_resolved_and_deleted_and_respects_status() {

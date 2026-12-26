@@ -3,6 +3,7 @@ use serde::Serialize;
 
 use crate::db::now_millis;
 use crate::error::AppResult;
+use crate::learning::review::ACTIVE_CARD_MATERIAL_SQL;
 use crate::materials::{Material, MaterialKind, ParseStatus};
 use crate::tasks::ArtifactSummary;
 
@@ -63,7 +64,7 @@ pub fn home_dashboard_summary_at(
         active_tasks_count,
         due_review_cards_count,
     ): (i64, i64, i64, i64, i64, i64, i64, i64) = conn.query_row(
-        "SELECT
+        &format!("SELECT
             (SELECT COUNT(*)
              FROM course c
              WHERE c.deleted_at IS NULL AND c.is_implicit = 0),
@@ -106,8 +107,9 @@ pub fn home_dashboard_summary_at(
              WHERE rc.deleted_at IS NULL
                AND c.deleted_at IS NULL
                AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
+               AND {ACTIVE_CARD_MATERIAL_SQL}
                AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
-               AND rc.due_at <= ?1)",
+               AND rc.due_at <= ?1)"),
         [now_ms],
         |r| {
             Ok((
@@ -302,6 +304,32 @@ mod tests {
 
     use super::*;
     use crate::db::open_memory;
+
+    #[test]
+    fn home_due_count_matches_review_queue_after_material_deletion() {
+        use crate::learning::review_due_cards;
+        use crate::materials::material_delete;
+
+        let mut conn = open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO course (id, title, created_at, updated_at) VALUES ('c', 'Notes', 1, 1);
+             INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+                 VALUES ('a', 'c', 'pdf', 'A', 'a.pdf', 'sha_a', 'ready', 1, 1);
+             INSERT INTO flashcard (id, course_id, material_id, front, back, created_at, updated_at)
+                 VALUES ('direct', 'c', 'a', 'A', 'Answer', 1, 1),
+                        ('legacy', 'c', NULL, 'B', 'Answer', 1, 1);
+             INSERT INTO review_card (id, course_id, flashcard_id, front, back, due_at, created_at, updated_at)
+                 SELECT id, course_id, id, front, back, 1, 1, 1 FROM flashcard;",
+        )
+        .unwrap();
+        assert_eq!(home_dashboard_summary_at(&conn, 1, Some(0)).unwrap().due_review_cards_count, 2);
+        material_delete(&mut conn, "a").unwrap();
+        let due = review_due_cards(&conn, None, None, None, None).unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].id, "legacy");
+        let summary = home_dashboard_summary_at(&conn, 1, Some(0)).unwrap();
+        assert_eq!(summary.due_review_cards_count, 1);
+    }
 
     #[test]
     fn home_dashboard_summary_counts_accurately_and_excludes_soft_deleted_rows() {

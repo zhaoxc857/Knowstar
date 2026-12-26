@@ -261,6 +261,112 @@ async fn review_material_anki_exports_only_cards_from_the_selected_file() {
 }
 
 #[tokio::test]
+async fn plan_scoped_review_and_anki_respect_explicit_card_material() {
+    use crate::learning::review::{flashcards_list_scoped, review_due_cards_scoped};
+    use crate::learning::{CreateFlashcardInput, create_flashcard};
+
+    let dir = tempdir().unwrap();
+    let mut conn = open_db(&dir.path().join("plan_cards.db")).unwrap();
+    let (course, material, _, _, _) = seed_course_with_kps_and_chunks(&conn);
+    conn.execute(
+        "INSERT INTO material (id, course_id, kind, title, file_path, sha256, parse_status, created_at, updated_at)
+         VALUES ('other', ?1, 'pdf', 'CalcNotes.pdf', 'other.pdf', 'other_sha', 'ready', 1, 1)",
+        [&course],
+    )
+    .unwrap();
+    let plan = plan_upsert(
+        &mut conn,
+        StudyPlanInput {
+            id: None,
+            title: "One file".into(),
+            goal: None,
+            deadline: None,
+            course_id: Some(course.clone()),
+            material_ids: vec![material.clone()],
+        },
+    )
+    .unwrap();
+    for (file, front) in [
+        (Some(material.as_str()), "Selected"),
+        (Some("other"), "Excluded"),
+        (None, "Standalone"),
+    ] {
+        create_flashcard(
+            &mut conn,
+            CreateFlashcardInput {
+                course_id: Some(course.clone()),
+                material_id: file.map(str::to_owned),
+                plan_id: None,
+                kp_id: None,
+                front: front.into(),
+                back: "Answer".into(),
+                tags: None,
+            },
+        )
+        .unwrap();
+    }
+    // Legacy generated cards had only a task link. The task can disagree
+    // with the topic, or point to a section with a course-wide topic.
+    conn.execute_batch(
+        "INSERT INTO section (id, material_id, ord, level, title, page_start, page_end)
+             VALUES ('other_sec', 'other', 0, 1, 'Limits', 1, 1);
+         INSERT INTO task (id, kind, scope_kind, scope_id, status, created_at, updated_at)
+             VALUES ('task_b', 'skill', 'material', 'other', 'completed', 1, 1),
+                    ('section_b', 'skill', 'section', 'other_sec', 'completed', 1, 1),
+                    ('section_a', 'skill', 'section', 'sec_calc_1', 'completed', 1, 1);
+         UPDATE knowledge_point SET material_id = NULL WHERE id = 'kp_deriv';",
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO flashcard (id, course_id, kp_id, source_task_id, front, back, created_at, updated_at)
+             VALUES ('b1', ?1, NULL, 'task_b', 'Excluded task', 'Answer', 1, 1),
+                    ('b2', ?1, 'kp_deriv', 'section_b', 'Excluded section', 'Answer', 1, 1),
+                    ('b3', ?1, 'kp_limits', 'task_b', 'Excluded topic', 'Answer', 1, 1),
+                    ('a1', ?1, NULL, 'section_a', 'Chapter', 'Answer', 1, 1)",
+        [&course],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO review_card (id, course_id, flashcard_id, front, back, due_at, created_at, updated_at)
+         SELECT id, course_id, id, front, back, 1, 1, 1 FROM flashcard WHERE source_task_id IS NOT NULL",
+        [],
+    )
+    .unwrap();
+    let pid = Some(plan.id.as_str());
+    let cards = flashcards_list(&conn, None, pid).unwrap();
+    let due = review_due_cards(&conn, None, pid, None, None).unwrap();
+    assert_eq!(cards.len(), 3);
+    assert_eq!(due.len(), 3);
+    for front in ["Selected", "Standalone", "Chapter"] {
+        assert!(cards.iter().any(|card| card.front == front));
+        assert!(due.iter().any(|card| card.front == front));
+    }
+    let excluded = Some("other");
+    assert!(
+        flashcards_list_scoped(&conn, Some(&course), pid, excluded)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        review_due_cards_scoped(&conn, Some(&course), pid, excluded, None, None)
+            .unwrap()
+            .is_empty()
+    );
+
+    let state = build_state_with_sidecar(conn, dir.path(), Arc::new(M3bMockSidecar));
+    let csv = dir.path().join("plan.csv");
+    let req: ExportAnkiRequest = serde_json::from_value(serde_json::json!({
+        "planId": plan.id, "format": "csv", "outputPath": csv
+    }))
+    .unwrap();
+    let exported = export_anki(&state, req).await.unwrap();
+    assert_eq!(exported.card_count, 3);
+    let text = std::fs::read_to_string(csv).unwrap();
+    assert!(text.contains("Selected") && text.contains("Standalone") && text.contains("Chapter"));
+    assert!(!text.contains("Excluded"));
+}
+
+#[tokio::test]
 async fn photo_ocr_vision_bridge_and_ocr_only_fallback_work_safely() {
     use crate::learning::mistakes::mistake_create_from_image_scoped;
 

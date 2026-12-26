@@ -435,20 +435,66 @@ fn to_review_card_view(raw: RawReviewCard, fsrs: &FSRS, now_ms: i64) -> ReviewCa
     }
 }
 
-const ACTIVE_MANUAL_CARD: &str = "(fc.material_id IS NULL OR EXISTS (
+pub(crate) const ACTIVE_CARD_MATERIAL_SQL: &str = "(fc.material_id IS NULL OR EXISTS (
     SELECT 1 FROM material m
     WHERE m.id = fc.material_id AND m.course_id = c.id AND m.deleted_at IS NULL
 ))";
 
+// v16 cards may have no direct file link. A task's source file takes
+// precedence over a shared topic, including when the topic was later removed.
+const CARD_SOURCE_MATERIAL_SQL: &str = "CASE
+    WHEN fc.material_id IS NOT NULL THEN fc.material_id
+    WHEN src.scope_kind = 'material' THEN src.scope_id
+    WHEN src.scope_kind = 'section' THEN (SELECT material_id FROM section WHERE id = src.scope_id)
+    ELSE kp_raw.material_id
+END";
+
 /// Shared by the due queue, card count and Anki export. Explicit source beats a
 /// possibly ambiguous topic. Never infer a document from its title or course.
-pub(crate) fn apply_card_material_scope(
+pub(crate) fn apply_card_scope(
+    course_id: Option<&str>,
+    plan_id: Option<&str>,
     material_id: Option<&str>,
     clauses: &mut Vec<String>,
     bind: &mut Vec<SqlValue>,
 ) {
+    if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
+        bind.push(SqlValue::Text(cid.to_string()));
+        clauses.push(format!("c.id = ?{}", bind.len()));
+    }
+    if let Some(pid) = plan_id.map(str::trim).filter(|s| !s.is_empty()) {
+        bind.push(SqlValue::Text(pid.to_string()));
+        let idx = bind.len();
+        // Keep historical assignments for plan membership. A deleted topic
+        // must not turn its card into an unassigned card in every plan.
+        clauses.push(format!(
+            "EXISTS (
+                SELECT 1 FROM study_plan sp
+                LEFT JOIN task src ON src.id = fc.source_task_id
+                WHERE sp.id = ?{idx} AND sp.deleted_at IS NULL
+                  AND (fc.id IS NULL OR fc.course_id = c.id)
+                  AND (
+                      EXISTS (
+                          SELECT 1 FROM plan_material pm
+                          JOIN material m ON m.id = pm.material_id
+                          WHERE pm.plan_id = sp.id AND m.id = {CARD_SOURCE_MATERIAL_SQL}
+                            AND m.course_id = c.id AND m.deleted_at IS NULL
+                      )
+                      OR (
+                          ({CARD_SOURCE_MATERIAL_SQL} IS NULL
+                           OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id = sp.id))
+                          AND (sp.course_id = c.id OR EXISTS (
+                              SELECT 1 FROM plan_material pm
+                              JOIN material m ON m.id = pm.material_id
+                              WHERE pm.plan_id = sp.id AND m.course_id = c.id AND m.deleted_at IS NULL
+                          ))
+                      )
+                  )
+            )"
+        ));
+    }
     let Some(mid) = material_id else {
-        clauses.push(ACTIVE_MANUAL_CARD.to_string());
+        clauses.push(ACTIVE_CARD_MATERIAL_SQL.to_string());
         return;
     };
     bind.push(SqlValue::Text(mid.trim().to_string()));
@@ -459,14 +505,13 @@ pub(crate) fn apply_card_material_scope(
             LEFT JOIN task src ON src.id = fc.source_task_id
             WHERE m.id = ?{idx} AND m.course_id = c.id AND m.deleted_at IS NULL
               AND (fc.id IS NULL OR fc.course_id = c.id)
-              AND m.id = CASE
-                  WHEN fc.material_id IS NOT NULL THEN fc.material_id
-                  WHEN src.scope_kind = 'material' AND src.deleted_at IS NULL THEN src.scope_id
-                  WHEN src.scope_kind = 'section' AND src.deleted_at IS NULL
-                      THEN (SELECT material_id FROM section WHERE id = src.scope_id)
-                  WHEN src.deleted_at IS NULL AND kp_raw.deleted_at IS NULL AND kp_raw.course_id = c.id
-                      THEN kp_raw.material_id
-              END
+              AND m.id = {CARD_SOURCE_MATERIAL_SQL}
+              AND (fc.material_id IS NOT NULL OR (
+                  src.deleted_at IS NULL AND (
+                      src.scope_kind IN ('material', 'section')
+                      OR (kp_raw.deleted_at IS NULL AND kp_raw.course_id = c.id)
+                  )
+              ))
         )"
     ));
 }
@@ -503,49 +548,15 @@ pub(crate) fn review_due_cards_scoped(
         "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
     ];
     let mut bind: Vec<SqlValue> = Vec::new();
-    apply_card_material_scope(material_id, &mut clauses, &mut bind);
-    let mut idx = bind.len() + 1;
+    apply_card_scope(course_id, plan_id, material_id, &mut clauses, &mut bind);
 
     if !show_all {
-        clauses.push(format!("rc.due_at <= ?{idx}"));
         bind.push(SqlValue::Integer(now));
-        idx += 1;
-    }
-
-    if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push(format!("rc.course_id = ?{idx}"));
-        bind.push(SqlValue::Text(cid.to_string()));
-        idx += 1;
-    }
-
-    if let Some(pid) = plan_id.map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push(format!(
-            "(
-                kp_raw.material_id IN (
-                    SELECT pm0.material_id
-                    FROM plan_material pm0
-                    JOIN material m0 ON m0.id = pm0.material_id
-                    WHERE pm0.plan_id = ?{idx} AND m0.deleted_at IS NULL
-                )
-                OR (
-                    (kp_raw.material_id IS NULL OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id = ?{idx}))
-                    AND (
-                        rc.course_id = (SELECT course_id FROM study_plan WHERE id = ?{idx} AND deleted_at IS NULL)
-                        OR rc.course_id IN (
-                            SELECT DISTINCT m2.course_id
-                            FROM plan_material pm2
-                            JOIN material m2 ON m2.id = pm2.material_id
-                            WHERE pm2.plan_id = ?{idx} AND m2.deleted_at IS NULL
-                        )
-                    )
-                )
-            )"
-        ));
-        bind.push(SqlValue::Text(pid.to_string()));
-        idx += 1;
+        clauses.push(format!("rc.due_at <= ?{}", bind.len()));
     }
 
     bind.push(SqlValue::Integer(cap));
+    let idx = bind.len();
 
     let sql = format!(
         "SELECT rc.id, rc.course_id, rc.flashcard_id, kp.id, kp.title,
@@ -617,7 +628,7 @@ fn load_review_card_raw(conn: &Connection, card_id: &str) -> AppResult<RawReview
                AND rc.deleted_at IS NULL
                AND c.deleted_at IS NULL
                AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
-               AND {ACTIVE_MANUAL_CARD}
+               AND {ACTIVE_CARD_MATERIAL_SQL}
                AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)"),
             [trimmed],
             |r| {
@@ -789,40 +800,7 @@ pub(crate) fn flashcards_list_scoped(
         "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
     ];
     let mut bind: Vec<SqlValue> = Vec::new();
-    apply_card_material_scope(material_id, &mut clauses, &mut bind);
-    let mut idx = bind.len() + 1;
-
-    if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push(format!("fc.course_id = ?{idx}"));
-        bind.push(SqlValue::Text(cid.to_string()));
-        idx += 1;
-    }
-
-    if let Some(pid) = plan_id.map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push(format!(
-            "(
-                kp_raw.material_id IN (
-                    SELECT pm0.material_id
-                    FROM plan_material pm0
-                    JOIN material m0 ON m0.id = pm0.material_id
-                    WHERE pm0.plan_id = ?{idx} AND m0.deleted_at IS NULL
-                )
-                OR (
-                    (kp_raw.material_id IS NULL OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id = ?{idx}))
-                    AND (
-                        fc.course_id = (SELECT course_id FROM study_plan WHERE id = ?{idx} AND deleted_at IS NULL)
-                        OR fc.course_id IN (
-                            SELECT DISTINCT m2.course_id
-                            FROM plan_material pm2
-                            JOIN material m2 ON m2.id = pm2.material_id
-                            WHERE pm2.plan_id = ?{idx} AND m2.deleted_at IS NULL
-                        )
-                    )
-                )
-            )"
-        ));
-        bind.push(SqlValue::Text(pid.to_string()));
-    }
+    apply_card_scope(course_id, plan_id, material_id, &mut clauses, &mut bind);
 
     let sql = format!(
         "SELECT fc.id, fc.course_id, kp.id, kp.title, fc.front, fc.back,

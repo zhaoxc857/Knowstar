@@ -1513,55 +1513,13 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
             "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
         ];
         let mut bind: Vec<SqlValue> = Vec::new();
-        crate::learning::review::apply_card_material_scope(
+        crate::learning::review::apply_card_scope(
+            req.course_id.as_deref(),
+            req.plan_id.as_deref(),
             req.material_id.as_deref(),
             &mut clauses,
             &mut bind,
         );
-        let mut idx = bind.len() + 1;
-
-        if let Some(cid) = req
-            .course_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            clauses.push(format!("fc.course_id = ?{idx}"));
-            bind.push(SqlValue::Text(cid.to_string()));
-            idx += 1;
-        }
-
-        if let Some(pid) = req
-            .plan_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            clauses.push(format!(
-                "(
-                    kp_raw.material_id IN (
-                        SELECT pm0.material_id
-                        FROM plan_material pm0
-                        JOIN material m0 ON m0.id = pm0.material_id
-                        WHERE pm0.plan_id = ?{idx} AND m0.deleted_at IS NULL
-                    )
-                    OR (
-                        (kp_raw.material_id IS NULL OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id = ?{idx}))
-                        AND (
-                            fc.course_id = (SELECT course_id FROM study_plan WHERE id = ?{idx} AND deleted_at IS NULL)
-                            OR fc.course_id IN (
-                                SELECT DISTINCT m2.course_id
-                                FROM plan_material pm2
-                                JOIN material m2 ON m2.id = pm2.material_id
-                                WHERE pm2.plan_id = ?{idx} AND m2.deleted_at IS NULL
-                            )
-                        )
-                    )
-                )"
-            ));
-            bind.push(SqlValue::Text(pid.to_string()));
-            idx += 1;
-        }
 
         if let Some(kid) = req
             .kp_id
@@ -1569,8 +1527,8 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
             .map(str::trim)
             .filter(|s| !s.is_empty())
         {
-            clauses.push(format!("(kp.id IS NOT NULL AND fc.kp_id = ?{idx})"));
             bind.push(SqlValue::Text(kid.to_string()));
+            clauses.push(format!("(kp.id IS NOT NULL AND fc.kp_id = ?{})", bind.len()));
         }
 
         let sql = format!(
