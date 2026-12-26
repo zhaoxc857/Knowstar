@@ -122,6 +122,11 @@ describe("BackupSyncSettings", () => {
     fireEvent.click(screen.getByTestId("backup-export-btn"));
 
     await waitFor(() => expect(exportCalls).toHaveLength(1));
+    // Keep the v1 default filename available for rollback on the same day.
+    expect(save).toHaveBeenCalledWith(
+      expect.objectContaining({ defaultPath: expect.stringMatching(/^knowstar-backup-v2-\d{8}\.ksbackup$/) }),
+    );
+    expect(screen.getByText(/v2.*0\.7\.0/)).toBeVisible();
     expect(exportCalls[0]).toEqual({
       outputPath: "C:\\Backups\\my-workspace.ksbackup",
       password: "pass-one",

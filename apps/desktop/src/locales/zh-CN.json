@@ -1149,7 +1149,7 @@
     },
     "backupSync": {
       "exportTitle": "加密本地快照（.ksbackup）",
-      "exportDesc": "通过 SQLite 在线热备份安全打包数据库、资料与错题本，并使用 PBKDF2-HMAC-SHA256 与 AES-256-GCM 进行端到端认证加密。",
+      "exportDesc": "数据库、资料和错题本将分块加密为 v2 快照，需用 KnowStar 0.7.0 或更高版本恢复。如需回退到旧版，请保留原来的 v1 快照。",
       "passphrase": "加密口令",
       "passphrasePlaceholder": "输入高强度加密口令…",
       "confirmPassphrase": "确认加密口令",
@@ -1164,7 +1164,7 @@
       "passphraseRequired": "请先输入加密口令。",
       "passphraseMismatch": "两次输入的加密口令不一致。",
       "inspectRestoreTitle": "校验与恢复快照",
-      "inspectRestoreDesc": "在不修改当前工作区的前提下先解密校验 .ksbackup 文件的 SHA-256 哈希与数据库架构版本，确认后再安全恢复。",
+      "inspectRestoreDesc": "支持 v1 和 v2 快照。先检查文件完整性和数据库版本，确认恢复后才会替换当前工作区。",
       "snapshotFile": "快照文件（.ksbackup）",
       "snapshotFilePlaceholder": "选择一个 .ksbackup 加密快照文件…",
       "browseFile": "浏览",

@@ -5,7 +5,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{Cursor, Read, Write};
+use std::io::{Cursor, Read, Seek, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
@@ -388,6 +388,19 @@ pub fn build_workspace_snapshot_zip(
     app_version: &str,
     include_wallpapers: bool,
 ) -> AppResult<(Vec<u8>, BackupManifest)> {
+    let mut cursor = Cursor::new(Vec::new());
+    let manifest =
+        write_workspace_snapshot_zip(conn, data_dir, app_version, include_wallpapers, &mut cursor)?;
+    Ok((cursor.into_inner(), manifest))
+}
+
+pub(super) fn write_workspace_snapshot_zip(
+    conn: &Connection,
+    data_dir: &Path,
+    app_version: &str,
+    include_wallpapers: bool,
+    output: impl Write + Seek,
+) -> AppResult<BackupManifest> {
     let device_id = get_or_create_device_id(conn)?;
     let schema_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
 
@@ -417,12 +430,11 @@ pub fn build_workspace_snapshot_zip(
     }
     check_export_limits(sources.len(), source_bytes, 0)?;
 
-    let mut cursor = Cursor::new(Vec::new());
     let mut manifest_files: Vec<BackupFileEntry> = Vec::with_capacity(sources.len());
     let mut total_bytes: u64 = 0;
 
     {
-        let mut zip = ZipWriter::new(&mut cursor);
+        let mut zip = ZipWriter::new(output);
         let options = SimpleFileOptions::default()
             .compression_method(CompressionMethod::Deflated)
             .last_modified_time(fixed_zip_mtime());
@@ -477,7 +489,7 @@ pub fn build_workspace_snapshot_zip(
         zip.finish()
             .map_err(|e| AppError::export_failed(format!("ZIP finish failed: {e}")))?;
 
-        Ok((cursor.into_inner(), manifest))
+        Ok(manifest)
     }
 }
 
@@ -491,10 +503,10 @@ fn is_forbidden_unix_mode(mode: u32) -> bool {
 }
 
 fn validate_and_inspect_zip_internal(
-    zip_bytes: &[u8],
+    input: impl Read + Seek,
     extract_root: Option<&Path>,
 ) -> AppResult<BackupManifest> {
-    let mut archive = ZipArchive::new(Cursor::new(zip_bytes))
+    let mut archive = ZipArchive::new(input)
         .map_err(|e| backup_corrupt(format!("Backup payload is not a valid ZIP archive: {e}")))?;
 
     if archive.len() > MAX_ARCHIVE_FILES {
@@ -702,7 +714,11 @@ fn validate_and_inspect_zip_internal(
 
 /// Validates and inspects a plaintext `.ksbackup` ZIP archive without mutating the workspace.
 pub fn inspect_snapshot_zip_bytes(zip_bytes: &[u8]) -> AppResult<BackupManifest> {
-    validate_and_inspect_zip_internal(zip_bytes, None)
+    inspect_snapshot_zip(Cursor::new(zip_bytes))
+}
+
+pub(super) fn inspect_snapshot_zip(input: impl Read + Seek) -> AppResult<BackupManifest> {
+    validate_and_inspect_zip_internal(input, None)
 }
 
 fn safe_join_under(root: &Path, rel_path: &str) -> AppResult<PathBuf> {
@@ -1017,7 +1033,7 @@ pub(crate) fn restore_workspace_from_zip_bytes_with_hook(
     preserve_kv_keys: &[&str],
     post_dir_swap_hook: PostDirSwapHook<'_>,
 ) -> AppResult<BackupRestoreResult> {
-    let staged = stage_workspace_restore(data_dir, zip_bytes)?;
+    let staged = stage_workspace_restore(data_dir, Cursor::new(zip_bytes))?;
     apply_staged_workspace_restore(
         writer_conn,
         data_dir,
@@ -1037,13 +1053,13 @@ pub(super) struct StagedWorkspaceRestore {
 /// operations. Dropping this value also cleans up rejected or timed-out restores.
 pub(super) fn stage_workspace_restore(
     data_dir: &Path,
-    zip_bytes: &[u8],
+    input: impl Read + Seek,
 ) -> AppResult<StagedWorkspaceRestore> {
     fs::create_dir_all(data_dir)?;
     let directory = tempfile::Builder::new()
         .prefix(".restore-staging-")
         .tempdir_in(data_dir)?;
-    let manifest = validate_and_inspect_zip_internal(zip_bytes, Some(directory.path()))?;
+    let manifest = validate_and_inspect_zip_internal(input, Some(directory.path()))?;
     verify_staged_sqlite_db(
         &directory.path().join("knowstar.db"),
         manifest.schema_version,
@@ -1237,6 +1253,13 @@ pub fn write_atomic_file(output_path: &Path, data: &[u8]) -> AppResult<u64> {
 
 fn write_limited_backup(output_path: &Path, data: &[u8], max_bytes: u64) -> AppResult<u64> {
     check_output_size(data.len() as u64, max_bytes)?;
+    write_atomic_backup(output_path, |file| Ok(file.write_all(data)?))
+}
+
+pub(super) fn write_atomic_backup(
+    output_path: &Path,
+    write: impl FnOnce(&mut File) -> AppResult<()>,
+) -> AppResult<u64> {
     if let Some(parent) = output_path.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -1247,11 +1270,13 @@ fn write_limited_backup(output_path: &Path, data: &[u8], max_bytes: u64) -> AppR
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| Path::new("."));
     let mut temp = NamedTempFile::new_in(parent_dir)?;
-    temp.write_all(data)?;
+    write(temp.as_file_mut())?;
+    let size = temp.as_file().metadata()?.len();
+    check_output_size(size, MAX_TOTAL_UNCOMPRESSED_BYTES)?;
     temp.as_file().sync_all()?;
     temp.persist(output_path)
         .map_err(|e| AppError::export_failed(format!("Failed to persist backup file: {e}")))?;
-    Ok(data.len() as u64)
+    Ok(size)
 }
 
 #[cfg(test)]
