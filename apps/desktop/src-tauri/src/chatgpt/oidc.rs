@@ -308,9 +308,9 @@ fn verify_id_token_at(
     validation.set_required_spec_claims(&["iss", "aud", "sub", "exp"]);
     validation.set_issuer(&[ISSUER]);
     validation.set_audience(&[client_id]);
+    // Check both time claims below against the same supplied clock and tolerance.
     validation.validate_exp = false;
     validation.validate_nbf = false;
-    validation.leeway = 0;
     let claims = decode::<Claims>(jwt, &key, &validation)
         .map_err(|_| login_error())?
         .claims;
@@ -978,38 +978,9 @@ O8eLoP4c271yNJUurhZZfr0=
     #[test]
     fn id_token_allows_small_clock_skew_on_exp_and_nbf_within_30s() {
         let keys = skew_test_keys();
-        let now = jsonwebtoken::get_current_timestamp();
-
-        // Expired by 10s (local clock 10s ahead of issuer) -> must pass within 30s tolerance.
-        let expired_10s = sign_offline_id_token(json!({
-            "iss": ISSUER,
-            "sub": "skew-subject",
-            "aud": CLIENT_ID,
-            "exp": now - 10,
-            "nonce": "sample-nonce",
-            "email": "skew@example.invalid",
-            "email_verified": true
-        }));
-        let claims_exp =
-            verify_id_token(&expired_10s, &keys, CLIENT_ID, Some("sample-nonce")).unwrap();
-        assert_eq!(claims_exp.sub, "skew-subject");
-
-        // Premature nbf by 10s (local clock 10s behind issuer) -> must pass within 30s tolerance.
-        let premature_10s = sign_offline_id_token(json!({
-            "iss": ISSUER,
-            "sub": "skew-subject",
-            "aud": CLIENT_ID,
-            "exp": now + 300,
-            "nbf": now + 10,
-            "nonce": "sample-nonce"
-        }));
-        let claims_nbf =
-            verify_id_token(&premature_10s, &keys, CLIENT_ID, Some("sample-nonce")).unwrap();
-        assert_eq!(claims_nbf.sub, "skew-subject");
-
-        // Fixed reference clock REF_NOW = 2_000_000_000 verifying inclusive +/-30s boundaries.
+        // Keep expectations independent of the implementation's tolerance constant.
         const REF_NOW: u64 = 2_000_000_000;
-        for delta_expired in [10_u64, ID_TOKEN_CLOCK_SKEW_SECS] {
+        for delta_expired in [10_u64, 30] {
             let tok = sign_offline_id_token(json!({
                 "iss": ISSUER,
                 "sub": "skew-subject",
@@ -1021,7 +992,7 @@ O8eLoP4c271yNJUurhZZfr0=
                 .expect("token within <=30s exp skew must pass");
             assert_eq!(ok.sub, "skew-subject");
         }
-        for delta_premature in [10_u64, ID_TOKEN_CLOCK_SKEW_SECS] {
+        for delta_premature in [10_u64, 30] {
             let tok = sign_offline_id_token(json!({
                 "iss": ISSUER,
                 "sub": "skew-subject",
@@ -1046,14 +1017,20 @@ O8eLoP4c271yNJUurhZZfr0=
             "iss": ISSUER,
             "sub": "skew-subject",
             "aud": CLIENT_ID,
-            "exp": REF_NOW - (ID_TOKEN_CLOCK_SKEW_SECS + 1),
+            "exp": REF_NOW - 31,
             "nonce": "sample-nonce"
         }));
         assert_eq!(
-            verify_id_token_at(&exact_31s_exp, &keys, CLIENT_ID, Some("sample-nonce"), REF_NOW)
-                .err()
-                .unwrap()
-                .code,
+            verify_id_token_at(
+                &exact_31s_exp,
+                &keys,
+                CLIENT_ID,
+                Some("sample-nonce"),
+                REF_NOW
+            )
+            .err()
+            .unwrap()
+            .code,
             "chatgpt_login"
         );
 
@@ -1062,47 +1039,20 @@ O8eLoP4c271yNJUurhZZfr0=
             "sub": "skew-subject",
             "aud": CLIENT_ID,
             "exp": REF_NOW + 300,
-            "nbf": REF_NOW + ID_TOKEN_CLOCK_SKEW_SECS + 1,
+            "nbf": REF_NOW + 31,
             "nonce": "sample-nonce"
         }));
         assert_eq!(
-            verify_id_token_at(&exact_31s_nbf, &keys, CLIENT_ID, Some("sample-nonce"), REF_NOW)
-                .err()
-                .unwrap()
-                .code,
-            "chatgpt_login"
-        );
-
-        // Expired by 31s -> rejected.
-        let expired_31s = sign_offline_id_token(json!({
-            "iss": ISSUER,
-            "sub": "skew-subject",
-            "aud": CLIENT_ID,
-            "exp": now - 31,
-            "nonce": "sample-nonce"
-        }));
-        assert_eq!(
-            verify_id_token(&expired_31s, &keys, CLIENT_ID, Some("sample-nonce"))
-                .err()
-                .unwrap()
-                .code,
-            "chatgpt_login"
-        );
-
-        // Premature nbf by 31s -> rejected.
-        let premature_31s = sign_offline_id_token(json!({
-            "iss": ISSUER,
-            "sub": "skew-subject",
-            "aud": CLIENT_ID,
-            "exp": now + 300,
-            "nbf": now + 31,
-            "nonce": "sample-nonce"
-        }));
-        assert_eq!(
-            verify_id_token(&premature_31s, &keys, CLIENT_ID, Some("sample-nonce"))
-                .err()
-                .unwrap()
-                .code,
+            verify_id_token_at(
+                &exact_31s_nbf,
+                &keys,
+                CLIENT_ID,
+                Some("sample-nonce"),
+                REF_NOW
+            )
+            .err()
+            .unwrap()
+            .code,
             "chatgpt_login"
         );
 
@@ -1151,8 +1101,6 @@ O8eLoP4c271yNJUurhZZfr0=
             "exp": now + 300,
             "nonce": "sample-nonce"
         }));
-        assert!(
-            verify_id_token(&multi_aud_ok_azp, &keys, CLIENT_ID, Some("sample-nonce")).is_ok()
-        );
+        assert!(verify_id_token(&multi_aud_ok_azp, &keys, CLIENT_ID, Some("sample-nonce")).is_ok());
     }
 }
