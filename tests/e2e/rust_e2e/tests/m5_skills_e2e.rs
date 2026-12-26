@@ -735,7 +735,11 @@ async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
         seed_community_skills(&conn).unwrap();
         let all = skill_list(&conn).unwrap();
         let community: Vec<_> = all.iter().filter(|s| s.source == "community").collect();
-        assert_eq!(community.len(), 12, "Expected 12 curated community skills");
+        assert_eq!(community.len(), 9, "Expected nine learning-edition community skills");
+        assert!(community.iter().all(|s| !matches!(
+            s.id.as_str(),
+            "community.literature-review" | "community.research-paper-writing" | "community.scientific-writing"
+        )));
         assert!(community.iter().all(|s| !s.enabled));
         assert!(community.iter().all(|s| s.attribution.is_some()));
 
