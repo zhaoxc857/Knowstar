@@ -39,7 +39,11 @@ const VALID_UPDATE_STATUSES = new Set([
 export function sanitizeCachedUpdateResult(
   raw: UpdateCheckResult | null | undefined,
 ): UpdateCheckResult | null {
-  if (!raw || !VALID_UPDATE_STATUSES.has(raw.status)) {
+  if (
+    !raw ||
+    !VALID_UPDATE_STATUSES.has(raw.status) ||
+    (raw.status === "installed" && raw.updateMode !== "tauri_updater")
+  ) {
     return null;
   }
   return {
@@ -83,7 +87,7 @@ export function AppUpdateCard({
   const [restarting, setRestarting] = useState(false);
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(() => {
     if (initialResult !== undefined) return sanitizeCachedUpdateResult(initialResult);
-    if (cachedUpdate?.status === "available") return cachedUpdate;
+    if (cachedUpdate?.status === "available" || cachedUpdate?.status === "installed") return cachedUpdate;
     return null;
   });
   const [progress, setProgress] = useState<UpdateProgressEvent | null>(null);

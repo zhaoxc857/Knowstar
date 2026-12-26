@@ -69,6 +69,24 @@ describe("AppUpdateCard & AppShell startup update notifications", () => {
     await waitFor(() => expect(openedUrls).toEqual([FIXED_RELEASES_URL]));
   });
 
+  it("restores the restart action for a completed signed installation", () => {
+    const client = new QueryClient();
+    client.setQueryData(["appUpdateCheck"], {
+      ...GITHUB_AVAILABLE,
+      status: "installed",
+      updateMode: "tauri_updater",
+    });
+    render(<QueryClientProvider client={client}><AppUpdateCard /></QueryClientProvider>);
+    expect(screen.getByTestId("settings-restart-update")).toBeInTheDocument();
+    expect(screen.queryByTestId("settings-install-update")).not.toBeInTheDocument();
+  });
+
+  it("ignores legacy installed results from the manual channel", () => {
+    renderWithProviders(<AppUpdateCard initialResult={{ ...GITHUB_AVAILABLE, status: "installed" }} />);
+    expect(screen.queryByTestId("settings-restart-update")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("settings-update-status")).not.toBeInTheDocument();
+  });
+
   it("surfaces distinguishable signed-updater verification error without false installed success", async () => {
     vi.spyOn(api, "appCheckUpdate").mockResolvedValue({
       status: "available",
