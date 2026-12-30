@@ -1,6 +1,7 @@
 /**
  * Typed wrappers around Tauri commands. Keep in sync with `src-tauri/src/commands`.
  */
+import { reviewApi } from "./reviewIpc";
 import { Channel } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { TauriCommandArgs } from "@/lib/generated/commandRegistry";
@@ -249,6 +250,7 @@ export function isProviderReady(
 }
 
 export const api = {
+  ...reviewApi,
   appInfo: () => invoke<AppInfo>("app_info"),
   pomodoroWindowSetVisible: (visible: boolean) =>
     invoke<void>("pomodoro_window_set_visible", { visible }),
@@ -411,20 +413,24 @@ export const api = {
       scopeId: params?.scopeId ?? null,
     }),
   taskGet: (taskId: string) => invoke<TaskDetailView>("task_get", { taskId }),
-  taskApproveCheckpoint: (taskId: string, stepId: string, onEvent: (e: TaskEvent) => void) => {
+  taskApproveCheckpoint: (taskId: string, stepId: string, onEvent: (e: TaskEvent) => void, permission?: { confirmChapter: true }) => {
     const channel = new Channel<TaskEvent>();
     channel.onmessage = onEvent;
-    return invoke<TaskView>("task_approve_checkpoint", { taskId, stepId, onEvent: channel });
+    return invoke<TaskView>("task_approve_checkpoint", { taskId, stepId, onEvent: channel, ...permission });
   },
-  taskResume: (taskId: string, onEvent: (e: TaskEvent) => void) => {
+  taskResume: (taskId: string, onEvent: (e: TaskEvent) => void, permission?: { confirmChapter: true }) => {
     const channel = new Channel<TaskEvent>();
     channel.onmessage = onEvent;
-    return invoke<TaskView>("task_resume", { taskId, onEvent: channel });
+    return invoke<TaskView>("task_resume", { taskId, onEvent: channel, ...permission });
   },
-  taskRetryFailed: (taskId: string, onEvent: (e: TaskEvent) => void) => {
+  taskRetryFailed: (
+    taskId: string,
+    onEvent: (e: TaskEvent) => void,
+    permission?: { reviewStepId: string; reviewAttempts: number } | { confirmChapter: true },
+  ) => {
     const channel = new Channel<TaskEvent>();
     channel.onmessage = onEvent;
-    return invoke<TaskView>("task_retry_failed", { taskId, onEvent: channel });
+    return invoke<TaskView>("task_retry_failed", { taskId, onEvent: channel, ...permission });
   },
   taskCancel: (taskId: string) => invoke<TaskView>("task_cancel", { taskId }),
   knowledgePointsList: (params?: { courseId?: string | null; materialId?: string | null }) =>
@@ -612,8 +618,10 @@ export const api = {
       limit: params?.limit ?? null,
       includeUpcoming: params?.includeUpcoming ?? null,
     }),
-  reviewSubmitRating: (cardId: string, rating: FsrsRating) =>
-    invoke<ReviewSubmitResult>("review_submit_rating", { cardId, rating }),
+  reviewSubmitRating: (cardId: string, rating: FsrsRating, elapsedSeconds?: number, visualAttemptId?: string) =>
+    invoke<ReviewSubmitResult>("review_submit_rating", {
+      cardId, rating, ...(elapsedSeconds != null && { elapsedSeconds }), ...(visualAttemptId && { visualAttemptId }),
+    }),
   flashcardsList: (params?: {
     courseId?: string | null;
     materialId?: string | null;
@@ -697,8 +705,8 @@ export const api = {
     invoke<InteractiveRepairResult>("interactive_artifact_repair", { artifactId, errorReport }),
   tutorSaveToNote: (input: TutorSaveToNoteInput) =>
     invoke<ArtifactDetail>("tutor_save_to_note", { input }),
-  flashcardCreate: (input: CreateFlashcardInput) =>
-    invoke<FlashcardView>("flashcard_create", { input }),
+  flashcardCreate: (input: CreateFlashcardInput, source?: { page: number; sourceHash: string }) =>
+    invoke<FlashcardView>("flashcard_create", { input, ...(source && { source }) }),
 
   // M5-B: .ksskill Packaging
   skillExportKsskill: (slug: string, outputPath: string) =>
@@ -841,6 +849,8 @@ export interface SlideImage {
 export interface MaterialDetail {
   material: Material;
   sections: SectionNode[];
+  /** Indices into the reader outline when generation needs a different order. */
+  generationOrder?: number[];
   slideImages: SlideImage[];
   textContent?: string | null;
 }
@@ -936,9 +946,9 @@ export type TaskStepStatus =
   | "skipped"
   | "paused";
 
-export type SkillStage = LearningStage | "any";
+export type SkillStage = LearningStage | "tutor" | "any";
 export const SKILL_STAGES = [
-  "preview", "learn", "practice", "mistakes", "review", "any",
+  "preview", "learn", "practice", "mistakes", "review", "tutor", "any",
 ] as const satisfies readonly SkillStage[];
 export const SKILL_SCOPES = ["course", "plan", "material", "section", "mistake"] as const;
 export type SkillScope = (typeof SKILL_SCOPES)[number];
@@ -1065,6 +1075,8 @@ export interface SaveCustomSkillInput {
 }
 
 export interface RunSkillRequest {
+  chapterQuoteId?: string | null;
+  rewriteGuideUnit?: { artifactId: string; unitIndex: number };
   skillId: string;
   scopeKind: string;
   scopeId: string;
@@ -1079,6 +1091,7 @@ export interface RunSkillRequest {
 export type RunSkillCommandArgs = RunSkillRequest;
 
 export interface CostEstimate {
+  chapterQuoteId?: string | null;
   promptTokens: number;
   completionTokens: number;
   estimatedCostCny: number;
@@ -1112,6 +1125,7 @@ export interface TaskView {
 
 export interface TaskStepView {
   id: string;
+  reviewReplyRejected?: boolean;
   taskId: string;
   stepKey: string;
   ord: number;
@@ -1130,6 +1144,7 @@ export interface TaskStepView {
 }
 
 export interface TaskDetailView {
+  guideUnits?: Array<{ index: number; title: string; materialTitle: string; contentMd: string | null }>;
   task: TaskView;
   steps: TaskStepView[];
 }
@@ -1233,6 +1248,7 @@ export interface ExportArtifactRequest {
 }
 
 export interface ExportResult {
+  pdfEngine?: "xelatex" | "typst";
   outputPath: string;
   format: ExportFormat;
   bytesWritten: number;
@@ -1242,6 +1258,8 @@ export interface ExportResult {
 }
 
 export interface ExportToolsStatus {
+  xelatexAvailable?: boolean;
+  xelatexPath?: string | null;
   pandocAvailable: boolean;
   pandocPath: string | null;
   pandocVersion: string | null;
@@ -1389,7 +1407,7 @@ export interface AttemptView {
   score: number;
   maxScore: number;
   feedback: string;
-  gradingMode: "objective" | "rubric";
+  gradingMode: "objective" | "rubric" | "self";
   rubricBreakdown: RubricCriterionItem[];
   mistakeId: string | null;
   originalScore: number | null;
@@ -1545,6 +1563,7 @@ export interface PracticeInsight {
 }
 
 export interface KnowledgeGraphNode {
+  courseId?: string;
   id: string;
   title: string;
   summary: string;
@@ -1576,6 +1595,8 @@ export type ReviewCardState = "new" | "learning" | "review" | "relearning";
 export type FsrsRating = 1 | 2 | 3 | 4;
 
 export interface ReviewCardView {
+  visual?: boolean;
+  meanSeconds?: number | null;
   id: string;
   courseId: string;
   flashcardId: string | null;
@@ -1609,6 +1630,7 @@ export interface ReviewSubmitResult {
 
 export interface FlashcardView {
   id: string;
+  visual?: boolean;
   courseId: string;
   kpId: string | null;
   kpTitle?: string | null;
@@ -1623,6 +1645,12 @@ export interface FlashcardView {
 export type LearningStage = "preview" | "learn" | "practice" | "mistakes" | "review";
 
 export interface PlanDailyTaskView {
+  minutes?: number | null;
+  locked?: boolean | null;
+  occurrenceKey?: string | null;
+  sourcePlanIds?: string[];
+  completedDay?: string | null;
+  completedDayEstimated?: boolean;
   id: string;
   planId: string;
   planTitle?: string | null;
@@ -1645,6 +1673,9 @@ export interface HomeDashboardSummary {
   artifactsCount: number;
   activeTasksCount: number;
   dueReviewCardsCount: number;
+  firstDueCourseId?: string | null;
+  firstDueMaterialId?: string | null;
+  firstDueStandalone?: boolean;
   recentMaterials: Material[];
   recentArtifacts: ArtifactSummary[];
 }
@@ -1751,6 +1782,7 @@ export interface TutorSendInput {
   replaceFromMessageId?: string;
   expectedLastMessageId?: string;
   targetPage?: number;
+  readerPage?: number;
   contextSnippet?: string | null;
   outLang?: string | null;
   role?: ModelRole | null;
@@ -1771,12 +1803,17 @@ export interface TutorSendResult {
   assistantMessageId: string;
 }
 
+export type TutorProgress =
+  | { phase: "selectingSkills" | "gatheringContext" | "checkingCitations" }
+  | { phase: "generating"; sourceCount: number; contextTrimmed: boolean };
+
 export interface LlmDeltaPayload {
   streamId: string;
   sessionId: string;
   messageId: string;
   delta: string;
   reasoningDelta: string | null;
+  progress?: TutorProgress;
 }
 
 export interface LlmDonePayload {

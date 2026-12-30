@@ -93,7 +93,7 @@ function ManifestSummaryBox({
         <FileCheck2 className="size-4" />
         <span>{title}</span>
       </div>
-      <div className="grid gap-x-6 gap-y-1.5 sm:grid-cols-2">
+      <div className="grid gap-x-6 gap-y-1.5 @min-[640px]/workspace:grid-cols-2">
         <div className="flex items-center justify-between gap-2">
           <span className="text-muted-foreground">{t("settings.backupSync.manifestAppVersion")}</span>
           <span className="font-medium">{manifest.appVersion}</span>
@@ -122,7 +122,7 @@ function ManifestSummaryBox({
           <span className="text-muted-foreground">{t("settings.backupSync.manifestCreatedAt")}</span>
           <span className="truncate font-mono text-[11px]">{manifest.createdAt}</span>
         </div>
-        <div className="flex items-center justify-between gap-2 sm:col-span-2">
+        <div className="flex items-center justify-between gap-2 @min-[640px]/workspace:col-span-2">
           <span className="text-muted-foreground">{t("settings.backupSync.manifestDeviceId")}</span>
           <code className="truncate rounded bg-muted px-1.5 py-0.5 text-[11px]">
             {manifest.deviceId}
@@ -376,6 +376,7 @@ export function BackupSyncSettings() {
       setRestoreAckChecked(false);
       setRestoreKeyword("");
       if (didApply) {
+        window.dispatchEvent(new Event("knowstar-study-settings"));
         setSyncDraft(null);
         setSecretInput("");
         // Invalidation alone reuses unfinished initial reads and retains inactive data.
@@ -503,7 +504,7 @@ export function BackupSyncSettings() {
           <CardDescription>{t("settings.backupSync.exportDesc")}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-[200px_1fr] sm:items-center">
+          <div className="grid gap-4 @min-[640px]/workspace:grid-cols-[200px_minmax(0,1fr)] @min-[640px]/workspace:items-center">
             <Label htmlFor="backup-export-passphrase">{t("settings.backupSync.passphrase")}</Label>
             <div className="flex gap-2">
               <Input
@@ -612,7 +613,7 @@ export function BackupSyncSettings() {
           <CardDescription>{t("settings.backupSync.inspectRestoreDesc")}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-[200px_1fr] sm:items-center">
+          <div className="grid gap-4 @min-[640px]/workspace:grid-cols-[200px_minmax(0,1fr)] @min-[640px]/workspace:items-center">
             <Label htmlFor="backup-inspect-path">{t("settings.backupSync.snapshotFile")}</Label>
             <div className="flex gap-2">
               <Input
@@ -728,7 +729,7 @@ export function BackupSyncSettings() {
             <span>{t("settings.backupSync.keychainNotice")}</span>
           </div>
 
-          <div className="grid gap-4 sm:grid-cols-[200px_1fr] sm:items-center">
+          <div className="grid gap-4 @min-[640px]/workspace:grid-cols-[200px_minmax(0,1fr)] @min-[640px]/workspace:items-center">
             <Label htmlFor="sync-provider-select">{t("settings.backupSync.provider")}</Label>
             <Select
               id="sync-provider-select"
@@ -962,7 +963,7 @@ export function BackupSyncSettings() {
                 </p>
               </div>
 
-              <div className="grid gap-4 sm:grid-cols-[200px_1fr] sm:items-center">
+              <div className="grid gap-4 @min-[640px]/workspace:grid-cols-[200px_minmax(0,1fr)] @min-[640px]/workspace:items-center">
                 <Label htmlFor="sync-passphrase-input">
                   {t("settings.backupSync.syncPassphrase")}
                 </Label>
@@ -1086,7 +1087,7 @@ export function BackupSyncSettings() {
 
           {/* Device & Sync Timestamps Footer */}
           {cfg && (
-            <div className="grid gap-2 rounded-lg border border-border bg-muted/20 p-3 text-xs sm:grid-cols-3">
+            <div className="grid gap-2 rounded-lg border border-border bg-muted/20 p-3 text-xs @min-[640px]/workspace:grid-cols-3">
               <div>
                 <span className="block text-muted-foreground">
                   {t("settings.backupSync.deviceIdLabel")}

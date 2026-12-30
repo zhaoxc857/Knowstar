@@ -1,4 +1,6 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useRef, useState, type FormEvent } from "react";
+import { useStore } from "zustand";
+import { materialImportQueue } from "@/lib/materialImportQueue";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
@@ -6,6 +8,7 @@ import {
   BookOpenCheck,
   ChevronDown,
   ChevronUp,
+  Ellipsis,
   ExternalLink,
   FileText,
   FolderUp,
@@ -53,9 +56,12 @@ export function SingleFilePage() {
     ? (rawTab as SingleFileTab)
     : "files";
   const selectedMaterialId = searchParams.get("materialId") ?? "";
+  const reviewCourseIds = activeTab === "review" ? searchParams.getAll("courseId") : [];
+  const courseEntry = reviewCourseIds.length > 0 && !searchParams.has("materialId");
 
   const updateWorkspaceParams = (updates: Record<string, string | null | undefined>) => {
     const next = new URLSearchParams(searchParams);
+    next.delete("courseId");
     for (const [k, v] of Object.entries(updates)) {
       if (v === null || v === undefined || v === "") {
         next.delete(k);
@@ -69,11 +75,16 @@ export function SingleFilePage() {
   const [promoting, setPromoting] = useState<Material | null>(null);
   const [promoteTitle, setPromoteTitle] = useState("");
   const [promoteDesc, setPromoteDesc] = useState("");
+  const [managedId, setManagedId] = useState<string | null>(null);
   const [moveTargets, setMoveTargets] = useState<Record<string, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDeleteMaterial, setConfirmDeleteMaterial] = useState<Material | null>(null);
   const [reviewMaterial, setReviewMaterial] = useState<Material | null>(null);
-  const [bundleMaterials, setBundleMaterials] = useState<Material[] | null>(null);
+  const queue = materialImportQueue(qc);
+  const generation = useStore(queue.workspace, (state) => state.generation);
+  const [selection, setSelection] = useState<{ id: number; generation: number; ids: string[] } | null>(null);
+  const bundle = selection?.generation === generation ? selection : null;
+  const previousRequest = useRef<{ key: string; requestId: string } | null>(null);
   const [bundleTitle, setBundleTitle] = useState("");
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   const [kindFilter, setKindFilter] = useState<FileKindFilter>("all");
@@ -81,6 +92,8 @@ export function SingleFilePage() {
   const materialsQuery = useQuery({
     queryKey: ["materials", { onlyImplicit: true }],
     queryFn: () => api.materialList({ onlyImplicit: true }),
+    // A cached standalone file may already have moved to a regular course.
+    refetchOnMount: courseEntry ? "always" : undefined,
   });
 
   const coursesQuery = useQuery({
@@ -128,25 +141,56 @@ export function SingleFilePage() {
 
   const bundleCourseMutation = useMutation({
     onMutate: () => setActionError(null),
-    mutationFn: async () => {
-      if (!bundleMaterials || bundleMaterials.length === 0) {
-        throw new Error("No materials selected to bundle");
+    mutationFn: async ({ batchId, request }: {
+      batchId: number;
+      request: Parameters<typeof api.reviewBundleCreate>[0];
+    }) => {
+      let courseId: string | null = null;
+      try {
+        const course = await api.reviewBundleCreate(request);
+        courseId = course.id;
+        return course;
+      } finally {
+        queue.endBundle(batchId, courseId);
       }
-      const course = await api.courseCreate(bundleTitle.trim(), null);
-      for (const m of bundleMaterials) {
-        await api.materialMoveToCourse(m.id, course.id);
-      }
-      return course;
     },
     onSuccess: async (course) => {
-      setBundleMaterials(null);
+      setSelection(null);
       setBundleTitle("");
       setActionError(null);
       await invalidateAfterMaterialOrCourseMutation(qc);
-      navigate(`/courses/${course.id}?openReviewDoc=1`);
+      if (generation === queue.workspace.getState().generation) {
+        navigate(`/courses/${course.id}?openReviewDoc=1`);
+      }
     },
     onError: (err) => setActionError(errorText(err)),
   });
+
+  const submitBundle = (event: FormEvent) => {
+    event.preventDefault();
+    const title = bundleTitle.trim();
+    if (!bundle || !title || bundleCourseMutation.isPending) return;
+    const current = queue.batches.getState().find((b) => b.id === bundle.id);
+    if (current?.bundling) return;
+    const materialIds = current?.ready.map((m) => m.id).sort();
+    if (!materialIds || JSON.stringify(bundle.ids) !== JSON.stringify(materialIds)) {
+      setSelection(null);
+      setActionError(t("reviewV1.bundleChanged"));
+      return;
+    }
+    const key = JSON.stringify([generation, title, materialIds]);
+    if (previousRequest.current?.key !== key) {
+      previousRequest.current = { key, requestId: crypto.randomUUID() };
+    }
+    if (!queue.beginBundle(bundle.id)) {
+      setActionError(t("reviewV1.bundleChanged"));
+      return;
+    }
+    bundleCourseMutation.mutate({
+      batchId: bundle.id,
+      request: { requestId: previousRequest.current.requestId, title, materialIds },
+    });
+  };
 
   const openPromote = (m: Material) => {
     setPromoting(m);
@@ -187,14 +231,21 @@ export function SingleFilePage() {
   }, [kindFilter, materials]);
 
   const numbers = duplicateMaterialNumbers(materials);
+  // Older cards without a material source can only be read through their own
+  // implicit course. An ambiguous link must not fall back to the first file.
+  const courseMatches = courseEntry && materialsQuery.isFetchedAfterMount
+    && reviewCourseIds.length === 1 && reviewCourseIds[0]
+    ? materials.filter((m) => m.courseId === reviewCourseIds[0])
+    : [];
+  const courseMaterial = courseMatches.length === 1 ? courseMatches[0] : undefined;
   const activeMaterial = selectedMaterialId
     ? materials.find((m) => m.id === selectedMaterialId)
-    : materials[0];
+    : reviewCourseIds.length ? courseMaterial : materials[0];
 
   return (
-    <div className="min-w-0 space-y-6">
+    <div className="@container/files min-w-0 space-y-4">
       <LearningSpaceTabs activeTab="files" />
-      <PageHeader title={t("files.title")} description={t("files.desc")} />
+      <PageHeader title={t("files.title")} description={materials.length ? undefined : t("files.desc")} />
 
       <LearningWorkspaceTabs
         tabs={SINGLE_FILE_TABS}
@@ -275,11 +326,12 @@ export function SingleFilePage() {
               <div className="min-h-0 overflow-hidden">
                 <MaterialImportPanel
                   courseId={null}
-                  onGenerateReviewDoc={(batch) => {
+                  onBatchComplete={() => setUserExpanded(true)}
+                  onGenerateReviewDoc={(batch, id) => {
                     if (batch.length === 1) {
                       setReviewMaterial(batch[0]);
                     } else if (batch.length > 1) {
-                      setBundleMaterials(batch);
+                      setSelection({ id, generation, ids: batch.map((m) => m.id).sort() });
                       setBundleTitle(batch[0].title.replace(/\.[^.]+$/, ""));
                       setActionError(null);
                     }
@@ -289,22 +341,18 @@ export function SingleFilePage() {
             </div>
           </div>
 
-          {bundleMaterials && bundleMaterials.length > 1 && (
+          {bundle && bundle.ids.length > 1 && (
             <Card data-testid="bundle-course-review-form">
               <CardHeader>
                 <CardTitle className="flex items-center gap-2 text-base">
                   <BookOpenCheck className="size-4 text-primary-text" />
-                  {t("review.studyGuide.bundleModalTitle", { count: bundleMaterials.length })}
+                  {t("review.studyGuide.bundleModalTitle", { count: bundle.ids.length })}
                 </CardTitle>
                 <CardDescription>{t("review.studyGuide.courseBannerDesc")}</CardDescription>
               </CardHeader>
               <CardContent>
                 <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (!bundleTitle.trim() || bundleCourseMutation.isPending) return;
-                    bundleCourseMutation.mutate();
-                  }}
+                  onSubmit={submitBundle}
                   className="space-y-3"
                 >
                   <div className="space-y-1.5">
@@ -312,6 +360,7 @@ export function SingleFilePage() {
                     <Input
                       id="bundle-course-title"
                       value={bundleTitle}
+                      disabled={bundleCourseMutation.isPending}
                       onChange={(e) => setBundleTitle(e.target.value)}
                       placeholder={t("review.studyGuide.bundleCourseNamePlaceholder")}
                       required
@@ -334,7 +383,7 @@ export function SingleFilePage() {
                       variant="ghost"
                       size="sm"
                       disabled={bundleCourseMutation.isPending}
-                      onClick={() => setBundleMaterials(null)}
+                      onClick={() => setSelection(null)}
                     >
                       {t("common.cancel")}
                     </Button>
@@ -440,7 +489,7 @@ export function SingleFilePage() {
                       type="button"
                       data-testid={`single-file-filter-${item.id}`}
                       aria-pressed={kindFilter === item.id}
-                      onClick={() => setKindFilter(item.id)}
+                      onClick={() => { setKindFilter(item.id); setManagedId(null); }}
                       className={cn(
                         "rounded-full px-3.5 py-2 text-xs font-medium transition-colors",
                         kindFilter === item.id
@@ -471,40 +520,103 @@ export function SingleFilePage() {
                 filteredMaterials.map((m) => {
                   const targetCourseId = moveTargets[m.id] ?? courses[0]?.id ?? "";
                   return (
-                    <Card key={m.id} variant="flat" data-testid={`standalone-file-${m.id}`} className="min-w-0">
-                    <CardHeader className="pb-3">
-                      <div className="flex flex-wrap items-start justify-between gap-2">
-                        <div className="min-w-0 space-y-1">
-                          <MaterialTitle material={m} number={numbers.get(m.id)} />
-                          <div className="flex flex-wrap items-center gap-1.5">
-                            <span className="text-xs font-medium uppercase">{m.kind}</span>
-                            <span className="text-xs text-muted-foreground">{t(`import.status.${m.parseStatus}`)}</span>
-                            <span className="text-xs text-muted-foreground">{t("common.pages", { count: m.pageCount })}</span>
-                            {m.visionSkippedReason && (
-                              <Badge className="border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
-                                <AlertTriangle className="mr-1 size-3" />
-                                {t("reader.visionSkippedBadge")}
-                              </Badge>
-                            )}
+                    <Card
+                      key={m.id}
+                      variant="flat"
+                      data-testid={`standalone-file-${m.id}`}
+                      className="min-w-0"
+                      onKeyDown={(event) => {
+                        if (event.key === "Escape" && managedId === m.id && !event.defaultPrevented) {
+                          setManagedId(null);
+                          document.getElementById(`standalone-manage-${m.id}`)?.focus();
+                        }
+                      }}
+                    >
+                      <CardHeader className="p-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0 flex-[1_1_12rem] space-y-1">
+                            <MaterialTitle material={m} number={numbers.get(m.id)} />
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="text-xs font-medium uppercase">{m.kind}</span>
+                              <span className="text-xs text-muted-foreground">{t(`import.status.${m.parseStatus}`)}</span>
+                              <span className="text-xs text-muted-foreground">{t("common.pages", { count: m.pageCount })}</span>
+                              {m.visionSkippedReason && (
+                                <Badge className="border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
+                                  <AlertTriangle className="mr-1 size-3" />
+                                  {t("reader.visionSkippedBadge")}
+                                </Badge>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Link to={`/reader/${m.id}`} aria-label={t("files.openReader")} title={t("files.openReader")} className={buttonVariants({ variant: "secondary", size: "sm" })}>
+                              <ExternalLink className="size-3.5" />
+                              <span className="hidden @min-[630px]/files:inline">{t("files.openReader")}</span>
+                            </Link>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="sm"
+                              aria-label={t("review.studyGuide.openGenerator")}
+                              title={t("review.studyGuide.openGenerator")}
+                              data-testid={`standalone-review-doc-${m.id}`}
+                              disabled={m.parseStatus !== "ready"}
+                              onClick={() => setReviewMaterial(m)}
+                            >
+                              <BookOpenCheck className="size-3.5 text-muted-foreground" />
+                              <span className="hidden @min-[720px]/files:inline">{t("review.studyGuide.openGenerator")}</span>
+                            </Button>
+                            <Button
+                              type="button"
+                              variant="ghost"
+                              size="icon"
+                              title={t("courses.manageMaterial")}
+                              aria-label={t("courses.manageMaterial")}
+                              id={`standalone-manage-${m.id}`}
+                              data-testid={`standalone-manage-${m.id}`}
+                              aria-expanded={managedId === m.id}
+                              aria-controls={managedId === m.id ? `standalone-actions-${m.id}` : undefined}
+                              onClick={() => setManagedId(managedId === m.id ? null : m.id)}
+                            >
+                              <Ellipsis />
+                            </Button>
                           </div>
                         </div>
+                      </CardHeader>
 
-                        <div className="flex flex-wrap items-center gap-2">
-                          <Link to={`/reader/${m.id}`} className={buttonVariants({ size: "sm" })}>
-                            <ExternalLink className="size-3.5" />
-                            {t("files.openReader")}
-                          </Link>
-                          <Button
-                            type="button"
-                            variant="ghost"
-                            size="sm"
-                            data-testid={`standalone-review-doc-${m.id}`}
-                            disabled={m.parseStatus !== "ready"}
-                            onClick={() => setReviewMaterial(m)}
-                          >
-                            <BookOpenCheck className="size-3.5 text-muted-foreground" />
-                            {t("review.studyGuide.openGenerator")}
-                          </Button>
+                      {managedId === m.id && (
+                        <CardContent id={`standalone-actions-${m.id}`} className="flex flex-wrap items-center gap-2 border-t p-3">
+                          {courses.length > 0 && (
+                            <>
+                              <Select
+                                value={targetCourseId}
+                                onChange={(e) =>
+                                  setMoveTargets((prev) => ({ ...prev, [m.id]: e.target.value }))
+                                }
+                                aria-label={t("files.moveToCourse")}
+                                className="h-8 min-w-0 max-w-xs flex-[1_1_10rem] text-sm"
+                              >
+                                {courses.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.title}
+                                  </option>
+                                ))}
+                              </Select>
+                              <Button
+                                type="button"
+                                variant="secondary"
+                                size="sm"
+                                disabled={!targetCourseId || moveMutation.isPending}
+                                onClick={() =>
+                                  moveMutation.mutate({ materialId: m.id, targetCourseId })
+                                }
+                              >
+                                <ArrowRightLeft className="size-3.5" />
+                                {t("files.moveAction")}
+                              </Button>
+                            </>
+                          )}
                           <Button
                             type="button"
                             variant="ghost"
@@ -541,42 +653,10 @@ export function SingleFilePage() {
                           >
                             <Trash2 className="size-4" />
                           </Button>
-                        </div>
-                      </div>
-                    </CardHeader>
-
-                    {courses.length > 0 && (
-                      <CardContent className="flex flex-wrap items-center gap-2 pt-0">
-                        <Select
-                          value={targetCourseId}
-                          onChange={(e) =>
-                            setMoveTargets((prev) => ({ ...prev, [m.id]: e.target.value }))
-                          }
-                          aria-label={t("files.moveToCourse")}
-                          className="h-8 max-w-xs text-xs"
-                        >
-                          {courses.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              {c.title}
-                            </option>
-                          ))}
-                        </Select>
-                        <Button
-                          type="button"
-                          variant="secondary"
-                          size="sm"
-                          disabled={!targetCourseId || moveMutation.isPending}
-                          onClick={() =>
-                            moveMutation.mutate({ materialId: m.id, targetCourseId })
-                          }
-                        >
-                          <ArrowRightLeft className="size-3.5" />
-                          {t("files.moveAction")}
-                        </Button>
-                      </CardContent>
-                    )}
-                  </Card>
-                );
+                        </CardContent>
+                      )}
+                    </Card>
+                  );
                 })
               )}
             </div>
@@ -626,13 +706,13 @@ export function SingleFilePage() {
               {activeMaterial && (
                 <LearningWorkspacePanels
                   activeTab={activeTab}
-                  scopeKind="material"
-                  scopeId={activeMaterial.id}
+                  scopeKind={courseMaterial ? "course" : "material"}
+                  scopeId={courseMaterial?.courseId ?? activeMaterial.id}
                   materialId={activeMaterial.id}
                   courseId={activeMaterial.courseId}
                   materials={[activeMaterial]}
                   searchParams={searchParams}
-                  panelKey={activeMaterial.id}
+                  panelKey={courseMaterial ? "course:" + courseMaterial.courseId : activeMaterial.id}
                   onOpenPractice={(opts?: OpenPracticeOptions) =>
                     setSearchParams(
                       buildPracticeTabSearchParams(opts, { materialId: activeMaterial.id }),

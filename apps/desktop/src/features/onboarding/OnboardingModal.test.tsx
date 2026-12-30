@@ -75,6 +75,7 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
     };
     const providers: ProviderView[] = [];
     const onClose = vi.fn();
+    const imported: unknown[] = [];
     vi.mocked(open).mockResolvedValue("C:\\fixtures\\intro.pdf");
 
     mockIPC((cmd, args) => {
@@ -101,6 +102,7 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
         return { latencyMs: 35, modelCount: 2 };
       }
       if (cmd === "material_import") {
+        imported.push(args);
         return {
           id: "mat-onb-1",
           courseId: "c-imp",
@@ -149,7 +151,9 @@ describe("M6-B OnboardingModal 3-step flow & AppShell gating", () => {
     expect(await screen.findByTestId("onboarding-step-3")).toBeInTheDocument();
 
     fireEvent.click(screen.getByTestId("onboarding-import-btn"));
+    fireEvent.click(screen.getByTestId("onboarding-import-btn"));
     expect(await screen.findByTestId("onboarding-import-success")).toHaveTextContent("intro.pdf");
+    expect(imported).toEqual([expect.objectContaining({enableVision:false,courseId:null})]);
 
     // Finish persists onboardingCompleted: true
     fireEvent.click(screen.getByTestId("onboarding-finish-btn"));

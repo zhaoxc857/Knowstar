@@ -271,8 +271,12 @@ describe("TransferChallengeCard, ArtifactDetailPage Defense & Workspace Cache/Ke
     expect(invalidatedKeys).toContainEqual(["homeDashboardSummary"]);
   });
 
-  it("renders recent transfer challenges inline, links to /artifacts/:id, and launches Feynman Transfer Defense modal", async () => {
-    const longContent = `${"# Spot the Flaw Challenge\nStep 3 assumes A^T A = A A^T. ".repeat(80)}`;
+  it.each([
+    ["# Challenge\nCheck step 3.", "\n:::question\nstem: Explain\nanswer: SECRET\n:::"],
+    ["# Challenge\nCompare two cases.", "\n> ~~~ks-question\n> answer: SECRET\n> ~~~"],
+    ["# Spot the Flaw Challenge\nStep 3 assumes A^T A = A A^T. ".repeat(80), ""],
+  ])("opens a transfer defense with only the challenge and links to the full artifact (%#)", async (visible, card) => {
+    const longContent = visible + card;
     const agentStarts: Array<Record<string, unknown>> = [];
 
     mockIPC((cmd, args) => {
@@ -342,9 +346,9 @@ describe("TransferChallengeCard, ArtifactDetailPage Defense & Workspace Cache/Ke
       defenseMode: true,
       scopeKind: "course",
       scopeId: "c1",
-      transferContext: longContent.slice(0, 2400),
+      transferContext: visible.slice(0, 2400).trim(),
     });
-    expect((agentStarts[0].transferContext as string).length).toBe(2400);
+    expect(screen.getByTestId("specialized-agent-modal")).not.toHaveTextContent("SECRET");
 
     // Close modal and verify Open Challenge link navigates cleanly
     fireEvent.keyDown(window, { key: "Escape" });

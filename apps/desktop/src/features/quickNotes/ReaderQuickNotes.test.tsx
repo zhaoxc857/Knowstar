@@ -48,6 +48,67 @@ afterEach(async () => {
   jump.mockReset();
 });
 
+it("shows primed signals and array cells consistently in the live widget and the preview", async () => {
+  renderWithProviders(reader("state", 1));
+  fireEvent.click(screen.getByTestId("quick-note-toggle"));
+  const editor = await screen.findByTestId("quick-note-editor");
+  const first = "Q'_3^{n+1}=D_3";
+  const body = "首项 $" + first + "$、$Q′_{i}^{k+1}$、$x''_1^2$、$y‴_{j}^{k+1}$、$β″_i^2$。"
+    + "\n\n$$\\begin{array}{c@{\\quad}c} A & B \\\\ \\cline{1-2} 0 & 1\\end{array}$$\n\n末行";
+  write(editor, body);
+  const markup = (el: Element) => {
+    expect(el.querySelector(".katex-error")).toBeNull();
+    expect(el.querySelectorAll("msubsup")).toHaveLength(5);
+    expect(el.querySelectorAll("msubsup")[0]).toHaveTextContent("′");
+    expect(el.querySelectorAll("msubsup")[2]).toHaveTextContent("′′");
+    expect(el.querySelectorAll("msubsup")[3]).toHaveTextContent("′′′");
+    expect(el.querySelectorAll("msubsup")[4]).toHaveTextContent("′′");
+    expect(el.querySelectorAll("mtd")).toHaveLength(4);
+    return Array.from(el.querySelectorAll("annotation"), node => node.textContent);
+  };
+  const live = markup(editor);
+  fireEvent.click(screen.getByTestId("quick-note-preview-toggle"));
+  expect(markup(screen.getByTestId("quick-note-preview"))).toEqual(live);
+  fireEvent.click(screen.getByTestId("quick-note-preview-toggle"));
+  const view = viewFor(editor);
+  fireEvent.click(editor.querySelector(".ks-note-formula")!);
+  const { from, to } = view.state.selection.main;
+  expect(view.state.doc.sliceString(from, to)).toBe(first);
+  expect(view.state.doc.toString()).toBe(body);
+});
+
+it("keeps unmarked indexed signals out of Markdown emphasis and edits the exact original range", async () => {
+  renderWithProviders(reader("signals", 1));
+  fireEvent.click(screen.getByTestId("quick-note-toggle"));
+  const editor = await screen.findByTestId("quick-note-editor");
+  const view = viewFor(editor);
+  const first = "Q′_3";
+  const second = "Q'_{3}^{n+1}";
+  const source = "本拍 " + first + "、下拍 " + second + "、x_i^2、a″_3^2、Q_A、B₀、x_i_j、z^3^2。"
+    + "\n\n`Q'_3`、run_Q'_3.txt、[页面](https://test.invalid/Q'_3)、_强调_、A^B、Q_2。";
+  write(editor, source);
+  expect(editor.querySelectorAll(".ks-note-formula")).toHaveLength(7);
+  expect(editor.querySelectorAll("msubsup")).toHaveLength(4);
+  expect(editor.querySelector("em")).toHaveTextContent("强调");
+  expect(editor.querySelector("code")).toHaveTextContent("Q'_3");
+  expect(editor).toHaveTextContent("run_Q'_3.txt");
+  expect(editor).toHaveTextContent("x_i_j、z^3^2");
+  expect(screen.getByRole("button", { name: "编辑公式 Q_2" })).toBeInTheDocument();
+  expect(editor.querySelector(".katex-error")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "编辑公式 " + second }));
+  await waitFor(() => expect(editor.querySelector(".ks-note-math-edit")).toHaveTextContent(second));
+  expect(view.state.sliceDoc(view.state.selection.main.from, view.state.selection.main.to)).toBe(second);
+  const changed = "Q'_{1}^{k+1}";
+  act(() => view.dispatch(view.state.replaceSelection(changed)));
+  // An undelimited variable closes as soon as the caret leaves it. Enter
+  // at its end must still insert a newline, just as it does for plain text.
+  expect(view.state.doc.toString()).toBe(source.replace(second, changed));
+  expect(editor.querySelectorAll(".ks-note-formula")).toHaveLength(7);
+  expect(editor.querySelectorAll("msubsup")).toHaveLength(4);
+  fireEvent.keyDown(editor, { key: "Enter" });
+  expect(view.state.doc.toString()).toBe(source.replace(second, changed + "\n"));
+});
+
 it("takes the reader page at insertion and returns to that page after scrolling", async () => {
   const view = renderWithProviders(reader("a", 16));
   expect(quickNotesApi.get).not.toHaveBeenCalled();
@@ -321,6 +382,17 @@ it("reads cross-page bounds in document order and only snapshots selected tutor 
   const saved = selectedAnswer(sel)!;
   expect(saved).toMatchObject({ kind: "tutor", conversationId: "chat", messageId: "message", quoteSnapshot: "选段", citationsJson: "[1]" });
   expect(saved.pageStart).toBeUndefined();
+});
+
+it("keeps the source snapshot literal while typesetting equations in the surrounding note", () => {
+  const quoteSnapshot = "I_OHmax、Q_{i} 和 [图](https://example.com)\n$y_j$";
+  const ref: QuickNoteRef = { id: "src", kind: "quote", quoteSnapshot };
+  const body = "正文 $x_i$" + referenceMarkdown(ref, "p1") + "结论 Q_{i}^{2}";
+  const { container } = renderWithProviders(<NotePreview body={body} refs={[ref]} onJump={jump} />);
+  expect(container.querySelector("blockquote .katex, blockquote a, blockquote img")).toBeNull();
+  expect(container.querySelector("blockquote")).toHaveTextContent(quoteSnapshot.replace("\n", " "));
+  expect(container.querySelectorAll(".katex")).toHaveLength(2);
+  expect(container.querySelector("msubsup")).not.toBeNull();
 });
 
 it("keeps quoted markup literal, blocks remote images and unknown links and disables missing pages", () => {

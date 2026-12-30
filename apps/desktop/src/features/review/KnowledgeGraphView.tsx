@@ -4,6 +4,8 @@ import { save } from "@tauri-apps/plugin-dialog";
 import { CheckCircle2, Download, Network, Play, RotateCcw, ZoomIn, ZoomOut } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
+import { DocExcerpt } from "@/components/DocExcerpt";
+import { mayContainMath } from "@/components/studyMath";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
@@ -16,6 +18,7 @@ import {
   type MasteryTier,
   type MindmapExportFormat,
 } from "@/lib/ipc";
+import { StageEvidence } from "@/features/practice/PracticeInsightCard";
 import { cn } from "@/lib/utils";
 
 export interface KnowledgeGraphViewProps {
@@ -328,7 +331,7 @@ export function KnowledgeGraphView({
         <div className="flex flex-wrap items-center gap-2 text-xs">
           {(["weak", "learning", "mastered"] as const).map((tier) => (
             <Badge key={tier} className={tierColors[tier].badgeClass}>
-              {t(`review.graph.tiers.${tier}`)}
+              {tier === "mastered" ? "≥78%" : t(`review.graph.tiers.${tier}`)}
             </Badge>
           ))}
         </div>
@@ -468,15 +471,17 @@ export function KnowledgeGraphView({
                       strokeWidth={isSelected ? 3 : 1.5}
                     />
                     <g clipPath={`url(#${clipId})`}>
-                      <text
-                        x={x + 12}
-                        y={y + 24}
-                        fontSize={13}
-                        fontWeight={600}
-                        fill={textPrimary}
-                      >
-                        {label}
-                      </text>
+                      {mayContainMath(node.title) ? (
+                        <foreignObject x={x + 12} y={y + 4} width={156} height={29} pointerEvents="none">
+                          <div className="truncate text-[13px] font-semibold leading-[29px]" style={{ color: textPrimary }}>
+                            <DocExcerpt text={node.title} />
+                          </div>
+                        </foreignObject>
+                      ) : (
+                        <text x={x + 12} y={y + 24} fontSize={13} fontWeight={600} fill={textPrimary}>
+                          {label}
+                        </text>
+                      )}
                       <text x={x + 12} y={y + 44} fontSize={11} fill={textSecondary}>
                         {t("review.graph.masteryPct", { pct })}
                       </text>
@@ -491,9 +496,9 @@ export function KnowledgeGraphView({
             <Card data-testid="kg-node-detail">
               <CardHeader className="pb-3">
                 <div className="flex items-start justify-between gap-2">
-                  <CardTitle className="text-base">{selectedNode.title}</CardTitle>
+                  <CardTitle className="min-w-0 overflow-x-auto py-1 text-base"><DocExcerpt text={selectedNode.title} /></CardTitle>
                   <Badge className={tierColors[selectedNode.tier].badgeClass}>
-                    {t(`review.graph.tiers.${selectedNode.tier}`)}
+                    {selectedNode.tier === "mastered" ? "≥78%" : t(`review.graph.tiers.${selectedNode.tier}`)}
                   </Badge>
                 </div>
                 <CardDescription>
@@ -503,8 +508,15 @@ export function KnowledgeGraphView({
                 </CardDescription>
               </CardHeader>
               <CardContent className="space-y-3 text-xs">
+                <StageEvidence
+                  nodes={nodes}
+                  target={selectedNode}
+                  courseId={courseId || graph?.courseId}
+                  materialId={materialId}
+                  planId={planId}
+                />
                 {selectedNode.summary && (
-                  <p className="leading-5 text-muted-foreground">{selectedNode.summary}</p>
+                  <p className="overflow-x-auto py-1 leading-5 text-muted-foreground"><DocExcerpt text={selectedNode.summary} /></p>
                 )}
 
                 <div className="flex flex-wrap gap-1.5">
@@ -534,7 +546,7 @@ export function KnowledgeGraphView({
                             "rounded-full border border-border px-2 py-0.5 text-[11px] hover:border-primary",
                           )}
                         >
-                          {p.title}
+                          <DocExcerpt text={p.title} />
                         </button>
                       ))}
                     </div>
@@ -554,7 +566,7 @@ export function KnowledgeGraphView({
                           onClick={() => setSelectedNodeId(d.id)}
                           className="rounded-full border border-border px-2 py-0.5 text-[11px] hover:border-primary"
                         >
-                          {d.title}
+                          <DocExcerpt text={d.title} />
                         </button>
                       ))}
                     </div>

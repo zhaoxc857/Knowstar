@@ -6,6 +6,7 @@ pub mod memory;
 pub mod repo;
 pub mod smart_skill;
 pub mod stream;
+mod study_commands;
 pub mod types;
 
 #[cfg(test)]

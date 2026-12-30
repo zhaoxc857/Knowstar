@@ -44,6 +44,7 @@ pub struct KpMasteryMetric {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct KnowledgeGraphNode {
+    pub course_id: String,
     pub id: String,
     pub title: String,
     pub summary: String,
@@ -208,13 +209,14 @@ fn compute_raw_kp_mastery_for_ids(
                     a.score,
                     a.max_score,
                     a.created_at,
-                    qk.weight, a.rowid, q.rowid, a.is_correct
+                    qk.weight, a.rowid, q.rowid, a.is_correct, coalesce(cs.assisted,0)
              FROM question_kp qk
              JOIN question q ON q.id = qk.question_id
              JOIN knowledge_point target ON target.id = qk.kp_id AND target.course_id = q.course_id
              JOIN course c ON c.id = q.course_id
              LEFT JOIN material qm ON qm.id = q.material_id
              JOIN attempt a ON a.question_id = q.id
+             LEFT JOIN rs_card_session cs ON cs.attempt_id=a.id AND cs.question_id=q.id
              WHERE qk.kp_id IN ({placeholders})
                AND q.deleted_at IS NULL
                AND c.deleted_at IS NULL AND c.is_implicit <> 2
@@ -233,6 +235,7 @@ fn compute_raw_kp_mastery_for_ids(
                 r.get::<_, i64>(6)?,
                 r.get::<_, i64>(7)?,
                 r.get::<_, bool>(8)?,
+                r.get::<_, bool>(9)?,
             ))
         })?;
         for row in rows {
@@ -246,6 +249,7 @@ fn compute_raw_kp_mastery_for_ids(
                 rowid,
                 question,
                 correct,
+                assisted,
             ) = row?;
             let norm_score = if max_score > 0.0 {
                 (score / max_score).clamp(0.0, 1.0)
@@ -272,6 +276,9 @@ fn compute_raw_kp_mastery_for_ids(
                 correct,
                 diff_w >= 1.0,
             );
+            if assisted {
+                entry.history.assisted((created_at, rowid), question);
+            }
             entry.count += 1;
             entry.weighted_score_sum += norm_score * w;
             entry.weight_sum += w;
@@ -303,8 +310,10 @@ fn compute_raw_kp_mastery_for_ids(
                AND rc.deleted_at IS NULL
                AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
+               AND {active_material}
                AND (fc.id IS NULL OR fkp.id IS NULL OR fkp.material_id IS NULL OR fkm.deleted_at IS NULL)
-             GROUP BY COALESCE(rc.kp_id, fc.kp_id)"
+             GROUP BY COALESCE(rc.kp_id, fc.kp_id)",
+            active_material = super::review::ACTIVE_CARD_MATERIAL_SQL,
         );
         let mut all_bind = Vec::with_capacity(batch.len() + 1);
         all_bind.push(SqlValue::Integer(now_ms));
@@ -803,6 +812,7 @@ pub fn knowledge_graph_get_scoped(
     for id in &kp_ids {
         if let Some(m) = metrics.get(id) {
             nodes.push(KnowledgeGraphNode {
+                course_id: m.course_id.clone(),
                 id: m.kp_id.clone(),
                 title: m.title.clone(),
                 summary: m.summary.clone(),
@@ -887,6 +897,120 @@ pub(crate) const MATERIAL_KP_IDS_SQL: &str = "
         WHERE kpc.kp_id = kp.id AND ch.material_id = km.id
     )))
       AND kp.deleted_at IS NULL AND c.deleted_at IS NULL AND c.is_implicit <> 2 AND km.deleted_at IS NULL";
+
+/// Read all scoped submissions and tutor context in batches. Join the current
+/// verdict only to the original submit event, never to each regrade or replay.
+pub(super) fn stage_observations(
+    db: &Connection,
+    req: &super::review_api::ReviewStagesReq,
+    now: i64,
+) -> AppResult<HashMap<String, Vec<super::stages::Observation>>> {
+    use super::stages::Observation;
+    let mut questions = HashMap::new();
+    for item in super::guide::catalog(db, &req.course_id)? {
+        if !item.deleted && !item.reserved {
+            let fingerprint = item.seed.fingerprint(&req.course_id)?;
+            questions.insert(item.id, (fingerprint, item.seed.kind));
+        }
+    }
+
+    let ids = serde_json::to_string(&req.kp_ids)?;
+    let tutor = profile::evidence_query("SELECT value FROM json_each(?1)", now);
+    let mut stmt = db.prepare(&format!(
+        "WITH scoped AS (
+           SELECT qk.kp_id, q.id, q.rowid AS qrow FROM question_kp qk
+           JOIN question q ON q.id=qk.question_id AND q.course_id=?2 AND q.deleted_at IS NULL
+           WHERE qk.kp_id IN (SELECT value FROM json_each(?1))
+             AND (q.material_id IS NULL OR EXISTS (SELECT 1 FROM material
+                  WHERE id=q.material_id AND course_id=q.course_id AND deleted_at IS NULL))
+             AND (?3 IS NULL OR q.material_id=?3)
+             AND (?4 IS NULL OR q.material_id IS NULL
+                  OR NOT EXISTS (SELECT 1 FROM plan_material WHERE plan_id=?4)
+                  OR EXISTS (SELECT 1 FROM plan_material WHERE plan_id=?4 AND material_id=q.material_id))
+         ), tutor(kp_id,source,score,weight,hints,at,seq,valid,qrow,session) AS ({tutor})
+         SELECT q.*, e.created_at, e.seq, e.kind, s.assisted,
+                a.id, a.grading_mode, a.is_correct, a.score, a.max_score
+         FROM scoped q JOIN rs_card_session s ON s.question_id=q.id
+         JOIN rs_card_event e ON e.session_id=s.id AND e.kind IN ('read','hint','reveal','submit')
+         LEFT JOIN attempt a ON e.kind='submit' AND a.id=s.attempt_id AND a.question_id=q.id
+           AND a.deleted_at IS NULL AND a.created_at=s.submitted_at AND e.created_at=s.submitted_at
+           AND s.status='graded' AND EXISTS (SELECT 1 FROM rs_card_event g
+               WHERE g.session_id=s.id AND g.kind='grade' AND g.seq>e.seq)
+         UNION ALL
+         SELECT q.*, a.created_at, 0, 'legacy', 0, NULL, NULL, NULL, NULL, NULL
+         FROM scoped q JOIN attempt a ON a.question_id=q.id
+         WHERE NOT EXISTS (SELECT 1 FROM rs_card_session s JOIN rs_card_event e
+           ON e.session_id=s.id AND e.kind='submit' WHERE s.attempt_id=a.id AND s.question_id=q.id)
+         UNION ALL
+         SELECT q.*, min(t.at), 0, 'hint', 1, NULL, NULL, NULL, NULL, NULL
+         FROM scoped q JOIN tutor t ON t.kp_id=q.kp_id AND t.qrow=q.qrow
+         WHERE t.hints>0 AND t.valid GROUP BY q.kp_id,q.id",
+    ))?;
+    let mut rows = stmt.query(params![ids, req.course_id, req.material_id, req.plan_id])?;
+    let mut grouped: HashMap<String, Vec<Observation>> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let kp: String = row.get(0)?;
+        let question: String = row.get(1)?;
+        let Some((fingerprint, kind)) = questions.get(&question) else {
+            continue;
+        };
+        let observations = grouped.entry(kp).or_default();
+        let activity = stage_activity(row, kind)?;
+        observations.push(Observation {
+            at: row.get(3)?,
+            seq: row.get(4)?,
+            question,
+            fingerprint: fingerprint.clone(),
+            kind: kind.clone(),
+            activity,
+        });
+    }
+    Ok(grouped)
+}
+
+// Both the stage dashboard and authorized personal history project event
+// kind, assistance and the active grade in columns 5 through 11.
+pub(super) fn stage_activity(
+    row: &rusqlite::Row<'_>,
+    kind: &str,
+) -> AppResult<super::stages::Activity> {
+    use super::stages::Activity;
+    Ok(match (
+        row.get::<_, String>(5)?.as_str(),
+        row.get::<_, Option<String>>(7)?,
+    ) {
+        ("read", _) => Activity::Read,
+        ("hint" | "reveal", _) => Activity::Help,
+        ("submit", Some(id)) => {
+            let objective = super::grading::is_objective_kind(kind);
+            let source = match row.get::<_, String>(8)?.as_str() {
+                "objective" if objective => Some("objective"),
+                "self" if !objective => Some("self"),
+                "rubric" if !objective => Some("ai"),
+                _ => None,
+            };
+            let score: f64 = row.get(10)?;
+            let max: f64 = row.get(11)?;
+            if let Some(source) = source
+                && score.is_finite()
+                && max.is_finite()
+                && max > 0.0
+                && (0.0..=max).contains(&score)
+            {
+                Activity::Grade {
+                    id,
+                    source,
+                    correct: row.get(9)?,
+                    score: score / max,
+                    assisted: row.get(6)?,
+                }
+            } else {
+                Activity::Seen
+            }
+        }
+        _ => Activity::Seen,
+    })
+}
 
 pub fn collect_scoped_kp_ids(
     conn: &Connection,

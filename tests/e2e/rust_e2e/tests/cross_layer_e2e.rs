@@ -359,19 +359,20 @@ async fn t3_05_sha256_dedup_prevents_duplicate_vision_calls() {
     let pdf = dir.path().join("vision_dedup.pdf");
     write_pdf_with_embedded_image(&pdf, "Figure T3-05");
 
-    // Import 1 into Course 1 -> triggers Vision API call
+    // Neither an ordinary import nor a legacy re-import may generate a description.
+    use super::m1_e2e::local_page_image;
+    let label = Some("Figure T3-05");
     let m1 = import_material(
         &state,
         pdf.to_string_lossy().to_string(),
         Some(c1.id.clone()),
-        Some(true),
+        None,
         |_| {},
     )
     .await
     .unwrap();
-    assert!(m1.vision_used);
-    let reqs_after_first = server.received_requests().await.unwrap().len();
-    assert_eq!(reqs_after_first, 1);
+    let first = local_page_image(&state, &m1, &pdf, label);
+    assert!(server.received_requests().await.unwrap().is_empty());
 
     // Import 2 into same Course 1 -> same-course deduplicated, 0 new HTTP calls
     let evs_same = Arc::new(Mutex::new(Vec::<ImportEvent>::new()));
@@ -386,6 +387,9 @@ async fn t3_05_sha256_dedup_prevents_duplicate_vision_calls() {
     .await
     .unwrap();
     assert_eq!(m2_same.id, m1.id);
+    assert_eq!(m2_same.sha256, m1.sha256);
+    assert_eq!(m2_same.file_path, m1.file_path);
+    assert_eq!(local_page_image(&state, &m2_same, &pdf, label), first);
     assert!(
         evs_same
             .lock()
@@ -393,7 +397,7 @@ async fn t3_05_sha256_dedup_prevents_duplicate_vision_calls() {
             .iter()
             .any(|e| matches!(e, ImportEvent::Deduplicated { .. }))
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(server.received_requests().await.unwrap().is_empty());
 
     // Import 3 into Course 2 -> cross-course SHA-256 cache reuse, 0 new HTTP calls
     let evs_cross = Arc::new(Mutex::new(Vec::<ImportEvent>::new()));
@@ -409,7 +413,11 @@ async fn t3_05_sha256_dedup_prevents_duplicate_vision_calls() {
     .unwrap();
     assert_ne!(m3_cross.id, m1.id);
     assert_eq!(m3_cross.course_id, c2.id);
-    assert!(m3_cross.vision_used);
+    assert_eq!(m3_cross.sha256, m1.sha256);
+    let copied = local_page_image(&state, &m3_cross, &pdf, label);
+    assert_ne!(copied.1, first.1);
+    assert_eq!(copied.2, first.2);
+    assert_eq!(local_page_image(&state, &m1, &pdf, label), first);
     assert!(
         evs_cross
             .lock()
@@ -417,11 +425,11 @@ async fn t3_05_sha256_dedup_prevents_duplicate_vision_calls() {
             .iter()
             .any(|e| matches!(e, ImportEvent::Deduplicated { .. }))
     );
-    assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    assert!(server.received_requests().await.unwrap().is_empty());
 
     let c2_hits = rag_search(
         &state,
-        "KS_T3_05_VISION".to_string(),
+        "Figure T3-05".to_string(),
         Some(c2.id.clone()),
         None,
         None,
@@ -430,9 +438,12 @@ async fn t3_05_sha256_dedup_prevents_duplicate_vision_calls() {
     .await
     .unwrap();
     assert!(
-        c2_hits.iter().any(|h| h.material_id == m3_cross.id),
-        "Expected Course 2 scoped rag_search to return cached vision-enriched m3_cross"
+        c2_hits.iter().any(|h| h.material_id == m3_cross.id
+            && h.snippet.contains("T3-05")
+            && !h.snippet.contains("KS_T3_05_VISION")),
+        "Course 2 search must return the locally indexed figure label"
     );
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 #[tokio::test]

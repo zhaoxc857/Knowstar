@@ -1,4 +1,7 @@
-import type { LucideIcon } from "lucide-react";
+import { ArrowLeft, type LucideIcon } from "lucide-react";
+import { Link } from "react-router";
+import { Button, buttonVariants } from "@/components/ui/button";
+import { useTranslation } from "react-i18next";
 import { useSyncExternalStore, type ReactNode } from "react";
 
 export type WidgetStyleMode = "bento" | "classic";
@@ -75,7 +78,61 @@ export function EmptyState({
   );
 }
 
+export function PageBackLink({ to, label }: { to: string; label: string }) {
+  return (
+    <Link to={to} aria-label={label} title={label}
+      className={buttonVariants({ variant: "outline", size: "icon", className: "size-8 shrink-0" })}>
+      <ArrowLeft aria-hidden />
+    </Link>
+  );
+}
+
+export function PageBackButton({ onClick, label }: { onClick: () => void; label: string }) {
+  return (
+    <Button type="button" variant="outline" size="icon" className="size-8 shrink-0"
+      title={label} aria-label={label} onClick={onClick}>
+      <ArrowLeft aria-hidden />
+    </Button>
+  );
+}
+
+export function PageUnavailable({
+  back,
+  missingTitle,
+  error,
+  onRetry,
+  retrying,
+}: {
+  back: ReactNode;
+  missingTitle: string;
+  error?: string;
+  onRetry: () => void;
+  retrying: boolean;
+}) {
+  const { t } = useTranslation();
+  return (
+    <div className="min-w-0 space-y-4">
+      <PageHeader
+        leading={back}
+        title={error ? t("common.loadFailed") : missingTitle}
+        description={!error ? t("common.unavailableHint") : undefined}
+        actions={error && (
+          <Button type="button" size="sm" variant="outline" onClick={onRetry} disabled={retrying}>
+            {t("common.retry")}
+          </Button>
+        )}
+      />
+      {error && (
+        <div role="alert" className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive [overflow-wrap:anywhere]">
+          {error}
+        </div>
+      )}
+    </div>
+  );
+}
+
 export function PageHeader({
+  leading,
   title,
   description,
   meta,
@@ -83,17 +140,21 @@ export function PageHeader({
 }: {
   title: string;
   description?: string;
+  leading?: ReactNode;
   meta?: ReactNode;
   actions?: ReactNode;
 }) {
   return (
-    <header className="mb-5 flex flex-wrap items-center justify-between gap-4 py-1">
-      <div className="min-w-0">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">{title}</h1>
-          {meta}
+    <header className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-2 py-1">
+      <div className="flex min-w-0 max-w-full items-center gap-3">
+        {leading}
+        <div className="min-w-0">
+          <div className="flex min-w-0 flex-wrap items-center gap-x-5 gap-y-1">
+            <h1 title={title} className="line-clamp-2 text-2xl font-semibold tracking-tight text-foreground [overflow-wrap:anywhere]">{title}</h1>
+            {meta}
+          </div>
+          {description && <p className="ks-hint mt-1 line-clamp-2 max-w-prose" title={description}>{description}</p>}
         </div>
-        {description && <p className="ks-hint mt-1 max-w-prose">{description}</p>}
       </div>
       {actions}
     </header>

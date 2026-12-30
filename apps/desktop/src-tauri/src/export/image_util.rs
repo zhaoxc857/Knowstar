@@ -121,6 +121,15 @@ pub fn prepare_typst_local_image(
 }
 
 pub fn process_typst_data_uri(uri: &str) -> Result<String, String> {
+    inspect_raster_uri(uri, |_| {})
+}
+
+// Allow review exports to examine PNG/JPEG pixels during the mandatory
+// bounded decode without allocating a second copy of a large source image.
+pub(super) fn inspect_raster_uri(
+    uri: &str,
+    inspect: impl FnOnce(&DynamicImage),
+) -> Result<String, String> {
     let rest = uri
         .get(5..)
         .filter(|_| uri.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:")))
@@ -174,11 +183,11 @@ pub fn process_typst_data_uri(uri: &str) -> Result<String, String> {
     let fmt = detect_format(&bytes, Some(mime_ext), Some(&mime))?;
     match fmt {
         DetectedFormat::Png => {
-            validate_png(&bytes)?;
+            inspect(&validate_png(&bytes)?);
             Ok(format!("data:image/png;base64,{}", STANDARD.encode(&bytes)))
         }
         DetectedFormat::Jpeg => {
-            validate_jpeg(&bytes)?;
+            inspect(&validate_jpeg(&bytes)?);
             Ok(format!("data:image/jpeg;base64,{}", STANDARD.encode(&bytes)))
         }
         DetectedFormat::Gif => {
@@ -492,17 +501,15 @@ fn validate_tiff_strip_bounds(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn validate_png(bytes: &[u8]) -> Result<(), String> {
-    decode_raster_bounded(bytes, ImageFormat::Png, MAX_RGBA_BYTES)?;
-    Ok(())
+fn validate_png(bytes: &[u8]) -> Result<DynamicImage, String> {
+    decode_raster_bounded(bytes, ImageFormat::Png, MAX_RGBA_BYTES)
 }
 
-fn validate_jpeg(bytes: &[u8]) -> Result<(), String> {
+fn validate_jpeg(bytes: &[u8]) -> Result<DynamicImage, String> {
     if bytes.len() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8 {
         return Err("invalid JPEG SOI".to_string());
     }
-    decode_raster_bounded(bytes, ImageFormat::Jpeg, MAX_RGBA_BYTES)?;
-    Ok(())
+    decode_raster_bounded(bytes, ImageFormat::Jpeg, MAX_RGBA_BYTES)
 }
 
 fn validate_gif(bytes: &[u8]) -> Result<(), String> {

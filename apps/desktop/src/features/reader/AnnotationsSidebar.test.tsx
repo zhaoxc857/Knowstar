@@ -138,6 +138,23 @@ describe("AnnotationsSidebar page markup", () => {
     expect(props.onDeleteAnnotation).toHaveBeenCalledWith("rect");
   });
 
+  it("typesets the quote and editable note without altering the saved math", async () => {
+    const noteText = String.raw`输出 \overline{Q_{1}}，$Q_3^{n+1}$`;
+    const { props } = setup([{ ...highlight, noteText, quoteText: String.raw`比值 $\frac{U_1}{U_2}$` }]);
+    const card = screen.getByTestId("annotation-card-selection");
+    expect(card.querySelector("blockquote mfrac")).toBeTruthy();
+    expect(card.querySelector("mover msub")).toBeTruthy();
+    expect(card.querySelector("msubsup")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("annotation-edit-selection"));
+    expect(screen.getByTestId("annotation-edit-input-selection")).toHaveValue(noteText);
+    expect(screen.getByTestId("annotation-edit-form-selection").querySelector("msubsup")).toBeTruthy();
+    const updated = noteText + "，$X^{10}$";
+    fireEvent.change(screen.getByTestId("annotation-edit-input-selection"), { target: { value: updated } });
+    await waitFor(() => expect(screen.getByTestId("annotation-edit-form-selection").querySelector("msup")).toBeTruthy());
+    fireEvent.click(screen.getByTestId("annotation-edit-save-selection"));
+    await waitFor(() => expect(props.onUpdateAnnotation).toHaveBeenCalledWith(expect.objectContaining({ noteText: updated })));
+  });
+
   it("requires visible text for a text box and enables study actions for meaningful notes", () => {
     const text = markup("text", "A term");
     const line = markup("line", "Compare the slopes");

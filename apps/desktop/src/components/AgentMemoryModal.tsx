@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   Brain,
@@ -850,7 +851,7 @@ function AgentMemoryModalBody({
                       </div>
 
                       <p className="whitespace-pre-wrap leading-relaxed text-foreground/95">
-                        {item.content}
+                        <DocExcerpt text={item.content} />
                       </p>
 
                       <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted-foreground">

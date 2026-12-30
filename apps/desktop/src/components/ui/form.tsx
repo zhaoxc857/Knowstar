@@ -1,4 +1,5 @@
 import {
+  createElement,
   forwardRef,
   type InputHTMLAttributes,
   type LabelHTMLAttributes,
@@ -24,10 +25,45 @@ export const Textarea = forwardRef<HTMLTextAreaElement, TextareaHTMLAttributes<H
 );
 Textarea.displayName = "Textarea";
 
-export const Select = forwardRef<HTMLSelectElement, SelectHTMLAttributes<HTMLSelectElement>>(
-  ({ className, ...props }, ref) => (
-    <select ref={ref} className={cn(field, "h-9", className)} {...props} />
-  ),
+type SelectProps = SelectHTMLAttributes<HTMLSelectElement> & { variant?: "field" | "inline" };
+
+const supportsPicker = "HTMLSelectedContentElement" in globalThis &&
+  CSS.supports("appearance", "base-select") && CSS.supports("selector(select:open)");
+
+export const Select = forwardRef<HTMLSelectElement, SelectProps>(
+  ({ className, children, variant = "field", onKeyDown, ...props }, ref) => {
+    const custom = supportsPicker && !props.multiple && (props.size ?? 1) <= 1;
+    return (
+      <select
+        ref={ref}
+        className={cn(variant === "field" && [field, "h-9"], custom && "ks-select", className)}
+        {...props}
+        onKeyDown={(event) => {
+          // Escape dismisses the open picker before the dialog containing it.
+          if (custom && event.key === "Escape" && event.currentTarget.matches(":open")) {
+            event.stopPropagation();
+          }
+          onKeyDown?.(event);
+        }}
+      >
+        {custom && (
+          <button type="button" className="text-left">
+            {createElement("selectedcontent", {
+              className: "block truncate",
+              // WebView2 copies on selection, but not when the same option is renamed or translated.
+              ref: (label: HTMLElement | null) => {
+                const option = label?.closest("select")?.selectedOptions[0];
+                if (label && option && label.textContent !== option.textContent) {
+                  label.textContent = option.textContent;
+                }
+              },
+            })}
+          </button>
+        )}
+        {children}
+      </select>
+    );
+  },
 );
 Select.displayName = "Select";
 

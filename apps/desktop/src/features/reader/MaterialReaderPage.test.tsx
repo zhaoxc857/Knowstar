@@ -14,6 +14,10 @@ import { loadPdfDocument } from "@/lib/pdf";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
 import { MaterialReaderPage } from "./MaterialReaderPage";
+import { api } from "@/lib/ipc";
+import source from "@/lib/review-fixtures/source.json";
+import prepare from "@/lib/review-fixtures/prepare.json";
+import { decodeApplyResult, decodePrepareQuote } from "@/lib/reviewIpc";
 
 const mockRender = vi.fn(() => ({
   promise: Promise.resolve(),
@@ -67,10 +71,161 @@ describe("MaterialReaderPage", () => {
   });
 
   afterEach(async () => {
+    localStorage.removeItem("knowstar.panel.reader.search");
+    localStorage.removeItem("knowstar.panel.reader.outline");
+    vi.restoreAllMocks();
     clearMocks();
     await act(async () => {
       await i18n.changeLanguage("zh-CN");
     });
+  });
+
+  const request = { items: [{ ...prepare.request.items[0], pages: [] }] };
+  const quote = decodePrepareQuote({ ...prepare.quote, lines: [prepare.quote.lines[0]] }, request);
+  const response = decodeApplyResult({ items: [prepare.result.items[0]] });
+
+  function renderOutlineReader(current = () => source[0]) {
+    const commands: string[] = [];
+    const { materialId: id, pageCount } = current();
+    mockIPC((cmd) => {
+      commands.push(cmd);
+      if (cmd === "material_get")
+        return {
+          material: makeMaterial({ id, kind: "txt", pageCount }),
+          sections: [],
+          slideImages: [],
+          textContent: "sample",
+        };
+      if (cmd === "review_source_list") return [current()];
+      return [];
+    });
+    const estimate = vi.spyOn(api, "reviewPrepareEstimate").mockResolvedValue(quote);
+    const apply = vi.spyOn(api, "reviewPrepareApply").mockResolvedValue(response);
+    renderWithProviders(<MaterialReaderPage />, {
+      route: "/reader/" + id,
+      path: "/reader/:materialId",
+    });
+    return { commands, estimate, apply };
+  }
+
+  it("quotes only the outline in the sidebar, locks reindex during apply and navigates the refreshed outline", async () => {
+    let row = source[0];
+    const { commands, estimate, apply } = renderOutlineReader(() => row);
+    let finish!: (result: typeof response) => void;
+    apply.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
+    fireEvent.click(await screen.findByTestId("ai-outline-button"));
+    const sidebar = within(screen.getByTestId("outline-sidebar"));
+    expect(sidebar.getByTestId("review-model-select")).toBeInTheDocument();
+    expect(screen.queryByTestId("review-prepare-all-pages")).toBeNull();
+    expect(screen.queryByTestId("review-prepare-outline-alpha")).toBeNull();
+    const confirm = sidebar.getByTestId("outline-confirm");
+    expect(confirm).toBeDisabled();
+    await sidebar.findByText(i18n.t("generate.estimateCostCny", { cost: "¥0.0200" }));
+    expect(confirm).toBeEnabled();
+    expect(commands).not.toContain("material_generate_outline");
+    expect(estimate).toHaveBeenCalledWith(request);
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.click(confirm);
+    await waitFor(() => expect(apply).toHaveBeenCalledOnce());
+    expect(apply).toHaveBeenCalledWith(prepare.apply);
+    const reindex = screen.getByRole("button", { name: i18n.t("reader.reindex") });
+    expect(reindex).toBeDisabled();
+    fireEvent.click(reindex);
+    expect(commands).not.toContain("material_reindex");
+    row = {
+      ...row,
+      revision: "a2",
+      chapters: [{ ...row.chapters[0], title: "Refined chapter", origin: "ai" }],
+    };
+    await act(async () => finish(response));
+    await waitFor(() => expect(reindex).toBeEnabled());
+    expect(commands.filter((cmd) => cmd === "material_get").length).toBeGreaterThan(1);
+    expect(screen.queryByTestId("outline-confirm")).toBeNull();
+    fireEvent.click(sidebar.getByRole("button", { name: /Refined chapter.*8–10/ }));
+    expect(useTutorDrawerStore.getState().readerContext).toMatchObject({ page: 8, sectionTitle: "Refined chapter" });
+  });
+
+  it("uses an existing AI outline on open and maps physical ranges around hidden slides without quoting", async () => {
+    const { estimate } = renderOutlineReader(() => ({
+      ...source[1],
+      chapters: [
+        { id: "a", title: "Hidden", startPage: 2, endPage: 2, origin: "ai" },
+        { id: "b", title: "Visible", startPage: 2, endPage: 4, origin: "ai" },
+      ],
+    }));
+    const visible = await screen.findByRole("button", { name: /Visible.*2–3/ });
+    expect(screen.queryByText("Hidden")).toBeNull();
+    fireEvent.click(visible);
+    expect(useTutorDrawerStore.getState().readerContext?.page).toBe(2);
+    expect(estimate).not.toHaveBeenCalled();
+  });
+
+  it("discards a cancelled quote, re-estimates the chosen model and rejects a different target", async () => {
+    vi.spyOn(api, "providersList").mockResolvedValue([{
+      id: "local-mock", name: "Local", kind: "local", baseUrl: "http://localhost", hasKey: false,
+      models: [{ id: "other", caps: { vision: false, json: true, tools: true, reasoning: false } }],
+    }]);
+    const { estimate, apply } = renderOutlineReader();
+    let late!: (result: typeof quote) => void;
+    estimate.mockImplementationOnce(() => new Promise((resolve) => (late = resolve)));
+    const button = await screen.findByTestId("ai-outline-button");
+    fireEvent.click(button);
+    await waitFor(() => expect(estimate).toHaveBeenCalledOnce());
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("common.cancel") }));
+    expect(screen.queryByTestId("outline-confirm")).toBeNull();
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.click(button);
+    await waitFor(() => expect(screen.getByTestId("outline-confirm")).toBeEnabled());
+    await act(async () => late({ ...quote, lines: [{ ...quote.lines[0], costCny: 42 }] }));
+    expect(screen.getByText(i18n.t("generate.estimateCostCny", { cost: "¥0.0200" }))).toBeInTheDocument();
+    fireEvent.change(screen.getByTestId("review-model-select"), {
+      target: { value: JSON.stringify(["local-mock", "other"]) },
+    });
+    expect(screen.getByTestId("outline-confirm")).toBeDisabled();
+    await screen.findByText(i18n.t("errors.review_quote_stale"));
+    expect(estimate).toHaveBeenLastCalledWith({
+      ...request, modelOverride: { providerId: "local-mock", model: "other" },
+    });
+    expect(screen.queryByTestId("outline-confirm")).toBeNull();
+    expect(apply).not.toHaveBeenCalled();
+    estimate.mockResolvedValue({
+      quoteId: "q2", digest: "d2",
+      lines: [{ ...quote.lines[0], costCny: null, targets: [{ providerId: "local-mock", modelId: "other" }] }],
+    });
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("review.v1.retry") }));
+    await screen.findByText(i18n.t("review.v1.unknown"));
+    fireEvent.click(screen.getByTestId("outline-confirm"));
+    await waitFor(() => expect(apply).toHaveBeenCalledWith({ quoteId: "q2", digest: "d2" }));
+    expect(apply).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    [prepare.result.items[1], "review_output_invalid"],
+    [{ ...prepare.result.items[0], status: "failed", code: "review_prepare_interrupted" }, "review_prepare_interrupted"],
+  ] as const)("reports invalid or failed receipts without replaying the request (%s)", async (item, error) => {
+    const { apply } = renderOutlineReader();
+    apply.mockResolvedValue(decodeApplyResult({ items: [item] }));
+    fireEvent.click(await screen.findByTestId("ai-outline-button"));
+    const confirm = screen.getByTestId("outline-confirm");
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await screen.findByText(i18n.t("errors." + error));
+    expect(screen.queryByTestId("outline-confirm")).toBeNull();
+    expect(apply).toHaveBeenCalledOnce();
+  });
+
+  it("keeps local reindex available on ready legacy files without a direct AI outline action", async () => {
+    const calls:unknown[]=[];
+    mockIPC((cmd, args)=>{
+      if(cmd==="material_get")return {material:makeMaterial({kind:"txt"}),sections:[],slideImages:[],textContent:"sample"};
+      if(cmd==="material_reindex")calls.push(args);
+      return [];
+    });
+    renderWithProviders(<MaterialReaderPage/>, {route:"/reader/m1",path:"/reader/:materialId"});
+    await screen.findByTestId("outline-sidebar");
+    expect(screen.queryByTestId("ai-outline-button")).toBeNull();
+    fireEvent.click(screen.getByRole("button",{name:i18n.t("reader.reindex")}));
+    await waitFor(()=>expect(calls).toEqual([expect.objectContaining({id:"m1",enableVision:false})]));
   });
 
   it("reserves space for text and switches between docked and temporary panels as the reader resizes", async () => {
@@ -95,6 +250,9 @@ describe("MaterialReaderPage", () => {
       const search = screen.getByTestId("reader-toggle-search");
       act(() => resize(1100));
       expect(reader).toHaveAttribute("data-layout", "wide");
+      expect(search).toHaveAttribute("aria-pressed", "false");
+      fireEvent.click(search);
+      expect(localStorage.getItem("knowstar.panel.reader.search")).toBe("1");
       expect(search).toHaveAttribute("aria-pressed", "true");
       act(() => resize(800));
       expect(outline).toHaveAttribute("aria-pressed", "true");
@@ -171,7 +329,12 @@ describe("MaterialReaderPage", () => {
     await waitFor(() => expect(mockGetPage).toHaveBeenCalledWith(4));
 
     // Search citation click jump
+    fireEvent.click(screen.getByTestId("reader-toggle-search"));
+    expect(screen.getByTestId("reader-toggle-search")).toHaveAttribute("aria-pressed", "true");
     fireEvent.change(screen.getByPlaceholderText(/输入关键词/), { target: { value: "Matrix" } });
+    fireEvent.click(screen.getByTestId("reader-toggle-search"));
+    fireEvent.click(screen.getByTestId("reader-toggle-search"));
+    expect(screen.getByPlaceholderText(/输入关键词/)).toHaveValue("Matrix");
     fireEvent.submit(screen.getByPlaceholderText(/输入关键词/).closest("form")!);
 
     const hitBtn = await screen.findByText("Matrix multiplication is associative.");
@@ -421,6 +584,8 @@ describe("MaterialReaderPage", () => {
     await screen.findByTestId("pdf-viewer");
     await waitFor(() => expect(screen.getByText("共 25 页")).toBeInTheDocument());
 
+    fireEvent.click(screen.getByTestId("reader-toggle-search"));
+    expect(screen.getByTestId("reader-toggle-search")).toHaveAttribute("aria-pressed", "true");
     fireEvent.change(screen.getByPlaceholderText(/输入关键词/), { target: { value: "hit" } });
     fireEvent.submit(screen.getByPlaceholderText(/输入关键词/).closest("form")!);
 
@@ -488,10 +653,12 @@ describe("MaterialReaderPage", () => {
     const textReader = await screen.findByTestId("text-reader");
     const childPill = within(textReader).getByRole("button", { name: /Section 1\.2/ });
     const parentPill = within(textReader).getByRole("button", { name: /Chapter 1/ });
-    expect(childPill.className).toContain("border-primary");
-    expect(parentPill.className).not.toContain("border-primary");
+    expect(childPill).toHaveAttribute("aria-pressed", "true");
+    expect(parentPill).toHaveAttribute("aria-pressed", "false");
 
     scrollSpy.mockClear();
+    fireEvent.click(screen.getByTestId("reader-toggle-search"));
+    expect(screen.getByTestId("reader-toggle-search")).toHaveAttribute("aria-pressed", "true");
     fireEvent.change(screen.getByPlaceholderText(/输入关键词/), { target: { value: "Same" } });
     fireEvent.submit(screen.getByPlaceholderText(/输入关键词/).closest("form")!);
     const hitBtn = await screen.findByText("Same page citation snippet");

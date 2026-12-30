@@ -6,7 +6,9 @@ use rusqlite::Connection;
 
 use crate::error::{AppError, AppResult};
 
-pub const LATEST_SCHEMA_VERSION: i32 = 18;
+const MERGED_REVIEW_VERSION: i32 = 24;
+pub const LATEST_SCHEMA_VERSION: i32 = 26;
+const REVIEW_EVIDENCE_SQL: &str = include_str!("../migrations/0022_review_evidence.sql");
 pub const RESEARCH_LIBRARY_COURSE_ID: &str = "__research_library__";
 
 #[cfg(test)]
@@ -121,6 +123,48 @@ const MIGRATIONS: &[Migration] = &[
         sql: include_str!("../migrations/0018_quick_notes.sql"),
         disable_foreign_keys: false,
     },
+    Migration {
+        version: 19,
+        sql: include_str!("../migrations/0019_review_sources.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 20,
+        sql: include_str!("../migrations/0020_review_runs.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 21,
+        sql: include_str!("../migrations/0021_review_prepare.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 22,
+        sql: REVIEW_EVIDENCE_SQL,
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 23,
+        sql: include_str!("../migrations/0023_review_plans.sql"),
+        disable_foreign_keys: false,
+    },
+    // This SQL already shipped as v19 on the figure branch. Keep that file
+    // intact so a fresh install and either upgrade have identical constraints.
+    Migration {
+        version: MERGED_REVIEW_VERSION,
+        sql: include_str!("../migrations/0019_figure_review.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 25,
+        sql: include_str!("../migrations/0025_workspace_agent.sql"),
+        disable_foreign_keys: false,
+    },
+    Migration {
+        version: 26,
+        sql: include_str!("../migrations/0026_learning_activity.sql"),
+        disable_foreign_keys: false,
+    },
 ];
 
 static INIT_SQLITE_VEC: Once = Once::new();
@@ -162,7 +206,173 @@ pub fn open_memory() -> AppResult<Connection> {
     Ok(conn)
 }
 
+pub(crate) struct ReviewSchema {
+    figures: bool,
+    pub(crate) sources: bool,
+    missing_question_binding: bool,
+}
+
+// Two releases share user_version 19. Never infer the branch from a missing
+// table alone, or treat a partially installed branch as a blank database.
+// Backup validation also needs this distinction before reading rs_image.
+pub(crate) fn review_schema(conn: &Connection, version: i32) -> AppResult<ReviewSchema> {
+    let (figures, sources, elapsed, binding): (i32, i32, Option<bool>, Option<i32>) = conn.query_row(
+        "SELECT
+            (SELECT count(*) FROM main.sqlite_schema WHERE
+               (type='table' AND name IN ('flashcard_page','figure_capture','figure_card','figure_attempt'))
+               OR (type='index' AND name='flashcard_page_lookup' AND tbl_name='flashcard_page')
+               OR (type='trigger' AND name='figure_capture_collect' AND tbl_name='figure_card')),
+            (SELECT count(*) FROM main.sqlite_schema WHERE
+               (type='table' AND name IN ('rs_bundle','rs_source','rs_page','rs_image','rs_page_image','rs_chapter'))
+               OR (type='index' AND name='rs_source_current' AND tbl_name='rs_source')
+               OR (type='index' AND name='rs_image_occurrence' AND tbl_name='rs_page_image')),
+            (SELECT type='INTEGER' AND hidden=0 FROM pragma_table_xinfo('review_log','main') WHERE name='elapsed_seconds'),
+            (SELECT hidden FROM pragma_table_xinfo('learning_evidence','main') WHERE name='review_question_id')",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    // Figures have four tables, an index, a trigger and a timing column.
+    // Sources have six tables and two indexes. Both can already coexist.
+    match (figures, elapsed, sources) {
+        (0, None, 0) if version == 18 => {}
+        (6, Some(true), 0) if version == 19 => {}
+        (0, None, 8) if (19..MERGED_REVIEW_VERSION).contains(&version) => {}
+        (6, Some(true), 8) if version >= 19 => {}
+        _ => {
+            return Err(AppError::db(format!(
+                "Incomplete or unknown review schema v{version}"
+            )));
+        }
+    }
+    // The original v22 omitted the final generated column. A direct update
+    // from that build to v23 did not revisit v22 either. table_info would
+    // hide virtual generated columns, which table_xinfo identifies with 2.
+    let missing_question_binding = match (version, binding) {
+        (..=21, None) | (22.., Some(2)) => false,
+        (22 | 23, None) => true,
+        _ => return Err(AppError::db("Invalid learning evidence question binding")),
+    };
+
+    // Preparing these statements checks the expected columns without reading
+    // image blobs or joining rows. Also check the migrations the file claims.
+    conn.prepare(
+        "SELECT kv.key, kv.value, kv.updated_at, flashcard.material_id, review_card.reps, review_log.card_id,
+                learning_evidence.metadata_json, tutor_message.target_page, learning_quick_note.revision,
+                learning_quick_note_ref.note_id, learning_quick_note_attachment.sha256
+         FROM main.kv, main.flashcard, main.review_card, main.review_log, main.learning_evidence,
+              main.tutor_message, main.learning_quick_note, main.learning_quick_note_ref,
+              main.learning_quick_note_attachment",
+    )?;
+    if figures != 0 {
+        conn.prepare(
+            "SELECT p.flashcard_id, p.material_id, p.source_hash, p.page, i.id, i.crop_json, i.png,
+                    f.flashcard_id, f.capture_id, f.mask_json, f.answer, a.id, a.card_id, a.rep,
+                    a.response, a.outcome, a.created_at, l.elapsed_seconds
+             FROM main.flashcard_page p, main.figure_capture i, main.figure_card f,
+                  main.figure_attempt a, main.review_log l",
+        )?;
+    }
+    if sources != 0 {
+        // These indexes enforce a single current source, quote target, live
+        // session, active grading claim or reserved retest respectively.
+        if conn
+            .prepare(
+                "WITH required(since, tbl, idx, is_partial) AS (VALUES
+                (19, 'rs_source', 'rs_source_current', 1),
+                (21, 'rs_prepare_item', 'rs_prepare_one_target', 0),
+                (22, 'rs_card_session', 'rs_one_live_session', 1),
+                (22, 'rs_grade_item', 'rs_one_grade', 1),
+                (22, 'rs_retest', 'rs_one_reserved', 1))
+             SELECT 1 FROM required r WHERE r.since <= ?1 AND NOT EXISTS (
+                SELECT 1 FROM pragma_index_list(r.tbl, 'main') i
+                WHERE i.name=r.idx AND i.[unique]=1 AND i.partial=r.is_partial
+             )",
+            )?
+            .exists([version])?
+        {
+            return Err(AppError::db("Missing review uniqueness constraint"));
+        }
+        conn.prepare(
+            "SELECT b.request_id, b.input_digest, s.material_id, s.revision, s.is_current, p.page,
+                    p.reader_page, p.local_text, i.image_id, i.rel_path, i.sha256, i.byte_len, i.mime,
+                    o.image_id, o.role, c.id, c.start_page, c.end_page
+             FROM main.rs_bundle b, main.rs_source s, main.rs_page p, main.rs_image i,
+                  main.rs_page_image o, main.rs_chapter c",
+        )?;
+    }
+    if version >= 20 {
+        conn.prepare(
+            "SELECT q.expires_at, r.request_id, a.cache_key, v.artifact_id
+             FROM main.rs_review_quote q, main.rs_review_run r, main.rs_review_analysis a, main.rs_review_version v",
+        )?;
+    }
+    if version >= 21 {
+        conn.prepare(
+            "SELECT q.state, i.plan_json FROM main.rs_prepare_quote q, main.rs_prepare_item i",
+        )?;
+    }
+    if version >= 22 {
+        conn.prepare(
+            "SELECT g.card_key, s.attempt_id, e.event_id, i.input_digest, r.batch_id
+             FROM main.rs_guide_card g, main.rs_card_session s, main.rs_card_event e,
+                  main.rs_grade_item i, main.rs_retest r",
+        )?;
+    }
+    if version >= 23 {
+        conn.prepare(
+            "SELECT p.exam_minute, b.allocations_json, s.completed_day_estimated, l.occurrence_key
+             FROM main.rs_course_policy p, main.rs_day_budget b, main.rs_task_slot s, main.rs_task_link l",
+        )?;
+    }
+    if version >= 25 {
+        conn.prepare("SELECT r.attempt_id,r.input_digest,r.scope,r.payload,r.reserved_tokens,
+            a.delta,a.operation,n.kind,g.session_id,g.task_id
+            FROM main.wa_run r,main.wa_receipt a,main.wa_notification n,main.wa_guide g")?;
+    }
+    if version >= 26 {
+        conn.prepare(
+            "SELECT p.workspace_id,p.avatar,s.timezone,c.start_ms,r.generation,r.active_at,
+                    g.start_ms,g.request_id,e.occurrence_id,m.digest,x.end_ms
+             FROM main.local_profile p,main.study_settings s,main.study_coverage c,
+                  main.study_session r,main.study_segment g,main.study_event e,
+                  main.study_manual_request m,main.study_exclusion x",
+        )?;
+    }
+    Ok(ReviewSchema {
+        figures: figures != 0,
+        sources: sources != 0,
+        missing_question_binding,
+    })
+}
+
 pub fn run_migrations(conn: &mut Connection) -> AppResult<()> {
+    let mut current_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if current_version > LATEST_SCHEMA_VERSION {
+        return Err(AppError::db(format!(
+            "Database schema {current_version} requires a newer version of KnowStar"
+        )));
+    }
+    if current_version < 0
+        || (current_version == 0
+            && conn
+                .prepare("SELECT 1 FROM main.sqlite_schema")?
+                .exists([])?)
+    {
+        return Err(AppError::db("Unrecognized database schema"));
+    }
+    let review = if current_version >= 18 {
+        Some(review_schema(conn, current_version)?)
+    } else {
+        if current_version > 0 {
+            conn.prepare("SELECT key, value, updated_at FROM main.kv")?;
+        }
+        None
+    };
+    if (1..MERGED_REVIEW_VERSION).contains(&current_version)
+        && conn.prepare("PRAGMA main.foreign_key_check")?.exists([])?
+    {
+        return Err(AppError::db("Broken foreign keys before review migration"));
+    }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
@@ -173,7 +383,38 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<()> {
          PRAGMA busy_timeout = 5000;",
     )?;
 
-    let current_version: i32 = conn.query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+    if let Some(schema) = review
+        && current_version < MERGED_REVIEW_VERSION
+        && (schema.figures || schema.missing_question_binding)
+    {
+        // Complete divergent histories in one transaction. A failure must
+        // leave the originating build able to reopen its original database.
+        let applied = if schema.sources { current_version } else { 18 };
+        let tx = conn.transaction()?;
+        if schema.missing_question_binding {
+            // Reuse only the final ALTER from the immutable migration. Running
+            // all of v22 again would recreate the populated evidence tables.
+            let start = REVIEW_EVIDENCE_SQL
+                .find("ALTER TABLE learning_evidence ADD COLUMN review_question_id")
+                .ok_or_else(|| AppError::db("Missing v22 question binding migration"))?;
+            tx.execute(&REVIEW_EVIDENCE_SQL[start..], [])?;
+        }
+        let through = if schema.figures {
+            MERGED_REVIEW_VERSION - 1
+        } else {
+            MERGED_REVIEW_VERSION
+        };
+        for migration in MIGRATIONS
+            .iter()
+            .filter(|m| m.version > applied && m.version <= through)
+        {
+            tx.execute_batch(migration.sql)?;
+        }
+        review_schema(&tx, MERGED_REVIEW_VERSION)?;
+        tx.pragma_update(None, "user_version", MERGED_REVIEW_VERSION)?;
+        tx.commit()?;
+        current_version = MERGED_REVIEW_VERSION;
+    }
 
     for migration in MIGRATIONS {
         if current_version < migration.version {
@@ -210,6 +451,13 @@ pub fn run_migrations(conn: &mut Connection) -> AppResult<()> {
             } else {
                 let tx = conn.transaction()?;
                 tx.execute_batch(migration.sql)?;
+                if migration.version == 26 {
+                    let zone = iana_time_zone::get_timezone()
+                        .ok()
+                        .and_then(|name| name.parse::<chrono_tz::Tz>().ok())
+                        .unwrap_or(chrono_tz::UTC);
+                    tx.execute("UPDATE study_settings SET timezone=?1", [zone.name()])?;
+                }
                 tx.pragma_update(None, "user_version", migration.version)?;
                 tx.commit()?;
             }
@@ -258,8 +506,59 @@ pub(crate) fn open_db_at_schema_version(path: &Path, max_version: i32) -> AppRes
 }
 
 #[cfg(test)]
+mod review_upgrade_tests;
+
+#[cfg(test)]
+pub(crate) mod merged_upgrade_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn study_migration_preserves_v24_and_v25() {
+        for version in [24, 25] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("isolated.db");
+            let source = open_db_at_schema_version(&path, version).unwrap();
+            source
+                .execute(
+                    "INSERT INTO course(id,title,created_at,updated_at) VALUES ('a','A',0,0)",
+                    [],
+                )
+                .unwrap();
+            if version == 25 {
+                source
+                    .execute(
+                        "INSERT INTO wa_notification(day,kind,created_at) VALUES ('n','notice',1)",
+                        [],
+                    )
+                    .unwrap();
+            }
+            drop(source);
+            for _ in 0..2 {
+                let conn = open_db(&path).unwrap();
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM study_settings", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM course WHERE id='a'", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    1
+                );
+                assert_eq!(
+                    conn.query_row("SELECT count(*) FROM wa_notification", [], |r| r
+                        .get::<_, i64>(0))
+                        .unwrap(),
+                    i64::from(version == 25)
+                );
+            }
+        }
+    }
 
     #[test]
     fn upgrade_v16_preserves_legacy_flashcards_without_guessing_a_material() {

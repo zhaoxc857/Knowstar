@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { save } from "@tauri-apps/plugin-dialog";
 import {
@@ -14,9 +14,14 @@ import {
   Sparkles,
 } from "lucide-react";
 import { Link } from "react-router";
+import { useSkillNames } from "@/features/skills/useSkillCatalog";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
-import { DocRenderer } from "@/components/DocRenderer";
+import { StudyDocument } from "@/components/StudyDocument";
+import { DocExcerpt } from "@/components/DocRenderer";
+import { GuidePractice } from "@/components/review/GuideQuestion";
+import { ReviewCoverage, ReviewVersion } from "@/components/review/ReviewSourceBlock";
+import { useReviewPublication, useReviewReading } from "@/components/review/reviewMeta";
 import { ExportModal } from "@/components/ExportModal";
 import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { SkillAddonSelector } from "@/components/SkillAddonSelector";
@@ -24,22 +29,21 @@ import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Select } from "@/components/ui/form";
+import { GuideInspector } from "@/features/artifacts/GuideInspector";
 import { KnowledgeGraphView } from "@/features/review/KnowledgeGraphView";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
   type AnkiExportFormat,
   type ExportAnkiResult,
-  type FsrsRating,
   type Material,
 } from "@/lib/ipc";
-import { invalidateAfterReviewRating } from "@/lib/learningCacheSync";
-import {
-  isInteractiveControlTarget,
-  isShortcutBlocked,
-} from "@/lib/learningShortcuts";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import { FlashcardReviewer } from "./FlashcardReviewer";
+import { ReviewSprint, type RenderFlashcards } from "./ReviewSprint";
+import { SPRINT_CARD_LIMIT } from "./sprintPlanner";
+import { useSprintCopy } from "./sprintCopy";
 
 export interface ReviewPanelProps {
   scopeKind: "course" | "plan" | "material";
@@ -48,62 +52,54 @@ export interface ReviewPanelProps {
   materialId?: string | null;
   planId?: string | null;
   materials: Material[];
+  initialFlashcardId?: string | null;
   onOpenPractice?: (opts?: { kpId?: string }) => void;
 }
 
 type ReviewSubTab = "flashcards" | "graph" | "cram";
 
-function formatIntervalLabel(
-  days: number | undefined,
-  t: ReturnType<typeof useTranslation>["t"],
-): string | null {
-  if (days === undefined || Number.isNaN(days)) return null;
-  if (days < 1 / 24) {
-    return t("review.flashcards.intervalMinutes", {
-      count: Math.max(1, Math.round(days * 24 * 60)),
-    });
-  }
-  if (days < 1) {
-    return t("review.flashcards.intervalHours", {
-      count: Math.max(1, Math.round(days * 24)),
-    });
-  }
-  return t("review.flashcards.intervalDays", { count: Math.round(days) });
-}
-
 export function ReviewPanel({
-  scopeKind,
-  scopeId,
+  scopeKind: requestedKind,
+  scopeId: requestedId,
   courseId,
-  materialId,
-  planId,
+  materialId: linkedMaterial,
+  planId: linkedPlan,
   materials,
+  initialFlashcardId,
   onOpenPractice,
 }: ReviewPanelProps) {
   const { t, i18n } = useTranslation();
+  const copy = useSprintCopy();
   const qc = useQueryClient();
+  const reading = useReviewReading();
   const errorText = useErrorText();
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
 
-  const effectiveCourseId = courseId ?? materials[0]?.courseId ?? null;
+  const materialId = requestedKind === "material" ? requestedId : linkedMaterial;
+  const planId = requestedKind === "plan" ? requestedId : linkedPlan;
+  const effectiveCourseId = requestedKind === "course"
+    ? requestedId
+    : courseId ?? materials[0]?.courseId ?? null;
+  // A standalone course can own older cards with no material link. Only its
+  // due queue may use that course. Creation, counts and exports stay file-scoped.
+  const standaloneId = requestedKind === "course" && !planId ? materialId : null;
+  const scopeKind = standaloneId ? "material" : requestedKind;
+  const scopeId = standaloneId || requestedId;
   const graphCourseId = planId ? (courseId ?? null) : effectiveCourseId;
   const effectiveOutLang = i18n.language.startsWith("zh") ? "zh-CN" : "en-US";
 
-  const [subTab, setSubTab] = useState<ReviewSubTab>("flashcards");
+  const [subTab, setSubTab] = useState<ReviewSubTab>(reading.bookmark && !initialFlashcardId ? "cram" : "flashcards");
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
-  const [showBack, setShowBack] = useState(false);
-  const answerRef = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    if (showBack) answerRef.current?.scrollIntoView?.({ block: "nearest" });
-  }, [showBack]);
+  const [skipped, setSkipped] = useState<string[]>([]);
+  const [isRating, setIsRating] = useState(false);
   const [cardToolsOpen, setCardToolsOpen] = useState(false);
   const [ankiFormat, setAnkiFormat] = useState<AnkiExportFormat>("apkg");
   const [ankiResult, setAnkiResult] = useState<ExportAnkiResult | null>(null);
   const [ankiError, setAnkiError] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [selectedCramId, setSelectedCramId] = useState<string>("");
   const [cramExportOpen, setCramExportOpen] = useState(false);
-  const [studyGuideModalOpen, setStudyGuideModalOpen] = useState(false);
+  const [generator, setGenerator] = useState<"layered" | "cram" | null>(null);
+  const studyGuideModalOpen = generator !== null;
   const readyMaterials = useMemo(
     () => materials.filter((m) => m.parseStatus === "ready"),
     [materials],
@@ -116,12 +112,14 @@ export function ReviewPanel({
   };
   const canReadCards =
     scopeKind === "material" ? Boolean(cardScope.materialId) : Boolean(effectiveCourseId || planId);
-
-  const dueCardsQuery = useQuery({
-    queryKey: ["reviewDueCards", cardScope],
-    queryFn: async () => (await api.reviewDueCards({ ...cardScope, limit: 50 })) ?? [],
-    enabled: canReadCards,
-  });
+  const dueScope =
+    standaloneId &&
+    courseId === requestedId &&
+    materials.length === 1 &&
+    materials[0].id === standaloneId &&
+    materials[0].courseId === courseId
+      ? { courseId, planId: null }
+      : cardScope;
 
   const flashcardsQuery = useQuery({
     queryKey: ["flashcards", cardScope],
@@ -129,37 +127,24 @@ export function ReviewPanel({
     enabled: canReadCards,
   });
 
+  const documentScope = {
+    courseId: planId || materialId ? null : effectiveCourseId,
+    materialId: materialId ?? null,
+    planId: planId ?? null,
+    stage: "review",
+  };
   const cramArtifactsQuery = useQuery({
-    queryKey: [
-      "artifacts",
-      {
-        courseId: planId || materialId ? null : effectiveCourseId,
-        materialId: materialId ?? null,
-        planId: planId ?? null,
-        stage: "review",
-      },
-    ],
-    queryFn: async () =>
-      (await api.artifactsList({
-        courseId: planId || materialId ? null : effectiveCourseId,
-        materialId: materialId ?? null,
-        planId: planId ?? null,
-        stage: "review",
-      })) ?? [],
+    queryKey: ["artifacts", documentScope],
+    queryFn: async () => (await api.artifactsList(documentScope)) ?? [],
     enabled: Boolean(effectiveCourseId || materialId || planId),
   });
 
   const cramArtifacts = useMemo(() => cramArtifactsQuery.data ?? [], [cramArtifactsQuery.data]);
-  const activeCramId =
-    selectedCramId && cramArtifacts.some((a) => a.id === selectedCramId)
-      ? selectedCramId
-      : cramArtifacts[0]?.id ?? "";
+  const publication = useReviewPublication(cramArtifacts, reading.bookmark?.artifactId, subTab === "cram");
+  const { activeId: activeCramId, detail: cramDetail } = publication;
+  const review = reading.context(activeCramId, cramDetail);
 
-  const cramDetailQuery = useQuery({
-    queryKey: ["artifact", activeCramId],
-    queryFn: () => api.artifactGet(activeCramId),
-    enabled: Boolean(subTab === "cram" && activeCramId),
-  });
+  const skillNames = useSkillNames(!!cramDetail);
 
   const generateFlashcardsMutation = useMutation({
     mutationFn: () =>
@@ -175,35 +160,6 @@ export function ReviewPanel({
       ),
     onMutate: () => setActionError(null),
     onSuccess: (task) => openDrawer(task.id),
-    onError: (err) => setActionError(errorText(err)),
-  });
-
-  const generateCramMutation = useMutation({
-    mutationFn: () =>
-      api.taskStartSkill(
-        {
-          skillId: "ks.review.cram-sheet",
-          scopeKind,
-          scopeId,
-          detail: "standard",
-          outLang: effectiveOutLang,
-          ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
-        },
-        (ev) => applyTaskEventToCache(qc, ev),
-      ),
-    onMutate: () => setActionError(null),
-    onSuccess: (task) => openDrawer(task.id),
-    onError: (err) => setActionError(errorText(err)),
-  });
-
-  const rateMutation = useMutation({
-    mutationFn: ({ cardId, rating }: { cardId: string; rating: FsrsRating }) =>
-      api.reviewSubmitRating(cardId, rating),
-    onMutate: () => setActionError(null),
-    onSuccess: async () => {
-      setShowBack(false);
-      await invalidateAfterReviewRating(qc);
-    },
     onError: (err) => setActionError(errorText(err)),
   });
 
@@ -233,69 +189,159 @@ export function ReviewPanel({
     onError: (err) => setAnkiError(errorText(err)),
   });
 
-  const dueCards = useMemo(() => dueCardsQuery.data ?? [], [dueCardsQuery.data]);
   const totalFlashcards = (flashcardsQuery.data ?? []).length;
-  const activeCard = dueCards[0] ?? null;
-  const activeCardId = activeCard?.id ?? null;
+  const linkedCard = initialFlashcardId && flashcardsQuery.data?.find(card => card.id === initialFlashcardId);
+  const hasTextCards = flashcardsQuery.data?.some((card) => !card.visual);
 
-  const { isPending: isRatingCard, mutate: submitCardRating } = rateMutation;
+  const renderFlashcards: RenderFlashcards = (dueCardsQuery, planner) => {
+    const dueCards = dueCardsQuery.data ?? [];
+    const activeCard = dueCards.find((card) => !skipped.includes(card.id));
+    return (
+      <>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="text-sm font-medium text-muted-foreground @max-[720px]/review:sr-only">{t("review.flashcards.title")}</span>
+            <Badge className="bg-primary/10 text-primary">
+              {t("review.flashcards.dueCount", { count: dueCards.length })}{dueCards.length >= SPRINT_CARD_LIMIT && "+"}
+            </Badge>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 @max-[456px]/review:gap-1 @max-[456px]/review:[&_button]:px-2 @max-[456px]/review:[&_button]:text-xs @max-[456px]/review:[&_svg]:hidden">
+            <Button
+              type="button"
+              size="sm"
+              variant={activeCard ? "outline" : "default"}
+              data-testid="review-generate-flashcards-btn"
+              disabled={generateFlashcardsMutation.isPending}
+              onClick={() => generateFlashcardsMutation.mutate()}
+            >
+              <Sparkles className="size-4" />
+              {generateFlashcardsMutation.isPending
+                ? t("review.flashcards.generating")
+                : t("review.flashcards.generate")}
+            </Button>
+            <Button
+              type="button"
+              size="sm"
+              variant={cardToolsOpen ? "secondary" : "outline"}
+              aria-expanded={cardToolsOpen}
+              aria-controls="review-card-tools"
+              data-testid="review-card-tools-toggle"
+              onClick={() => setCardToolsOpen(!cardToolsOpen)}
+            >
+              <SlidersHorizontal />
+              {t("review.cardTools")}
+            </Button>
+          </div>
+        </div>
+        <div id="review-card-tools" hidden={!cardToolsOpen} className="ks-glass-chrome space-y-3 rounded-xl border p-4">
+          <p className="text-sm text-muted-foreground">{t("review.flashcards.desc")}</p>
+          <SkillAddonSelector
+            stage="review"
+            scopeKind={scopeKind}
+            selectedIds={addonSkillIds}
+            onChange={setAddonSkillIds}
+            compact
+          />
+          <div className="flex flex-wrap items-center gap-2">
+            <Select
+              aria-label={t("review.anki.title")}
+              disabled={!hasTextCards || exportAnkiMutation.isPending}
+              value={ankiFormat}
+              onChange={(e) => setAnkiFormat(e.target.value as AnkiExportFormat)}
+              className="h-9 w-auto max-w-full text-sm"
+            >
+              <option value="apkg">{t("review.anki.formatApkg")}</option>
+              <option value="csv">{t("review.anki.formatCsv")}</option>
+            </Select>
 
-  useEffect(() => {
-    setShowBack(false);
-  }, [activeCardId]);
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="review-export-anki-btn"
+              disabled={!hasTextCards || exportAnkiMutation.isPending}
+              onClick={() => exportAnkiMutation.mutate(ankiFormat)}
+            >
+              <Download className="size-3.5" />
+              {exportAnkiMutation.isPending
+                ? t("review.anki.exporting")
+                : t("review.anki.export")}
+            </Button>
+            <span className="text-xs text-muted-foreground">{copy.ankiNote}</span>
+          </div>
+        </div>
 
-  useEffect(() => {
-    if (subTab !== "flashcards" || !activeCardId || cramExportOpen || studyGuideModalOpen) {
-      return;
-    }
+        {ankiError && (
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+          >
+            {ankiError}
+          </div>
+        )}
 
-    const onKeyDown = (e: KeyboardEvent) => {
-      if (isShortcutBlocked(e)) {
-        return;
-      }
+        {ankiResult && (
+          <div
+            data-testid="review-anki-export-success"
+            className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
+          >
+            <div className="flex items-center gap-1.5 font-medium">
+              <CheckCircle2 className="size-4 shrink-0" />
+              <span>{t("review.anki.success", { count: ankiResult.cardCount })}</span>
+            </div>
+            <code className="ks-glass-surface block break-all rounded border px-2 py-1 text-[11px] text-foreground">
+              {ankiResult.outputPath}
+            </code>
+          </div>
+        )}
 
-      if (e.key === " " || e.code === "Space" || e.key === "Enter") {
-        const activeEl = typeof document !== "undefined" ? document.activeElement : null;
-        if (isInteractiveControlTarget(e.target) || isInteractiveControlTarget(activeEl)) {
-          return;
-        }
-        if (!showBack) {
-          e.preventDefault();
-          setShowBack(true);
-        }
-        return;
-      }
+        {planner}
 
-      if (
-        showBack &&
-        !isRatingCard &&
-        (e.key === "1" || e.key === "2" || e.key === "3" || e.key === "4")
-      ) {
-        e.preventDefault();
-        submitCardRating({
-          cardId: activeCardId,
-          rating: Number(e.key) as FsrsRating,
-        });
-      }
-    };
-
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [
-    activeCardId,
-    cramExportOpen,
-    isRatingCard,
-    showBack,
-    studyGuideModalOpen,
-    subTab,
-    submitCardRating,
-  ]);
+        {dueCardsQuery.isLoading ? (
+          <div className="py-10 text-center text-sm text-muted-foreground">
+            {t("common.loading")}
+          </div>
+        ) : dueCardsQuery.error ? (
+          <div
+            role="alert"
+            className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
+          >
+            {errorText(dueCardsQuery.error)}
+          </div>
+        ) : !activeCard && dueCards.length > 0 ? (
+          <Button type="button" variant="outline" onClick={() => setSkipped([])}>
+            {copy.visualRetry}
+          </Button>
+        ) : !activeCard ? (
+          <EmptyState
+            icon={Layers}
+            title={
+              totalFlashcards > 0
+                ? t("review.flashcards.allCaughtUp")
+                : t("review.flashcards.empty")
+            }
+            description={totalFlashcards > 0 ? t("review.flashcards.caughtUpDesc") : t("review.flashcards.emptyDesc")}
+          />
+        ) : (
+          <FlashcardReviewer
+            card={activeCard}
+            onSkip={() => setSkipped((current) => [...current, activeCard.id])}
+            onPendingChange={setIsRating}
+          />
+        )}
+      </>
+    );
+  };
 
   return (
     <div className="@container/review min-w-0 space-y-4" data-testid="review-panel">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <h2 className="text-lg font-semibold @max-[720px]/review:sr-only">{t("review.title")}</h2>
-        <div className="flex flex-wrap gap-2">
+        <div className={cn(
+          "flex flex-wrap gap-2 @max-[456px]/review:w-full @max-[456px]/review:flex-nowrap @max-[456px]/review:gap-1",
+          "@max-[456px]/review:[&_button]:min-w-0 @max-[456px]/review:[&_button]:flex-auto @max-[456px]/review:[&_button]:px-1",
+          "@max-[456px]/review:[&_button]:text-xs @max-[456px]/review:[&_button]:whitespace-normal @max-[456px]/review:[&_svg]:hidden",
+        )}>
           <Button
             type="button"
             size="sm"
@@ -341,239 +387,20 @@ export function ReviewPanel({
         </div>
       )}
 
-      {subTab === "cram" && (
-        <SkillAddonSelector
-          stage="review"
-          scopeKind={scopeKind}
-          selectedIds={addonSkillIds}
-          onChange={setAddonSkillIds}
-          compact
-        />
-      )}
-
       {/* Sub-tab 1: FSRS Flashcard Reviewer & Anki Export */}
       {subTab === "flashcards" && (
         <div className="space-y-4" data-testid="review-flashcards-section">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex flex-wrap items-center gap-2">
-              <span className="text-sm font-medium text-muted-foreground @max-[720px]/review:sr-only">{t("review.flashcards.title")}</span>
-              <Badge className="bg-primary/10 text-primary">
-                {t("review.flashcards.dueCount", { count: dueCards.length })}
-              </Badge>
-            </div>
-            <div className="flex flex-wrap items-center gap-2">
-              <Button
-                type="button"
-                size="sm"
-                variant={activeCard ? "outline" : "default"}
-                data-testid="review-generate-flashcards-btn"
-                disabled={generateFlashcardsMutation.isPending}
-                onClick={() => generateFlashcardsMutation.mutate()}
-              >
-                <Sparkles className="size-4" />
-                {generateFlashcardsMutation.isPending
-                  ? t("review.flashcards.generating")
-                  : t("review.flashcards.generate")}
-              </Button>
-              <Button
-                type="button"
-                size="sm"
-                variant={cardToolsOpen ? "secondary" : "outline"}
-                aria-expanded={cardToolsOpen}
-                aria-controls="review-card-tools"
-                data-testid="review-card-tools-toggle"
-                onClick={() => setCardToolsOpen(!cardToolsOpen)}
-              >
-                <SlidersHorizontal />
-                {t("review.cardTools")}
-              </Button>
-            </div>
-          </div>
-          <div id="review-card-tools" hidden={!cardToolsOpen} className="ks-glass-chrome space-y-3 rounded-xl border p-4">
-            <p className="text-sm text-muted-foreground">{t("review.flashcards.desc")}</p>
-            <SkillAddonSelector
-              stage="review"
-              scopeKind={scopeKind}
-              selectedIds={addonSkillIds}
-              onChange={setAddonSkillIds}
-              compact
-            />
-            <div className="flex flex-wrap items-center gap-2">
-              <Select
-                aria-label={t("review.anki.title")}
-                value={ankiFormat}
-                onChange={(e) => setAnkiFormat(e.target.value as AnkiExportFormat)}
-                className="h-9 w-auto max-w-full text-sm"
-              >
-                <option value="apkg">{t("review.anki.formatApkg")}</option>
-                <option value="csv">{t("review.anki.formatCsv")}</option>
-              </Select>
-
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                data-testid="review-export-anki-btn"
-                disabled={totalFlashcards === 0 || exportAnkiMutation.isPending}
-                onClick={() => exportAnkiMutation.mutate(ankiFormat)}
-              >
-                <Download className="size-3.5" />
-                {exportAnkiMutation.isPending
-                  ? t("review.anki.exporting")
-                  : t("review.anki.export")}
-              </Button>
-            </div>
-          </div>
-
-          {ankiError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
-            >
-              {ankiError}
-            </div>
-          )}
-
-          {ankiResult && (
-            <div
-              data-testid="review-anki-export-success"
-              className="space-y-1.5 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-2.5 text-xs text-emerald-700 dark:text-emerald-300"
-            >
-              <div className="flex items-center gap-1.5 font-medium">
-                <CheckCircle2 className="size-4 shrink-0" />
-                <span>{t("review.anki.success", { count: ankiResult.cardCount })}</span>
-              </div>
-              <code className="ks-glass-surface block break-all rounded border px-2 py-1 text-[11px] text-foreground">
-                {ankiResult.outputPath}
-              </code>
-            </div>
-          )}
-
-          {dueCardsQuery.isLoading ? (
-            <div className="py-10 text-center text-sm text-muted-foreground">
-              {t("common.loading")}
-            </div>
-          ) : dueCardsQuery.error ? (
-            <div
-              role="alert"
-              className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
-            >
-              {errorText(dueCardsQuery.error)}
-            </div>
-          ) : !activeCard ? (
-            <EmptyState
-              icon={Layers}
-              title={
-                totalFlashcards > 0
-                  ? t("review.flashcards.allCaughtUp")
-                  : t("review.flashcards.empty")
-              }
-              description={totalFlashcards > 0 ? t("review.flashcards.caughtUpDesc") : t("review.flashcards.emptyDesc")}
-            />
-          ) : (
-            <Card data-testid={`review-card-${activeCard.id}`}>
-              <CardHeader className="pb-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <Badge className="bg-muted">
-                      {t(`review.flashcards.state.${activeCard.state}`)}
-                    </Badge>
-                    {activeCard.kpTitle && (
-                      <Badge className="max-w-full whitespace-normal [overflow-wrap:anywhere] bg-primary/10 text-primary">{activeCard.kpTitle}</Badge>
-                    )}
-                  </div>
-                  <span className="text-xs text-muted-foreground">
-                    {t("review.flashcards.stats", {
-                      reps: activeCard.reps,
-                      lapses: activeCard.lapses,
-                    })}
-                  </span>
-                </div>
-              </CardHeader>
-
-              <CardContent className="space-y-4">
-                <div className="min-w-0 py-3 text-base leading-relaxed [overflow-wrap:anywhere]">
-                  <DocRenderer content={activeCard.front} />
-                </div>
-
-                {!showBack ? (
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <Button
-                      type="button"
-                      size="sm"
-                      data-testid="review-show-answer-btn"
-                      title={t("review.shortcuts.flipHint")}
-                      onClick={() => setShowBack(true)}
-                    >
-                      <span>{t("review.flashcards.showAnswer")}</span>
-                      <kbd
-                        aria-hidden="true"
-                        className="rounded border border-primary-foreground/30 bg-primary-foreground/15 px-1.5 py-0.5 font-mono text-[10px] leading-none"
-                      >
-                        Space
-                      </kbd>
-                    </Button>
-                  </div>
-                ) : (
-                  <div ref={answerRef} className="space-y-4">
-                    <div
-                      data-testid="review-card-back"
-                      className="rounded-xl border border-primary/30 bg-primary/5 p-4"
-                    >
-                      <DocRenderer content={activeCard.back} />
-                    </div>
-
-                    <div className="space-y-2">
-                      <div className="grid grid-cols-2 gap-2 @min-[620px]/review:grid-cols-4">
-                        {([1, 2, 3, 4] as const).map((rating) => {
-                          const interval = formatIntervalLabel(
-                            activeCard.nextIntervalsDays?.[rating],
-                            t,
-                          );
-                          return (
-                            <Button
-                              key={rating}
-                              type="button"
-                              variant={rating === 3 ? "default" : "outline"}
-                              size="sm"
-                              data-testid={`review-rate-${rating}`}
-                              title={t("review.shortcuts.rateHint")}
-                              disabled={rateMutation.isPending}
-                              onClick={() =>
-                                rateMutation.mutate({ cardId: activeCard.id, rating })
-                              }
-                              className="flex h-auto flex-col gap-0.5 py-2"
-                            >
-                              <span className="inline-flex items-center gap-1.5 font-medium">
-                                <kbd
-                                  aria-hidden="true"
-                                  className={cn(
-                                    "rounded border px-1.5 py-0.5 font-mono text-[10px] leading-none",
-                                    rating === 3
-                                      ? "border-primary-foreground/30 bg-primary-foreground/15"
-                                      : "border-border/70 bg-muted/60 text-muted-foreground",
-                                  )}
-                                >
-                                  {rating}
-                                </kbd>
-                                <span>{t(`review.flashcards.ratings.${rating}`)}</span>
-                              </span>
-                              {interval && (
-                                <span className="text-[11px] opacity-80">{interval}</span>
-                              )}
-                            </Button>
-                          );
-                        })}
-                      </div>
-                      <p className="text-xs text-muted-foreground">
-                        {t("review.shortcuts.rateHint")}
-                      </p>
-                    </div>
-                  </div>
-                )}
-              </CardContent>
-            </Card>
-          )}
+            {linkedCard && !linkedCard.visual && <Card className="space-y-2 p-4 text-sm [overflow-wrap:anywhere]">
+              <h3 className="text-xs text-muted-foreground">{t("workspaceAgent.open.flashcard")}</h3>
+              <DocExcerpt text={linkedCard.front} />
+              <details>
+                <summary className="cursor-pointer text-primary-text">{t("workspaceAgent.back")}</summary>
+                <DocExcerpt text={linkedCard.back} />
+              </details>
+            </Card>}
+          <ReviewSprint key={`${scopeKind}:${scopeId}`} scope={cardScope} dueScope={dueScope} disabled={isRating}>
+            {renderFlashcards}
+          </ReviewSprint>
         </div>
       )}
 
@@ -602,7 +429,7 @@ export function ReviewPanel({
                 size="sm"
                 data-testid="review-generate-study-guide-btn"
                 disabled={readyMaterials.length === 0}
-                onClick={() => setStudyGuideModalOpen(true)}
+                onClick={() => setGenerator("layered")}
               >
                 <BookOpenCheck className="size-4" />
                 {t("review.studyGuide.generateAction")}
@@ -612,13 +439,11 @@ export function ReviewPanel({
                 size="sm"
                 variant="outline"
                 data-testid="review-generate-cram-btn"
-                disabled={generateCramMutation.isPending}
-                onClick={() => generateCramMutation.mutate()}
+                disabled={readyMaterials.length === 0}
+                onClick={() => setGenerator("cram")}
               >
                 <Sparkles className="size-4" />
-                {generateCramMutation.isPending
-                  ? t("review.cram.generating")
-                  : t("review.cram.generate")}
+                {t("review.cram.generate")}
               </Button>
             </div>
           </div>
@@ -641,18 +466,22 @@ export function ReviewPanel({
                     <Select
                       aria-label={t("review.cram.selectArtifact")}
                       value={activeCramId}
-                      onChange={(e) => setSelectedCramId(e.target.value)}
+                      disabled={publication.pending}
+                      onChange={(e) => {
+                        const item = cramArtifacts.find((a) => a.id === e.target.value);
+                        if (item) publication.select(item);
+                      }}
                       className="h-8 max-w-sm text-xs"
                     >
-                      {cramArtifacts.map((a) => (
+                      {cramArtifacts.map((a, index) => (
                         <option key={a.id} value={a.id}>
-                          {a.title}
+                          {publication.labels[index]}
                         </option>
                       ))}
                     </Select>
-                    {cramDetailQuery.data?.summary.skillId && (
-                      <Badge className="bg-muted text-[10px]">
-                        {cramDetailQuery.data.summary.skillId}
+                    {cramDetail?.summary.skillId && (
+                      <Badge className="bg-muted text-[10px]" title={cramDetail.summary.skillId}>
+                        {skillNames.get(cramDetail.summary.skillId) ?? cramDetail.summary.skillId}
                       </Badge>
                     )}
                   </div>
@@ -680,38 +509,42 @@ export function ReviewPanel({
                 </div>
               </CardHeader>
               <CardContent>
-                {cramDetailQuery.isLoading ? (
+                <ReviewVersion review={review} publication={publication} items={cramArtifacts} />
+                {publication.loading ? (
                   <div className="py-8 text-center text-xs text-muted-foreground">
                     {t("common.loading")}
                   </div>
-                ) : cramDetailQuery.error ? (
-                  <div
-                    role="alert"
-                    className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
-                  >
-                    {errorText(cramDetailQuery.error)}
+                ) : cramDetail ? (
+                  <div className="min-w-0 space-y-4">
+                    {!review && cramDetail.summary.skillId === "ks.review.study-guide" && (
+                      <GuideInspector key={activeCramId} artifact={cramDetail} />
+                    )}
+                    <ReviewCoverage review={review} />
+                    <StudyDocument
+                      summary={cramDetail.summary}
+                      review={review}
+                      reviewPractice={<GuidePractice summary={cramDetail.summary} onOpen={onOpenPractice} />}
+                      content={cramDetail.contentMd}
+                      citations={cramDetail.citations}
+                    />
                   </div>
-                ) : cramDetailQuery.data ? (
-                  <DocRenderer
-                    content={cramDetailQuery.data.contentMd}
-                    citations={cramDetailQuery.data.citations}
-                  />
                 ) : null}
               </CardContent>
             </Card>
           )}
 
-          {cramExportOpen && cramDetailQuery.data && (
+          {cramExportOpen && cramDetail && (
             <ExportModal
               isOpen={cramExportOpen}
               onClose={() => setCramExportOpen(false)}
-              artifacts={[cramDetailQuery.data.summary]}
+              artifacts={[cramDetail.summary]}
             />
           )}
 
           <ReviewDocGeneratorModal
             isOpen={studyGuideModalOpen}
-            onClose={() => setStudyGuideModalOpen(false)}
+            initialStyle={generator ?? undefined}
+            onClose={() => setGenerator(null)}
             scopeKind={scopeKind}
             scopeId={scopeId}
             materials={materials}

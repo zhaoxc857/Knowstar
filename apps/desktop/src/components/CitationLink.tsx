@@ -1,3 +1,4 @@
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useId, useState, type KeyboardEvent, type ReactNode } from "react";
 import { useInRouterContext, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -119,11 +120,11 @@ export function CitationLink({
             ) : resolved ? (
               <span className="block space-y-1.5">
                 <span className="block font-semibold text-foreground">
-                  {resolved.materialTitle} · {resolved.sectionTitle} · {pageText}
+                  {resolved.materialTitle} · <DocExcerpt text={resolved.sectionTitle} /> · {pageText}
                 </span>
                 {resolved.snippet && (
                   <span className="line-clamp-3 block text-muted-foreground leading-relaxed">
-                    {resolved.snippet}
+                    <DocExcerpt text={resolved.snippet} />
                   </span>
                 )}
                 <span className="block text-[11px] font-medium text-primary">

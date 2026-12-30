@@ -1,7 +1,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 import { createStore } from "zustand/vanilla";
 import { api, type ImportEvent, type Material } from "@/lib/ipc";
-import { invalidateQueryKeys } from "@/lib/learningCacheSync";
+import { invalidateAfterMaterialOrCourseMutation, invalidateQueryKeys } from "@/lib/learningCacheSync";
 
 type Failure = { path: string; error: unknown };
 
@@ -39,6 +39,8 @@ export interface ImportBatch {
   fileName: string;
   progress: Extract<ImportEvent, { type: "progress" }> | null;
   failures: Failure[];
+  ready: Material[];
+  bundling: boolean;
 }
 
 export function importFileName(path: string) {
@@ -72,7 +74,7 @@ function createImportQueue(qc: QueryClient) {
   }
 
   function beginRestore() {
-    if (preparing || working || pending.length || workspace.getState().restoring) return null;
+    if (preparing || working || pending.length || batches.getState().some((b) => b.bundling) || workspace.getState().restoring) return null;
     workspace.setState({ restoring: true });
     return (applied: boolean) => {
       if (applied) {
@@ -93,7 +95,8 @@ function createImportQueue(qc: QueryClient) {
 
   async function run(batch: ImportInput & { id: number }) {
     const { id, paths, courseId, enableVision } = batch;
-    const ready = new Map<string, Material>();
+    const previous = batches.getState().find((b) => b.id === id)?.ready ?? [];
+    const ready = new Map(previous.map((m) => [m.id, m] as const));
     const failures: Failure[] = [];
     for (const [index, path] of paths.entries()) {
       update(id, { state: "running", current: index + 1, fileName: importFileName(path), progress: null });
@@ -105,7 +108,10 @@ function createImportQueue(qc: QueryClient) {
           if (event.type === "progress") update(id, { progress: event });
           void notify(() => observers.get(id)?.onEvent?.(event));
         });
-        if (material.parseStatus === "ready") ready.set(material.id, material);
+        if (material.parseStatus === "ready") {
+          ready.set(material.id, material);
+          update(id, { ready: [...ready.values()] });
+        }
         void notify(() => observers.get(id)?.onImported?.(material));
       } catch (error) {
         failures.push({ path, error });
@@ -113,8 +119,9 @@ function createImportQueue(qc: QueryClient) {
         void notify(() => observers.get(id)?.onFailure?.(error));
       } finally {
         listening = false;
-        await invalidateQueryKeys(qc, [
-          ["materials"], ["courses"], ["usageSummary"], ["providerBalance"], ["homeDashboardSummary"],
+        await Promise.all([
+          invalidateAfterMaterialOrCourseMutation(qc),
+          invalidateQueryKeys(qc, [["usageSummary"], ["providerBalance"]]),
         ]);
       }
     }
@@ -136,43 +143,86 @@ function createImportQueue(qc: QueryClient) {
     }
   }
 
-  function submit(input: ImportInput & ImportObserver) {
+  function prepend(batch: ImportBatch) {
+    batches.setState((all) => {
+      let successes = 0;
+      return [
+        batch,
+        ...all.filter((b) => b.id !== batch.id && (
+          b.state !== "completed" || b.failures.length || b.bundling || ++successes < 10
+        )),
+      ];
+    }, true);
+  }
+
+  function submit(input: ImportInput & ImportObserver): number | undefined {
     if (!input.paths.length || workspace.getState().restoring) return;
     const id = nextId++;
     const { courseId, enableVision, paths, ...observer } = input;
     if (observer.owner?.current !== false) observers.set(id, observer);
     pending.push({ courseId, enableVision, paths: [...paths], id });
-    batches.setState((all) => {
-      // Retain recent summaries, without dropping unresolved failures.
-      let successes = 0;
-      return [
-        { id, courseId, enableVision, state: "queued", current: 0, total: paths.length,
-          fileName: importFileName(paths[0]), progress: null, failures: [] },
-        ...all.filter((b) => b.state !== "completed" || b.failures.length || ++successes < 10),
-      ];
-    }, true);
+    prepend({
+      id, courseId, enableVision, state: "queued", current: 0, total: paths.length,
+      fileName: importFileName(paths[0]), progress: null, failures: [], ready: [], bundling: false,
+    });
     void drain();
+    return id;
   }
 
-  function dismiss(id: number) {
-    if (!batches.getState().some((b) => b.id === id && b.state === "completed")) return;
-    observers.delete(id);
-    batches.setState((all) => all.filter((b) => b.id !== id || b.state !== "completed"), true);
-  }
-
-  function retry(id: number) {
-    const batch = batches.getState().find((b) => b.id === id);
-    if (!batch?.failures.length || batch.state !== "completed" || workspace.getState().restoring) return;
-    const observer = observers.get(id);
-    dismiss(id);
-    submit({
-      ...observer,
-      courseId: batch.courseId, enableVision: batch.enableVision,
-      paths: batch.failures.map((failure) => failure.path),
+  // Vault sync and quick clip complete outside the file worker.
+  function addCompleted(courseId: string | null, materials: Material[]) {
+    if (workspace.getState().restoring || !materials.length) return;
+    const ready = [...new Map(materials.map((m) => [m.id, m] as const)).values()];
+    prepend({
+      id: nextId++, courseId, enableVision: false, state: "completed",
+      current: ready.length, total: ready.length, fileName: ready[ready.length - 1].title,
+      progress: null, failures: [], ready, bundling: false,
     });
   }
 
-  return { batches, workspace, prepare, beginRestore, detach, submit, dismiss, retry };
+  function completed(id: number) {
+    if (workspace.getState().restoring) return;
+    return batches.getState().find((b) => b.id === id && b.state === "completed" && !b.bundling);
+  }
+
+  function dismiss(id: number) {
+    if (!completed(id)) return;
+    observers.delete(id);
+    batches.setState((all) => all.filter((b) => b.id !== id), true);
+  }
+
+  function retry(id: number) {
+    const batch = completed(id);
+    if (!batch?.failures.length) return;
+    const paths = batch.failures.map((f) => f.path);
+    pending.push({ id, paths, courseId: batch.courseId, enableVision: batch.enableVision });
+    prepend({
+      ...batch, state: "queued", current: 0, total: paths.length,
+      fileName: importFileName(paths[0]), progress: null, failures: [],
+    });
+    void drain();
+  }
+
+  function beginBundle(id: number): boolean {
+    const batch = completed(id);
+    if (!batch?.ready.length || batch.courseId !== null) return false;
+    update(id, { bundling: true });
+    return true;
+  }
+
+  function endBundle(id: number, courseId: string | null) {
+    const batch = batches.getState().find((b) => b.id === id && b.bundling);
+    if (!batch) return;
+    if (courseId === null) {
+      update(id, { bundling: false });
+      return;
+    }
+    observers.delete(id);
+    update(id, { courseId, bundling: false, ready: batch.ready.map((m) => ({ ...m, courseId })) });
+  }
+
+  return { batches, workspace, prepare, beginRestore, detach, submit, dismiss, retry,
+    beginBundle, endBundle, addCompleted };
 }
 
 const queues = new WeakMap<QueryClient, ReturnType<typeof createImportQueue>>();

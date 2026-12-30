@@ -1,8 +1,7 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   BookOpen,
-  BookOpenCheck,
   ChevronDown,
   ChevronUp,
   Download,
@@ -17,24 +16,29 @@ import {
 import { Link, useNavigate } from "react-router";
 import { useTranslation } from "react-i18next";
 import { useSettings } from "@/app/useSettings";
-import { DocRenderer } from "@/components/DocRenderer";
+import { StudyDocument } from "@/components/StudyDocument";
+import { GuidePractice } from "@/components/review/GuideQuestion";
+import { ReviewCoverage, ReviewVersion } from "@/components/review/ReviewSourceBlock";
+import { useReviewPublication, useReviewReading } from "@/components/review/reviewMeta";
 import { ExportModal } from "@/components/ExportModal";
 import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
 import { ReviewDocGeneratorForm } from "@/components/ReviewDocGeneratorForm";
+import { PageHeader } from "@/components/common";
 import { Button, buttonVariants } from "@/components/ui/button";
 import {
   Badge,
   Card,
   CardContent,
-  CardDescription,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/form";
+import { GuideInspector } from "@/features/artifacts/GuideInspector";
 import { api, type Material, type ResolvedChunk } from "@/lib/ipc";
 import { invalidateAfterMaterialOrCourseMutation } from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
+import { ReviewSprint } from "./ReviewSprint";
 
 function deriveWorkspaceTitle(
   typedName: string,
@@ -60,17 +64,44 @@ function deriveWorkspaceTitle(
   return fallbackLabel;
 }
 
+// A learner may come here just for a sprint. Mount the long document once
+// when its preview enters the viewport. Keep drafts mounted after scrolling
+// away and restore a reader bookmark immediately on return from a source.
+function PreviewBody({ immediate, children }: { immediate: boolean; children: ReactNode }) {
+  const { t } = useTranslation();
+  const entry = useRef<HTMLDivElement>(null);
+  const [reached, setReached] = useState(immediate || typeof IntersectionObserver === "undefined");
+  useEffect(() => {
+    const element = entry.current;
+    if (reached || !element) return;
+    const observer = new IntersectionObserver(items => {
+      if (items.some(item => item.isIntersecting)) setReached(true);
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [reached]);
+  if (reached) return children;
+  return (
+    <div ref={entry}>
+      <Button type="button" size="sm" variant="outline" onClick={() => setReached(true)}>
+        <BookOpen aria-hidden />
+        {t("tasks.actions.openArtifact")}
+      </Button>
+    </div>
+  );
+}
+
 export function ReviewStudioPage() {
   const { t } = useTranslation();
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const reading = useReviewReading();
   const { resolvedTheme } = useSettings();
 
   const [mode, setMode] = useState<"new" | "existing">("new");
   const [modeExplicit, setModeExplicit] = useState(false);
   const [newTopicName, setNewTopicName] = useState("");
-  const [selectedCourseId, setSelectedCourseId] = useState<string>("");
-  const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
+  const [selectedCourseId, setSelectedCourseId] = useState<string>(reading.bookmark?.courseId ?? "");
   const [exportOpen, setExportOpen] = useState(false);
   const [hasImportedInSession, setHasImportedInSession] = useState(false);
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
@@ -102,6 +133,8 @@ export function ReviewStudioPage() {
     () => courses.find((c) => c.id === effectiveCourseId) ?? null,
     [courses, effectiveCourseId],
   );
+
+  const reviewScope = { courseId: effectiveCourseId, planId: null };
 
   const materialsQuery = useQuery({
     queryKey: ["materials", "course", effectiveCourseId],
@@ -135,19 +168,9 @@ export function ReviewStudioPage() {
 
   const reviewArtifacts = useMemo(() => artifactsQuery.data ?? [], [artifactsQuery.data]);
 
-  const activeArtifactId = useMemo(() => {
-    if (selectedArtifactId && reviewArtifacts.some((a) => a.id === selectedArtifactId)) {
-      return selectedArtifactId;
-    }
-    return reviewArtifacts[0]?.id ?? null;
-  }, [reviewArtifacts, selectedArtifactId]);
-
-  const artifactDetailQuery = useQuery({
-    queryKey: ["artifact", activeArtifactId],
-    queryFn: () => api.artifactGet(activeArtifactId!),
-    enabled: Boolean(activeArtifactId),
-    placeholderData: (prev) => (activeArtifactId ? prev : undefined),
-  });
+  const publication = useReviewPublication(reviewArtifacts, reading.bookmark?.artifactId);
+  const { activeId: activeArtifactId, detail } = publication;
+  const review = reading.context(activeArtifactId, detail);
 
   const handleNavigateCitation = useCallback(
     (chunk: ResolvedChunk) => {
@@ -193,44 +216,59 @@ export function ReviewStudioPage() {
     void invalidateAfterMaterialOrCourseMutation(qc);
   };
 
+  const generatorHeading = useRef<HTMLDivElement>(null);
+  const documentsHeading = useRef<HTMLDivElement>(null);
   const activeArtifactSummary = reviewArtifacts.find((a) => a.id === activeArtifactId) ?? null;
 
   return (
     <div data-testid="review-studio-page" className="@container/studio min-w-0 space-y-4">
       <LearningSpaceTabs activeTab="reviewStudio" />
-      {/* Header */}
-      <header className="flex flex-wrap items-center justify-between gap-3 py-1">
-        <div className="min-w-0 flex-[1_1_23rem] space-y-1">
-          <div className="flex items-center gap-2">
-            <BookOpenCheck className="size-6 shrink-0 text-primary" />
-            <h1 className="text-2xl font-semibold tracking-tight text-foreground">
-              {t("reviewStudio.title")}
-            </h1>
+      <PageHeader
+        title={t("reviewStudio.title")}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {reviewArtifacts.length > 0 && (
+              <Button
+                type="button"
+                size="sm"
+                variant="outline"
+                title={t("reviewStudio.step3Title")}
+                onClick={() => {
+                  documentsHeading.current?.scrollIntoView({ block: "start" });
+                  documentsHeading.current?.focus({ preventScroll: true });
+                }}
+              >
+                <FileText className="size-3.5" />
+                <span className="sr-only @min-[570px]/studio:not-sr-only">
+                  {t("reviewStudio.viewDocs", { count: reviewArtifacts.length })}
+                </span>
+                <span aria-hidden className="@min-[570px]/studio:hidden">{reviewArtifacts.length}</span>
+              </Button>
+            )}
+            <Link
+              to="/courses"
+              title={t("reviewStudio.manageCourses")}
+              aria-label={t("reviewStudio.manageCourses")}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <BookOpen className="size-3.5" />
+              <span className="hidden @min-[760px]/studio:inline">{t("reviewStudio.manageCourses")}</span>
+            </Link>
+            <Link
+              to="/skills"
+              title={t("skills.manageLink")}
+              aria-label={t("skills.manageLink")}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              <Puzzle className="size-3.5" />
+              <span className="hidden @min-[760px]/studio:inline">{t("skills.manageLink")}</span>
+            </Link>
           </div>
-          <p className="ks-hint hidden max-w-prose @min-[850px]/studio:block">
-            {t("reviewStudio.subtitle")}
-          </p>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <Link
-            to="/courses"
-            className={buttonVariants({ variant: "outline", size: "sm" })}
-          >
-            <BookOpen className="size-3.5" />
-            {t("reviewStudio.manageCourses")}
-          </Link>
-          <Link
-            to="/skills"
-            className={buttonVariants({ variant: "outline", size: "sm" })}
-          >
-            <Puzzle className="size-3.5" />
-            {t("skills.manageLink")}
-          </Link>
-        </div>
-      </header>
+        }
+      />
 
       {/* Step 1: One-click multi-file / folder import & workspace selector */}
-      <section data-testid="review-studio-import-card" className="min-w-0 space-y-4 border-y border-foreground/10 py-4">
+      <section data-testid="review-studio-import-card" className="min-w-0 space-y-2.5 border-y border-foreground/10 py-3">
         <header className="space-y-1">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <h3 className="flex flex-wrap items-baseline gap-x-2 font-semibold">
@@ -281,10 +319,10 @@ export function ReviewStudioPage() {
               </button>
             </div>
           </div>
-          {!isCollapsed && <p className="ks-hint">{t("reviewStudio.step1Desc")}</p>}
+          {mode === "new" && <p className="ks-hint">{t("reviewStudio.step1Desc")}</p>}
         </header>
 
-        <div className="space-y-4">
+        <div className="space-y-3">
           {mode === "new" ? (
             <div className="space-y-1.5">
               <Label htmlFor="review-studio-new-topic">
@@ -304,9 +342,9 @@ export function ReviewStudioPage() {
               )}
             </div>
           ) : (
-            <div className="flex flex-col gap-2 @min-[640px]/studio:flex-row @min-[640px]/studio:items-end">
-              <div className="min-w-0 flex-1 space-y-1.5">
-                <Label htmlFor="review-studio-course-select">
+            <div className="flex items-center gap-2">
+              <div className="min-w-0 flex-1">
+                <Label className="sr-only" htmlFor="review-studio-course-select">
                   {t("reviewStudio.selectCourseLabel")}
                 </Label>
                 <Select
@@ -315,7 +353,7 @@ export function ReviewStudioPage() {
                   value={effectiveCourseId ?? ""}
                   onChange={(e) => {
                     setSelectedCourseId(e.target.value);
-                    setSelectedArtifactId(null);
+                    publication.reset();
                     setHasImportedInSession(false);
                     setUserExpanded(null);
                   }}
@@ -330,13 +368,19 @@ export function ReviewStudioPage() {
               {activeCourse && (
                 <Link
                   to={`/courses/${activeCourse.id}`}
+                  title={t("reviewStudio.openCourse")}
+                  aria-label={t("reviewStudio.openCourse")}
                   className={buttonVariants({ variant: "outline", size: "sm" })}
                 >
                   <ExternalLink className="size-3.5" />
-                  {t("reviewStudio.openCourse")}
+                  <span className="hidden @min-[450px]/studio:inline">{t("reviewStudio.openCourse")}</span>
                 </Link>
               )}
             </div>
+          )}
+
+          {effectiveCourseId && (
+            <ReviewSprint key={effectiveCourseId} scope={reviewScope} />
           )}
 
           <div
@@ -412,6 +456,11 @@ export function ReviewStudioPage() {
                     setUserExpanded((prev) => (prev === false ? true : prev));
                   }}
                   onBatchComplete={handleBatchComplete}
+                  generateReviewLabel={t("import.generateCourseGuide")}
+                  onGenerateReviewDoc={() => {
+                    generatorHeading.current?.focus({ preventScroll: true });
+                    generatorHeading.current?.scrollIntoView?.({ block: "start" });
+                  }}
                 />
 
                 {effectiveCourseId && materials.length > 0 && (
@@ -488,8 +537,8 @@ export function ReviewStudioPage() {
         </div>
       </section>
 
-      {/* Step 2: Inline Smart Skill Recommendation & Review Document Generator */}
-      {!effectiveCourseId || readyMaterials.length === 0 ? (
+      {/* Step 2: Inline Review Document Generator */}
+      {!effectiveCourseId || materials.length === 0 ? (
         <section data-testid="review-studio-generator-card" className="min-w-0 space-y-1">
           <h3 className="flex flex-wrap items-baseline gap-x-2 font-semibold">
             <span className="text-sm text-primary">{t("reviewStudio.step2Badge")}</span>
@@ -502,7 +551,7 @@ export function ReviewStudioPage() {
       ) : (
         <Card data-testid="review-studio-generator-card" className="min-w-0">
           <CardHeader className="space-y-1.5">
-            <div className="flex items-center gap-2">
+            <div ref={generatorHeading} tabIndex={-1} className="flex scroll-mt-4 items-center gap-2">
               <Badge className="border-primary/40 bg-primary/10 text-primary">
                 {t("reviewStudio.step2Badge")}
               </Badge>
@@ -511,7 +560,6 @@ export function ReviewStudioPage() {
                 {t("reviewStudio.step2Title")}
               </CardTitle>
             </div>
-            <CardDescription>{t("reviewStudio.step2Desc")}</CardDescription>
           </CardHeader>
 
           <CardContent>
@@ -545,14 +593,11 @@ export function ReviewStudioPage() {
       ) : (
         <Card data-testid="review-studio-artifacts-card" className="min-w-0">
           <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-            <div className="space-y-1">
-              <div className="flex items-center gap-2">
-                <Badge className="border-primary/40 bg-primary/10 text-primary">
-                  {t("reviewStudio.step3Badge")}
-                </Badge>
-                <CardTitle className="text-base">{t("reviewStudio.step3Title")}</CardTitle>
-              </div>
-              <CardDescription>{t("reviewStudio.step3Desc")}</CardDescription>
+            <div ref={documentsHeading} tabIndex={-1} className="flex scroll-mt-4 items-center gap-2">
+              <Badge className="border-primary/40 bg-primary/10 text-primary">
+                {t("reviewStudio.step3Badge")}
+              </Badge>
+              <CardTitle className="text-base">{t("reviewStudio.step3Title")}</CardTitle>
             </div>
             {activeArtifactSummary && (
               <div className="flex flex-wrap items-center gap-2">
@@ -580,7 +625,7 @@ export function ReviewStudioPage() {
 
           <CardContent className="space-y-4">
             <div className="flex flex-wrap gap-2">
-              {reviewArtifacts.map((art) => {
+              {reviewArtifacts.map((art, index) => {
                 const selected = art.id === activeArtifactId;
                 return (
                   <button
@@ -588,7 +633,8 @@ export function ReviewStudioPage() {
                     type="button"
                     data-testid={`review-studio-artifact-${art.id}`}
                     aria-pressed={selected}
-                    onClick={() => setSelectedArtifactId(art.id)}
+                    disabled={publication.pending}
+                    onClick={() => publication.select(art)}
                     className={cn(
                       "max-w-full rounded-xl border px-3 py-1.5 text-xs font-medium [overflow-wrap:anywhere] transition-colors",
                       selected
@@ -596,32 +642,44 @@ export function ReviewStudioPage() {
                         : "ks-glass-surface text-muted-foreground hover:text-foreground",
                     )}
                   >
-                    {art.title}
+                    {publication.labels[index]}
                   </button>
                 );
               })}
             </div>
 
-            {artifactDetailQuery.isLoading ? (
+            <ReviewVersion review={review} publication={publication} items={reviewArtifacts} />
+            {publication.loading ? (
               <div className="flex items-center gap-2 py-6 text-xs text-muted-foreground">
                 <Loader2 className="size-4 animate-spin" />
                 <span>{t("common.loading")}</span>
               </div>
-            ) : artifactDetailQuery.data ? (
+            ) : detail ? (
               <div
                 data-testid="review-studio-artifact-preview"
-                className={cn(
-                  "min-w-0 overflow-hidden rounded-xl border border-border bg-background/70 p-4 transition-opacity duration-150",
-                  artifactDetailQuery.isPlaceholderData && "opacity-75",
-                )}
+                className="min-w-0 overflow-clip rounded-xl border border-border bg-background/70 p-4"
               >
-                <DocRenderer
-                  content={artifactDetailQuery.data.contentMd}
-                  citations={artifactDetailQuery.data.citations}
-                  autoResolveCitations
-                  theme={resolvedTheme}
-                  onNavigateCitation={handleNavigateCitation}
-                />
+                {!review && detail.summary.skillId === "ks.review.study-guide" && (
+                  <div className="mb-4">
+                    <GuideInspector key={activeArtifactId} artifact={detail} />
+                  </div>
+                )}
+                <ReviewCoverage review={review} />
+                <PreviewBody
+                  key={activeArtifactId}
+                  immediate={detail.contentMd.length < 80_000 || reading.bookmark?.artifactId === activeArtifactId}
+                >
+                  <StudyDocument
+                    summary={detail.summary}
+                    review={review}
+                    reviewPractice={<GuidePractice summary={detail.summary} />}
+                    content={detail.contentMd}
+                    citations={detail.citations}
+                    autoResolveCitations
+                    theme={resolvedTheme}
+                    onNavigateCitation={handleNavigateCitation}
+                  />
+                </PreviewBody>
               </div>
             ) : null}
           </CardContent>

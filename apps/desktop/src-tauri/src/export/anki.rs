@@ -1509,6 +1509,8 @@ pub async fn export_anki(state: &AppState, req: ExportAnkiRequest) -> AppResult<
             .unwrap_or_else(|| settings.ui_lang.clone());
         let mut clauses = vec![
             "fc.deleted_at IS NULL".to_string(),
+            // A text-only export would silently discard the prompt and answer image.
+            "NOT EXISTS (SELECT 1 FROM figure_card vc WHERE vc.flashcard_id = fc.id)".to_string(),
             "c.deleted_at IS NULL".to_string(),
             "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
         ];

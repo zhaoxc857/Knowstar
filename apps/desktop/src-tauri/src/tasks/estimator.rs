@@ -7,8 +7,8 @@ use crate::error::{AppError, AppResult};
 use crate::providers;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::{
-    ResolvedRoleTarget, parse_model_role, plan_section_batches,
-    resolve_role_target, resolve_scope_context_with_options,
+    ResolvedRoleTarget, parse_model_role,
+    ScopeOrder, resolve_role_target, resolve_scope_context_in_order,
 };
 use crate::skills::loader::{SkillStepDef, StepKind, get_skill_bundle, resolve_addon_skill_guidance};
 use crate::skills::template::{eval_when, resolve_out_lang};
@@ -56,6 +56,17 @@ pub fn estimate_skill_cost_with_addons(
     req: &RunSkillRequest,
     addon_skill_ids: Option<&[String]>,
 ) -> AppResult<CostEstimate> {
+    estimate_with_rewrite(conn, secrets, req, addon_skill_ids, None, ScopeOrder::Chapter)
+}
+
+pub(super) fn estimate_with_rewrite(
+    conn: &Connection,
+    secrets: &dyn crate::secrets::SecretStore,
+    req: &RunSkillRequest,
+    addon_skill_ids: Option<&[String]>,
+    rewrite_index: Option<usize>,
+    scope_order: ScopeOrder,
+) -> AppResult<CostEstimate> {
     let skill = get_skill_bundle(conn, &req.skill_id)?;
     if !skill.definition.scope.iter().any(|s| s == &req.scope_kind) {
         return Err(AppError::invalid_input(format!(
@@ -87,12 +98,13 @@ pub fn estimate_skill_cost_with_addons(
     let allow_empty_materials =
         matches!(skill.definition.stage.as_str(), "mistakes" | "review")
             && skill.definition.id != "ks.review.study-guide";
-    let scope = resolve_scope_context_with_options(
+    let scope = resolve_scope_context_in_order(
         conn,
         &req.scope_kind,
         &req.scope_id,
         req.section_ids.as_deref(),
         allow_empty_materials,
+        scope_order,
     )?;
     let main_target = resolve_role_target(conn, secrets, ModelRole::Main)?;
     let reasoner_target = if detail == "deep" {
@@ -180,22 +192,30 @@ pub fn estimate_skill_cost_with_addons(
                             .get("max_batch_tokens")
                             .and_then(|v| v.as_u64())
                             .unwrap_or(20_000) as usize;
-                        plan_section_batches(&scope.sections, max_tokens)
+                        scope.plan_batches(max_tokens)
                     } else {
                         scope.sections.clone()
                     };
                     let mut out_sum = 0u64;
-                    for item in &items {
+                    for (index, item) in items.iter().enumerate() {
+                        let reused = rewrite_index.is_some_and(|target| target != index);
                         let item_ctx = (item.est_tokens as u64).clamp(350, 6_000);
                         for sub in &step.steps {
                             if !step_is_active_for_detail(&when_env, sub.when.as_deref(), &detail_ctx) {
                                 continue;
                             }
-                            step_count += 1;
+                            let reuse_context =
+                                rewrite_index.is_some() && sub.step_use == StepKind::Retrieve;
+                            if !reused && !reuse_context {
+                                step_count += 1;
+                            }
                             if sub.step_use == StepKind::Llm {
                                 let p = item_ctx + 400;
                                 let c = ((item_ctx as f64) * 0.25).ceil().clamp(280.0, 900.0) as u64;
-                                record_call(sub.role.as_deref(), &sub.id, p, c)?;
+                                if !reused {
+                                    record_call(sub.role.as_deref(), &sub.id, p, c)?;
+                                }
+                                // The new overview still uses the completed units.
                                 out_sum += c;
                             }
                         }
@@ -329,6 +349,7 @@ pub fn estimate_skill_cost_with_addons(
         };
 
         return Ok(CostEstimate {
+            chapter_quote_id: None,
             prompt_tokens: total_prompt,
             completion_tokens: total_completion,
             estimated_cost_cny: total_cost,
@@ -349,7 +370,7 @@ pub fn estimate_skill_cost_with_addons(
             .and_then(|s| s.with.get("max_batch_tokens"))
             .and_then(|v| v.as_u64())
             .unwrap_or(20_000) as usize;
-        let batches = plan_section_batches(&scope.sections, max_batch_tokens);
+        let batches = scope.plan_batches(max_batch_tokens);
         let batch_count = batches.len().max(1);
         let reduce_calls = usize::from(batch_count > 1);
         let llm_calls = batch_count + reduce_calls;
@@ -436,6 +457,7 @@ pub fn estimate_skill_cost_with_addons(
     };
 
     Ok(CostEstimate {
+        chapter_quote_id: None,
         prompt_tokens,
         completion_tokens,
         estimated_cost_cny: total_cost,

@@ -141,10 +141,21 @@ describe("SkillsPage", () => {
     await screen.findByTestId("skill-card-ks.learn.lecture-notes");
     expect(screen.getByTestId("skill-card-custom.formula-sheet")).toBeInTheDocument();
 
+    const active = screen.getByTestId("skill-card-ks.learn.lecture-notes");
+    const toggle = screen.getByTestId("skill-toggle-ks.learn.lecture-notes");
+    expect(active.tagName).toBe("BUTTON");
+    expect(active).toHaveAttribute("aria-pressed", "true");
+    expect(active).toHaveAccessibleName("章节讲义");
+    expect(active).not.toContainElement(toggle);
+    expect(active).toHaveTextContent("学习文档");
+    expect(active).not.toHaveTextContent("ks.learn.lecture-notes");
+
     // Builtin cannot be deleted or edited directly
     await screen.findByTestId("skill-duplicate-btn");
     expect(screen.queryByTestId("skill-edit-btn")).not.toBeInTheDocument();
     expect(screen.queryByTestId("skill-delete-ks.learn.lecture-notes")).not.toBeInTheDocument();
+
+    expect(screen.getByTestId("skill-inspector")).toHaveTextContent("ks.learn.lecture-notes");
 
     // Switch inspector tabs
     fireEvent.click(screen.getByTestId("skill-tab-prompts"));
@@ -865,10 +876,17 @@ describe("SkillsPage", () => {
     renderWithProviders(<SkillsPage />, { route: "/skills", path: "/skills" });
     await screen.findByTestId("skill-card-custom.imported-visual");
 
+    const filters = screen.getByTestId("skills-filter-toggle");
+    expect(screen.getByTestId("skills-status-filter")).not.toBeVisible();
+    fireEvent.click(filters);
+    expect(screen.getByTestId("skills-status-filter")).toBeVisible();
     // Status filter: disabled only -> hides enabled skills, keeps disabled imported skill
     fireEvent.change(screen.getByTestId("skills-status-filter"), {
       target: { value: "disabled" },
     });
+    fireEvent.click(filters);
+    expect(filters).toHaveTextContent("1");
+    expect(screen.getByTestId("skills-status-filter")).not.toBeVisible();
     expect(screen.getByTestId("skill-card-custom.imported-visual")).toBeInTheDocument();
     expect(screen.queryByTestId("skill-card-ks.learn.lecture-notes")).not.toBeInTheDocument();
 

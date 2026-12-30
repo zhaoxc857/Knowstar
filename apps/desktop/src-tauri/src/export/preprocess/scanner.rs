@@ -13,6 +13,7 @@ use super::images::{
     parse_md_ref_image,
 };
 use super::math::sanitize_latex_math_for_pandoc_typst;
+use crate::export::latex::{group_math_primes, has_primed_index, primed_signal};
 use super::sanitizers::{is_structural_markdown_boundary, normalize_knowstar_markdown};
 use super::{CalloutKind, CollectedAsset, PreprocessTarget, UsedCitation, normalize_mermaid_source};
 
@@ -34,6 +35,7 @@ pub(super) struct Scanner<'a> {
     pub(super) assets_by_canonical: HashMap<PathBuf, String>,
     pub(super) assets: Vec<CollectedAsset>,
     pub(super) ref_defs: HashMap<String, String>,
+    print_solutions: Vec<(Option<String>, Option<String>)>,
 }
 
 impl<'a> Scanner<'a> {
@@ -66,6 +68,7 @@ impl<'a> Scanner<'a> {
             assets_by_canonical: HashMap::new(),
             assets: Vec::new(),
             ref_defs: HashMap::new(),
+            print_solutions: Vec::new(),
         }
     }
 
@@ -99,6 +102,7 @@ impl<'a> Scanner<'a> {
 
     pub(super) fn process(&mut self, input: &str) -> String {
         let mut out_lines = self.process_body_lines(input);
+        self.append_print_solutions(&mut out_lines);
 
         if self.include_citations && !self.used_citations.is_empty() {
             while out_lines.last().is_some_and(|l| l.is_empty()) {
@@ -271,15 +275,14 @@ impl<'a> Scanner<'a> {
                     j += 1;
                 }
                 if let Some((close_idx, close_pos)) = found_close {
-                    out_lines.push(line.to_string());
-                    for mid in &lines[i + 1..close_idx] {
-                        out_lines.push((*mid).to_string());
+                    for math in &lines[i..close_idx] {
+                        out_lines.push(group_math_primes(math).into_owned());
                     }
                     let split_at = close_pos + 2;
-                    let prefix = &lines[close_idx][..split_at];
+                    let prefix = group_math_primes(&lines[close_idx][..split_at]);
                     let suffix = &lines[close_idx][split_at..];
                     if suffix.is_empty() {
-                        out_lines.push(lines[close_idx].to_string());
+                        out_lines.push(prefix.into_owned());
                     } else {
                         let processed_suffix = self.process_inline(suffix);
                         if processed_suffix.trim().is_empty() && suffix != processed_suffix {
@@ -565,15 +568,51 @@ impl<'a> Scanner<'a> {
         }
     }
 
+    // Resolve solution citations here so numbers follow their printed reading order.
+    fn append_print_solutions(&mut self, lines: &mut Vec<String>) {
+        if self.print_solutions.is_empty() {
+            return;
+        }
+        let (heading, question, why) = if self.is_zh {
+            ("参考答案与解析", "练习题", "解析")
+        } else {
+            ("Answer key", "Question", "Explanation")
+        };
+        lines.push(format!("\n## {heading} {{.ks-answer-key}}\n"));
+        for (i, (answer, explanation)) in std::mem::take(&mut self.print_solutions).into_iter().enumerate() {
+            lines.push(format!("### {question} {}\n", i + 1));
+            if let Some(value) = answer {
+                lines.push(self.process_inline(&value));
+                lines.push(String::new());
+            }
+            if let Some(value) = explanation {
+                let body = self.process_inline(&value);
+                    let sep = if body.contains('\n') || body.starts_with('$') { "\n\n" } else { " " };
+                lines.push(format!("**{why}**{sep}{body}"));
+                lines.push(String::new());
+            }
+        }
+    }
+
     fn emit_question_block(&mut self, raw: &str, out_lines: &mut Vec<String>) {
         self.add_warning("question_rendered_as_card");
         if let Some(q) = parse_question_block(raw) {
             let badge = if self.is_zh { "练习题" } else { "Question" };
+            let print_key = matches!(self.target, PreprocessTarget::PandocTypst | PreprocessTarget::PandocDocx)
+                && (q.answer.is_some() || q.explanation.is_some());
+            let badge = if print_key {
+                format!("{badge} {}", self.print_solutions.len() + 1)
+            } else if let Some(number) = q.review_number {
+                format!("{badge} {number}")
+            } else {
+                badge.to_owned()
+            };
             let mut meta_parts = Vec::new();
             if let Some(ref qt) = q.q_type {
-                meta_parts.push(qt.clone());
+                meta_parts.push(question_label(qt, self.is_zh).to_owned());
             }
             if let Some(ref diff) = q.difficulty {
+                let diff = question_label(diff, self.is_zh);
                 meta_parts.push(if self.is_zh {
                     format!("难度 {diff}")
                 } else {
@@ -586,46 +625,52 @@ impl<'a> Scanner<'a> {
                 format!("**[{badge} · {}]**", meta_parts.join(" · "))
             };
 
+            let mut parts = vec![format!("{header} {}", self.process_inline(&q.stem))];
+            if !q.options.is_empty() {
+                parts.push(String::new());
+                for opt in &q.options {
+                    parts.push(format!("- {}", self.process_inline(opt)));
+                }
+            }
+            if print_key {
+                // Reserve more writing room for long derivations, not short recall checks.
+                let extended = q.options.is_empty()
+                    && q.answer.as_ref().is_some_and(|s| s.chars().nth(300).is_some());
+                self.print_solutions.push((q.answer, q.explanation));
+                let extra = if extended { " .ks-extended" } else { "" };
+                out_lines.push(format!("::: {{.ks-exercise{extra} custom-style=\"CalloutNote\"}}"));
+                out_lines.extend(parts);
+                out_lines.push(":::".to_string());
+                return;
+            }
+
+            for (label, value) in [
+                (if self.is_zh { "参考答案" } else { "Answer" }, q.answer),
+                (if self.is_zh { "解析" } else { "Explanation" }, q.explanation),
+            ] {
+                if let Some(value) = value {
+                    parts.push(String::new());
+                    let body = self.process_inline(value.trim());
+                    let sep = if body.contains('\n') || body.starts_with("$") { "\n\n" } else { " " };
+                    parts.push(format!("**{label}**:{sep}{body}"));
+                }
+            }
+
             match self.target {
                 PreprocessTarget::Markdown
                 | PreprocessTarget::MarkdownZip
                 | PreprocessTarget::ObsidianMarkdown => {
-                    out_lines.push(format!("> {header} {}", self.process_inline(&q.stem)));
-                    if !q.options.is_empty() {
-                        out_lines.push(">".to_string());
-                        for opt in &q.options {
-                            out_lines.push(format!("> - {}", self.process_inline(opt)));
-                        }
-                    }
-                    if let Some(ref ans) = q.answer {
-                        let ans_label = if self.is_zh { "参考答案" } else { "Answer" };
-                        out_lines.push(">".to_string());
-                        out_lines.push(format!("> **{ans_label}**: {}", self.process_inline(ans)));
-                    }
-                    if let Some(ref exp) = q.explanation {
-                        let exp_label = if self.is_zh { "解析" } else { "Explanation" };
-                        out_lines.push(format!("> **{exp_label}**: {}", self.process_inline(exp)));
+                    // Offline HTML recognizes a contiguous Markdown quote as one card.
+                    // Quote blank lines and entire display equations as well.
+                    for part in parts {
+                        out_lines.extend(part.split('\n').map(|line| {
+                            if line.is_empty() { ">".to_string() } else { format!("> {line}") }
+                        }));
                     }
                 }
                 PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst => {
-                    out_lines.push("::: {custom-style=\"CalloutNote\"}".to_string());
-                    out_lines.push(format!("{header} {}", self.process_inline(&q.stem)));
-                    if !q.options.is_empty() {
-                        out_lines.push(String::new());
-                        for opt in &q.options {
-                            out_lines.push(format!("- {}", self.process_inline(opt)));
-                        }
-                    }
-                    if let Some(ref ans) = q.answer {
-                        let ans_label = if self.is_zh { "参考答案" } else { "Answer" };
-                        out_lines.push(String::new());
-                        out_lines.push(format!("**{ans_label}**: {}", self.process_inline(ans)));
-                    }
-                    if let Some(ref exp) = q.explanation {
-                        let exp_label = if self.is_zh { "解析" } else { "Explanation" };
-                        out_lines.push(String::new());
-                        out_lines.push(format!("**{exp_label}**: {}", self.process_inline(exp)));
-                    }
+                    out_lines.push("::: {.ks-prompt custom-style=\"CalloutNote\"}".to_string());
+                    out_lines.extend(parts);
                     out_lines.push(":::".to_string());
                 }
             }
@@ -637,6 +682,7 @@ impl<'a> Scanner<'a> {
     }
 
     fn process_inline(&mut self, line: &str) -> String {
+        let has_primes = has_primed_index(line);
         let mut out = String::with_capacity(line.len());
         let bytes = line.as_bytes();
         let mut idx = 0;
@@ -672,7 +718,7 @@ impl<'a> Scanner<'a> {
                 if dollar_len <= 2
                     && let Some(close_pos) = find_closing_math(line, idx + dollar_len, dollar_len)
                 {
-                    out.push_str(&line[idx..close_pos + dollar_len]);
+                    out.push_str(&group_math_primes(&line[idx..close_pos + dollar_len]));
                     idx = close_pos + dollar_len;
                     continue;
                 }
@@ -714,11 +760,8 @@ impl<'a> Scanner<'a> {
                 && !line[idx + 7..idx + 7 + rel_end].contains('\n')
             {
                 let inner = &line[idx + 7..idx + 7 + rel_end];
-                let (raw_id, raw_label) = match inner.split_once('|') {
-                    Some((id, label)) => (id.trim(), label.trim()),
-                    None => (inner.trim(), ""),
-                };
-                let replacement = self.resolve_citation(raw_id, raw_label);
+                let (raw_id, raw_label) = super::citation_parts(inner);
+                let replacement = self.resolve_citation(raw_id, raw_label.unwrap_or_default());
                 if replacement.is_empty() {
                     let after_cite = &line[idx + 7 + rel_end + 2..];
                     let next_char = after_cite.chars().next();
@@ -835,6 +878,19 @@ impl<'a> Scanner<'a> {
                 }
             }
 
+            // Protect bare indices from Markdown emphasis. Skip paths,
+            // identifiers, link destinations and explicit escapes.
+            if has_primes
+                && !line[..idx].ends_with(|c: char| c.is_ascii_alphanumeric() || r"_\@^/.".contains(c))
+                && !line[..idx].ends_with("](")
+                && let Some((expr, size)) = primed_signal(&line[idx..])
+            {
+                out.push('$');
+                out.push_str(&expr);
+                out.push('$');
+                idx += size;
+                continue;
+            }
             let ch = line[idx..].chars().next().unwrap();
             out.push(ch);
             idx += ch.len_utf8();
@@ -875,6 +931,56 @@ pub(super) fn is_question_open(trimmed: &str) -> bool {
     }
     let rest = &trimmed[":::question".len()..];
     rest.is_empty() || rest.starts_with(char::is_whitespace)
+}
+
+/// Build the learner-facing part of a document *before* applying any excerpt limit.
+/// Only expose the question and choices. Incomplete or malformed cards contribute
+/// nothing, while ordinary code fences (including example YAML) stay verbatim.
+pub(crate) fn without_question_solutions(text: &str) -> String {
+    use super::sanitizers::strip_leading_blockquote_prefixes as unquote;
+    let mut visible = String::with_capacity(text.len());
+    let mut lines = text.split_inclusive('\n');
+    while let Some(line) = lines.next() {
+        let start = unquote(line).trim();
+        let fence = parse_fence_open(start);
+        let card = is_question_open(start) || fence.is_some_and(|(_, _, info)| {
+            info.split_whitespace().next().is_some_and(|lang| lang.eq_ignore_ascii_case("ks-question"))
+        });
+        if !card {
+            visible.push_str(line);
+            if let Some((ch, n, _)) = fence {
+                for code in lines.by_ref() {
+                    visible.push_str(code);
+                    if is_fence_close(unquote(code).trim(), ch, n) {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        let mut raw = String::new();
+        for next in lines.by_ref() {
+            let body = unquote(next);
+            let closed = match fence {
+                Some((ch, n, _)) => is_fence_close(body.trim(), ch, n),
+                None => is_directive_close(body.trim()),
+            };
+            if !closed {
+                raw.push_str(body);
+                continue;
+            }
+            if let Some(q) = parse_question_block(&raw) {
+                visible.push_str(&q.stem);
+                visible.push('\n');
+                for choice in q.options {
+                    visible.push_str(&choice);
+                    visible.push('\n');
+                }
+            }
+            break;
+        }
+    }
+    visible
 }
 
 fn is_directive_close(trimmed: &str) -> bool {
@@ -1009,16 +1115,27 @@ pub(super) fn is_closing_or_punct(c: char) -> bool {
     )
 }
 
-pub(super) fn escape_md_cell(text: &str) -> String {
-    text.replace('\r', "")
-        .replace('\n', " ")
-        .replace('|', "\\|")
-        .trim()
-        .to_string()
+fn question_label(raw: &str, zh: bool) -> &str {
+    let (cn, en) = match raw {
+        "short_answer" => ("简答题", "Short answer"),
+        "single_choice" => ("单选题", "Single choice"),
+        "multi_choice" => ("多选题", "Multiple answers"),
+        "mcq" => ("选择题", "Multiple choice"),
+        "tf" => ("判断题", "True or false"),
+        "fill_blank" => ("填空题", "Fill in the blank"),
+        "calculation" => ("计算题", "Calculation"),
+        "proof" => ("证明题", "Proof"),
+        "basic" => ("基础", "Basic"),
+        "intermediate" => ("进阶", "Intermediate"),
+        "challenge" => ("挑战", "Challenge"),
+        _ => return raw,
+    };
+    if zh { cn } else { en }
 }
 
 struct ParsedQuestion {
     stem: String,
+    review_number: Option<u64>,
     options: Vec<String>,
     answer: Option<String>,
     explanation: Option<String>,
@@ -1076,6 +1193,7 @@ fn normalize_question_map(map: &serde_json::Map<String, serde_json::Value>) -> O
 
     Some(ParsedQuestion {
         stem,
+        review_number: map.get("reviewNumber").and_then(serde_json::Value::as_u64).filter(|n| *n > 0),
         options,
         answer: map.get("answer").and_then(value_to_string),
         explanation: map.get("explanation").and_then(value_to_string),

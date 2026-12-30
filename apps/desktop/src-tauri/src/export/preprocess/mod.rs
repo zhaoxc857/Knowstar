@@ -4,6 +4,14 @@ mod math;
 mod sanitizers;
 mod scanner;
 
+pub(super) fn study_table_header(is_zh: bool) -> &'static str {
+    if is_zh {
+        "| 序号 | 资料 | 章节 | 页码 | 摘录 |"
+    } else {
+        "| # | Material | Section | Pages | Excerpt |"
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -20,6 +28,16 @@ pub(crate) use math::sanitize_latex_math_for_pandoc_typst;
 pub use sanitizers::{normalize_knowstar_markdown, repair_json_latex_control_chars};
 
 use scanner::Scanner;
+pub(crate) use scanner::without_question_solutions;
+
+/// Markdown tables may escape the separator in [[cite:chunk\|p.2]].
+/// The escape belongs to the separator and is never part of the chunk ID.
+pub(crate) fn citation_parts(body: &str) -> (&str, Option<&str>) {
+    match body.split_once('|') {
+        Some((id, label)) => (id.strip_suffix('\\').unwrap_or(id).trim(), Some(label.trim())),
+        None => (body.trim(), None),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreprocessTarget {

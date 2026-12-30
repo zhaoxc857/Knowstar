@@ -1,7 +1,11 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
+import importlib.metadata
+import json
 import os
+import platform
 import shutil
 import subprocess
 import sys
@@ -72,11 +76,10 @@ def _rmtree_with_retry(target: Path, attempts: int = 8, delay_sec: float = 0.4) 
         return
 
     def _on_exc(func: Any, path: str, _exc: BaseException) -> None:
-        try:
-            os.chmod(path, 0o700)
-            func(path)
-        except OSError:
-            pass
+        # A still-locked file must trigger the retry loop. Never stamp a
+        # rebuild that left part of the previous bundle in place.
+        os.chmod(path, 0o700)
+        func(path)
 
     last_exc: BaseException | None = None
     for attempt in range(attempts):
@@ -98,6 +101,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         description="Build the frozen ks-sidecar PyInstaller onedir bundle."
     )
     parser.add_argument(
+        "--reuse",
+        action="store_true",
+        help="Reuse a verified, unchanged local bundle. Omit for a clean release build.",
+    )
+    parser.add_argument(
         "--stage-tauri",
         action="store_true",
         help="Copy dist/ks-sidecar into apps/desktop/src-tauri/sidecar/ks-sidecar.",
@@ -105,11 +113,56 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _fingerprint(root: Path, paths: list[Path]) -> dict[str, str]:
+    files: dict[str, str] = {}
+    for path in paths:
+        if not path.is_file():
+            continue
+        with path.open("rb") as stream:
+            files[path.relative_to(root).as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
+    return files
+
+
+def _inputs(root: Path) -> dict[str, Any]:
+    sources = [root / name for name in ("build.py", "ks-sidecar.spec", "pyproject.toml", "uv.lock")]
+    sources.extend(
+        path for path in (root / "ks_sidecar").rglob("*")
+        if "__pycache__" not in path.relative_to(root).parts
+    )
+    return {
+        "runtime": [sys.executable, sys.version, sys.platform, platform.machine()],
+        "packages": sorted(f"{d.name}=={d.version}" for d in importlib.metadata.distributions()),
+        "sources": _fingerprint(root, sources),
+    }
+
+
+def _can_reuse(stamp: Path, inputs: dict[str, Any], bundle: Path) -> bool:
+    try:
+        saved = json.loads(stamp.read_text(encoding="utf-8"))
+        return (
+            isinstance(saved, dict)
+            and saved.get("inputs") == inputs
+            and bool(saved.get("files"))
+            and saved["files"] == _fingerprint(bundle, list(bundle.rglob("*")))
+        )
+    except (OSError, ValueError):
+        return False
+
+
 def main(argv: list[str] | None = None) -> int:
     args = _parse_args(argv)
     root = Path(__file__).resolve().parent
+    dist_dir = root / "dist" / "ks-sidecar"
+    stamp = root / "build" / "ks-sidecar.json"
+    # Signed and explicitly staged builds always use the clean path.
+    reuse = args.reuse and not args.stage_tauri and not os.getenv("MACOS_CODESIGN_IDENTITY")
+    inputs = _inputs(root) if reuse else {}
+    if reuse and _can_reuse(stamp, inputs, dist_dir):
+        print("[build.py] Verified unchanged ks-sidecar bundle, reusing it.")
+        return 0
+    stamp.unlink(missing_ok=True)
     _rmtree_with_retry(root / "build" / "ks-sidecar")
-    _rmtree_with_retry(root / "dist" / "ks-sidecar")
+    _rmtree_with_retry(dist_dir)
     spec_file = root / "ks-sidecar.spec"
     cmd = [
         sys.executable,
@@ -123,8 +176,14 @@ def main(argv: list[str] | None = None) -> int:
     if result.returncode != 0:
         return result.returncode
 
-    dist_dir = root / "dist" / "ks-sidecar"
+    exe = dist_dir / ("ks-sidecar.exe" if os.name == "nt" else "ks-sidecar")
+    if not exe.is_file() or not (dist_dir / "_internal").is_dir():
+        raise RuntimeError(f"Incomplete sidecar build in {dist_dir}")
     _codesign_macos_bundle(dist_dir)
+    if reuse:
+        files = _fingerprint(dist_dir, list(dist_dir.rglob("*")))
+        stamp.parent.mkdir(exist_ok=True)
+        stamp.write_text(json.dumps({"inputs": inputs, "files": files}), encoding="utf-8")
     if args.stage_tauri:
         tauri_sidecar_dir = root.parent / "apps" / "desktop" / "src-tauri" / "sidecar"
         tauri_sidecar_dir.mkdir(parents=True, exist_ok=True)

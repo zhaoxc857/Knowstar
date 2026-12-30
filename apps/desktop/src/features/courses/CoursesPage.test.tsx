@@ -15,6 +15,13 @@ describe("CoursesPage & CourseDetailPage", () => {
     window.localStorage.removeItem("knowstar.uiStyle.v1");
   });
 
+  it("keeps the detail heading and the course list link when a course was deleted", async () => {
+    mockIPC(() => []);
+    renderWithProviders(<CourseDetailPage />, { route: "/courses/gone", path: "/courses/:courseId" });
+    expect(await screen.findByRole("heading", { level: 1, name: "找不到该课程" })).toBeVisible();
+    expect(screen.getByRole("link", { name: "返回课程列表" })).toHaveAttribute("href", "/courses");
+  });
+
   it("shows one create action beside the empty course hint and hides the hint while editing", async () => {
     mockIPC((cmd) => (cmd === "course_list" ? [] : undefined));
     renderWithProviders(<CoursesPage />, { route: "/courses", path: "/courses" });
@@ -86,15 +93,15 @@ describe("CoursesPage & CourseDetailPage", () => {
     await screen.findByText("Linear Algebra");
 
     // Rename Algorithms -> Algorithms II
-    const editButtons = screen.getAllByLabelText("编辑");
-    fireEvent.click(editButtons[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /更多操作/ })[0]);
+    fireEvent.click(screen.getByRole("button", { name: "编辑" }));
     fireEvent.change(screen.getByLabelText("课程名称"), { target: { value: "Algorithms II" } });
     fireEvent.click(screen.getByRole("button", { name: "保存" }));
     await screen.findByText("Algorithms II");
 
     // Delete first course
-    const deleteButtons = screen.getAllByLabelText("删除");
-    fireEvent.click(deleteButtons[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /更多操作/ })[0]);
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() => expect(screen.queryByText("Algorithms II")).not.toBeInTheDocument());
   });
@@ -287,7 +294,8 @@ describe("CoursesPage & CourseDetailPage", () => {
     });
 
     await screen.findByText("Physics");
-    fireEvent.click(screen.getAllByLabelText("删除")[0]);
+    fireEvent.click(screen.getAllByRole("button", { name: /更多操作/ })[0]);
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     const coursesErr = await screen.findByTestId("courses-action-error");
     expect(coursesErr).toHaveTextContent("cannot delete course");
@@ -323,6 +331,9 @@ describe("CoursesPage & CourseDetailPage", () => {
       "homeTodayTasks",
       "todayTasks",
       "plans",
+      "reviewSourceList",
+      "reviewPlanState",
+      "homeDashboardSummary",
     ];
 
     mockIPC((cmd) => {
@@ -369,7 +380,8 @@ describe("CoursesPage & CourseDetailPage", () => {
     });
     await screen.findByText("Physics");
     invalidateSpy.mockClear();
-    fireEvent.click(screen.getByLabelText("删除"));
+    fireEvent.click(screen.getAllByRole("button", { name: /更多操作/ })[0]);
+    fireEvent.click(screen.getByRole("button", { name: "删除" }));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() => {
       for (const key of requiredKeys) {

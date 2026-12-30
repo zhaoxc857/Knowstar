@@ -347,6 +347,17 @@ def test_parse_cache_invalidates_when_extracted_image_or_staged_ocr_png_deleted(
     assert pdf_calls == 3
     assert staged_paths[0].is_file()
 
+    import json
+
+    manifest = images_dir / "source-v1.json"
+    figure = images_dir / json.loads(manifest.read_text(encoding="utf-8"))["pages"][0]["figures"][0]["file"]
+    figure.unlink()
+    parse_document(pdf_path, images_out_dir=images_dir, ocr_staging_dir=staging_dir)
+    assert pdf_calls == 4 and figure.is_file()
+    manifest.write_text('{"version":0,"pages":[]}', encoding="utf-8")
+    parse_document(pdf_path, images_out_dir=images_dir, ocr_staging_dir=staging_dir)
+    assert pdf_calls == 5 and json.loads(manifest.read_text(encoding="utf-8"))["version"] == 1
+
 
 def test_parse_cache_lru_eviction_cap_and_clear(tmp_path: Path) -> None:
     import pymupdf  # noqa: PLC0415

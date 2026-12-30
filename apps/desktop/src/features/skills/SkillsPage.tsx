@@ -19,6 +19,7 @@ import {
   Star,
   Trash2,
 } from "lucide-react";
+import { localizedSkillText } from "@/features/skills/useSkillCatalog";
 import { useTranslation } from "react-i18next";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { formatSkillStars } from "@/components/SkillAddonSelector";
@@ -42,10 +43,6 @@ import { cn } from "@/lib/utils";
 
 type InspectorTab = "overview" | "prompts" | "yaml";
 type SourceFilter = "all" | "builtin" | "community" | "custom";
-
-function localizedText(map: Record<string, string>, lang: string, fallback: string): string {
-  return map[lang] ?? map["en-US"] ?? map["zh-CN"] ?? Object.values(map)[0] ?? fallback;
-}
 
 function StepNodeList({ steps, depth = 0 }: { steps: SkillStepDef[]; depth?: number }) {
   const { t } = useTranslation();
@@ -90,14 +87,17 @@ function StepNodeList({ steps, depth = 0 }: { steps: SkillStepDef[]; depth?: num
 
 export function SkillsPage() {
   const { t, i18n } = useTranslation();
+  const outputLabel = (type: string) => t(`skills.outputs.${type}`, { defaultValue: type });
   const errorText = useErrorText();
   const qc = useQueryClient();
 
   const [search, setSearch] = useState("");
+  const [filtersOpen, setFiltersOpen] = useState(false);
   const [stageFilter, setStageFilter] = useState<string>("all");
   const [sourceFilter, setSourceFilter] = useState<SourceFilter>("all");
   const [categoryFilter, setCategoryFilter] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "enabled" | "disabled">("all");
+  const filterCount = [stageFilter, categoryFilter, statusFilter].filter((filter) => filter !== "all").length;
   const [selectedSlug, setSelectedSlug] = useState<string | null>(null);
   const [inspectorTab, setInspectorTab] = useState<InspectorTab>("overview");
   const [copiedSlug, setCopiedSlug] = useState<string | null>(null);
@@ -350,7 +350,7 @@ export function SkillsPage() {
   const detail = detailQuery.data;
 
   return (
-    <div className="space-y-6" data-testid="skills-page">
+    <div className="@container/skills min-w-0 space-y-4" data-testid="skills-page">
       <PageHeader
         title={t("skills.title")}
         description={t("skills.desc")}
@@ -401,7 +401,7 @@ export function SkillsPage() {
           <div
             role="tablist"
             aria-label={t("skills.allSources")}
-            className="inline-flex flex-wrap items-center rounded-lg border border-border bg-muted/35 p-1 text-xs"
+            className="ks-segments hidden @min-[590px]/skills:inline-flex"
           >
             {(
               [
@@ -428,12 +428,7 @@ export function SkillsPage() {
                   aria-selected={active}
                   data-testid={`skills-source-tab-${tab.value}`}
                   onClick={() => setSourceFilter(tab.value)}
-                  className={cn(
-                    "inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 font-medium transition-colors",
-                    active
-                      ? "ks-glass-pill border text-foreground"
-                      : "text-muted-foreground hover:text-foreground",
-                  )}
+                  className="inline-flex items-center gap-1.5"
                 >
                   <span>{tab.label}</span>
                   <span
@@ -449,6 +444,18 @@ export function SkillsPage() {
             })}
           </div>
 
+          <Select
+            data-testid="skills-source-filter"
+            className="w-full @min-[590px]/skills:hidden"
+            value={sourceFilter}
+            onChange={(e) => setSourceFilter(e.target.value as SourceFilter)}
+            aria-label={t("skills.allSources")}
+          >
+            <option value="all">{t("skills.sources.all")}</option>
+            <option value="builtin">{t("skills.sources.builtin")}</option>
+            <option value="community">{t("skills.sources.community")}</option>
+            <option value="custom">{t("skills.sources.custom")}</option>
+          </Select>
           {communitySkills.length > 0 && (
             <div
               data-testid="skills-community-bulk-controls"
@@ -500,7 +507,7 @@ export function SkillsPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-3">
-          <div className="relative min-w-[220px] flex-1">
+          <div className="relative min-w-0 flex-[1_1_12rem]">
             <Search className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
             <Input
               data-testid="skills-search-input"
@@ -511,73 +518,71 @@ export function SkillsPage() {
             />
           </div>
 
-          <Select
-            data-testid="skills-stage-filter"
-            className="w-40"
-            value={stageFilter}
-            onChange={(e) => setStageFilter(e.target.value)}
-            aria-label={t("skills.allStages")}
+          <Button
+            variant={filterCount ? "secondary" : "outline"}
+            size="sm"
+            data-testid="skills-filter-toggle"
+            aria-expanded={filtersOpen}
+            aria-controls="skills-filters"
+            onClick={() => setFiltersOpen(!filtersOpen)}
           >
-            <option value="all">{t("skills.allStages")}</option>
-            {SKILL_STAGES.map((st) => (
-              <option key={st} value={st}>
-                {t(`skills.stages.${st}`)}
-              </option>
-            ))}
-          </Select>
+            {t("layout.filters")}{filterCount > 0 && ` · ${filterCount}`}
+          </Button>
+        </div>
+        <div id="skills-filters" hidden={!filtersOpen}>
+          <div className="grid gap-2 @min-[560px]/skills:grid-cols-3">
+            <Select
+              data-testid="skills-stage-filter"
+              className="min-w-0"
+              value={stageFilter}
+              onChange={(e) => setStageFilter(e.target.value)}
+              aria-label={t("skills.allStages")}
+            >
+              <option value="all">{t("skills.allStages")}</option>
+              {SKILL_STAGES.map((st) => (
+                <option key={st} value={st}>
+                  {t(`skills.stages.${st}`)}
+                </option>
+              ))}
+            </Select>
 
-          <Select
-            data-testid="skills-source-filter"
-            className="w-40"
-            value={sourceFilter}
-            onChange={(e) => setSourceFilter(e.target.value as SourceFilter)}
-            aria-label={t("skills.allSources")}
-          >
-            <option value="all">{t("skills.sources.all")}</option>
-            <option value="builtin">{t("skills.sources.builtin")}</option>
-            <option value="community">{t("skills.sources.community")}</option>
-            <option value="custom">{t("skills.sources.custom")}</option>
-          </Select>
+            <Select
+              data-testid="skills-category-filter"
+              className="min-w-0"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              aria-label={t("skills.allCategories")}
+            >
+              <option value="all">{t("skills.allCategories")}</option>
+              {(
+                [
+                  "notes",
+                  "critical-thinking",
+                  "diagrams",
+                  "reflection",
+                  "accessibility",
+                ] as const
+              ).map((cat) => (
+                <option key={cat} value={cat}>
+                  {t(`skills.categories.${cat}`)}
+                </option>
+              ))}
+            </Select>
 
-          <Select
-            data-testid="skills-category-filter"
-            className="w-40"
-            value={categoryFilter}
-            onChange={(e) => setCategoryFilter(e.target.value)}
-            aria-label={t("skills.allCategories")}
-          >
-            <option value="all">{t("skills.allCategories")}</option>
-            {(
-              [
-                "notes",
-                "writing-polish",
-                "critical-thinking",
-                "diagrams",
-                "reflection",
-                "accessibility",
-                "tutor-socratic",
-                "slides",
-              ] as const
-            ).map((cat) => (
-              <option key={cat} value={cat}>
-                {t(`skills.categories.${cat}`)}
-              </option>
-            ))}
-          </Select>
-
-          <Select
-            data-testid="skills-status-filter"
-            className="w-36"
-            value={statusFilter}
-            onChange={(e) =>
-              setStatusFilter(e.target.value as "all" | "enabled" | "disabled")
-            }
-            aria-label={t("skills.allStatuses")}
-          >
-            <option value="all">{t("skills.allStatuses")}</option>
-            <option value="enabled">{t("skills.statusEnabled")}</option>
-            <option value="disabled">{t("skills.statusDisabled")}</option>
-          </Select>
+            <Select
+              data-testid="skills-status-filter"
+              className="min-w-0"
+              value={statusFilter}
+              onChange={(e) =>
+                setStatusFilter(e.target.value as "all" | "enabled" | "disabled")
+              }
+              aria-label={t("skills.allStatuses")}
+            >
+              <option value="all">{t("skills.allStatuses")}</option>
+              <option value="enabled">{t("skills.statusEnabled")}</option>
+              <option value="disabled">{t("skills.statusDisabled")}</option>
+            </Select>
+          </div>
         </div>
       </div>
 
@@ -612,126 +617,106 @@ export function SkillsPage() {
           description={t("skills.emptyDesc")}
         />
       ) : (
-        <div className="grid gap-6 lg:grid-cols-[minmax(300px,380px)_1fr]">
-          <div className="space-y-2.5" data-testid="skills-list">
+        <div className="grid min-w-0 items-start gap-4 @min-[820px]/skills:grid-cols-[minmax(260px,32%)_minmax(0,1fr)]">
+          <div className="max-h-[32vh] min-w-0 space-y-2 overflow-y-auto p-1 @min-[820px]/skills:max-h-[68vh]" data-testid="skills-list">
             {filteredSkills.map((skill) => {
               const selected = skill.id === selectedSlug;
-              const title = localizedText(skill.name, i18n.language, skill.id);
-              const desc = localizedText(skill.description, i18n.language, "");
+              const title = localizedSkillText(skill.name, i18n.language, skill.id);
+              const desc = localizedSkillText(skill.description, i18n.language, "");
               const isBuiltin = skill.source === "builtin";
               const isCommunity = skill.source === "community";
               const attr = skill.attribution;
               return (
-                <div
-                  key={skill.id}
-                  data-testid={`skill-card-${skill.id}`}
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => setSelectedSlug(skill.id)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" || e.key === " ") {
-                      e.preventDefault();
-                      setSelectedSlug(skill.id);
-                    }
-                  }}
-                  className={cn(
-                    "cursor-pointer rounded-xl border p-3.5 transition-colors",
-                    selected
-                      ? "ks-glass-pill border-primary bg-primary/8"
-                      : "ks-glass-surface hover:bg-accent/40",
-                    !skill.enabled && "opacity-75",
-                  )}
-                >
-                  <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
-                      <div className="truncate text-sm font-semibold text-foreground">{title}</div>
-                      <div className="truncate font-mono text-[11px] text-muted-foreground">
-                        {skill.id} · v{skill.version}
-                      </div>
-                    </div>
-
-                    <button
-                      type="button"
-                      role="switch"
-                      aria-checked={skill.enabled}
-                      aria-label={t("skills.toggleAria", { name: title })}
-                      data-testid={`skill-toggle-${skill.id}`}
-                      disabled={toggleMutation.isPending || bulkCommunityMutation.isPending}
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleMutation.mutate({
-                          slug: skill.id,
-                          enabled: !skill.enabled,
-                        });
-                      }}
-                      className={cn(
-                        "shrink-0 rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors",
-                        skill.enabled
-                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300"
-                          : "border-border bg-muted text-muted-foreground",
-                      )}
-                    >
-                      {skill.enabled ? t("skills.enabled") : t("skills.disabled")}
-                    </button>
-                  </div>
-
-                  {desc && (
-                    <p className="mt-1.5 line-clamp-2 text-xs text-muted-foreground">{desc}</p>
-                  )}
-
-                  <div className="mt-2.5 flex flex-wrap items-center gap-1.5">
-                    <Badge
-                      className={cn(
-                        "text-[10px]",
-                        isBuiltin
-                          ? "bg-muted text-muted-foreground"
-                          : isCommunity
-                            ? "border-indigo-500/40 bg-indigo-500/10 text-indigo-700 dark:text-indigo-300"
-                            : "border-primary/40 bg-primary/10 text-primary",
-                      )}
-                    >
-                      {isBuiltin
-                        ? t("skills.builtinBadge")
-                        : isCommunity
-                          ? t("skills.communityBadge")
-                          : skill.source === "skill_md"
-                            ? t("skills.importedBadge")
-                            : t("skills.customBadge")}
-                    </Badge>
-                    {isCommunity && attr && (
-                      <>
-                        <Badge
-                          data-testid={`skill-stars-${skill.id}`}
-                          className="gap-0.5 border-amber-500/40 bg-amber-500/10 text-[10px] tabular-nums text-amber-800 dark:text-amber-300"
-                        >
-                          ★ {formatSkillStars(attr.stars)}
-                        </Badge>
-                        <Badge
-                          data-testid={`skill-license-${skill.id}`}
-                          className="ks-glass-surface font-mono text-[10px] text-muted-foreground"
-                        >
-                          {attr.license}
-                        </Badge>
-                        {attr.category && (
-                          <Badge className="ks-glass-surface text-[10px] text-muted-foreground">
-                            {t(`skills.categories.${attr.category}`, {
-                              defaultValue: attr.category,
-                            })}
-                          </Badge>
-                        )}
-                      </>
+                <div key={skill.id} className="relative">
+                  <button
+                    type="button"
+                    data-testid={`skill-card-${skill.id}`}
+                    aria-pressed={selected}
+                    aria-label={title}
+                    onClick={() => setSelectedSlug(skill.id)}
+                    className={cn(
+                      "block w-full cursor-pointer rounded-xl border p-3.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                      selected
+                        ? "border-primary/60 bg-primary/8"
+                        : "border-foreground/10 bg-card/45 hover:border-primary/25 hover:bg-card/80",
                     )}
-                    <Badge className="ks-glass-surface text-[10px]">
-                      {t(`skills.stages.${skill.stage}`, { defaultValue: skill.stage })}
-                    </Badge>
-                    <Badge className="ks-glass-surface font-mono text-[10px]">{skill.outputType}</Badge>
-                  </div>
+                  >
+                    <span className="block truncate pr-20 text-sm font-semibold text-foreground" title={title}>
+                      {title}
+                    </span>
+                    {desc && (
+                      <span className="mt-2 line-clamp-2 text-xs leading-relaxed text-muted-foreground">{desc}</span>
+                    )}
+                    <span className="mt-2.5 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                      <Badge
+                        className={cn(
+                          "text-[11px]",
+                          isBuiltin
+                            ? "border-transparent bg-muted text-muted-foreground"
+                            : isCommunity
+                              ? "border-transparent bg-primary/10 text-primary-text"
+                              : "border-primary/40 bg-primary/10 text-primary",
+                        )}
+                      >
+                        {isBuiltin
+                          ? t("skills.builtinBadge")
+                          : isCommunity
+                            ? t("skills.communityBadge")
+                            : skill.source === "skill_md"
+                              ? t("skills.importedBadge")
+                              : t("skills.customBadge")}
+                      </Badge>
+                      {isCommunity && attr && (
+                        <>
+                          <Badge
+                            data-testid={`skill-stars-${skill.id}`}
+                            className="gap-0.5 border-amber-500/40 bg-amber-500/10 text-[11px] tabular-nums text-amber-800 dark:text-amber-300"
+                          >
+                            ★ {formatSkillStars(attr.stars)}
+                          </Badge>
+                          <Badge
+                            data-testid={`skill-license-${skill.id}`}
+                            className="font-mono text-[11px] text-muted-foreground"
+                          >
+                            {attr.license}
+                          </Badge>
+                          {attr.category && (
+                            <Badge className="text-[11px] text-muted-foreground">
+                              {t(`skills.categories.${attr.category}`, {
+                                defaultValue: attr.category,
+                              })}
+                            </Badge>
+                          )}
+                        </>
+                      )}
+                      <span>{t(`skills.stages.${skill.stage}`, { defaultValue: skill.stage })}</span>
+                      <span aria-hidden>·</span>
+                      <span>{outputLabel(skill.outputType)}</span>
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={skill.enabled}
+                    aria-label={t("skills.toggleAria", { name: title })}
+                    data-testid={`skill-toggle-${skill.id}`}
+                    disabled={toggleMutation.isPending || bulkCommunityMutation.isPending}
+                    onClick={() => toggleMutation.mutate({ slug: skill.id, enabled: !skill.enabled })}
+                    className={cn(
+                      "absolute top-2.5 right-3 rounded-full border px-2 py-1 text-xs font-medium transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+                      skill.enabled
+                        ? "border-transparent bg-emerald-500/12 text-emerald-700 dark:text-emerald-300"
+                        : "border-border bg-muted text-muted-foreground",
+                    )}
+                  >
+                    {skill.enabled ? t("skills.enabled") : t("skills.disabled")}
+                  </button>
                 </div>
               );
             })}
           </div>
 
-          <div data-testid="skill-inspector">
+          <div className="@container/inspector min-w-0 [overflow-wrap:anywhere]" data-testid="skill-inspector">
             {detailQuery.isLoading ? (
               <Card>
                 <CardContent className="py-12 text-center text-sm text-muted-foreground">
@@ -757,17 +742,20 @@ export function SkillsPage() {
                   <div className="flex flex-wrap items-start justify-between gap-3">
                     <div className="min-w-0">
                       <CardTitle className="text-lg">
-                        {localizedText(detail.name, i18n.language, detail.id)}
+                        {localizedSkillText(detail.name, i18n.language, detail.id)}
                       </CardTitle>
-                      <CardDescription className="mt-1">
-                        {localizedText(detail.description, i18n.language, "")}
+                      <div className="mt-1 font-mono text-xs text-muted-foreground">
+                        {detail.id} · v{detail.version}
+                      </div>
+                      <CardDescription className="mt-2">
+                        {localizedSkillText(detail.description, i18n.language, "")}
                       </CardDescription>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-1">
                       <Button
                         type="button"
-                        variant="outline"
+                        variant="subtle"
                         size="sm"
                         data-testid="skill-duplicate-btn"
                         onClick={() => setEditorState({ mode: "duplicate", skill: detail })}
@@ -792,7 +780,8 @@ export function SkillsPage() {
 
                       <Button
                         type="button"
-                        variant="outline"
+                        variant="ghost"
+                        className="px-2 text-xs"
                         size="sm"
                         data-testid="skill-export-md-btn"
                         onClick={() => handleExportMd(detail)}
@@ -803,7 +792,8 @@ export function SkillsPage() {
 
                       <Button
                         type="button"
-                        variant="outline"
+                        variant="ghost"
+                        className="px-2 text-xs"
                         size="sm"
                         data-testid="skill-export-ksskill-btn"
                         disabled={exportingKsskill}
@@ -819,9 +809,12 @@ export function SkillsPage() {
 
                       <Button
                         type="button"
-                        variant="outline"
+                        variant="ghost"
+                        className="px-2 text-xs"
                         size="sm"
                         data-testid="skill-copy-md-btn"
+                        title={t("skills.actions.copyMd")}
+                        aria-label={copiedSlug === detail.id ? t("skills.actions.copied") : t("skills.actions.copyMd")}
                         onClick={() => void handleCopyMd(detail)}
                       >
                         {copiedSlug === detail.id ? (
@@ -829,9 +822,9 @@ export function SkillsPage() {
                         ) : (
                           <Copy className="size-3.5" />
                         )}
-                        {copiedSlug === detail.id
-                          ? t("skills.actions.copied")
-                          : t("skills.actions.copyMd")}
+                        <span className="hidden @min-[560px]/inspector:inline">
+                          {copiedSlug === detail.id ? t("skills.actions.copied") : t("skills.actions.copyMd")}
+                        </span>
                       </Button>
 
                       {detail.source !== "builtin" &&
@@ -851,7 +844,7 @@ export function SkillsPage() {
                   </div>
 
                   {detail.source === "builtin" && (
-                    <p className="mt-2 rounded-md bg-muted/50 px-3 py-1.5 text-xs text-muted-foreground">
+                    <p className="text-xs text-muted-foreground">
                       {t("skills.readonlyBuiltinHint")}
                     </p>
                   )}
@@ -912,7 +905,7 @@ export function SkillsPage() {
                             )}
                           </div>
 
-                          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+                          <div className="grid gap-2 @min-[400px]/inspector:grid-cols-2 @min-[620px]/inspector:grid-cols-3">
                             <div className="ks-glass-surface flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5">
                               <Star className="size-3.5 shrink-0 fill-amber-500 text-amber-500" />
                               <span className="font-medium tabular-nums">
@@ -986,34 +979,28 @@ export function SkillsPage() {
                     </div>
                   )}
 
-                  <div className="mt-3 grid gap-2 text-xs sm:grid-cols-4">
-                    <div className="rounded-md border border-border bg-muted/20 px-2.5 py-1.5">
-                      <span className="text-muted-foreground">{t("skills.inspector.metaVersion")}: </span>
-                      <span className="font-mono font-medium">{detail.version}</span>
+                  <dl className="mt-2 flex flex-wrap gap-x-5 gap-y-2 border-t border-foreground/8 pt-3 text-xs">
+                    <div className="flex gap-2">
+                      <dt className="text-muted-foreground">{t("skills.inspector.metaStage")}</dt>
+                      <dd>{t(`skills.stages.${detail.stage}`, { defaultValue: detail.stage })}</dd>
                     </div>
-                    <div className="rounded-md border border-border bg-muted/20 px-2.5 py-1.5">
-                      <span className="text-muted-foreground">{t("skills.inspector.metaStage")}: </span>
-                      <span className="font-medium">
-                        {t(`skills.stages.${detail.stage}`, { defaultValue: detail.stage })}
-                      </span>
+                    <div className="flex gap-2">
+                      <dt className="text-muted-foreground">{t("skills.inspector.metaOutput")}</dt>
+                      <dd>{outputLabel(detail.outputType)}</dd>
                     </div>
-                    <div className="rounded-md border border-border bg-muted/20 px-2.5 py-1.5">
-                      <span className="text-muted-foreground">{t("skills.inspector.metaOutput")}: </span>
-                      <span className="font-mono font-medium">{detail.outputType}</span>
-                    </div>
-                    <div className="rounded-md border border-border bg-muted/20 px-2.5 py-1.5">
-                      <span className="text-muted-foreground">{t("skills.inspector.metaScope")}: </span>
-                      <span className="font-medium">
+                    <div className="flex gap-2">
+                      <dt className="shrink-0 text-muted-foreground">{t("skills.inspector.metaScope")}</dt>
+                      <dd>
                         {detail.scope
                           .map((sc) => t(`skills.scopes.${sc}`, { defaultValue: sc }))
-                          .join(", ")}
-                      </span>
+                          .join(i18n.language.startsWith("zh") ? "、" : ", ")}
+                      </dd>
                     </div>
-                  </div>
+                  </dl>
                 </CardHeader>
 
                 <CardContent className="space-y-4 pt-4">
-                  <div className="inline-flex rounded-lg border border-border bg-muted/30 p-1 text-xs">
+                  <div className="ks-segments">
                     {(["overview", "prompts", "yaml"] as const).map((tab) => {
                       const labelKey =
                         tab === "overview"
@@ -1027,12 +1014,7 @@ export function SkillsPage() {
                           type="button"
                           data-testid={`skill-tab-${tab}`}
                           onClick={() => setInspectorTab(tab)}
-                          className={cn(
-                            "rounded-md px-3 py-1 font-medium transition-colors",
-                            inspectorTab === tab
-                              ? "ks-glass-pill border text-foreground"
-                              : "text-muted-foreground hover:text-foreground",
-                          )}
+                          aria-pressed={inspectorTab === tab}
                         >
                           {t(labelKey)}
                         </button>
@@ -1142,7 +1124,7 @@ export function SkillsPage() {
         title={t("skills.deleteTitle")}
         description={t("skills.deleteConfirm", {
           name: deleteTarget
-            ? localizedText(deleteTarget.name, i18n.language, deleteTarget.id)
+            ? localizedSkillText(deleteTarget.name, i18n.language, deleteTarget.id)
             : "",
         })}
         confirmLabel={t("common.delete")}

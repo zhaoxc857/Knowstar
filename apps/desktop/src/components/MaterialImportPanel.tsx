@@ -7,6 +7,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
   AlertCircle,
+  BookOpen,
   BookOpenCheck,
   CheckCircle2,
   ChevronDown,
@@ -14,6 +15,7 @@ import {
   FolderInput,
   FolderOpen,
   Info,
+  ListChecks,
   RefreshCw,
   Scissors,
 } from "lucide-react";
@@ -22,8 +24,9 @@ import { useTranslation } from "react-i18next";
 import { LegacyFormatBanner } from "@/components/MaterialWarnings";
 import { ObsidianVaultSyncModal } from "@/components/ObsidianVaultSyncModal";
 import { QuickClipModal } from "@/components/QuickClipModal";
+import { ImportOutline } from "@/components/review/ImportOutline";
 import { Button, buttonVariants } from "@/components/ui/button";
-import { Input, Label } from "@/components/ui/form";
+import { Input } from "@/components/ui/form";
 import { isLegacyFormatError, useErrorText } from "@/lib/errors";
 import { api, type Material } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -38,7 +41,7 @@ interface MaterialImportPanelProps {
   ) => Promise<string | null | undefined> | string | null | undefined;
   onImported?: (material: Material) => void;
   onBatchComplete?: (materials: Material[]) => void;
-  onGenerateReviewDoc?: (materials: Material[]) => void;
+  onGenerateReviewDoc?: (materials: Material[], batchId: number) => void;
   generateReviewLabel?: string;
 }
 
@@ -61,12 +64,10 @@ function ImportPanelContents({
   const { t } = useTranslation();
   const qc = useQueryClient();
   const errorText = useErrorText();
-  const visionCheckboxId = useId();
   const optionsId = useId();
   const [optionsOpen, setOptionsOpen] = useState(false);
 
   const [filePath, setFilePath] = useState("");
-  const [enableVision, setEnableVision] = useState(false);
   const [dragging, setDragging] = useState(false);
   const queue = materialImportQueue(qc);
   const openTasks = useTaskDrawerStore((state) => state.openDrawer);
@@ -77,20 +78,25 @@ function ImportPanelContents({
   const restoring = useStore(queue.workspace, (state) => state.restoring);
   const importing = restoring || Boolean(active);
   const progress = active?.progress;
-  const [importedBatch, setImportedBatch] = useState<Material[]>([]);
+  const batch = useStore(queue.batches, (batches) => batches.find((b) => b.courseId === courseId));
+  const completed =
+    !importing && batch?.state === "completed" && !batch.bundling && batch.ready.length
+      ? batch
+      : null;
   const [warnings, setWarnings] = useState<{ code: string; message: string }[]>([]);
   const [dedupId, setDedupId] = useState<string | null>(null);
   const [readyMaterial, setReadyMaterial] = useState<Material | null>(null);
+  const latest = completed?.ready.at(-1) ?? readyMaterial;
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [legacyErrorDetail, setLegacyErrorDetail] = useState<string | null>(null);
   const [obsidianSyncOpen, setObsidianSyncOpen] = useState(false);
   const [quickClipOpen, setQuickClipOpen] = useState(false);
 
   const mountedRef = useRef(true);
-  const latestContextRef = useRef({ courseId, enableVision, onBeforeBatchImport, onImported, onBatchComplete });
+  const latestContextRef = useRef({ courseId, onBeforeBatchImport, onImported, onBatchComplete });
   useEffect(() => {
-    latestContextRef.current = { courseId, enableVision, onBeforeBatchImport, onImported, onBatchComplete };
-  }, [courseId, enableVision, onBeforeBatchImport, onImported, onBatchComplete]);
+    latestContextRef.current = { courseId, onBeforeBatchImport, onImported, onBatchComplete };
+  }, [courseId, onBeforeBatchImport, onImported, onBatchComplete]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -148,12 +154,11 @@ function ImportPanelContents({
           setErrorMsg(errorText(err));
         }
       };
-      if (mountedRef.current) setImportedBatch([]);
       queue.submit({
         owner: mountedRef,
         paths: resolvedPaths,
         courseId: destination,
-        enableVision: request.enableVision,
+        enableVision: false,
         onStart(path) {
           if (!visible()) return;
           setFilePath(path);
@@ -179,7 +184,6 @@ function ImportPanelContents({
         },
         onComplete(materials) {
           if (!visible()) return;
-          setImportedBatch(materials);
           return latestContextRef.current.onBatchComplete?.(materials);
         },
       });
@@ -386,20 +390,7 @@ function ImportPanelContents({
             </Button>
           </div>
           <div className="flex items-center gap-2 text-xs text-muted-foreground">
-            <input
-              id={visionCheckboxId}
-              type="checkbox"
-              checked={enableVision}
-              onChange={(e) => setEnableVision(e.target.checked)}
-              disabled={importing}
-              className="size-3.5 cursor-pointer rounded border-input accent-primary"
-            />
-            <Label
-              htmlFor={visionCheckboxId}
-              className="cursor-pointer text-xs font-normal text-muted-foreground"
-            >
-              {t("import.enableVision")}
-            </Label>
+            {t("reviewV1.importHint")}
           </div>
         </div>
       </form>
@@ -469,42 +460,49 @@ function ImportPanelContents({
         </div>
       ))}
 
-      {readyMaterial && !dedupId && (
+      {latest && (completed || !dedupId) && (
         <div
-          data-testid="import-ready"
-          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-emerald-500/40 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-900 dark:text-emerald-200"
+          data-testid={completed && onGenerateReviewDoc ? "import-review-doc-cta" : undefined}
+          className="@container/actions mt-3 flex flex-wrap items-center gap-2 rounded-xl border border-primary/35 bg-primary/10 px-3 py-2.5 text-xs"
         >
-          <span className="flex items-center gap-2">
-            <CheckCircle2 className="size-4 shrink-0" />
-            {t("import.ready")}: <strong className="font-medium">{readyMaterial.title}</strong>
+          <span data-testid="import-ready" className="mr-auto flex min-w-0 items-center gap-2 text-foreground">
+            <CheckCircle2 className="size-4 shrink-0 text-emerald-600 dark:text-emerald-400" />
+            <span className="truncate">
+              {completed && completed.ready.length > 1
+                ? t("import.batchReadySummary", { count: completed.ready.length })
+                : <>{t("import.ready")} · {latest.title}</>}
+            </span>
           </span>
-          <Link
-            to={`/reader/${readyMaterial.id}`}
-            className={buttonVariants({ variant: "outline", size: "sm" })}
-          >
-            {t("import.openMaterial")}
-          </Link>
-        </div>
-      )}
-
-      {!importing && importedBatch.length > 0 && onGenerateReviewDoc && (
-        <div
-          data-testid="import-review-doc-cta"
-          className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-primary/35 bg-primary/10 px-3 py-2.5 text-xs"
-        >
-          <span className="flex items-center gap-2 text-foreground">
-            <BookOpenCheck className="size-4 shrink-0 text-primary" />
-            <span>{t("import.batchReadySummary", { count: importedBatch.length })}</span>
-          </span>
-          <Button
-            type="button"
-            size="sm"
-            data-testid="import-generate-review-doc-btn"
-            onClick={() => onGenerateReviewDoc(importedBatch)}
-          >
-            <BookOpenCheck className="size-3.5" />
-            {generateReviewLabel ?? t("import.generateReviewDoc")}
-          </Button>
+          {courseId === null && completed && completed.failures.length > 0 && (
+            <span>{t("reviewV1.partialImport", { count: completed.failures.length })}</span>
+          )}
+          {!completed && !dedupId && (
+            <Link
+              to={`/reader/${encodeURIComponent(latest.id)}`}
+              title={latest.title}
+              className={buttonVariants({ variant: "outline", size: "sm" })}
+            >
+              {t("import.openMaterial")}
+            </Link>
+          )}
+          {completed && (
+            <ImportOutline key={completed.id} materials={completed.ready}>
+              {onGenerateReviewDoc && (
+                <Button
+                  type="button"
+                  size="sm"
+                  data-testid="import-generate-review-doc-btn"
+                  onClick={() => onGenerateReviewDoc(completed.ready, completed.id)}
+                >
+                  <BookOpenCheck className="size-3.5" />
+                  {generateReviewLabel ?? t(courseId && completed.ready.length > 1
+                    ? "import.generateCourseGuide"
+                    : "import.generateReviewDoc")}
+                </Button>
+              )}
+              <ImportStudyActions courseId={courseId} materials={completed.ready} />
+            </ImportOutline>
+          )}
         </div>
       )}
 
@@ -529,14 +527,14 @@ function ImportPanelContents({
         isOpen={obsidianSyncOpen}
         onClose={() => setObsidianSyncOpen(false)}
         courseId={courseId}
-        enableVision={enableVision}
+        enableVision={false}
         onSynced={(res) => {
           const readyMats = res.items
             .map((item) => item.material)
             .filter((mat) => mat.parseStatus === "ready");
           if (readyMats.length > 0) {
             setReadyMaterial(readyMats[readyMats.length - 1]);
-            setImportedBatch(readyMats);
+            queue.addCompleted(courseId, readyMats);
             onBatchComplete?.(readyMats);
           }
         }}
@@ -551,11 +549,63 @@ function ImportPanelContents({
           setErrorMsg(null);
           setReadyMaterial(mat);
           if (mat.parseStatus === "ready") {
-            setImportedBatch([mat]);
+            queue.addCompleted(courseId, [mat]);
           }
           onImported?.(mat);
         }}
       />
+    </div>
+  );
+}
+
+function ImportStudyActions({ courseId, materials }: { courseId: string | null; materials: Material[] }) {
+  const { t } = useTranslation();
+  const [selection, setSelection] = useState("");
+  const current = materials.find((item) => item.id === selection) ?? materials[0];
+  const path = courseId ? `/courses/${encodeURIComponent(courseId)}` : "/files";
+  const id = encodeURIComponent(current.id);
+  return (
+    <div
+      role="group"
+      aria-label={t("import.studyMaterial")}
+      className={cn(
+        "flex min-w-0 max-w-full flex-wrap items-center gap-2",
+        materials.length > 1 && "basis-full @4xl/actions:basis-auto",
+      )}
+    >
+      {materials.length > 1 && (
+        <label className="flex min-w-[min(10rem,100%)] flex-1 items-center gap-2 text-muted-foreground @4xl/actions:flex-none">
+          <span className="sr-only @xl/actions:not-sr-only">{t("import.studyMaterial")}</span>
+          <select
+            className="h-8 w-0 min-w-0 flex-1 truncate rounded-lg border border-border bg-background px-2 text-foreground @4xl/actions:w-48 @4xl/actions:flex-none"
+            value={current.id}
+            title={current.title}
+            onChange={(event) => setSelection(event.target.value)}
+          >
+            {materials.map((material) => (
+              <option key={material.id} value={material.id}>{material.title}</option>
+            ))}
+          </select>
+        </label>
+      )}
+      <Link
+        to={`/reader/${id}`}
+        data-testid="import-study"
+        title={current.title}
+        className={buttonVariants({ variant: "outline", size: "sm" })}
+      >
+        <BookOpen aria-hidden="true" />
+        {t("import.study")}
+      </Link>
+      <Link
+        to={`${path}?tab=practice&materialId=${id}`}
+        data-testid="import-practice"
+        title={current.title}
+        className={buttonVariants({ variant: "outline", size: "sm" })}
+      >
+        <ListChecks aria-hidden="true" />
+        {t("import.practice")}
+      </Link>
     </div>
   );
 }

@@ -1,35 +1,41 @@
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useEffect, useMemo, useState } from "react";
-import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
   BookOpenCheck,
   ChevronDown,
   ChevronRight,
-  Coins,
   Loader2,
   Sparkles,
 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { formatSkillStars, SkillAddonSelector } from "@/components/SkillAddonSelector";
+import { useGenerationChapters } from "@/components/useGenerationChapters";
+import { CostPreview } from "@/components/CostPreview";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
-import { Button, buttonVariants } from "@/components/ui/button";
+import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
-  isAppError,
   type Material,
-  type MaterialDetail,
   type RunSkillRequest,
-  type SectionNode,
   type SkillView,
   type TaskView,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import { duplicateMaterialNumbers, materialLabel } from "@/lib/materialLabels";
+import { ReviewDocGeneratorModal } from "@/components/ReviewDocGeneratorModal";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+
+function reviewStyle(id: string) {
+  if (id === "ks.review.study-guide") return "layered";
+  if (id === "ks.review.cram-sheet") return "cram";
+  return null;
+}
 
 export interface GenerationPanelProps {
   scopeKind: "course" | "plan" | "material";
@@ -74,14 +80,12 @@ export function GenerationPanel({
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
 
   const [selectedSkillId, setSelectedSkillId] = useState<string>("");
+  const [review, setReview] = useState<"layered" | "cram" | null>(null);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [detailTier, setDetailTier] = useState<string>("standard");
   const [outLang, setOutLang] = useState<string>("@ui");
   const [customTitle, setCustomTitle] = useState("");
   const [customPrompt, setCustomPrompt] = useState("");
-  const [selectAllChapters, setSelectAllChapters] = useState(true);
-  const [selectedSectionIds, setSelectedSectionIds] = useState<string[]>([]);
-  const [pendingCustomInit, setPendingCustomInit] = useState(false);
   const [chapterSearch, setChapterSearch] = useState("");
   const [collapsedMaterials, setCollapsedMaterials] = useState<Record<string, boolean>>({});
   const [starting, setStarting] = useState(false);
@@ -102,7 +106,9 @@ export function GenerationPanel({
       (skillsQuery.data ?? []).filter(
         (s) =>
           s.enabled &&
-          (s.stage === "learn" || s.stage === "any") &&
+          (s.stage === "learn" || s.stage === "any" || reviewStyle(s.id) ||
+            (s.stage === "review" && (s.source === "custom" || s.source === "skill_md") &&
+              s.outputType === "document")) &&
           s.scope.includes(scopeKind),
       ),
     [scopeKind, skillsQuery.data],
@@ -120,83 +126,33 @@ export function GenerationPanel({
     }
     const preferred =
       availableSkills.find((s) => s.id === "ks.learn.lecture-notes") ??
-      availableSkills[0];
-    setSelectedSkillId(preferred.id);
+      availableSkills.find((s) => !reviewStyle(s.id));
+    setSelectedSkillId(preferred?.id ?? "");
   }, [availableSkills, selectedSkillId]);
 
   const selectedSkill = availableSkills.find((s) => s.id === selectedSkillId);
   const detailValues = useMemo(() => getDetailParamValues(selectedSkill), [selectedSkill]);
 
   const numbers = duplicateMaterialNumbers(materials);
-  const materialDetailQueries = useQueries({
-    queries: readyMaterials.map((m) => ({
-      queryKey: ["material", m.id],
-      queryFn: () => api.materialGet(m.id),
-      staleTime: 60_000,
-    })),
+  const {
+    materialGroups, selectAllChapters, effectiveSelectedSectionIds,
+    selected, canSubmitChapters, outlinesPending, retryOutlines,
+    handleModeChange, toggleSection, toggleMaterialSections,
+  } = useGenerationChapters({
+    scopeKind, scopeId, materials: readyMaterials, search: chapterSearch,
   });
 
-  const materialGroups = useMemo(() => {
-    const queryTerm = chapterSearch.trim().toLowerCase();
-    return readyMaterials.map((m, idx) => {
-      const detail = materialDetailQueries[idx]?.data as MaterialDetail | undefined;
-      const allSections = [...(detail?.sections ?? [])].sort((a, b) => a.ord - b.ord);
-      const filteredSections = queryTerm
-        ? allSections.filter((s) => s.title.toLowerCase().includes(queryTerm))
-        : allSections;
-      return {
-        material: m,
-        loading: materialDetailQueries[idx]?.isLoading ?? false,
-        allSections,
-        filteredSections,
-      };
-    });
-  }, [chapterSearch, materialDetailQueries, readyMaterials]);
-
-  const allSectionIds = useMemo(
-    () => materialGroups.flatMap((g) => g.allSections.map((s) => s.id)),
-    [materialGroups],
-  );
-  const isAnySectionLoading = materialGroups.some((g) => g.loading);
-  const allSectionIdSet = useMemo(() => new Set(allSectionIds), [allSectionIds]);
-  const effectiveSelectedSectionIds = useMemo(
-    () => selectedSectionIds.filter((id) => allSectionIdSet.has(id)),
-    [allSectionIdSet, selectedSectionIds],
-  );
-
-  // Reset chapter selection and stale startError whenever scopeId or scopeKind changes
   useEffect(() => {
-    setSelectAllChapters(true);
-    setSelectedSectionIds([]);
-    setPendingCustomInit(false);
     setChapterSearch("");
     setCollapsedMaterials({});
     setStartError(null);
   }, [scopeId, scopeKind]);
 
-  // Prune stale sectionIds if materials or sections change under the current scope
-  useEffect(() => {
-    if (isAnySectionLoading) return;
-    setSelectedSectionIds((prev) => {
-      const pruned = prev.filter((id) => allSectionIdSet.has(id));
-      return pruned.length === prev.length ? prev : pruned;
-    });
-  }, [allSectionIdSet, isAnySectionLoading]);
-
-  // Finish initializing custom chapter selection if user switched while material_get was loading
-  useEffect(() => {
-    if (!pendingCustomInit || selectAllChapters || isAnySectionLoading) return;
-    if (allSectionIds.length > 0) {
-      setSelectedSectionIds(allSectionIds);
-    }
-    setPendingCustomInit(false);
-  }, [allSectionIds, isAnySectionLoading, pendingCustomInit, selectAllChapters]);
-
   const requestPayload: RunSkillRequest | null = useMemo(() => {
-    if (!selectedSkill || readyMaterials.length === 0) return null;
-    if (!selectAllChapters && effectiveSelectedSectionIds.length === 0) return null;
+    if (!selectedSkill || reviewStyle(selectedSkill.id) || readyMaterials.length === 0) return null;
+    if (!canSubmitChapters) return null;
 
-    const effectiveAddonIds = addonSkillIds.filter((id) => id !== selectedSkill.id);
+    const effectiveAddonIds = addonSkillIds.filter((id) => id !== selectedSkill.id && !reviewStyle(id));
 
     return {
       skillId: selectedSkill.id,
@@ -215,6 +171,7 @@ export function GenerationPanel({
     customTitle,
     detailTier,
     detailValues,
+    canSubmitChapters,
     effectiveSelectedSectionIds,
     outLang,
     readyMaterials.length,
@@ -223,64 +180,6 @@ export function GenerationPanel({
     selectAllChapters,
     selectedSkill,
   ]);
-
-  const [debouncedRequest, setDebouncedRequest] = useState<RunSkillRequest | null>(
-    requestPayload,
-  );
-
-  useEffect(() => {
-    const timer = window.setTimeout(() => {
-      setDebouncedRequest(requestPayload);
-    }, 250);
-    return () => window.clearTimeout(timer);
-  }, [requestPayload]);
-
-  const costQuery = useQuery({
-    queryKey: ["cost-estimate", debouncedRequest],
-    queryFn: () => api.skillEstimateCost(debouncedRequest!),
-    enabled: Boolean(debouncedRequest),
-    retry: false,
-  });
-
-  const toggleSection = (sectionId: string) => {
-    setPendingCustomInit(false);
-    setSelectedSectionIds((prev) =>
-      prev.includes(sectionId)
-        ? prev.filter((id) => id !== sectionId)
-        : [...prev, sectionId],
-    );
-  };
-
-  const toggleMaterialSections = (sections: SectionNode[]) => {
-    const ids = sections.map((s) => s.id);
-    if (ids.length === 0) return;
-    setPendingCustomInit(false);
-    const allChecked = ids.every((id) => effectiveSelectedSectionIds.includes(id));
-    setSelectedSectionIds((prev) => {
-      if (allChecked) {
-        return prev.filter((id) => !ids.includes(id));
-      }
-      const next = new Set(prev);
-      for (const id of ids) next.add(id);
-      return Array.from(next);
-    });
-  };
-
-  const handleModeChange = (useAll: boolean) => {
-    setSelectAllChapters(useAll);
-    if (useAll) {
-      setPendingCustomInit(false);
-      return;
-    }
-    if (effectiveSelectedSectionIds.length === 0) {
-      if (allSectionIds.length > 0) {
-        setSelectedSectionIds(allSectionIds);
-        setPendingCustomInit(false);
-      } else if (isAnySectionLoading) {
-        setPendingCustomInit(true);
-      }
-    }
-  };
 
   const handleStart = async () => {
     if (!requestPayload || starting) return;
@@ -300,12 +199,10 @@ export function GenerationPanel({
     }
   };
 
-  const needsChapterSelection = !selectAllChapters && effectiveSelectedSectionIds.length === 0;
+  const needsChapterSelection = !outlinesPending && !canSubmitChapters;
   const canStart = Boolean(
     selectedSkill && requestPayload && !needsChapterSelection && !starting,
   );
-  const estimateErrorIsRoleUnconfigured =
-    isAppError(costQuery.error) && costQuery.error.code === "role_not_configured";
 
   return (
     <div className="space-y-4" data-testid="generation-panel">
@@ -348,7 +245,7 @@ export function GenerationPanel({
             ) : availableSkills.length === 0 ? (
               <div className="text-xs text-muted-foreground">{t("generate.noSkills")}</div>
             ) : (
-              <div className="grid gap-2.5 sm:grid-cols-2">
+              <div className="grid gap-2.5 @min-[660px]/workspace:grid-cols-2">
                 {availableSkills.map((skill) => {
                   const active = skill.id === selectedSkillId;
                   return (
@@ -357,7 +254,11 @@ export function GenerationPanel({
                       type="button"
                       data-testid={`skill-option-${skill.id}`}
                       aria-pressed={active}
-                      onClick={() => setSelectedSkillId(skill.id)}
+                      onClick={() => {
+                        const style = reviewStyle(skill.id);
+                        if (style) setReview(style);
+                        else setSelectedSkillId(skill.id);
+                      }}
                       className={cn(
                         "rounded-lg border p-3 text-left transition-colors",
                         active
@@ -415,7 +316,7 @@ export function GenerationPanel({
             onChange={setAddonSkillIds}
           />
 
-          <div className="grid gap-4 sm:grid-cols-2">
+          <div className="grid gap-4 @min-[660px]/workspace:grid-cols-2">
             {detailValues && (
               <div className="space-y-2">
                 <Label>{t("generate.detailLabel")}</Label>
@@ -499,11 +400,16 @@ export function GenerationPanel({
                 />
 
                 <div className="max-h-60 space-y-2 overflow-y-auto pr-1">
-                  {materialGroups.map(({ material, loading, allSections, filteredSections }) => {
+                  {retryOutlines && (
+                    <button type="button" className="text-xs text-primary underline" onClick={retryOutlines}>
+                      {t("generate.retryOutlines")}
+                    </button>
+                  )}
+                  {materialGroups.map(({ material, loading, failed, allSections, filteredSections }) => {
                     const collapsed = collapsedMaterials[material.id] ?? false;
                     const matAllSelected =
                       allSections.length > 0 &&
-                      allSections.every((s) => effectiveSelectedSectionIds.includes(s.id));
+                      allSections.every((s) => selected.has(s.id));
 
                     return (
                       <div
@@ -533,6 +439,7 @@ export function GenerationPanel({
                           {allSections.length > 0 && (
                             <button
                               type="button"
+                              disabled={outlinesPending}
                               onClick={() => toggleMaterialSections(allSections)}
                               className="shrink-0 text-[11px] text-primary hover:underline"
                             >
@@ -549,7 +456,7 @@ export function GenerationPanel({
                               <div className="text-[11px] text-muted-foreground">
                                 {t("common.loading")}
                               </div>
-                            ) : allSections.length === 0 ? (
+                            ) : failed ? null : allSections.length === 0 ? (
                               <div className="text-[11px] text-muted-foreground">
                                 {t("generate.noOutlineHint")}
                               </div>
@@ -559,7 +466,7 @@ export function GenerationPanel({
                               </div>
                             ) : (
                               filteredSections.map((sec) => {
-                                const checked = effectiveSelectedSectionIds.includes(sec.id);
+                                const checked = selected.has(sec.id);
                                 return (
                                   <label
                                     key={sec.id}
@@ -572,9 +479,10 @@ export function GenerationPanel({
                                       <input
                                         type="checkbox"
                                         checked={checked}
+                                        disabled={outlinesPending}
                                         onChange={() => toggleSection(sec.id)}
                                       />
-                                      <span className="truncate">{sec.title}</span>
+                                      <span className="min-w-0 break-words py-1"><DocExcerpt text={sec.title} /></span>
                                     </span>
                                     <span className="shrink-0 text-[11px] text-muted-foreground">
                                       {sec.pageEnd > sec.pageStart
@@ -604,77 +512,40 @@ export function GenerationPanel({
             )}
           </div>
 
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div className="space-y-1.5">
-              <Label htmlFor="generate-custom-title">{t("generate.customTitleLabel")}</Label>
-              <Input
-                id="generate-custom-title"
-                value={customTitle}
-                onChange={(e) => setCustomTitle(e.target.value)}
-                placeholder={t("generate.customTitlePlaceholder")}
-              />
-            </div>
-            <div className="space-y-1.5">
-              <Label htmlFor="generate-custom-prompt">{t("generate.customPromptLabel")}</Label>
-              <Textarea
-                id="generate-custom-prompt"
-                rows={2}
-                value={customPrompt}
-                onChange={(e) => setCustomPrompt(e.target.value)}
-                placeholder={t("generate.customPromptPlaceholder")}
-              />
-            </div>
-          </div>
-
-          <div
-            data-testid="cost-estimate-box"
-            className="rounded-lg border border-border bg-muted/30 p-3 text-xs"
-          >
-            <div className="flex items-center gap-1.5 font-medium text-foreground">
-              <Coins className="size-3.5 text-primary" />
-              <span>{t("generate.costPreviewTitle")}</span>
-            </div>
-
-            {!requestPayload ? (
-              <p className="mt-1 text-muted-foreground">{t("generate.costUnavailable")}</p>
-            ) : costQuery.isFetching ? (
-              <p className="mt-1 text-muted-foreground">{t("generate.estimatingCost")}</p>
-            ) : costQuery.error ? (
-              <div className="mt-1 flex flex-wrap items-center gap-2 text-amber-800 dark:text-amber-300">
-                <span>{errorText(costQuery.error)}</span>
-                {estimateErrorIsRoleUnconfigured && (
-                  <Link
-                    to="/settings?tab=models"
-                    className={buttonVariants({ variant: "outline", size: "sm" })}
-                  >
-                    {t("playground.goSettings")}
-                  </Link>
-                )}
+          <details className="rounded-xl border">
+            <summary className="cursor-pointer rounded-xl px-3 py-2 text-sm font-medium hover:bg-muted/40">
+              {t("layout.options")}
+              {(customTitle.trim() || customPrompt.trim()) && (
+                <span className="ml-2 text-xs text-primary-text">
+                  {[
+                    customTitle.trim() && t("generate.customTitleLabel"),
+                    customPrompt.trim() && t("generate.customPromptLabel"),
+                  ].filter(Boolean).join(" · ")}
+                </span>
+              )}
+            </summary>
+            <div className="grid gap-3 px-3 pb-3 @min-[660px]/workspace:grid-cols-2">
+              <div className="space-y-1.5">
+                <Label htmlFor="generate-custom-title">{t("generate.customTitleLabel")}</Label>
+                <Input
+                  id="generate-custom-title"
+                  value={customTitle}
+                  onChange={(e) => setCustomTitle(e.target.value)}
+                  placeholder={t("generate.customTitlePlaceholder")}
+                />
               </div>
-            ) : costQuery.data ? (
-              <div className="mt-1.5 flex flex-wrap items-center gap-2 text-muted-foreground">
-                <Badge className="ks-glass-surface">
-                  {t("generate.estimateTokens", {
-                    prompt: costQuery.data.promptTokens,
-                    completion: costQuery.data.completionTokens,
-                  })}
-                </Badge>
-                <Badge className="ks-glass-surface">
-                  {t("generate.estimateSteps", { count: costQuery.data.stepCount })}
-                </Badge>
-                <Badge className="ks-glass-surface">{costQuery.data.modelUsed}</Badge>
-                {costQuery.data.isDeepseekPricing ? (
-                  <Badge className="border-primary/40 bg-primary/10 text-primary">
-                    {t("generate.estimateCostCny", {
-                      cost: costQuery.data.estimatedCostCny.toFixed(4),
-                    })}
-                  </Badge>
-                ) : (
-                  <span>{t("generate.costNonDeepseek")}</span>
-                )}
+              <div className="space-y-1.5">
+                <Label htmlFor="generate-custom-prompt">{t("generate.customPromptLabel")}</Label>
+                <Textarea
+                  id="generate-custom-prompt"
+                  rows={2}
+                  value={customPrompt}
+                  onChange={(e) => setCustomPrompt(e.target.value)}
+                  placeholder={t("generate.customPromptPlaceholder")}
+                />
               </div>
-            ) : null}
-          </div>
+            </div>
+          </details>
 
           {startError && (
             <div
@@ -686,7 +557,13 @@ export function GenerationPanel({
             </div>
           )}
 
-          <div className="flex justify-end">
+          {selectedSkill && selectedSkill.source !== "builtin" && selectedSkill.outputType === "document" && (
+            <p data-testid="generate-legacy-notice" className="text-xs text-muted-foreground">
+              {t("review.v1.legacy")}
+            </p>
+          )}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            {requestPayload && <CostPreview request={requestPayload} testId="cost-estimate-box" />}
             <Button
               type="button"
               data-testid="start-generation-btn"
@@ -703,6 +580,15 @@ export function GenerationPanel({
           </div>
         </CardContent>
       </Card>
+      <ReviewDocGeneratorModal
+        isOpen={review !== null}
+        initialStyle={review ?? undefined}
+        scopeKind={scopeKind}
+        scopeId={scopeId}
+        materials={materials}
+        onTaskStarted={onTaskStarted}
+        onClose={() => setReview(null)}
+      />
     </div>
   );
 }

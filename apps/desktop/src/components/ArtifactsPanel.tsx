@@ -2,6 +2,8 @@ import { useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Download, ExternalLink, FileCode2, Sparkles, Trash2 } from "lucide-react";
 import { Link } from "react-router";
+import { useSkillNames } from "@/features/skills/useSkillCatalog";
+import { languageLabel } from "@/i18n";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
@@ -48,6 +50,7 @@ export function ArtifactsPanel({
       })) ?? [],
   });
 
+  const skillNames = useSkillNames(!!artifactsQuery.data?.length);
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.artifactDelete(id),
     onMutate: () => setActionError(null),
@@ -180,7 +183,7 @@ export function ArtifactsPanel({
             return (
               <Card key={art.id} data-testid={`artifact-card-${art.id}`}>
                 <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 py-4">
-                  <div className="flex min-w-0 flex-1 items-start gap-3">
+                  <div className="flex min-w-0 flex-[1_1_18rem] items-start gap-3">
                     <input
                       type="checkbox"
                       data-testid={`artifact-select-${art.id}`}
@@ -196,7 +199,7 @@ export function ArtifactsPanel({
                         {art.title}
                       </CardTitle>
                       <div className="flex flex-wrap items-center gap-1.5">
-                        <Badge className="bg-muted">{art.skillId}</Badge>
+                        <Badge className="max-w-full bg-muted"><span className="truncate" title={art.skillId}>{skillNames.get(art.skillId) ?? art.skillId}</span></Badge>
                         {art.outputType === "interactive_html" && (
                           <Badge
                             data-testid={`artifact-interactive-badge-${art.id}`}
@@ -212,7 +215,7 @@ export function ArtifactsPanel({
                             })}
                           </Badge>
                         )}
-                        <Badge className="bg-muted">{art.outLang}</Badge>
+                        <Badge className="bg-muted">{languageLabel(art.outLang)}</Badge>
                         <span className="text-xs text-muted-foreground">
                           {dateFmt.format(new Date(art.createdAt))}
                         </span>
@@ -220,7 +223,7 @@ export function ArtifactsPanel({
                     </div>
                   </div>
 
-                  <div className="flex items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
                     <Button
                       type="button"
                       variant="outline"

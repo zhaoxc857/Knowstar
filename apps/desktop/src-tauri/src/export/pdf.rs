@@ -20,7 +20,11 @@ use super::preprocess::{
 use super::{ExportFormat, ExportResult, atomic_copy_file};
 
 const KNOWSTAR_TYP: &str = include_str!("../../assets/typst/knowstar.typ");
-const KNOWSTAR_TYPST_LUA: &str = include_str!("../../assets/pandoc/knowstar-typst.lua");
+const KNOWSTAR_TYPST_LUA: &str = concat!(
+    include_str!("../../assets/pandoc/knowstar-math.lua"),
+    "\n",
+    include_str!("../../assets/pandoc/knowstar-typst.lua"),
+);
 const PANDOC_FROM_FORMAT_NO_CITATIONS: &str =
     "markdown-citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 const PANDOC_FROM_FORMAT_WITH_CITATIONS: &str =
@@ -520,7 +524,6 @@ pub async fn export_pdf_with_options(
     mermaid_images: Option<&HashMap<String, String>>,
 ) -> AppResult<ExportResult> {
     let pandoc_bin = resolve_pandoc_with_data_dir(settings, resource_dir, allowed_asset_root)?;
-    let typst_bin = resolve_typst_with_data_dir(settings, resource_dir, allowed_asset_root)?;
 
     let preprocessed = preprocess_knowstar_doc_with_options(
         content_md,
@@ -577,6 +580,27 @@ pub async fn export_pdf_with_options(
 
     std::fs::write(&input_md, staged_md.as_bytes())
         .map_err(|e| AppError::export_failed(format!("Failed to write staging Markdown: {e}")))?;
+    let mut warnings = preprocessed.warnings;
+    if any_data_skipped && !warnings.iter().any(|w| w == "asset_skipped") {
+        warnings.push("asset_skipped".to_string());
+    }
+    // Academic cite keys still need the bibliography-aware writer.
+    if !use_academic_bib && let Some(engine) = super::discovery::resolve_xelatex() {
+        let assets = preprocessed.assets.iter().chain(&extra_data_assets).collect::<Vec<_>>();
+        if super::latex::compile(temp.path(), &pandoc_bin, &engine, doc_title, &assets).await.is_some() {
+            return Ok(ExportResult {
+                pdf_engine: Some("xelatex"),
+                output_path: output_path.to_string_lossy().into_owned(),
+                format: ExportFormat::Pdf,
+                bytes_written: atomic_copy_file(&temp.path().join("book.pdf"), output_path)?,
+                artifact_count,
+                missing_citations: preprocessed.missing_citations,
+                warnings,
+            });
+        }
+        warnings.push("xelatex_fallback".to_string());
+    }
+    let typst_bin = resolve_typst_with_data_dir(settings, resource_dir, allowed_asset_root)?;
     std::fs::write(&lua_filter, KNOWSTAR_TYPST_LUA.as_bytes())
         .map_err(|e| AppError::export_failed(format!("Failed to write Pandoc Lua filter: {e}")))?;
     std::fs::write(&template_typ, KNOWSTAR_TYP.as_bytes())
@@ -631,10 +655,6 @@ pub async fn export_pdf_with_options(
         )));
     }
 
-    let mut warnings = preprocessed.warnings;
-    if any_data_skipped && !warnings.iter().any(|w| w == "asset_skipped") {
-        warnings.push("asset_skipped".to_string());
-    }
     let pandoc_stderr = String::from_utf8_lossy(&pandoc_out.stderr);
     for line in pandoc_stderr.lines() {
         let trimmed = line.trim();
@@ -670,7 +690,7 @@ pub async fn export_pdf_with_options(
     };
 
     let mut main_content = format!(
-        "#import \"knowstar.typ\": knowstar_doc, ks_callout\n\n#show: knowstar_doc.with(\n  title: \"{}\",\n  lang: \"{}\",\n)\n\n{}\n{}",
+        "#import \"knowstar.typ\": knowstar_doc, ks_callout, ks_source\n\n#show: knowstar_doc.with(\n  title: \"{}\",\n  lang: \"{}\",\n)\n\n{}\n{}",
         escape_typst_string(doc_title),
         escape_typst_string(out_lang),
         body_content,
@@ -731,6 +751,7 @@ pub async fn export_pdf_with_options(
     let bytes_written = atomic_copy_file(&temp_pdf, output_path)?;
 
     Ok(ExportResult {
+        pdf_engine: Some("typst"),
         output_path: output_path.to_string_lossy().into_owned(),
         format: ExportFormat::Pdf,
         bytes_written,
@@ -746,6 +767,50 @@ mod tests {
 
     use super::super::discovery::{resolve_pandoc, resolve_typst};
     use super::*;
+
+    #[tokio::test]
+    async fn pdf_uses_xelatex_for_review_formulas_tables_and_answer_keys_when_available() {
+        if super::super::discovery::resolve_xelatex().is_none()
+            || resolve_pandoc(&AppSettings::default(), None).is_err()
+        {
+            return;
+        }
+        let dir = tempdir().unwrap();
+        let out = dir.path().join("中文课件.pdf");
+        let md = r#"## 电路与概率 T′ 和 Q″
+
+本拍 Q′_3、下拍 Q'_{3}^{n+1}，公式 $Q'_3^{n+1}=D_3$。
+
+$x''_i^2$、$y‴_{j}^{k+1}$ 和 $β″_i^2$。
+
+下标 $Q_{n+1}$，上标 $10^{-3}$ 与 $\overline{\overline{A}+B}$。
+
+$$N_{OH}=\left|\frac{I_{OH}}{3I_{IH}}\right|\approx6.67$$
+
+| 项 | 公式 |
+| --- | --- |
+| 1 | $\sum_{i=0}^{n}2^i$ |
+| 2 | $\frac{1}{2}$ |
+
+- [x] 对照原文
+- [ ] 复算
+
+:::question
+type: short_answer
+stem: |
+  $2^3$ 等于多少？
+answer: |
+  $2^3=8$。
+explanation: |
+  $2\times 2\times 2=8$。
+:::
+"#;
+        let result = export_pdf("电路复习 100%", md, &HashMap::new(), false, "zh-CN",
+            &out, 1, &AppSettings::default(), None, None).await.unwrap();
+        assert_eq!(result.pdf_engine, Some("xelatex"), "{:?}", result.warnings);
+        assert_eq!(result.warnings, ["question_rendered_as_card"]);
+        assert!(std::fs::read(out).unwrap().starts_with(b"%PDF-"));
+    }
 
     #[tokio::test]
     async fn export_pdf_real_pandoc_and_typst_produces_valid_cjk_pdf() {
@@ -1666,10 +1731,21 @@ mod tests {
         assert!(bytes.starts_with(b"%PDF-"));
 
         // Verify multi-page table actually spanned >= 2 pages instead of crushing onto 1 page
-        let pdf_lossy = String::from_utf8_lossy(&bytes);
-        let page_count = pdf_lossy.matches("/Type /Page\n").count()
-            + pdf_lossy.matches("/Type /Page ").count()
-            + pdf_lossy.matches("/Type/Page").count();
+        // XeTeX places the page dictionaries inside compressed PDF object streams.
+        // Match only leaf pages, never the /Pages tree or /PageMode.
+        let page = regex::bytes::Regex::new(r"/Type\s*/Page\b").unwrap();
+        let mut page_count = page.find_iter(&bytes).count();
+        let streams = regex::bytes::Regex::new(
+            r"/Type\s*/ObjStm[^>]*?/FlateDecode[^>]*>>\s*stream\r?\n",
+        ).unwrap();
+        for header in streams.find_iter(&bytes) {
+            use std::io::Read;
+            let mut objects = Vec::new();
+            flate2::read::ZlibDecoder::new(&bytes[header.end()..])
+                .read_to_end(&mut objects)
+                .unwrap();
+            page_count += page.find_iter(&objects).count();
+        }
         assert!(
             page_count >= 2,
             "expected 40-row table PDF to span at least 2 pages, detected {page_count} page objects"

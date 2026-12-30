@@ -1,7 +1,11 @@
 mod artifact_writer;
 mod context;
+mod document_sources;
 pub(crate) use context::{estimate_messages_tokens, trim_str_to_max_tokens};
+pub(crate) use context::{ScopeOrder, resolve_scope_context_in_order};
+pub(crate) mod question_quality;
 mod retrieval;
+pub(crate) mod review;
 mod sanitize;
 mod schema;
 mod steps;
@@ -11,6 +15,7 @@ mod types;
 mod tests;
 
 pub use artifact_writer::{
+    persist_document_artifact_in_tx,
     persist_document_artifact, persist_document_artifact_with_addons,
     persist_flashcards_from_skill,
     persist_knowledge_points, persist_mistake_classification, persist_questions_from_skill,

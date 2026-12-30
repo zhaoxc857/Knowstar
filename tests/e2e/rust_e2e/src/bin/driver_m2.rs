@@ -581,7 +581,9 @@ mod m2_impl {
                     fn respond(&self, req: &Request) -> ResponseTemplate {
                         self.calls.fetch_add(1, Ordering::SeqCst);
                         let body = String::from_utf8_lossy(&req.body);
-                        if body.contains("Target Chapter: Chapter 2: Topic 2") {
+                        // Match the requested Markdown heading, not a chapter
+                        // mentioned in the retrieved context.
+                        if body.contains("# Chapter 2: Topic 2") {
                             let n = self.ch2_calls.fetch_add(1, Ordering::SeqCst);
                             if n < 4 {
                                 return ResponseTemplate::new(500)
@@ -590,7 +592,7 @@ mod m2_impl {
                             return ResponseTemplate::new(200)
                                 .set_body_string(openai_body("# Ch2 Resumed", 20, 10));
                         }
-                        if body.contains("Target Chapter: Chapter 3: Topic 3") {
+                        if body.contains("# Chapter 3: Topic 3") {
                             return ResponseTemplate::new(200)
                                 .set_body_string(openai_body("# Ch3", 20, 10));
                         }
@@ -1109,7 +1111,7 @@ mod m2_impl {
                     fn respond(&self, req: &Request) -> ResponseTemplate {
                         self.calls.fetch_add(1, Ordering::SeqCst);
                         let body = String::from_utf8_lossy(&req.body);
-                        if body.contains("Target Chapter: Chapter 6: Topic 6") {
+                        if body.contains("# Chapter 6: Topic 6") {
                             let n = self.ch6_calls.fetch_add(1, Ordering::SeqCst);
                             if n < 4 {
                                 return ResponseTemplate::new(503)

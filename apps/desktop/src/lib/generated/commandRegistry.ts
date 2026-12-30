@@ -39,6 +39,9 @@ export const TAURI_COMMANDS = [
   "export_check_tools",
   "export_download_tools",
   "export_mindmap",
+  "figure_cards_create",
+  "figure_review_get",
+  "figure_review_reveal",
   "flashcard_create",
   "flashcards_list",
   "home_dashboard_summary",
@@ -60,6 +63,7 @@ export const TAURI_COMMANDS = [
   "material_import",
   "material_list",
   "material_move_to_course",
+  "material_page_links",
   "material_quick_clip",
   "material_read_bytes",
   "material_read_slide_image",
@@ -86,6 +90,9 @@ export const TAURI_COMMANDS = [
   "practice_generate",
   "practice_import_exam",
   "preview_prereq_check",
+  "profile_avatar_prepare",
+  "profile_get",
+  "profile_update",
   "provider_balance",
   "provider_delete",
   "provider_fetch_models",
@@ -105,8 +112,30 @@ export const TAURI_COMMANDS = [
   "quick_note_restore",
   "quick_note_save",
   "rag_search",
+  "review_attempt_event",
+  "review_bundle_create",
+  "review_chapter_save",
+  "review_course_mode",
   "review_due_cards",
+  "review_estimate",
+  "review_grade_apply",
+  "review_grade_quote",
+  "review_guide_state",
+  "review_image_get",
+  "review_plan_apply",
+  "review_plan_preview",
+  "review_plan_state",
+  "review_prepare_apply",
+  "review_prepare_estimate",
+  "review_retest_apply",
+  "review_retest_quote",
+  "review_retest_start",
+  "review_source_list",
+  "review_stages",
+  "review_start",
   "review_submit_rating",
+  "review_transcript_get",
+  "review_transcript_save",
   "settings_get",
   "settings_set",
   "sidecar_download_models",
@@ -124,6 +153,22 @@ export const TAURI_COMMANDS = [
   "skill_recommend_for_review",
   "skill_save_custom",
   "skill_toggle",
+  "study_activity_export",
+  "study_activity_records",
+  "study_activity_summary",
+  "study_capture_settings_get",
+  "study_capture_settings_update",
+  "study_goal_progress",
+  "study_goals_get",
+  "study_goals_save",
+  "study_growth",
+  "study_history_import",
+  "study_manual_preview",
+  "study_manual_save",
+  "study_record_delete",
+  "study_records_clear",
+  "study_report_export",
+  "study_session_pulse",
   "sync_config_get",
   "sync_config_set",
   "sync_pull_snapshot",
@@ -151,6 +196,18 @@ export const TAURI_COMMANDS = [
   "wallpaper_import",
   "wallpaper_list",
   "wallpaper_read_bytes",
+  "workspace_agent_action",
+  "workspace_agent_bind_guide",
+  "workspace_agent_context",
+  "workspace_agent_estimate",
+  "workspace_agent_get",
+  "workspace_agent_guides",
+  "workspace_agent_list",
+  "workspace_agent_pause_guide",
+  "workspace_agent_preferences",
+  "workspace_agent_reminders",
+  "workspace_agent_sessions",
+  "workspace_agent_start",
 ] as const;
 
 export type TauriCommandName = (typeof TAURI_COMMANDS)[number];
@@ -179,7 +236,29 @@ type AgentMemoryUpsertInput = {
   pinned?: boolean | null;
 };
 
+type AgentRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+type AgentSelection = {
+  text: string;
+  rect?: AgentRect | null;
+};
+
+type AgentSelector = {
+  courseIds: Array<string>;
+  materialId?: string | null;
+  materialRevision?: string | null;
+  page?: number | null;
+  planId?: string | null;
+  selection?: AgentSelection | null;
+};
+
 type AgentSessionSendInput = {
+  requestId?: string | null;
   sessionId: string;
   content: string;
   requestReveal?: boolean | null;
@@ -189,6 +268,7 @@ type AgentSessionSendInput = {
 };
 
 type AgentSessionStartInput = {
+  requestId?: string | null;
   agentId: string;
   sessionId?: string | null;
   scopeKind?: string | null;
@@ -206,6 +286,12 @@ type AgentSessionStartInput = {
   modelId?: string | null;
   resumeExisting?: boolean | null;
   generateOpening?: boolean | null;
+};
+
+type Allocation = {
+  courseId: string;
+  lockedMinutes?: number | null;
+  requestedMinutes?: number | null;
 };
 
 type AnkiExportFormat = "apkg" | "csv";
@@ -245,6 +331,39 @@ type AppearanceSettings = {
   wallpaperPlaybackRate?: number;
 };
 
+type ApplyReq = {
+  quoteId: string;
+  digest: string;
+};
+
+type BundleReq = {
+  requestId: string;
+  title: string;
+  materialIds: Array<string>;
+};
+
+type CardPageSource = {
+  page: number;
+  sourceHash: string;
+};
+
+type ChapterReq = {
+  materialId: string;
+  revision: string;
+  title: string;
+  startPage: number;
+  endPage: number;
+};
+
+type CourseGoal = {
+  courseId: string;
+  planId: string;
+  goal: string;
+  examDay: string;
+  focusKpIds: Array<string>;
+  examMinute?: number | null;
+};
+
 type CreateFlashcardInput = {
   courseId?: string | null;
   materialId?: string | null;
@@ -280,6 +399,25 @@ type CreateTutorSessionInput = {
   modelId?: string | null;
 };
 
+type Cursor = {
+  materialId: string;
+  revision: string;
+  chapterId?: string | null;
+  page?: number | null;
+};
+
+type DayInput = {
+  day: string;
+  totalMinutes: number;
+  allocations: Array<Allocation>;
+};
+
+type DeleteInput = {
+  id: string;
+  recordType: string;
+  expectedRevision: number;
+};
+
 type EpistemicMode = "exploration" | "grounded";
 
 type ExportAnkiRequest = {
@@ -311,6 +449,48 @@ type ExportMindmapRequest = {
   format: MindmapFormat;
   outputPath: string;
   title?: string | null;
+};
+
+type FigureCardInput = {
+  materialId: string;
+  source: CardPageSource;
+  crop: FigureRect;
+  masks: Array<FigureRect>;
+  answers: Array<string>;
+  pngBase64: string;
+};
+
+type FigureRect = {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+};
+
+type GoalSettings = {
+  enabled: boolean;
+  weeklyMinutes: number;
+  weeklyDays: number;
+  achievements: boolean;
+};
+
+type ImageReq = {
+  materialId: string;
+  revision: string;
+  imageId: string;
+};
+
+type ManualInput = {
+  day: string;
+  start: string;
+  end: string;
+  courseId?: string | null;
+  kind: string;
+  note?: string | null;
+  id?: string | null;
+  expectedRevision?: number | null;
+  clientRequestId: string;
+  timezone: string;
 };
 
 type MaterialAnnotationCreateInput = {
@@ -378,6 +558,13 @@ type ModelRef = {
 
 type ModelRole = "main" | "reasoner" | "vision" | "fast";
 
+type Move = {
+  occurrenceKey: string;
+  day: string;
+  startMinute?: number | null;
+  minutes: number;
+};
+
 type ObsidianPushRequest = {
   artifactIds: Array<string>;
   vaultPath?: string | null;
@@ -393,6 +580,24 @@ type ObsidianVaultSyncRequest = {
   relativePaths: Array<string>;
   courseId?: string | null;
   enableVision?: boolean | null;
+};
+
+type PersonalScope = {
+  baseArtifactId?: string | null;
+  selections: Array<PersonalSelection>;
+};
+
+type PersonalSelection = {
+  recordType: ReviewRecordType;
+  ranges: Array<SourceRange>;
+};
+
+type PlanDraft = {
+  courses: Array<CourseGoal>;
+  days: Array<DayInput>;
+  moves: Array<Move>;
+  version: string;
+  confirmedLegacyTaskIds?: Array<string>;
 };
 
 type PracticeGenerateRequest = {
@@ -417,6 +622,26 @@ type PracticeImportExamRequest = {
   courseId?: string | null;
   planId?: string | null;
   outLang?: string | null;
+};
+
+type PrepareItem = {
+  materialId: string;
+  revision: string;
+  outline: boolean;
+  pages: Array<number>;
+};
+
+type PrepareReq = {
+  items: Array<PrepareItem>;
+  modelOverride?: ModelRef | null;
+};
+
+type ProfileInput = {
+  nickname: string;
+  signature: string;
+  avatar?: string | null;
+  expectedRevision: number;
+  generation: number;
 };
 
 type ProviderInput = {
@@ -474,6 +699,7 @@ type QuickNoteRefKind = "page" | "quote" | "image" | "tutor";
 
 type QuickNoteSaveInput = {
   materialId: string;
+  editId?: string | null;
   expectedRevision: number;
   title: string;
   bodyMarkdown: string;
@@ -497,6 +723,98 @@ type RemoteSyncConfigInput = {
 
 type RemoteSyncProvider = "disabled" | "webdav" | "s3";
 
+type ReviewAttemptEventReq = {
+  questionId: string;
+  artifactId?: string | null;
+  cardKey?: string | null;
+  sessionId: string;
+  eventId: string;
+  kind: string;
+  answerJson?: string | null;
+  score?: number | null;
+};
+
+type ReviewCourseModeReq = {
+  courseId: string;
+  planId?: string | null;
+  mode: string;
+  cursor?: Cursor | null;
+  version: string;
+  goal?: CourseGoal | null;
+  days: Array<DayInput>;
+};
+
+type ReviewDetail = "brief" | "standard" | "deep";
+
+type ReviewDraft = {
+  scopeKind: ReviewScopeKind;
+  scopeId: string;
+  parts: Array<ReviewPart>;
+  outLang: ReviewLanguage;
+  detail: ReviewDetail;
+  title?: string | null;
+  customPrompt?: string | null;
+  addonSkillIds: Array<string>;
+  forceReanalysis: boolean;
+  personal?: PersonalScope | null;
+  prepareRetests: boolean;
+  modelOverride?: ModelRef | null;
+  directSource?: boolean | null;
+};
+
+type ReviewGradeApplyReq = {
+  quoteId: string;
+  attemptIds: Array<string>;
+};
+
+type ReviewGradeQuoteReq = {
+  attemptIds: Array<string>;
+};
+
+type ReviewGuideStateReq = {
+  artifactId?: string | null;
+  questionIds?: Array<string> | null;
+};
+
+type ReviewLanguage = "zh-CN" | "en-US";
+
+type ReviewPart = {
+  range: SourceRange;
+  style: ReviewStyle;
+};
+
+type ReviewPlanApplyReq = {
+  draft: PlanDraft;
+  digest: string;
+};
+
+type ReviewPlanStateReq = {
+  planIds: Array<string>;
+  courseIds: Array<string>;
+};
+
+type ReviewRecordType = "mistakes" | "notes" | "mastery" | "attempts";
+
+type ReviewRetestApplyReq = {
+  quoteId: string;
+};
+
+type ReviewRetestQuoteReq = {
+  courseId: string;
+  kpId: string;
+  count: number;
+  materialId?: string | null;
+  planId?: string | null;
+  difficulty?: string | null;
+  existingOnly?: boolean | null;
+};
+
+type ReviewRetestStartReq = {
+  batchId: string;
+};
+
+type ReviewScopeKind = "course" | "material" | "plan";
+
 type ReviewSkillRecommendRequest = {
   scopeKind: string;
   scopeId: string;
@@ -504,8 +822,30 @@ type ReviewSkillRecommendRequest = {
   goalHint?: string | null;
 };
 
+type ReviewStagesReq = {
+  courseId: string;
+  kpIds: Array<string>;
+  materialId?: string | null;
+  planId?: string | null;
+};
+
+type ReviewStart = {
+  quoteId: string;
+  digest: string;
+  requestId: string;
+};
+
+type ReviewStyle = "layered" | "primer" | "cram" | "exam";
+
+type RewriteUnit = {
+  artifactId: string;
+  unitIndex: number;
+};
+
 type RunSkillCommandInput = RunSkillRequest & {
   addonSkillIds?: Array<string> | null;
+  rewriteGuideUnit?: RewriteUnit | null;
+  chapterQuoteId?: string | null;
 };
 
 type RunSkillRequest = {
@@ -559,6 +899,23 @@ type SkillImportMdOptions = {
   overwrite?: boolean | null;
 };
 
+type SourceListReq = {
+  materialIds: Array<string>;
+};
+
+type SourceRange = {
+  materialId: string;
+  revision: string;
+  startPage: number;
+  endPage: number;
+};
+
+type StudyFilter = {
+  from?: string | null;
+  to?: string | null;
+  courseId?: string | null;
+};
+
 type StudyPlanInput = {
   id?: string | null;
   title: string;
@@ -566,6 +923,25 @@ type StudyPlanInput = {
   deadline?: number | null;
   courseId?: string | null;
   materialIds: Array<string>;
+};
+
+type StudyPulse = {
+  action: string;
+  sessionId: string;
+  generation: number;
+  kind: string;
+  courseId?: string | null;
+  materialId?: string | null;
+  entityId?: string | null;
+  active: boolean;
+};
+
+type StudySettings = {
+  enabled: boolean;
+  timezone: string;
+  startedAt: number;
+  idleSeconds: number;
+  generation: number;
 };
 
 type SubjectWeightMatrixInput = {
@@ -576,6 +952,12 @@ type SubjectWeightMatrixInput = {
 type Theme = "light" | "dark" | "system";
 
 type ThemePresetId = "ios26-frost" | "midnight-aurora" | "warm-parchment" | "ocean-glass" | "nebula-amethyst" | "pure-minimal" | "custom";
+
+type TranscriptReq = {
+  materialId: string;
+  revision: string;
+  page: number;
+};
 
 type TutorSaveToNoteInput = {
   sessionId: string;
@@ -589,6 +971,7 @@ type TutorSendInput = {
   replaceFromMessageId?: string | null;
   expectedLastMessageId?: string | null;
   targetPage?: number | null;
+  readerPage?: number | null;
   contextSnippet?: string | null;
   outLang?: string | null;
   role?: ModelRole | null;
@@ -608,6 +991,48 @@ type WallpaperFit = "cover" | "contain" | "fill";
 type WallpaperKind = "none" | "builtin" | "local" | "workshop";
 
 type WebDavAuthMode = "basic" | "bearer";
+
+type WorkspaceAction = {
+  taskId: string;
+  action: string;
+  revision?: number | null;
+  digest?: string | null;
+  intent?: unknown | null;
+  userText?: string | null;
+  noteDirty?: boolean | null;
+};
+
+type WorkspacePreferences = {
+  morning: boolean;
+  evening: boolean;
+  due: boolean;
+  exam: boolean;
+  morningHour: number;
+  eveningHour: number;
+  quietStart: number;
+  quietEnd: number;
+  maxDaily: number;
+  dailyTokens: number;
+};
+
+type WorkspaceStart = {
+  sessionId: string;
+  clientRequestId: string;
+  userText: string;
+  courseIds: Array<string>;
+  materialId?: string | null;
+  materialRevision?: string | null;
+  planId?: string | null;
+  page?: number | null;
+  selection?: AgentSelection | null;
+  intent?: unknown | null;
+  modelRole?: ModelRole | null;
+  expectedTarget?: string | null;
+  maxTokens?: number | null;
+  maxCostCny?: number | null;
+  directAdd?: boolean | null;
+  noteDirty?: boolean | null;
+};
 
 export interface TauriCommandArgs {
   agent_memories_clear: { scopeKind: string; scopeId?: string | null; keepPinned?: boolean | null; };
@@ -647,7 +1072,10 @@ export interface TauriCommandArgs {
   export_check_tools: never;
   export_download_tools: { tools?: Array<string> | null; force?: boolean | null; onEvent: Channel<import("../ipc").ExportToolDownloadProgress>; };
   export_mindmap: { req: ExportMindmapRequest; locale?: string | null; };
-  flashcard_create: { input: CreateFlashcardInput; };
+  figure_cards_create: { input: FigureCardInput; };
+  figure_review_get: { cardId: string; };
+  figure_review_reveal: { cardId: string; rep: number; response: string; assisted: boolean; };
+  flashcard_create: { input: CreateFlashcardInput; source?: CardPageSource | null; };
   flashcards_list: { courseId?: string | null; planId?: string | null; materialId?: string | null; };
   home_dashboard_summary: { recentLimit?: number | null; };
   home_today_tasks: { date?: string | null; };
@@ -668,6 +1096,7 @@ export interface TauriCommandArgs {
   material_import: { path: string; courseId?: string | null; enableVision?: boolean | null; onEvent: Channel<import("../ipc").ImportEvent>; };
   material_list: { courseId?: string | null; onlyImplicit?: boolean | null; };
   material_move_to_course: { materialId: string; targetCourseId: string; };
+  material_page_links: { materialId: string; sourceHash: string; };
   material_quick_clip: { input: QuickClipInput; };
   material_read_bytes: { id: string; };
   material_read_slide_image: { materialId: string; page: number; };
@@ -694,6 +1123,9 @@ export interface TauriCommandArgs {
   practice_generate: { req: PracticeGenerateRequest; onEvent: Channel<import("../ipc").TaskEvent>; };
   practice_import_exam: { req: PracticeImportExamRequest; };
   preview_prereq_check: { courseId?: string | null; materialId?: string | null; planId?: string | null; sectionIds?: Array<string> | null; };
+  profile_avatar_prepare: { avatar: string; };
+  profile_get: never;
+  profile_update: { input: ProfileInput; };
   provider_balance: { id: string; };
   provider_delete: { id: string; };
   provider_fetch_models: { id: string; };
@@ -713,8 +1145,30 @@ export interface TauriCommandArgs {
   quick_note_restore: { id: string; expectedRevision: number; };
   quick_note_save: { input: QuickNoteSaveInput; };
   rag_search: { query: string; courseId?: string | null; materialId?: string | null; planId?: string | null; limit?: number | null; };
+  review_attempt_event: { req: ReviewAttemptEventReq; };
+  review_bundle_create: { req: BundleReq; };
+  review_chapter_save: { req: ChapterReq; };
+  review_course_mode: { req: ReviewCourseModeReq; };
   review_due_cards: { courseId?: string | null; planId?: string | null; materialId?: string | null; limit?: number | null; includeUpcoming?: boolean | null; };
-  review_submit_rating: { cardId: string; rating: number; };
+  review_estimate: { req: ReviewDraft; };
+  review_grade_apply: { req: ReviewGradeApplyReq; };
+  review_grade_quote: { req: ReviewGradeQuoteReq; };
+  review_guide_state: { req: ReviewGuideStateReq; };
+  review_image_get: { req: ImageReq; };
+  review_plan_apply: { req: ReviewPlanApplyReq; };
+  review_plan_preview: { req: PlanDraft; };
+  review_plan_state: { req: ReviewPlanStateReq; };
+  review_prepare_apply: { req: ApplyReq; };
+  review_prepare_estimate: { req: PrepareReq; };
+  review_retest_apply: { req: ReviewRetestApplyReq; };
+  review_retest_quote: { req: ReviewRetestQuoteReq; };
+  review_retest_start: { req: ReviewRetestStartReq; };
+  review_source_list: { req: SourceListReq; };
+  review_stages: { req: ReviewStagesReq; };
+  review_start: { req: ReviewStart; onEvent: Channel<import("../ipc").TaskEvent>; };
+  review_submit_rating: { cardId: string; rating: number; elapsedSeconds?: number | null; visualAttemptId?: string | null; };
+  review_transcript_get: { req: TranscriptReq; };
+  review_transcript_save: { req: TranscriptReq; text: string; };
   settings_get: never;
   settings_set: { settings: AppSettings; };
   sidecar_download_models: { only?: string | null; force?: boolean | null; onEvent: Channel<import("../ipc").SidecarProgress>; };
@@ -732,17 +1186,33 @@ export interface TauriCommandArgs {
   skill_recommend_for_review: { req: ReviewSkillRecommendRequest; };
   skill_save_custom: { input: SaveCustomSkillInput; };
   skill_toggle: { slug: string; enabled: boolean; };
+  study_activity_export: { filter: StudyFilter; format: string; includeNotes: boolean; generation: number; };
+  study_activity_records: { filter: StudyFilter; offset: number; limit: number; };
+  study_activity_summary: { filter: StudyFilter; };
+  study_capture_settings_get: never;
+  study_capture_settings_update: { input: StudySettings; };
+  study_goal_progress: { filter: StudyFilter; };
+  study_goals_get: never;
+  study_goals_save: { input: GoalSettings; generation: number; };
+  study_growth: { filter: StudyFilter; };
+  study_history_import: { generation: number; };
+  study_manual_preview: { input: ManualInput; };
+  study_manual_save: { input: ManualInput; generation: number; };
+  study_record_delete: { input: DeleteInput; generation: number; };
+  study_records_clear: { filter: StudyFilter; generation: number; };
+  study_report_export: { filter: StudyFilter; format: string; language: string; generation: number; png?: string | null; };
+  study_session_pulse: { input: StudyPulse; };
   sync_config_get: never;
   sync_config_set: { input: RemoteSyncConfigInput; };
   sync_pull_snapshot: { passphrase: string; dryRun: boolean; };
   sync_push_snapshot: { passphrase: string; includeWallpapers: boolean; };
   sync_test_connection: never;
-  task_approve_checkpoint: { taskId: string; stepId: string; onEvent: Channel<import("../ipc").TaskEvent>; };
+  task_approve_checkpoint: { taskId: string; stepId: string; confirmChapter?: boolean | null; onEvent: Channel<import("../ipc").TaskEvent>; };
   task_cancel: { taskId: string; };
   task_get: { taskId: string; };
   task_list: { scopeKind?: string | null; scopeId?: string | null; };
-  task_resume: { taskId: string; onEvent: Channel<import("../ipc").TaskEvent>; };
-  task_retry_failed: { taskId: string; onEvent: Channel<import("../ipc").TaskEvent>; };
+  task_resume: { taskId: string; confirmChapter?: boolean | null; onEvent: Channel<import("../ipc").TaskEvent>; };
+  task_retry_failed: { taskId: string; reviewStepId?: string | null; reviewAttempts?: number | null; confirmChapter?: boolean | null; onEvent: Channel<import("../ipc").TaskEvent>; };
   task_start_skill: { req: RunSkillCommandInput; onEvent: Channel<import("../ipc").TaskEvent>; };
   tutor_cancel: { streamId: string; };
   tutor_save_to_note: { input: TutorSaveToNoteInput; };
@@ -759,6 +1229,18 @@ export interface TauriCommandArgs {
   wallpaper_import: { path: string; };
   wallpaper_list: never;
   wallpaper_read_bytes: { id: string; };
+  workspace_agent_action: { input: WorkspaceAction; };
+  workspace_agent_bind_guide: { sessionId: string; taskId: string; };
+  workspace_agent_context: { input: AgentSelector; };
+  workspace_agent_estimate: { modelRole: ModelRole; maxTokens: number; };
+  workspace_agent_get: { taskId: string; };
+  workspace_agent_guides: { sessionId: string; };
+  workspace_agent_list: { sessionId: string; };
+  workspace_agent_pause_guide: { sessionId: string; taskId: string; };
+  workspace_agent_preferences: { input?: WorkspacePreferences | null; };
+  workspace_agent_reminders: never;
+  workspace_agent_sessions: never;
+  workspace_agent_start: { input: WorkspaceStart; };
 }
 
 export type TauriCommandCall = {

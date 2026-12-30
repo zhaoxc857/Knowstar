@@ -21,6 +21,8 @@
         jumpRef: "跳至参考来源",
         backPos: "返回阅读位置",
         showAnswer: "查看参考答案与解析",
+        draft: "我的作答",
+        draftHint: "先写下思路，再对照解析。仅本次查看，不保存或评分。",
         hideAnswer: "收起答案与解析",
         foldedCount: (n) => `已折叠 ${n} 项`,
         readingStats: (w, m) => `${w.toLocaleString()} 字 · 约 ${m} 分钟`,
@@ -48,6 +50,8 @@
         jumpRef: "Jump to source",
         backPos: "Back to reading",
         showAnswer: "Show Answer & Explanation",
+        draft: "My answer",
+        draftHint: "Try it first and compare. Your answer is temporary and ungraded.",
         hideAnswer: "Hide Answer & Explanation",
         foldedCount: (n) => `${n} collapsed`,
         readingStats: (w, m) => `${w.toLocaleString()} words · ~${m} min`,
@@ -296,6 +300,8 @@
                   section: (cells[2].textContent || "").trim(),
                   pages: (cells[3].textContent || "").trim(),
                   excerpt: cells[4] ? (cells[4].textContent || "").trim() : "",
+                  sectionCell: cells[2],
+                  excerptCell: cells[4],
                   targetEl: tr,
                 });
               }
@@ -367,6 +373,21 @@
   let lastScrollBeforeJump = null;
   let citeHideTimer = null;
 
+  // Source cells have already been typeset. Copy only the rendered formula
+  // nodes; keep all other source content inert, including embedded links.
+  function sourcePreview(target, cell, fallback) {
+    if (!cell || !cell.querySelector(".katex")) {
+      target.textContent = fallback;
+      return;
+    }
+    for (const node of cell.childNodes) {
+      const math = node.nodeType === Node.ELEMENT_NODE && node.matches(".math-inline")
+        ? node.querySelector(":scope > .katex")
+        : null;
+      target.append(math ? math.cloneNode(true) : node.textContent || "");
+    }
+  }
+
   function showCitePopover(anchorEl, info) {
     if (!citePop || !info) return;
     if (citeHideTimer) clearTimeout(citeHideTimer);
@@ -389,14 +410,14 @@
     if (info.section) {
       const sec = document.createElement("div");
       sec.className = "ks-cite-pop-sec";
-      sec.textContent = info.section;
+      sourcePreview(sec, info.sectionCell, info.section);
       citePop.appendChild(sec);
     }
 
     if (info.excerpt) {
       const ex = document.createElement("p");
       ex.className = "ks-cite-pop-excerpt";
-      ex.textContent = info.excerpt;
+      sourcePreview(ex, info.excerptCell, info.excerpt);
       citePop.appendChild(ex);
     }
 
@@ -516,7 +537,18 @@
         el.setAttribute("data-copy-hint", T.copyLatexHint);
       }
       try {
-        window.katex.render(tex, el, {
+        // Match the desktop reader's display-only compatibility rules.
+        // Retain the complete source in data-latex for copy and export.
+        let display = tex.replace(/\\\\|\\color(\{[a-zA-Z]+\})(?=\{)/g,
+          (token, name) => name ? "\\textcolor" + name : token);
+        if (display.includes("\\begin{array}")) {
+          display = display
+            .replace(/\\begin\{array\}\{((?:[clr| ]|@\{(?:\\q?quad)?\}){1,64})\}/g,
+              (_, spec) => "\\begin{array}{" + spec.replace(/@\{(?:\\q?quad)?\}/g, "") + "}")
+            .replace(/\\cline\{[1-9]\d?-[1-9]\d?\}/g, " ");
+        }
+        window.katex.render(display, el, {
+          maxSize: 20,
           displayMode: isDisplay,
           throwOnError: false,
           strict: false,
@@ -912,7 +944,7 @@
   });
 
   // Upgrade KnowStar practice question blockquotes into interactive self-test cards
-  Array.from(article.querySelectorAll("blockquote:not(.callout)")).forEach((bq) => {
+  Array.from(article.querySelectorAll("blockquote:not(.callout)")).forEach((bq, index) => {
     const firstP = bq.querySelector(":scope > p");
     const firstStrong = firstP && firstP.firstElementChild;
     if (!firstStrong || firstStrong.tagName !== "STRONG") return;
@@ -938,7 +970,9 @@
     children.forEach((child) => {
       const strong = child.tagName === "P" && child.querySelector(":scope > strong");
       const sTxt = strong ? (strong.textContent || "").trim() : "";
-      if (sTxt === "参考答案" || sTxt === "Answer" || sTxt === "解析" || sTxt === "Explanation") {
+      // Once a solution starts, its later paragraphs, lists and display
+      // equations must stay hidden together.
+      if (solutionNodes.length || ["参考答案", "Answer", "解析", "Explanation"].includes(sTxt)) {
         solutionNodes.push(child);
       } else if (child.tagName === "UL" || child.tagName === "OL") {
         const optList = document.createElement("ul");
@@ -965,6 +999,15 @@
     });
 
     if (solutionNodes.length > 0) {
+      if (!body.querySelector(".ks-quiz-options")) {
+        const draft = document.createElement("textarea");
+        draft.className = "ks-quiz-draft";
+        draft.rows = 2;
+        draft.autocomplete = "off";
+        draft.setAttribute("aria-label", T.draft);
+        draft.placeholder = T.draftHint;
+        body.appendChild(draft);
+      }
       const actions = document.createElement("div");
       actions.className = "ks-quiz-actions";
       const toggleBtn = document.createElement("button");
@@ -976,11 +1019,15 @@
 
       const solBox = document.createElement("div");
       solBox.className = "ks-quiz-solution";
+      solBox.id = "ks-quiz-solution-" + index;
+      toggleBtn.setAttribute("aria-controls", solBox.id);
+      toggleBtn.setAttribute("aria-expanded", "false");
       solutionNodes.forEach((n) => solBox.appendChild(n));
       body.appendChild(solBox);
 
       toggleBtn.addEventListener("click", () => {
         const revealed = solBox.classList.toggle("is-revealed");
+        toggleBtn.setAttribute("aria-expanded", String(revealed));
         toggleBtn.textContent = revealed ? T.hideAnswer : T.showAnswer;
       });
     }

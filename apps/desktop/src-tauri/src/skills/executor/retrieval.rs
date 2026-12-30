@@ -36,6 +36,7 @@ fn map_retrieved_chunk_row(
 
 fn interleave_balanced_chunks(
     mut chunks: Vec<RetrievedChunk>,
+    ranks: &HashMap<String, usize>,
     limit: Option<usize>,
 ) -> Vec<RetrievedChunk> {
     if chunks.len() <= 1 {
@@ -48,12 +49,7 @@ fn interleave_balanced_chunks(
         None => chunks.len(),
     };
 
-    chunks.sort_by(|a, b| {
-        a.material_ord
-            .cmp(&b.material_ord)
-            .then_with(|| a.ord.cmp(&b.ord))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    sort_in_reading_order(ranks, &mut chunks);
 
     // Group by material -> section (preserving first-seen order).
     let mut mat_order: Vec<String> = Vec::new();
@@ -114,18 +110,17 @@ fn interleave_balanced_chunks(
     selected
 }
 
-pub(super) fn select_balanced_chunks(chunks: Vec<RetrievedChunk>, top_k: usize) -> Vec<RetrievedChunk> {
-    if top_k == 0 || chunks.len() <= top_k {
-        return chunks;
-    }
-
-    let mut selected = interleave_balanced_chunks(chunks, Some(top_k));
-    selected.sort_by(|a, b| {
-        a.material_ord
-            .cmp(&b.material_ord)
-            .then_with(|| a.ord.cmp(&b.ord))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+pub(super) fn select_balanced_chunks(
+    chunks: Vec<RetrievedChunk>,
+    ranks: &HashMap<String, usize>,
+    top_k: usize,
+) -> Vec<RetrievedChunk> {
+    let mut selected = if top_k > 0 && chunks.len() > top_k {
+        interleave_balanced_chunks(chunks, ranks, Some(top_k))
+    } else {
+        chunks
+    };
+    sort_in_reading_order(ranks, &mut selected);
     selected
 }
 
@@ -308,10 +303,20 @@ fn retrieve_kp_scoped_chunks(
     }
 
     if top_k > 0 && chunks.len() > top_k {
-        chunks = select_balanced_chunks(chunks, top_k);
+        chunks = select_balanced_chunks(chunks, &scope.section_ranks, top_k);
     }
 
     Ok(chunks)
+}
+
+fn sort_in_reading_order(ranks: &HashMap<String, usize>, chunks: &mut [RetrievedChunk]) {
+    chunks.sort_by(|a, b| {
+        a.material_ord
+            .cmp(&b.material_ord)
+            .then_with(|| ranks.get(&a.section_id).cmp(&ranks.get(&b.section_id)))
+            .then_with(|| a.ord.cmp(&b.ord))
+            .then_with(|| a.id.cmp(&b.id))
+    });
 }
 
 pub fn retrieve_chunks_sync(
@@ -380,18 +385,15 @@ pub fn retrieve_chunks_sync(
             }
         }
 
-        if include_neighbors && !chunks.is_empty() {
+        // This query already covers every chunk in the selected subtree.
+        // Expanding its boundary would pull in an adjacent, unselected chapter.
+        if scope.order == super::context::ScopeOrder::Import && include_neighbors && !chunks.is_empty() {
             expand_neighbors_batched(conn, &mut chunks, &mat_ord_map)?;
         }
 
-        chunks.sort_by(|a, b| {
-            a.material_ord
-                .cmp(&b.material_ord)
-                .then_with(|| a.ord.cmp(&b.ord))
-                .then_with(|| a.id.cmp(&b.id))
-        });
+        sort_in_reading_order(&scope.section_ranks, &mut chunks);
         if top_k > 0 && chunks.len() > top_k {
-                chunks.truncate(top_k);
+            chunks.truncate(top_k);
         }
         return Ok(chunks);
     }
@@ -474,17 +476,7 @@ pub fn retrieve_chunks_sync(
         }
     }
 
-    if top_k > 0 && chunks.len() > top_k {
-        chunks = select_balanced_chunks(chunks, top_k);
-    } else {
-        chunks.sort_by(|a, b| {
-            a.material_ord
-                .cmp(&b.material_ord)
-                .then_with(|| a.ord.cmp(&b.ord))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-    }
-    Ok(chunks)
+    Ok(select_balanced_chunks(chunks, &scope.section_ranks, top_k))
 }
 
 pub async fn execute_retrieve_step(
@@ -735,12 +727,7 @@ pub async fn execute_retrieve_step(
                                         .is_none_or(|(ps, pe)| c.page_end >= ps && c.page_start <= pe)
                             })
                             .collect();
-                        neighbor_only.sort_by(|a, b| {
-                            a.material_ord
-                                .cmp(&b.material_ord)
-                                .then_with(|| a.ord.cmp(&b.ord))
-                                .then_with(|| a.id.cmp(&b.id))
-                        });
+                        sort_in_reading_order(&scope.section_ranks, &mut neighbor_only);
                         if top_k > 0 {
                             let rem = top_k.saturating_sub(rag_chunks.len());
                             neighbor_only.truncate(rem);
@@ -756,21 +743,16 @@ pub async fn execute_retrieve_step(
                         .collect();
                     if top_k == 0 {
                         if item.is_none() && !has_kp_priority && backfill.len() > 1 {
-                            backfill = interleave_balanced_chunks(backfill, None);
+                            backfill = interleave_balanced_chunks(backfill, &scope.section_ranks, None);
                         }
                         rag_chunks.extend(backfill);
                     } else if rag_chunks.len() < top_k {
                         let remaining = top_k - rag_chunks.len();
                         if backfill.len() > remaining {
                             if item.is_none() && !has_kp_priority {
-                                backfill = interleave_balanced_chunks(backfill, Some(remaining));
+                                backfill = interleave_balanced_chunks(backfill, &scope.section_ranks, Some(remaining));
                             } else {
-                                backfill.sort_by(|a, b| {
-                                    a.material_ord
-                                        .cmp(&b.material_ord)
-                                        .then_with(|| a.ord.cmp(&b.ord))
-                                        .then_with(|| a.id.cmp(&b.id))
-                                });
+                                sort_in_reading_order(&scope.section_ranks, &mut backfill);
                                 backfill.truncate(remaining);
                             }
                         }
@@ -809,7 +791,7 @@ pub async fn execute_retrieve_step(
         .map(|b| b.clamp(1_500, 48_000));
 
     if item.is_none() && !has_kp_priority && !has_rag_hits && chunks.len() > 1 {
-        chunks = interleave_balanced_chunks(chunks, None);
+        chunks = interleave_balanced_chunks(chunks, &scope.section_ranks, None);
     }
 
     let mut kept_chunks: Vec<RetrievedChunk> = Vec::with_capacity(chunks.len());
@@ -832,12 +814,7 @@ pub async fn execute_retrieve_step(
         kept_chunks.push(chunk);
     }
 
-    kept_chunks.sort_by(|a, b| {
-        a.material_ord
-            .cmp(&b.material_ord)
-            .then_with(|| a.ord.cmp(&b.ord))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    sort_in_reading_order(&scope.section_ranks, &mut kept_chunks);
 
     let formatted_context = kept_chunks
         .iter()

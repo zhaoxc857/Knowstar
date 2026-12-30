@@ -8,6 +8,7 @@ mod driver_m2;
 mod driver_m3;
 mod driver_m4;
 mod driver_m5;
+mod review_cases;
 
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -281,7 +282,11 @@ mod driver_impl {
             llm,
             streams: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
             tasks: Arc::new(Mutex::new(HashMap::<String, CancellationToken>::new())),
-            sidecar: Arc::new(SidecarManager::new(None)),
+            sidecar: if super::review_cases::handles(&cli.scenario) {
+                Arc::new(super::review_cases::OfflineEmbeddings)
+            } else {
+                Arc::new(SidecarManager::new(None))
+            },
             data_dir: cli.data_dir.clone(),
             resource_dir: None,
             app_version: "0.1.0".to_string(),

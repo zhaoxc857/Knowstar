@@ -21,6 +21,7 @@ const textLayerHooks = {
 };
 
 vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => ({
+  GlobalWorkerOptions: { workerSrc: "" },
   TextLayer: class MockTextLayer {
     private readonly container: HTMLElement;
     private readonly pageNumber: number;

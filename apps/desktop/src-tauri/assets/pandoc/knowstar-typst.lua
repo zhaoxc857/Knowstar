@@ -13,19 +13,28 @@ local CALLOUT_MAP = {
   CalloutCaution = "caution",
 }
 
+function Header(el)
+  if el.classes:includes("ks-answer-key") then
+    return { pandoc.RawBlock("typst", "#pagebreak(weak: true)"), el }
+  end
+end
+
 function Div(el)
   local style = el.attributes["custom-style"]
-  if style == nil then
-    return nil
-  end
   local kind = CALLOUT_MAP[style]
-  if kind == nil then
+  local start
+  if el.classes:includes("ks-source") then
+    start = "#ks_source["
+  elseif el.classes:includes("ks-exercise") then
+    local lines = el.classes:includes("ks-extended") and 5 or 2
+    start = '#ks_callout(lines: ' .. lines .. ')['
+  elseif kind then
+    start = '#ks_callout(kind: "' .. kind .. '")['
+  else
     return nil
   end
 
-  local out = {
-    pandoc.RawBlock("typst", '#ks_callout(kind: "' .. kind .. '")['),
-  }
+  local out = { pandoc.RawBlock("typst", start) }
   for _, block in ipairs(el.content) do
     table.insert(out, block)
   end

@@ -1,3 +1,5 @@
+mod agent;
+
 use base64::{Engine as _, engine::general_purpose::STANDARD};
 use rusqlite::Connection;
 use serde_json::json;
@@ -44,6 +46,35 @@ fn image_ref(id: &str) -> serde_json::Value {
 
 fn uid() -> String {
     Uuid::new_v4().to_string()
+}
+
+#[test]
+fn changed_human_edits_only_count_once_and_failed_revisions_do_not_count() {
+    let dir = tempdir().unwrap();
+    let mut db = crate::db::open_memory().unwrap();
+    seed(&db, dir.path());
+    let save = |db: &mut Connection, rev, body: &str, edit: &str| {
+        let mut update = input(rev, body, json!([]));
+        update.edit_id = Some(edit.to_owned());
+        repo::save(db, dir.path(), update)
+    };
+    let first = uid();
+    let second = uid();
+    save(&mut db, 0, "draft", &first).unwrap();
+    save(&mut db, 1, "draft v2", &first).unwrap();
+    save(&mut db, 2, "draft v2", &second).unwrap();
+    assert!(save(&mut db, 2, "conflict", &second).is_err());
+    let count = |db: &Connection| {
+        db.query_row(
+            "SELECT count(*) FROM study_event WHERE kind='note'",
+            [],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(count(&db), 1);
+    save(&mut db, 3, "draft v3", &second).unwrap();
+    assert_eq!(count(&db), 2);
 }
 
 #[test]

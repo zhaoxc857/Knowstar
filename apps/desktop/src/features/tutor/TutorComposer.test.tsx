@@ -15,6 +15,7 @@ const helper: SkillView = {
 function mount(items = [helper], hasModel = true) {
   const send = vi.fn();
   const openModel = vi.fn();
+  const coach = vi.fn();
   const list = vi.spyOn(api, "skillList").mockResolvedValue(items);
   function Harness() {
     const field = useRef<HTMLTextAreaElement>(null);
@@ -31,6 +32,7 @@ function mount(items = [helper], hasModel = true) {
         smart={smart}
         onSmartChange={setSmart}
         onModelCommand={openModel}
+        onCoach={coach}
         hasModel={hasModel}
         streaming={false}
         submitting={false}
@@ -43,11 +45,53 @@ function mount(items = [helper], hasModel = true) {
   const field = screen.getByRole("textbox");
   const type = (value: string) => fireEvent.change(field, { target: { value } });
   const press = (key: string) => fireEvent.keyDown(field, { key });
-  return { field, type, press, send, openModel, list };
+  return { field, type, press, send, openModel, list, coach };
 }
 
 describe("Tutor slash commands", () => {
   afterEach(() => { vi.restoreAllMocks(); });
+
+  it("completes a study command with Tab, sends arguments with Enter and respects IME", () => {
+    const { field, type, press, send } = mount([]);
+    type("/qu");
+    expect(screen.getByTestId("tutor-command-quiz")).toHaveAttribute("aria-selected", "true");
+    press("Tab");
+    expect(field).toHaveValue("/quiz ");
+    expect(send).not.toHaveBeenCalled();
+    type("/quiz 条件概率");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    fireEvent.keyDown(field, { key: "Enter", isComposing: true });
+    expect(send).not.toHaveBeenCalled();
+    press("Enter");
+    expect(send).toHaveBeenCalledWith("/quiz 条件概率", [], false);
+    type("/Hint 第一步\n还差一个条件");
+    press("Enter");
+    expect(send).toHaveBeenLastCalledWith("/Hint 第一步\n还差一个条件", [], false);
+  });
+
+  it("applies one study command to an existing draft, replaces it and removes it losslessly", () => {
+    const { field, type, send } = mount([]);
+    type("  A → B\n检查第 2 步");
+    const plus = screen.getByTestId("tutor-commands-btn");
+    fireEvent.click(plus);
+    fireEvent.click(screen.getByTestId("tutor-command-check"));
+    expect(field).toHaveValue("/check   A → B\n检查第 2 步");
+    fireEvent.click(plus);
+    fireEvent.click(screen.getByTestId("tutor-command-plan"));
+    expect(field).toHaveValue("/plan   A → B\n检查第 2 步");
+    fireEvent.click(screen.getByTestId("tutor-study-remove"));
+    expect(field).toHaveValue("  A → B\n检查第 2 步");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("opens a specialist explicitly, preserving the pending draft and never sending a chat", () => {
+    const { field, type, press, send, coach } = mount([]);
+    type("保留这行\n/teach");
+    press("Enter");
+    expect(field).toHaveValue("保留这行\n");
+    expect(coach).toHaveBeenCalledWith("feynman-examiner");
+    expect(send).not.toHaveBeenCalled();
+  });
 
   it("opens commands from the plus button without changing a selected draft or sending it", async () => {
     const { type, field, send, press } = mount();

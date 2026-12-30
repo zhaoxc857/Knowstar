@@ -22,6 +22,7 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import { Input, Label } from "@/components/ui/form";
+import { transferExcerpt } from "@/features/practice/transferExcerpt";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { useErrorText } from "@/lib/errors";
 import {
@@ -165,7 +166,7 @@ export function TransferChallengeCard({
     try {
       const full = await api.artifactGet?.(art.id);
       if (full?.contentMd?.trim()) {
-        contextSnippet = full.contentMd.slice(0, 2400);
+        contextSnippet = transferExcerpt(full.contentMd);
       }
     } catch {
       // Fallback to artifact title when full markdown cannot be fetched

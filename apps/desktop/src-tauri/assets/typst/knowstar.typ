@@ -272,7 +272,19 @@
   body
 }
 
-#let ks_callout(kind: "note", body) = {
+// Keep each short source with its excerpt. Very long entries may still flow.
+#let ks_source(body) = layout(region => {
+  set text(size: 9pt, fill: rgb("#3F3F46"))
+  set par(leading: 0.43em, justify: false)
+  block(
+    width: 100%,
+    above: 0.6em, below: 0.6em,
+    breakable: measure(body, width: region.width).height > 10cm,
+    body,
+  )
+})
+
+#let ks_callout(kind: "note", lines: 0, body) = {
   let palette = (
     note: (stroke: rgb("#3F3F46"), fill: rgb("#FAFAFA")),
     tip: (stroke: rgb("#2F6F5E"), fill: rgb("#F8FAF9")),
@@ -281,7 +293,7 @@
     caution: (stroke: rgb("#991B1B"), fill: rgb("#FCF8F8")),
   )
   let style = palette.at(kind, default: palette.note)
-  block(
+  let card(content, split) = block(
     width: 100%,
     fill: style.fill,
     stroke: (left: 1.8pt + style.stroke, rest: 0.35pt + rgb("#E4E4E7")),
@@ -289,7 +301,21 @@
     radius: 0pt,
     above: 0.95em,
     below: 0.95em,
-    breakable: true,
-    body,
+    breakable: split,
+    content,
   )
+  if lines > 0 {
+    layout(region => {
+      let exercise = {
+        body
+        for _ in range(lines) {
+          v(1.7em)
+          line(length: 100%, stroke: 0.4pt + rgb("#BFC5CE"))
+        }
+      }
+      card(exercise, measure(exercise, width: region.width - 20pt).height > 13cm)
+    })
+  } else {
+    card(body, true)
+  }
 }

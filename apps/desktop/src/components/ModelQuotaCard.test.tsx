@@ -22,7 +22,7 @@ describe("ModelQuotaCard", () => {
     expect(balance).not.toHaveBeenCalled();
   });
 
-  it("displays DeepSeek official balance and local token usage stats", async () => {
+  it("shows only the available balance and daily cost, without account or token breakdowns", async () => {
     vi.spyOn(api, "providersList").mockResolvedValue([
       {
         id: "prov-ds",
@@ -60,15 +60,10 @@ describe("ModelQuotaCard", () => {
 
     const card = await screen.findByTestId("model-quota-card");
     await waitFor(() => expect(card).toHaveTextContent("¥110.00"));
-    expect(card).toHaveTextContent("充值 100.00");
-    expect(card).toHaveTextContent("赠送 10.00");
-    expect(card).toHaveTextContent("12.5K");
     expect(screen.getByTestId("quota-today-cost")).toHaveTextContent("≈ ¥0.62");
-    expect(card).toHaveTextContent("112.7K");
-    expect(card).toHaveTextContent("84 次");
-    expect(screen.getByTestId("quota-token-split-bar")).toBeInTheDocument();
-    expect(screen.getByTestId("quota-prompt-segment")).toHaveStyle({ width: "35%" });
-    expect(screen.getByTestId("quota-completion-segment")).toHaveStyle({ width: "65%" });
+    expect(card).not.toHaveTextContent(/充值|赠送|12\.5K|112\.7K|84 次|tokens/i);
+    expect(card.querySelector('[title*="1.45"]')).toBeNull();
+    expect(screen.queryByTestId("quota-token-split-bar")).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("button", { name: "刷新额度" }));
     await waitFor(() => expect(balanceSpy).toHaveBeenCalledTimes(2));
@@ -126,7 +121,7 @@ describe("ModelQuotaCard", () => {
     ).toBeInTheDocument();
     expect(screen.queryByRole("link", { name: "配置 DeepSeek 查看余额" })).not.toBeInTheDocument();
     expect(balanceSpy).not.toHaveBeenCalled();
-    expect(card).toHaveTextContent("2.0K");
+    expect(card).not.toHaveTextContent("2.0K");
     expect(screen.getByTestId("quota-today-cost")).toHaveTextContent("—");
   });
 

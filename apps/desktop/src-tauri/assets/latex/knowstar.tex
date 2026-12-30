@@ -1,0 +1,110 @@
+% !TEX program = xelatex
+\documentclass[11pt,a4paper]{article}
+\usepackage[a4paper,left=22mm,right=21mm,top=23mm,bottom=22mm,headheight=23pt,headsep=6mm]{geometry}
+\usepackage{fontspec,xeCJK}
+\usepackage{amsmath,mathtools,unicode-math}
+\unimathsetup{mathrm=sym,mathbf=sym}
+\usepackage{graphicx,xcolor,booktabs,longtable,array,enumitem,needspace,fancyhdr}
+\usepackage[normalem]{ulem}
+\usepackage[unicode,breaklinks=true,bookmarksdepth=6]{hyperref}
+% bookmark writes the outline in a single pass. Keep minimal TeX installs usable.
+\IfFileExists{bookmark.sty}{\usepackage{bookmark}}{}
+\ifdefined\bookmark
+  \newcounter{ksheading}
+  \newcommand{\KSoutline}[2]{\if\relax\detokenize{#2}\relax\else
+    \stepcounter{ksheading}\pdfbookmark[#1]{#2}{ks.heading.\arabic{ksheading}}\fi}
+\else
+  \newcommand{\KSoutline}[2]{}
+\fi
+\definecolor{ksink}{HTML}{162C3D}
+\definecolor{ksblue}{HTML}{006361}
+\definecolor{ksmuted}{HTML}{425C6B}
+\definecolor{ksrule}{HTML}{B9D0D5}
+\hypersetup{colorlinks=true,linkcolor=ksblue,urlcolor=ksblue,pdfcreator={KnowStar / XeLaTeX}}
+\IfFontExistsTF{texgyrepagella-regular.otf}{\setmainfont{texgyrepagella-regular.otf}[BoldFont=texgyrepagella-bold.otf,ItalicFont=texgyrepagella-italic.otf,BoldItalicFont=texgyrepagella-bolditalic.otf]}{}
+\IfFontExistsTF{texgyrepagella-math.otf}{\setmathfont{texgyrepagella-math.otf}}{}
+\IfFontExistsTF{Microsoft YaHei}{
+  \setCJKmainfont[BoldFont={Microsoft YaHei Bold},ItalicFont={Microsoft YaHei}]{SimSun}
+  \setCJKsansfont[BoldFont={Microsoft YaHei Bold}]{Microsoft YaHei}
+  \setCJKmonofont{Microsoft YaHei}
+}{
+  \setCJKmainfont[BoldFont=FandolHei-Bold.otf,ItalicFont=FandolKai-Regular.otf]{FandolSong-Regular.otf}
+  \setCJKsansfont[BoldFont=FandolHei-Bold.otf]{FandolHei-Regular.otf}
+  \setCJKmonofont{FandolFang-Regular.otf}
+}
+\xeCJKsetup{CJKmath=true}
+% Text ornaments and the pieces of braces found in imported tables are not
+% present in every text or math font. Only these literal symbols use this face.
+\IfFontExistsTF{Segoe UI Symbol}{
+  \newfontfamily\KSsymbols{Segoe UI Symbol}
+  \newcommand{\KSsymbol}[1]{{\normalfont\KSsymbols #1}}
+}{
+  \newcommand{\KSsymbol}[1]{\ensuremath{#1}}
+}
+\IfFontExistsTF{Segoe UI Emoji}{
+  \newfontfamily\KSpictograms{Segoe UI Emoji}
+  \newcommand{\KSpictogram}[1]{{\normalfont\KSpictograms #1}}
+}{
+  \let\KSpictogram\KSsymbol
+}
+\providecommand{\bm}[1]{\symbf{#1}}
+\providecommand{\mathbbm}[1]{\mathbb{#1}}
+\providecommand{\degree}{^{\circ}}
+% Pagella Math lacks the small white down-pointing triangle (U+25BF).
+% Its full-size outline (U+25BD) marks three-state outputs on logic diagrams.
+\AtBeginDocument{\let\triangledown\bigtriangledown}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{.43em plus .12em minus .07em}
+% A formula is one unbreakable box. Leave room for lines to end early
+% before a long expression, without stretching the Chinese text to fill them.
+\setlength{\emergencystretch}{12em}
+\setlength{\rightskip}{0pt plus 3em}
+\setlength{\tabcolsep}{5pt}
+\setlength{\LTpre}{.5em}
+\setlength{\LTpost}{.5em}
+\setlist{leftmargin=1.65em,topsep=.25em,itemsep=.3em,parsep=.1em}
+\renewcommand{\arraystretch}{1.32}
+\renewcommand{\baselinestretch}{1.22}
+\clubpenalty=6000
+\widowpenalty=6000
+\raggedbottom
+\pagestyle{fancy}
+\fancyhf{}
+\fancyhead[L]{\small\sffamily\bfseries\color{ksblue}KnowStar}
+\fancyhead[R]{\footnotesize\sffamily\color{ksmuted}\KSrunning}
+\fancyfoot[R]{\small\sffamily\color{ksmuted}\thepage}
+\renewcommand{\headrule}{\hbox to\headwidth{\color{ksrule}\leaders\hrule height .5pt\hfill}}
+\newcommand{\KStitle}[1]{\par\begingroup\sffamily\bfseries\color{ksink}\fontsize{21pt}{30pt}\selectfont\raggedright #1\par\endgroup
+  {\color{ksblue}\rule{28mm}{1.5pt}}\par\smallskip}
+\newcommand{\KSheading}[3]{\par\Needspace{5\baselineskip}\addvspace{.65em}\begingroup
+  \KSoutline{#1}{#3}%
+  \sffamily\bfseries\raggedright
+  \ifnum#1<3\color{ksblue}\Large\else\color{ksink}\large\fi #2\par\endgroup\nobreak}
+\newcommand{\KSrule}{\par{\color{ksrule}\hrule height .6pt}\smallskip}
+\newsavebox{\KSbox}
+\newcommand{\KSfit}[2]{\begingroup\sbox{\KSbox}{\(#1 #2\)}%
+  \ifdim\wd\KSbox>\linewidth\resizebox{\linewidth}{!}{\usebox{\KSbox}}\else\usebox{\KSbox}\fi\endgroup}
+\newcommand{\KSmath}[1]{\KSfit{\textstyle}{#1}}
+\newcommand{\KSdisplay}[1]{\par\begingroup\centering\addvspace{.2em}\KSfit{\displaystyle}{#1}\par\endgroup}
+\newcommand{\KSimg}[1]{\begingroup\sbox{\KSbox}{\includegraphics{#1}}%
+  \ifdim\wd\KSbox>\linewidth\includegraphics[width=\linewidth,height=.62\textheight,keepaspectratio]{#1}%
+  \else\ifdim\ht\KSbox>.62\textheight\includegraphics[height=.62\textheight,keepaspectratio]{#1}%
+  \else\usebox{\KSbox}\fi\fi\endgroup}
+\newenvironment{KSnote}{\par\Needspace{4\baselineskip}\begin{list}{}{\setlength\leftmargin{1em}\setlength\rightmargin{.55em}}\item\relax\color{ksink}}{\end{list}}
+% Keep the prompt and choices together. An unusually long question can
+% still break across pages and must never be shrunk or clipped.
+\newbox\KScardbox
+\newenvironment{KSexercise}{%
+  \par\addvspace{.65em}\setbox\KScardbox=\vbox\bgroup\hsize=\linewidth
+  \begin{list}{}{\setlength\leftmargin{1em}\setlength\rightmargin{.55em}}\item\relax\color{ksink}%
+}{%
+  \end{list}\egroup
+  \ifdim\dimexpr\ht\KScardbox+\dp\KScardbox\relax>.90\textheight
+    \unvbox\KScardbox
+  \else
+    \box\KScardbox
+  \fi
+  \par\addvspace{.65em}%
+}
+\newenvironment{KSsource}{\par\begingroup\small\color{ksmuted}\setlength{\parskip}{.14em}}{\par\endgroup}
+\newenvironment{KScode}{\par\begingroup\small\ttfamily\color{ksink}\raggedright\setlength{\parskip}{.04em}}{\par\endgroup}

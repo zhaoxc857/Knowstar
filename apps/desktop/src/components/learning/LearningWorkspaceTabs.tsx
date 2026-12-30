@@ -78,17 +78,14 @@ export function LearningWorkspaceTabs<T extends LearningWorkspaceTabKey>({
 }: LearningWorkspaceTabsProps<T>) {
   const { t } = useTranslation();
 
+  const secondary = tabs.filter((key, index) => index > 0 && key !== "practice" && key !== "review");
+  const selectedExtra = secondary.includes(activeTab);
+  const label = (key: LearningWorkspaceTabKey) => t(`workspace.tabs.${key}` as const);
+
   return (
-    <div
-      className={cn(
-        "flex min-w-0 flex-wrap gap-1",
-        tabs.length === 8 && "@max-[760px]/course:grid @max-[760px]/course:grid-cols-4",
-      )}
-      data-testid={containerTestId}
-    >
-      {tabs.map((key) => {
-        const labelKey: `workspace.tabs.${LearningWorkspaceTabKey}` = `workspace.tabs.${key}`;
-        return (
+    <div className="@container/tools min-w-0" data-testid={containerTestId}>
+      <div className="ks-segments flex w-full flex-nowrap">
+        {tabs.map((key) => (
           <button
             key={key}
             type="button"
@@ -96,16 +93,30 @@ export function LearningWorkspaceTabs<T extends LearningWorkspaceTabKey>({
             onClick={() => onSelectTab(key)}
             aria-pressed={activeTab === key}
             className={cn(
-              "min-w-0 flex-auto rounded-lg px-3 py-2 text-sm transition-colors [overflow-wrap:anywhere] @max-[760px]/course:px-1.5",
-              activeTab === key
-                ? "bg-primary/12 font-semibold text-primary-text"
-                : "text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
+              "flex-1 px-1 [overflow-wrap:anywhere] @min-[800px]/tools:flex-auto @min-[800px]/tools:px-2",
+              secondary.includes(key) && "hidden @min-[800px]/tools:block",
             )}
           >
-            {t(labelKey)}
+            {label(key)}
           </button>
-        );
-      })}
+        ))}
+        {secondary.length > 0 && (
+          <select
+            aria-label={t("layout.switchTool")}
+            title={selectedExtra ? label(activeTab) : t("layout.switchTool")}
+            data-testid={`${tabTestIdPrefix}-more`}
+            value={selectedExtra ? activeTab : ""}
+            onChange={(event) => onSelectTab(event.target.value as T)}
+            data-active={selectedExtra}
+            className="flex-[1.4] cursor-pointer truncate px-1 text-center @min-[800px]/tools:hidden"
+          >
+            <option value="" disabled className="bg-background text-muted-foreground">{t("layout.more")}</option>
+            {secondary.map((key) => (
+              <option key={key} value={key} className="bg-background text-foreground">{label(key)}</option>
+            ))}
+          </select>
+        )}
+      </div>
     </div>
   );
 }
@@ -215,6 +226,7 @@ export function LearningWorkspacePanels({
       return (
         <ReviewPanel
           key={panelKey}
+          initialFlashcardId={searchParams.get("flashcardId")}
           scopeKind={scopeKind}
           scopeId={scopeId}
           planId={planId}

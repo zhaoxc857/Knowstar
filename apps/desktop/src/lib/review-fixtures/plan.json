@@ -1,0 +1,141 @@
+{
+  "version": "snapshot-1",
+  "digest": "digest-1",
+  "draft": {
+    "courses": [
+      {
+        "courseId": "digital",
+        "planId": "term",
+        "goal": "highScore",
+        "examDay": "2031-01-04",
+        "focusKpIds": [
+          "logic"
+        ]
+      },
+      {
+        "courseId": "signal",
+        "planId": "term",
+        "goal": "pass",
+        "examDay": "2031-01-04",
+        "focusKpIds": []
+      },
+      {
+        "courseId": "english",
+        "planId": "term",
+        "goal": "coverage",
+        "examDay": "2031-01-04",
+        "focusKpIds": []
+      }
+    ],
+    "days": [
+      {
+        "day": "2031-01-02",
+        "totalMinutes": 360,
+        "allocations": [
+          {
+            "courseId": "digital",
+            "lockedMinutes": null,
+            "requestedMinutes": 150
+          },
+          {
+            "courseId": "signal",
+            "lockedMinutes": null,
+            "requestedMinutes": 150
+          },
+          {
+            "courseId": "english",
+            "lockedMinutes": 60,
+            "requestedMinutes": null
+          }
+        ]
+      }
+    ],
+    "moves": [
+      {
+        "occurrenceKey": "[\"v1\",\"digital\",\"practice\",\"logic\",\"1\"]",
+        "day": "2031-01-02",
+        "startMinute": 840,
+        "minutes": 20
+      }
+    ],
+    "version": "snapshot-1",
+    "confirmedLegacyTaskIds": []
+  },
+  "modes": [
+    {
+      "courseId": "digital",
+      "mode": "goal",
+      "cursor": null
+    },
+    {
+      "courseId": "signal",
+      "mode": "goal",
+      "cursor": null
+    },
+    {
+      "courseId": "english",
+      "mode": "goal",
+      "cursor": null
+    }
+  ],
+  "tasks": [
+    {
+      "occurrenceKey": "[\"v1\",\"digital\",\"practice\",\"logic\",\"1\"]",
+      "day": "2031-01-02",
+      "startMinute": 840,
+      "minutes": 20,
+      "courseId": "digital",
+      "planIds": [
+        "daily",
+        "term"
+      ],
+      "kpId": "logic",
+      "stage": "practice",
+      "manual": true,
+      "completed": false,
+      "completedDay": null,
+      "completedDayEstimated": false,
+      "legacy": false,
+      "taskId": null
+    }
+  ],
+  "omitted": [
+    {
+      "courseId": "english",
+      "kpId": null,
+      "minutes": 20,
+      "reason": "capacity"
+    }
+  ],
+  "conflicts": [],
+  "dayAllocations": [
+    {
+      "day": "2031-01-02",
+      "totalMinutes": 360,
+      "unallocatedMinutes": 0,
+      "allocations": [
+        {
+          "courseId": "digital",
+          "minutes": 150,
+          "committedMinutes": 20,
+          "scheduledMinutes": 20,
+          "frozen": false
+        },
+        {
+          "courseId": "signal",
+          "minutes": 150,
+          "committedMinutes": 0,
+          "scheduledMinutes": 0,
+          "frozen": false
+        },
+        {
+          "courseId": "english",
+          "minutes": 60,
+          "committedMinutes": 0,
+          "scheduledMinutes": 0,
+          "frozen": false
+        }
+      ]
+    }
+  ]
+}

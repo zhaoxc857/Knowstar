@@ -4,7 +4,7 @@ use tauri::State;
 use tauri::ipc::Channel;
 
 use crate::error::{AppError, AppResult};
-use crate::llm::outline;
+use super::review::{confirmation_required, local_import_vision};
 use crate::materials::clipper::QuickClipInput;
 use crate::materials::import::{import_material, reindex_material};
 use crate::materials::obsidian_sync::{
@@ -75,7 +75,7 @@ pub async fn material_import(
         state.inner(),
         path,
         course_id,
-        enable_vision,
+        local_import_vision(enable_vision),
         move |ev| {
             let _ = on_event.send(ev);
         },
@@ -202,19 +202,16 @@ pub async fn material_reindex(
     on_event: Channel<ImportEvent>,
 ) -> AppResult<Material> {
     let _lease = state.begin_workspace_lease()?;
-    reindex_material(state.inner(), id, enable_vision, move |ev| {
+    reindex_material(state.inner(), id, local_import_vision(enable_vision), move |ev| {
         let _ = on_event.send(ev);
     })
     .await
 }
 
 #[tauri::command]
-pub async fn material_generate_outline(
-    state: State<'_, Arc<AppState>>,
-    id: String,
-) -> AppResult<Vec<SectionNode>> {
-    let _lease = state.begin_workspace_lease()?;
-    outline::regenerate_material_outline(state.inner(), id).await
+pub async fn material_generate_outline(id: String) -> AppResult<Vec<SectionNode>> {
+    let _ = id;
+    Err(confirmation_required())
 }
 
 #[tauri::command]
@@ -232,6 +229,10 @@ pub async fn obsidian_vault_sync_notes(
     state: State<'_, Arc<AppState>>,
     req: ObsidianVaultSyncRequest,
 ) -> AppResult<ObsidianVaultSyncResult> {
+    let req = ObsidianVaultSyncRequest {
+        enable_vision: local_import_vision(req.enable_vision),
+        ..req
+    };
     crate::materials::obsidian_sync::obsidian_vault_sync_notes(state.inner(), req).await
 }
 

@@ -536,6 +536,7 @@ pub struct GeminiProvider {
     transport: Arc<dyn Transport>,
     limiter: Arc<Semaphore>,
     retry: RetryConfig,
+    review: bool,
 }
 
 impl GeminiProvider {
@@ -556,7 +557,13 @@ impl GeminiProvider {
             transport,
             limiter,
             retry,
+            review: false,
         }
+    }
+
+    pub(super) fn with_review_validation(mut self, enabled: bool) -> Self {
+        self.review = enabled;
+        self
     }
 
     fn handle_sse_payload<F>(
@@ -690,6 +697,8 @@ impl GeminiProvider {
             .candidates
             .into_iter()
             .next()
+            // Preserve metered usage, but never let a truncated JSON prefix pass validation.
+            .filter(|c| !self.review || c.finish_reason.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("stop")))
             .and_then(|c| c.content)
             .map(|c| {
                 c.parts

@@ -1,5 +1,6 @@
 import { useState } from "react";
-import { Brain, Search, Sparkles, SquarePen, Stethoscope, Trash2, X } from "lucide-react";
+import { Search, SquarePen, Trash2, X } from "lucide-react";
+import { COACH_LAUNCHERS } from "@/features/tutor/tutorCommands";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { TutorSessionRename } from "@/features/tutor/TutorSessionRename";
@@ -7,34 +8,9 @@ import type { LearningAgentId } from "@/lib/agentIpc";
 import type { TutorSession } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
-const COACH_LAUNCHERS: ReadonlyArray<{
-  id: LearningAgentId;
-  titleKey: `playground.coaches.${"socraticTitle" | "feynmanTitle" | "diagnosticianTitle"}`;
-  hintKey: `playground.coaches.${"socraticHint" | "feynmanHint" | "diagnosticianHint"}`;
-  icon: typeof Sparkles;
-}> = [
-  {
-    id: "socratic-coach",
-    titleKey: "playground.coaches.socraticTitle",
-    hintKey: "playground.coaches.socraticHint",
-    icon: Sparkles,
-  },
-  {
-    id: "feynman-examiner",
-    titleKey: "playground.coaches.feynmanTitle",
-    hintKey: "playground.coaches.feynmanHint",
-    icon: Brain,
-  },
-  {
-    id: "misconception-diagnostician",
-    titleKey: "playground.coaches.diagnosticianTitle",
-    hintKey: "playground.coaches.diagnosticianHint",
-    icon: Stethoscope,
-  },
-] as const;
-
 interface SessionSidebarProps {
   sessions: TutorSession[];
+  agentSessions: string[];
   activeId: string | null;
   streaming: boolean;
   onSelect: (id: string | null) => void;
@@ -44,12 +20,16 @@ interface SessionSidebarProps {
 }
 
 export function SessionSidebar({
-  sessions, activeId, streaming, onSelect, onDelete, onCoach, onDismiss,
+  sessions, agentSessions, activeId, streaming, onSelect, onDelete, onCoach, onDismiss,
 }: SessionSidebarProps) {
   const { t } = useTranslation();
   const [filter, setFilter] = useState("");
+  const [mode, setMode] = useState("");
+  const [scope, setScope] = useState("");
   const needle = filter.trim().toLowerCase();
-  const visible = needle ? sessions.filter(s => s.title.toLowerCase().includes(needle)) : sessions;
+  const agents = new Set(agentSessions);
+  const visible = sessions.filter(s => (!needle || s.title.toLowerCase().includes(needle))
+    && (!mode || agents.has(s.id) === (mode === "agent")) && (!scope || s.scopeType === scope));
 
   return (
     <aside
@@ -93,6 +73,22 @@ export function SessionSidebar({
           onChange={e => setFilter(e.target.value)}
         />
       </label>
+      {(agents.size > 0 || mode || scope) && (
+        <div className="flex gap-1 px-2 text-xs text-muted-foreground">
+          <select aria-label={t("workspaceAgent.mode")} className="min-w-0 flex-1 rounded-lg bg-muted/60 p-1.5"
+            value={mode} onChange={event => setMode(event.target.value)}>
+            <option value="">{t("workspaceAgent.anyMode")}</option>
+            <option value="qa">{t("workspaceAgent.qa")}</option>
+            <option value="agent">Agent</option>
+          </select>
+          <select aria-label={t("workspaceAgent.filterScope")} className="min-w-0 flex-1 rounded-lg bg-muted/60 p-1.5"
+            value={scope} onChange={event => setScope(event.target.value)}>
+            <option value="">{t("workspaceAgent.anyScope")}</option>
+            {[...new Set(sessions.map(s => s.scopeType))].map(kind =>
+              <option key={kind} value={kind}>{t("playground.scopes." + kind)}</option>)}
+          </select>
+        </div>
+      )}
       <h2 className="mt-4 px-2.5 text-xs font-medium text-muted-foreground">{t("playground.sessionsTitle")}</h2>
       <div className="min-h-24 flex-1 space-y-0.5 overflow-y-auto py-1">
         {!visible.length && (
@@ -119,6 +115,7 @@ export function SessionSidebar({
                 <span className="block truncate text-sm">{s.title}</span>
                 <span className="mt-0.5 block truncate text-xs text-muted-foreground">
                   {t(`playground.scopes.${s.scopeType}`)}
+                  {agents.has(s.id) && <span className="ml-2 text-primary-text">Agent</span>}
                 </span>
               </button>
               <div className={cn("flex", !active && "pointer-fine:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100")}>
@@ -151,10 +148,10 @@ export function SessionSidebar({
             data-testid={`playground-coach-${coach.id}`}
             title={t(coach.hintKey)}
             onClick={() => onCoach(coach.id)}
-            className="w-full justify-start gap-2.5 px-2.5 font-normal"
+            className="h-auto min-h-9 w-full justify-start gap-2.5 px-2.5 text-left font-normal whitespace-normal"
           >
             <coach.icon className="text-muted-foreground" />
-            {t(coach.titleKey)}
+            <span className="min-w-0 [overflow-wrap:anywhere]">{t(coach.titleKey)}</span>
           </Button>
         ))}
       </div>

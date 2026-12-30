@@ -1,9 +1,10 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { RouterProvider } from "react-router";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, onTestFinished } from "vitest";
 import { preloadRouteForPathname, router } from "@/app/router";
 import { initI18n } from "@/i18n";
+import type { GuideCardState, ReviewAttemptEventReq } from "@/lib/reviewIpc";
 import {
   mockDialogOpen,
   mockDialogSave,
@@ -11,6 +12,7 @@ import {
   mockState,
   resetMockState,
   type MockArtifactDetail,
+  type MockAttempt,
   type MockCourse,
   type MockDailyTask,
   type MockKnowledgePointView,
@@ -362,6 +364,98 @@ function seedM3Course(courseId = "c-m3") {
   return { course, kps, questions, mistakes, reviewCards, artifacts, plan, todayTasks };
 }
 
+// Keep state across the single-question and group refetches after each event.
+function installQuizEvents({ failAppeal = false } = {}) {
+  const base = mockInvoke.getMockImplementation()!;
+  const cards = new Map<string, GuideCardState>();
+  const state = (questionId: string): GuideCardState => cards.get(questionId) ?? {
+    questionId, cardKey: questionId, status: "new", assisted: false,
+    sessionId: null, attemptId: null, answerJson: null, answerKey: null, rubric: null,
+    score: null, source: null, feedback: null,
+  };
+  onTestFinished(() => { mockInvoke.mockImplementation(base); });
+  mockInvoke.mockImplementation(async (cmd, args) => {
+    if (cmd === "review_guide_state") {
+      const { req } = args as { req: { questionIds: string[] } };
+      return req.questionIds.map(state);
+    }
+    if (cmd === "review_attempt_event") {
+      const { req } = args as { req: ReviewAttemptEventReq };
+      const q = mockState.questions.find((item) => item.id === req.questionId)!;
+      const previous = state(q.id);
+      let next: GuideCardState;
+      if (req.kind === "submit" && previous.status === "new" && req.answerJson) {
+        const objective = q.kind === "mcq";
+        const correct = objective && JSON.parse(req.answerJson).selected === q.answerKey;
+        next = {
+          ...previous, status: objective ? "graded" : "submitted",
+          sessionId: req.sessionId, attemptId: `att-${q.id}`,
+          answerJson: req.answerJson, answerKey: q.answerKey, rubric: q.rubric,
+          source: objective ? "objective" : null, score: objective ? Number(correct) : null,
+          feedback: objective ? (correct ? "Correct." : "Incorrect.") : null,
+        };
+      } else if (req.kind === "selfGrade" && previous.status === "submitted"
+          && req.sessionId === previous.sessionId && req.score !== undefined) {
+        next = { ...previous, status: "graded", source: "self", score: req.score };
+      } else {
+        throw new Error(`Unexpected quiz event: ${req.kind} for ${q.id}`);
+      }
+      cards.set(q.id, next);
+      return next;
+    }
+    if (cmd === "attempt_appeal" && failAppeal) {
+      throw { code: "invalid_input", message: "Appeal reason is required" };
+    }
+    return base(cmd, args);
+  });
+}
+
+function legacyAttempt(id: string, questionId: string): MockAttempt {
+  return {
+    id, questionId, answerJson: JSON.stringify({ text: "incomplete" }),
+    isCorrect: false, score: 0.2, maxScore: 1, feedback: "Missing orthogonality step",
+    gradingMode: "rubric", rubricBreakdown: [], mistakeId: null,
+    originalScore: 0.2, originalFeedback: "Missing orthogonality step",
+    appealed: false, appealReason: null, appealedScore: null, appealedFeedback: null,
+    appealedAt: null, createdAt: Date.now(), updatedAt: Date.now(),
+  };
+}
+
+function quizEvents() {
+  return mockInvoke.mock.calls.filter(([cmd]) => cmd === "review_attempt_event")
+    .map(([, args]) => (args as { req: ReviewAttemptEventReq }).req);
+}
+
+function expectLocalOnly() {
+  const forbidden = ["question_submit_attempt", "review_grade_quote", "review_grade_apply", "task_start_skill"];
+  expect(mockInvoke.mock.calls.filter(([cmd]) => forbidden.includes(cmd))).toEqual([]);
+}
+
+function expectSubmission(questionId: string, answerJson: string) {
+  expect(mockInvoke).toHaveBeenCalledWith("review_guide_state", {
+    req: { artifactId: null, questionIds: [questionId] },
+  });
+  const events = quizEvents();
+  expect(events).toEqual([{
+    questionId, answerJson, kind: "submit", artifactId: null, cardKey: null,
+    eventId: expect.stringMatching(/\S/), sessionId: expect.stringMatching(/\S/),
+  }]);
+  expectLocalOnly();
+  expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "attempt_appeal")).toBe(false);
+  return events[0];
+}
+
+async function expectObjectiveResult() {
+  const result = await screen.findByTestId("quiz-latest-result");
+  expectSubmission("q-mcq-1", JSON.stringify({ selected: "2cos(2x)" }));
+  expect(result).toHaveTextContent(/^Correct\s*Score: 1 \/ 1/);
+  expect(result).not.toHaveTextContent("Needs review");
+  expect(result).toHaveTextContent("Local objective grader");
+  expect(result).toHaveTextContent(/Grading feedback\s*Correct/);
+  expect(result).toHaveTextContent("Apply the chain rule.");
+  expect(screen.queryByTestId("quiz-self-grade")).not.toBeInTheDocument();
+}
+
 describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
   // -------------------------------------------------------------------------
   // M3-02: Stage 1 Preview Flow (Tier 1 & Tier 2)
@@ -395,8 +489,9 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
     );
   });
 
-  it("T1-M3-02-5: Preview UI runs diagnostic quiz and submits answers via question_submit_attempt", async () => {
+  it("T1-M3-02-5: Preview UI records the diagnostic answer and shows local objective grading", async () => {
     const { course } = seedM3Course();
+    installQuizEvents();
     await initI18n("en-US");
     await renderApp(`/courses/${course.id}?tab=preview`);
 
@@ -410,15 +505,7 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
     fireEvent.click(option);
     fireEvent.click(screen.getByTestId("quiz-submit-btn"));
 
-    await waitFor(() =>
-      expect(mockInvoke).toHaveBeenCalledWith(
-        "question_submit_attempt",
-        expect.objectContaining({
-          questionId: "q-mcq-1",
-          answerJson: JSON.stringify({ selected: "2cos(2x)" }),
-        }),
-      ),
-    );
+    await expectObjectiveResult();
   });
 
   it("T2-M3-02-4: Preview UI renders empty state when no preview artifacts or diagnostic questions exist", async () => {
@@ -452,6 +539,7 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
 
   it("T1-M3-03-4: Practice UI filters by difficulty, submits objective answer, and renders score/feedback", async () => {
     const { course } = seedM3Course();
+    installQuizEvents();
     await initI18n("en-US");
     await renderApp(`/courses/${course.id}?tab=practice`);
 
@@ -468,17 +556,14 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
     fireEvent.click(await screen.findByTestId("question-solve-q-mcq-1"));
     fireEvent.click(await screen.findByText("2cos(2x)"));
     fireEvent.click(screen.getByTestId("quiz-submit-btn"));
-    await waitFor(() =>
-      expect(mockInvoke).toHaveBeenCalledWith(
-        "question_submit_attempt",
-        expect.objectContaining({ questionId: "q-mcq-1" }),
-      ),
-    );
-    expect(await screen.findByTestId("quiz-latest-result")).toHaveTextContent(/Correct/i);
+    await expectObjectiveResult();
   });
 
-  it("T1-M3-03-5: Practice UI submits subjective answer and triggers attempt_appeal with reason", async () => {
-    const { course } = seedM3Course();
+  it("T1-M3-03-5: Practice UI records a subjective answer, self-grades and appeals a separate legacy attempt", async () => {
+    const { course, questions } = seedM3Course();
+    installQuizEvents();
+    mockState.questions.push({ ...questions[1], id: "q-legacy", stem: "Prove orthogonality using the spectral theorem." });
+    mockState.attempts = [legacyAttempt("att-old", "q-legacy"), legacyAttempt("att-prior", "q-subj-1")];
     await initI18n("en-US");
     await renderApp(`/courses/${course.id}?tab=practice`);
 
@@ -489,30 +574,59 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
     fireEvent.change(textarea, { target: { value: "My proof uses A = A^T" } });
     fireEvent.click(screen.getByTestId("quiz-submit-btn"));
 
-    await waitFor(() =>
-      expect(mockInvoke).toHaveBeenCalledWith(
-        "question_submit_attempt",
-        expect.objectContaining({ questionId: "q-subj-1" }),
-      ),
-    );
+    const pending = await screen.findByTestId("quiz-self-grade");
+    const submit = expectSubmission("q-subj-1", JSON.stringify({ text: "My proof uses A = A^T" }));
+    expect(pending).toHaveTextContent("Awaiting self-assessment");
+    expect(pending).toHaveTextContent("My proof uses A = A^T");
+    expect(pending).toHaveTextContent(questions[1].answerKey);
+    expect(pending).toHaveTextContent(questions[1].rubric!);
+    expect(screen.queryByTestId("quiz-submit-btn")).not.toBeInTheDocument();
+    expect(screen.queryByPlaceholderText(/Type your answer/i)).not.toBeInTheDocument();
+    expect(screen.queryByTestId("quiz-latest-result")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("attempt-appeal-btn-att-prior")).not.toBeInTheDocument();
+    expect(screen.getByTestId("legacy-disabled-att-prior")).toHaveTextContent("Earlier attempts can no longer be regraded.");
+    fireEvent.change(screen.getByTestId("quiz-self-score"), { target: { value: "0.75" } });
+    fireEvent.click(screen.getByTestId("quiz-self-submit"));
+    const result = await screen.findByTestId("quiz-latest-result");
+    expect(result).toHaveTextContent("Self-assessment");
+    expect(result).toHaveTextContent("Score: 0.75 / 1");
+    expect(screen.queryByTestId("quiz-self-grade")).not.toBeInTheDocument();
+    expect(quizEvents()).toEqual([submit, {
+      questionId: "q-subj-1", artifactId: null, cardKey: null, kind: "selfGrade",
+      sessionId: submit.sessionId, score: 0.75, eventId: expect.stringMatching(/\S/),
+    }]);
+    expect(quizEvents()[1].eventId).not.toEqual(submit.eventId);
+    expectLocalOnly();
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "attempt_appeal")).toBe(false);
 
+    fireEvent.click(screen.getByRole("button", { name: /Back to Bank/i }));
+    fireEvent.click(await screen.findByTestId("question-solve-q-legacy"));
     const appealToggleBtn = await screen.findByRole("button", { name: /Appeal Grading/i });
+    expect(mockInvoke).toHaveBeenCalledWith("review_guide_state", {
+      req: { artifactId: null, questionIds: ["q-legacy"] },
+    });
     fireEvent.click(appealToggleBtn);
     const appealInput = await screen.findByPlaceholderText(/Explain why your derivation/i);
     fireEvent.change(appealInput, { target: { value: "Equivalent spectral proof" } });
     fireEvent.click(screen.getByRole("button", { name: /Submit Appeal/i }));
 
-    await waitFor(() =>
-      expect(mockInvoke).toHaveBeenCalledWith(
-        "attempt_appeal",
-        expect.objectContaining({ reason: "Equivalent spectral proof" }),
-      ),
-    );
-    expect(await screen.findByTestId("quiz-latest-result")).toHaveTextContent(/Re-graded after appeal/i);
+    const appeal = await screen.findByTestId("attempt-appeal-result-att-old");
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "attempt_appeal")).toEqual([
+      ["attempt_appeal", { attemptId: "att-old", reason: "Equivalent spectral proof" }],
+    ]);
+    expect(appeal).toHaveTextContent("Equivalent spectral proof");
+    expect(appeal).toHaveTextContent("Appealed score: 1 / 1");
+    expect(appeal).toHaveTextContent(/Re-graded after appeal/i);
+    const history = screen.getByTestId("attempt-card-att-old");
+    expect(history).toHaveTextContent("Original score: 0.2 / 1");
+    expect(history).toHaveTextContent("Missing orthogonality step");
+    expect(quizEvents()).toHaveLength(2);
+    expectLocalOnly();
   });
 
   it("T2-M3-03-4: Practice UI disables empty submission and handles empty question bank state", async () => {
     const { course } = seedM3Course();
+    installQuizEvents();
     await initI18n("en-US");
     await renderApp(`/courses/${course.id}?tab=practice`);
 
@@ -521,11 +635,14 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
 
     const submitBtn = await screen.findByTestId("quiz-submit-btn");
     expect(submitBtn).toBeDisabled();
-    const callsBefore = mockInvoke.mock.calls.filter(([c]) => c === "question_submit_attempt").length;
+    fireEvent.click(submitBtn);
+    fireEvent.change(screen.getByPlaceholderText(/Type your answer/i), { target: { value: "   " } });
+    expect(submitBtn).toBeDisabled();
     fireEvent.click(submitBtn);
     await act(async () => {});
-    const callsAfter = mockInvoke.mock.calls.filter(([c]) => c === "question_submit_attempt").length;
-    expect(callsAfter).toBe(callsBefore);
+    expect(quizEvents()).toEqual([]);
+    expectLocalOnly();
+    expect(mockInvoke.mock.calls.some(([cmd]) => cmd === "attempt_appeal")).toBe(false);
 
     cleanup();
     mockState.questions = [];
@@ -535,53 +652,32 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
 
   it("T2-M3-03-5: Practice UI surfaces localized error on failed attempt_appeal", async () => {
     const { course } = seedM3Course();
-    mockState.attempts = [
-      {
-        id: "att-err",
-        questionId: "q-subj-1",
-        answerJson: JSON.stringify({ text: "incomplete" }),
-        isCorrect: false,
-        score: 0.2,
-        maxScore: 1,
-        feedback: "Missing orthogonality step",
-        gradingMode: "rubric",
-        rubricBreakdown: [],
-        mistakeId: null,
-        originalScore: 0.2,
-        originalFeedback: "Missing orthogonality step",
-        appealed: false,
-        appealReason: null,
-        appealedScore: null,
-        appealedFeedback: null,
-        appealedAt: null,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-      },
-    ];
-    const baseImpl = mockInvoke.getMockImplementation()!;
-    mockInvoke.mockImplementation(async (cmd, args) => {
-      if (cmd === "attempt_appeal") {
-        throw { code: "invalid_input", message: "Appeal reason is required" };
-      }
-      return baseImpl(cmd, args);
+    mockState.attempts = [legacyAttempt("att-err", "q-subj-1")];
+    installQuizEvents({ failAppeal: true });
+    await initI18n("en-US");
+    await renderApp(`/courses/${course.id}?tab=practice`);
+    await screen.findByText(/symmetric real matrices/i);
+    fireEvent.click(screen.getByTestId("question-solve-q-subj-1"));
+
+    fireEvent.click(await screen.findByTestId("attempt-appeal-btn-att-err"));
+    const appealInput = await screen.findByPlaceholderText(/Explain why your derivation/i);
+    fireEvent.change(appealInput, { target: { value: "Please recheck" } });
+    fireEvent.click(screen.getByTestId("attempt-appeal-submit-att-err"));
+
+    expect(await screen.findByText(/Invalid input|Appeal reason is required/i)).toBeInTheDocument();
+    expect(mockInvoke).toHaveBeenCalledWith("review_guide_state", {
+      req: { artifactId: null, questionIds: ["q-subj-1"] },
     });
-    try {
-      await initI18n("en-US");
-      await renderApp(`/courses/${course.id}?tab=practice`);
-      await screen.findByText(/symmetric real matrices/i);
-      fireEvent.click(screen.getByTestId("question-solve-q-subj-1"));
-
-      fireEvent.click(await screen.findByTestId("attempt-appeal-btn-att-err"));
-      const appealInput = await screen.findByPlaceholderText(/Explain why your derivation/i);
-      fireEvent.change(appealInput, { target: { value: "Please recheck" } });
-      fireEvent.click(screen.getByTestId("attempt-appeal-submit-att-err"));
-
-      await waitFor(() =>
-        expect(screen.getByText(/Invalid input|Appeal reason is required/i)).toBeInTheDocument(),
-      );
-    } finally {
-      mockInvoke.mockImplementation(baseImpl);
-    }
+    expect(mockInvoke.mock.calls.filter(([cmd]) => cmd === "attempt_appeal")).toEqual([
+      ["attempt_appeal", { attemptId: "att-err", reason: "Please recheck" }],
+    ]);
+    expect(appealInput).toHaveValue("Please recheck");
+    expect(screen.queryByTestId("attempt-appeal-result-att-err")).not.toBeInTheDocument();
+    const history = screen.getByTestId("attempt-card-att-err");
+    expect(history).toHaveTextContent("Original score: 0.2 / 1");
+    expect(history).toHaveTextContent("Missing orthogonality step");
+    expect(quizEvents()).toEqual([]);
+    expectLocalOnly();
   });
 
   // -------------------------------------------------------------------------
@@ -621,6 +717,7 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
     await initI18n("en-US");
     await renderApp(`/courses/${course.id}?tab=mistakes`);
 
+    fireEvent.click(await screen.findByTestId("mistake-photo-toggle"));
     const browseBtn = await screen.findByTestId("mistake-photo-browse-btn");
     fireEvent.click(browseBtn);
     await waitFor(() =>
@@ -676,6 +773,7 @@ describe("M3 Learning Flow & 5-Stage Frontend Views E2E", () => {
       await initI18n("en-US");
       await renderApp(`/courses/${course.id}?tab=mistakes`);
 
+      fireEvent.click(await screen.findByTestId("mistake-photo-toggle"));
       fireEvent.click(await screen.findByTestId("mistake-photo-browse-btn"));
       await waitFor(() =>
         expect(screen.getByTestId("mistake-photo-path-input")).toHaveValue("C:\\fixtures\\corrupt.png"),

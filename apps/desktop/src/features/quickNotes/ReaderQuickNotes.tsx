@@ -2,7 +2,13 @@ import { useCallback, useEffect, useImperativeHandle, useRef, useState, type Ref
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
-import { NotebookPen } from "lucide-react";
+import { NotebookPen, Pin } from "lucide-react";
+import { useQueryClient } from "@tanstack/react-query";
+import { Button } from "@/components/ui/button";
+import { PageConnections } from "@/features/reader/PageConnections";
+import { PinnedFigure } from "@/features/reader/PinnedFigure";
+import { figureApi } from "@/lib/figureIpc";
+import { invalidateAfterFlashcardCreate } from "@/lib/learningCacheSync";
 import type { QuickNoteRef } from "@/lib/quickNotesIpc";
 import { useNoteSession, unsaved } from "./noteSession";
 import { referenceMarkdown, selectedAnswer, type ReaderSource } from "./noteSources";
@@ -51,17 +57,25 @@ function AnswerSelection({ add }: { add: (ref: QuickNoteRef) => void }) {
     </button>, document.body);
 }
 
-export function ReaderQuickNotes({ reader, region, canCapture, addQuote }: {
+export function ReaderQuickNotes({ reader, region, canCapture, addQuote, sourceHash }: {
   reader: ReaderSource;
+  sourceHash?: string;
   region: RefObject<HTMLElement | null>;
   canCapture: boolean;
   addQuote: Ref<AddQuote>;
 }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
+  const zh = i18n.language.startsWith("zh");
+  const qc = useQueryClient();
   const session = useNoteSession(reader.materialId);
   const dirty = useStore(session.state, unsaved);
   const [message, setMessage] = useState("");
-  const [capture, setCapture] = useState<number>();
+  const [capture, setCapture] = useState<{ page: number; kind: "note" | "pin" }>();
+  const [pinned, setPinned] = useState<QuickNoteRef>();
+  const [focusRef, setFocusRef] = useState<{ id: string }>();
+  const [pinError, setPinError] = useState(false);
+  const pinLabel = pinned ? (zh ? "已钉住，关闭浮窗后可重新框选" : "Close the pinned image to select another")
+    : (zh ? "框选并钉住截图" : "Pin part of this page");
   const [unknownQuote, setUnknownQuote] = useState("");
   const [pageInput, setPageInput] = useState("");
   const defaultTitle = t("quickNotes.defaultTitle", { title: reader.title });
@@ -108,19 +122,45 @@ export function ReaderQuickNotes({ reader, region, canCapture, addQuote }: {
 
   const finish = useCallback((result?: QuickNoteRef, error?: boolean) => {
     setCapture(undefined);
+    if (capture?.kind === "pin") {
+      if (result) setPinned(result);
+      setPinError(!!error);
+      return;
+    }
     useQuickNoteWindow.getState().open();
     if (error) notify(t("quickNotes.captureError"));
     if (result) void insert(result);
-  }, [insert, notify, t]);
+  }, [capture, insert, notify, t]);
 
   useEffect(() => {
-    if (capture && capture !== reader.page) finish();
+    if (capture && capture.page !== reader.page) finish();
   }, [capture, reader.page, finish]);
 
   return <>
+    {(canCapture || pinned) && <Button type="button" size="sm" data-testid="reader-pin"
+      title={pinLabel} aria-label={pinLabel} aria-pressed={!!pinned || capture?.kind === "pin"}
+      variant={pinned || capture?.kind === "pin" ? "subtle" : "ghost"} disabled={!!capture || !!pinned}
+      className="shrink-0 gap-1 disabled:opacity-100"
+      onClick={() => { setPinError(false); setCapture({ page: reader.page, kind: "pin" }); }}>
+      <Pin /><span className="hidden @min-[760px]/reader:inline">{zh ? "钉图" : "Pin"}</span>
+    </Button>}
+    {sourceHash && <PageConnections session={session} page={reader.page} sourceHash={sourceHash} defaultTitle={defaultTitle}
+      openNote={id => { setFocusRef({ id }); useQuickNoteWindow.getState().open(); }} />}
     <QuickNoteToggle dirty={dirty} />
     <AnswerSelection add={insert} />
-    {capture && capture === reader.page && <PageCapture region={region} page={capture} finish={finish} />}
+    {pinError && <div role="alert" className="absolute right-2 top-full z-30 mt-2 rounded-lg border bg-background p-3 text-xs shadow-md">
+      {t("quickNotes.captureError")}
+      <button type="button" onClick={() => setPinError(false)} className="ml-2 text-primary-text">{zh ? "关闭" : "Close"}</button>
+    </div>}
+    {capture?.page === reader.page && <PageCapture region={region} page={capture.page} finish={finish} />}
+    {pinned && <PinnedFigure capture={pinned} onJump={() => reader.jump(pinned.pageStart!)} onClose={() => setPinned(undefined)}
+      onSave={sourceHash ? async (masks, answers = masks.map(() => "")) => {
+        await figureApi.save({
+          materialId: reader.materialId, source: { page: pinned.pageStart!, sourceHash },
+          crop: pinned.rect!, pngBase64: pinned.pngBase64!, masks, answers,
+        });
+        await invalidateAfterFlashcardCreate(qc);
+      } : undefined} />}
     <QuickNoteHost materialId={reader.materialId} onMinimize={() => void session.flush()}>
       <div className="flex h-full min-h-0 flex-col">
         {unknownQuote && <form className="flex items-center gap-1 p-2 text-xs" onSubmit={e => {
@@ -135,8 +175,9 @@ export function ReaderQuickNotes({ reader, region, canCapture, addQuote }: {
           <button type="button" onClick={() => setUnknownQuote("")}>{t("common.cancel")}</button>
         </form>}
         <QuickNoteEditor editorRef={editor} session={session} defaultTitle={defaultTitle} reader={reader} message={message}
+          focusRef={focusRef} onFocused={() => setFocusRef(undefined)}
           onReference={() => void insert({ id: crypto.randomUUID(), kind: "page", pageStart: reader.page, pageEnd: reader.page })}
-          onCapture={canCapture ? () => { setCapture(reader.page); useQuickNoteWindow.getState().minimize(); } : undefined} />
+          onCapture={canCapture && !capture ? () => { setCapture({ page: reader.page, kind: "note" }); useQuickNoteWindow.getState().minimize(); } : undefined} />
       </div>
     </QuickNoteHost>
   </>;

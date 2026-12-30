@@ -1,4 +1,4 @@
-import { useRef, useState } from "react";
+import { StrictMode, useRef, useState } from "react";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -12,9 +12,10 @@ import {
   type AgentSessionSnapshot,
   type AgentSessionStartInput,
 } from "@/lib/agentIpc";
-import type { KnowledgePointView, QuestionView } from "@/lib/ipc";
+import { api, type KnowledgePointView, type QuestionView } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 import { SpecializedAgentModal } from "./SpecializedAgentModal";
+import { TutorCoach } from "./TutorCoach";
 
 function makeSnapshot(
   overrides: Partial<AgentSessionSnapshot> = {},
@@ -68,6 +69,64 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
   afterEach(() => {
     clearMocks();
     vi.restoreAllMocks();
+  });
+
+  it("opens exactly once, freezes the model and target, and can start fresh after resuming", async () => {
+    const calls: AgentSessionStartInput[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "agent_session_start") {
+        calls.push((args as { input: AgentSessionStartInput }).input);
+        return makeSnapshot({ turnCount: calls.length === 1 ? 2 : 0 });
+      }
+    });
+    const coach = (id: string) => <StrictMode>
+      <TutorCoach agentId="socratic-coach" selectedText={id} scopeKind="material" scopeId={id}
+        model={{ providerId: "test", model: id }} onClose={vi.fn()} />
+    </StrictMode>;
+    const { rerender } = renderWithProviders(coach("before"));
+    const restart = await screen.findByTestId("agent-fresh-start");
+    rerender(coach("after"));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).toMatchObject({ selectedText: "before", modelId: "before", resumeExisting: true });
+    fireEvent.click(restart);
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]).toMatchObject({ selectedText: "before", modelId: "before", scopeId: "before" });
+    expect(calls[1].resumeExisting).toBeFalsy();
+    expect(screen.queryByTestId("agent-fresh-start")).toBeNull();
+  });
+
+  it("filters a plan through its graph before starting, and never widens an empty scope", async () => {
+    const calls: AgentSessionStartInput[] = [];
+    const graph = vi.fn(() => ({ nodes: [{ id: "p1", title: "Amplifier" }, { id: "p2", title: "Transistor" }] }));
+    mockIPC((cmd, args) => {
+      if (cmd === "knowledge_graph_get") {
+        expect(args).toMatchObject({ planId: "test-plan" });
+        return graph();
+      }
+      if (cmd === "agent_session_start") {
+        calls.push((args as { input: AgentSessionStartInput }).input);
+        return makeSnapshot();
+      }
+    });
+    const { unmount } = renderWithProviders(
+      <TutorCoach agentId="feynman-examiner" scopeKind="plan" scopeId="test-plan" onClose={vi.fn()} />,
+    );
+    await screen.findByText("Amplifier");
+    const search = screen.getByRole("searchbox");
+    fireEvent.change(search, { target: { value: "unknown" } });
+    expect(screen.queryByText("Amplifier")).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent("没有匹配");
+    fireEvent.change(search, { target: { value: "trans" } });
+    fireEvent.keyDown(search, { key: "Enter", isComposing: true });
+    expect(calls).toHaveLength(0);
+    fireEvent.keyDown(search, { key: "Enter" });
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]).toMatchObject({ scopeId: "test-plan", kpId: "p2", resumeExisting: true });
+    unmount();
+    renderWithProviders(<TutorCoach agentId="feynman-examiner" scopeKind="kp" scopeId={null} onClose={vi.fn()} />);
+    expect(await screen.findByText(/当前范围还没有知识点/)).toBeVisible();
+    expect(graph).toHaveBeenCalledTimes(1);
+    expect(calls).toHaveLength(1);
   });
 
   it("renders Socratic Coach 4-tier hint ladder, gates reveal until L3, and displays tool pills & completion debrief", async () => {
@@ -196,6 +255,12 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     expect(screen.getByTestId("socratic-hint-ladder")).toBeInTheDocument();
     const unlockBtn = screen.getByTestId("socratic-unlock-reveal-btn");
     expect(unlockBtn).toBeDisabled();
+    expect(unlockBtn).toHaveTextContent(/解锁这一步|Reveal This Step/);
+
+    const entry = screen.getByTestId("agent-modal-input");
+    fireEvent.change(entry, { target: { value: "求 $x_1^2$" } });
+    await waitFor(() => expect(entry.parentElement?.parentElement?.querySelector("msubsup")).not.toBeNull());
+    expect(entry).toHaveValue("求 $x_1^2$");
 
     // Send a learner reasoning turn -> backend returns L3 with canUnlockReveal=true
     fireEvent.change(screen.getByTestId("agent-modal-input"), {
@@ -209,10 +274,11 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
 
     expect(startInputs[0].epistemicMode).toBe("exploration");
     expect(sendInputs[0].epistemicMode).toBe("exploration");
-    // Click explicit "Unlock Final Answer" -> passes requestReveal=true -> completes with tool pills
+    // Explicitly unlock one blocked step and verify the recorded actions.
     fireEvent.click(screen.getByTestId("socratic-unlock-reveal-btn"));
     await waitFor(() => expect(sendInputs).toHaveLength(2));
     expect(sendInputs[1].requestReveal).toBe(true);
+    expect(sendInputs[1].content).not.toMatch(/最终解析|final explanation/i);
 
     expect(await screen.findByTestId("agent-completed-banner")).toBeInTheDocument();
     expect(screen.getByTestId("agent-tool-pill-log_scaffolding_session")).toBeInTheDocument();
@@ -243,6 +309,15 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     };
     const startCalls: AgentSessionStartInput[] = [];
 
+    vi.spyOn(api, "reviewGuideState").mockResolvedValue([]);
+    const hint = vi.spyOn(api, "reviewAttemptEvent")
+      .mockRejectedValueOnce(new Error("recording failed"))
+      .mockImplementation(async (req) => ({
+        questionId: q.id, cardKey: q.id, sessionId: req.sessionId, status: "started",
+        assisted: true, attemptId: null, score: null, source: null, feedback: null,
+        answerJson: null, answerKey: null, rubric: null,
+      }));
+
     mockIPC((cmd, args) => {
       if (cmd === "question_get") return q;
       if (cmd === "attempts_list") return [];
@@ -265,6 +340,13 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     fireEvent.change(textarea, { target: { value: "Maybe eigenvalues are real?" } });
 
     fireEvent.click(screen.getByTestId("quiz-socratic-hint-btn"));
+    expect(await screen.findByRole("alert")).toHaveTextContent("recording failed");
+    expect(screen.queryByTestId("specialized-agent-modal")).toBeNull();
+    expect(startCalls).toHaveLength(0);
+    expect(hint).toHaveBeenCalledWith(expect.objectContaining({ questionId: q.id, kind: "hint" }));
+
+    fireEvent.click(screen.getByTestId("quiz-socratic-hint-btn"));
+    expect(hint.mock.calls[1][0]).toEqual(hint.mock.calls[0][0]);
     expect(await screen.findByTestId("specialized-agent-modal")).toBeInTheDocument();
     await waitFor(() => expect(startCalls).toHaveLength(1));
     expect(startCalls[0].agentId).toBe("socratic-coach");
@@ -854,13 +936,152 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     );
   });
 
+  it("keeps keyboard focus in the coach and returns to the launcher on close", async () => {
+    mockIPC(cmd => cmd === "agent_session_start" ? makeSnapshot() : undefined);
+    const view = (open: boolean) => <>
+      <button data-testid="launcher">Coach</button>
+      <SpecializedAgentModal isOpen={open} onClose={vi.fn()} agentId="socratic-coach" kpId="kp_1" />
+    </>;
+    const { rerender } = renderWithProviders(view(false));
+    const launcher = screen.getByTestId("launcher");
+    launcher.focus();
+    rerender(view(true));
+    const field = await screen.findByTestId("agent-modal-input");
+    await waitFor(() => expect(field).toHaveFocus());
+    const first = screen.getByTestId("epistemic-mode-exploration");
+    fireEvent.keyDown(field, { key: "Tab" });
+    expect(first).toHaveFocus();
+    fireEvent.keyDown(first, { key: "Tab", shiftKey: true });
+    expect(field).toHaveFocus();
+    rerender(view(false));
+    expect(launcher).toHaveFocus();
+  });
+
+  it("stops a coach turn on Escape once, waits for acknowledgement and restores the draft", async () => {
+    const onClose = vi.fn();
+    const calls: string[] = [];
+    let requestId: string | undefined;
+    let interrupt!: (reason: unknown) => void;
+    mockIPC((cmd, args) => {
+      if (cmd === "agent_session_start") return makeSnapshot();
+      if (cmd === "agent_session_send") {
+        requestId = (args as { input: AgentSessionSendInput }).input.requestId;
+        return new Promise<AgentSessionSnapshot>((_, reject) => { interrupt = reject; });
+      }
+      if (cmd === "tutor_cancel") calls.push((args as { streamId: string }).streamId);
+    });
+    renderWithProviders(<SpecializedAgentModal isOpen onClose={onClose} agentId="socratic-coach" kpId="kp_1" />);
+    const input = await screen.findByTestId("agent-modal-input");
+    await waitFor(() => expect(input).toBeEnabled());
+    fireEvent.change(input, { target: { value: "I have a new idea." } });
+    fireEvent.keyDown(input, { key: "Enter" });
+    await screen.findByTestId("agent-modal-sending");
+    fireEvent.keyDown(window, { key: "Escape", isComposing: true });
+    expect(calls).toHaveLength(0);
+    fireEvent.keyDown(window, { key: "Escape" });
+    fireEvent.keyDown(window, { key: "Escape", repeat: true });
+    expect(calls).toEqual(["agent:" + requestId]);
+    expect(onClose).not.toHaveBeenCalled();
+    expect(input).toBeDisabled();
+    await act(async () => interrupt({ code: "cancelled", message: "request cancelled" }));
+    expect(input).toBeEnabled();
+    expect(input).toHaveValue("I have a new idea.");
+    expect(screen.getByTestId("agent-modal-stopped")).toBeVisible();
+    expect(screen.queryByRole("alert")).toBeNull();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops an opening with the button, retries on demand, and cancels on unmount", async () => {
+    const calls: string[] = [];
+    const starts: string[] = [];
+    let interrupt!: (reason: unknown) => void;
+    mockIPC((cmd, args) => {
+      if (cmd === "agent_session_start") {
+        starts.push((args as { input: AgentSessionStartInput }).input.requestId!);
+        return new Promise<AgentSessionSnapshot>((_, reject) => { interrupt = reject; });
+      }
+      if (cmd === "tutor_cancel") calls.push((args as { streamId: string }).streamId);
+    });
+    const { unmount } = renderWithProviders(
+      <SpecializedAgentModal isOpen onClose={vi.fn()} agentId="socratic-coach" kpId="kp_1" />,
+    );
+    await screen.findByTestId("agent-modal-loading");
+    fireEvent.click(screen.getByTestId("agent-modal-stop"));
+    expect(calls).toEqual(["agent:" + starts[0]]);
+    await act(async () => interrupt({ code: "cancelled", message: "opening cancelled" }));
+    expect(screen.getByTestId("agent-modal-stopped")).toBeVisible();
+    expect(starts).toHaveLength(1);
+    fireEvent.click(screen.getByTestId("agent-modal-retry"));
+    await waitFor(() => expect(starts).toHaveLength(2));
+    expect(starts[0]).not.toBe(starts[1]);
+    unmount();
+    expect(calls).toEqual(starts.map(id => "agent:" + id));
+    await act(async () => interrupt({ code: "cancelled", message: "closed" }));
+  });
+
+  it("shows only the requested opening when an older coach is still streaming", async () => {
+    let requestId: string | undefined;
+    let finish!: (snap: AgentSessionSnapshot) => void;
+    const onClose = vi.fn();
+    mockIPC((cmd, args) => {
+      if (cmd === "agent_session_start") {
+        requestId = (args as { input: AgentSessionStartInput }).input.requestId;
+        return new Promise<AgentSessionSnapshot>(resolve => { finish = resolve; });
+      }
+    });
+    renderWithProviders(<SpecializedAgentModal isOpen onClose={onClose} agentId="socratic-coach" kpId="kp_1" />);
+    await waitFor(() => expect(finish).toBeTypeOf("function"));
+    act(() => {
+      dispatchAgentStreamEvent({
+        requestId: "old-request", sessionId: "old-session", agentId: "socratic-coach",
+        event: { kind: "text_delta", turn: 1, delta: "Previous course" },
+      });
+      dispatchAgentStreamEvent({
+        requestId, sessionId: "sess_agent_1", agentId: "socratic-coach",
+        event: { kind: "text_delta", turn: 1, delta: "Current course" },
+      });
+    });
+    expect(screen.queryByText("Previous course")).toBeNull();
+    expect(screen.getByTestId("agent-live-text")).toHaveTextContent("Current course");
+    expect(requestId).toBeTruthy();
+    const history = screen.getByTestId("agent-modal-history");
+    Object.defineProperties(history, { scrollHeight: { value: 900 }, clientHeight: { value: 300 } });
+    history.scrollTop = 100;
+    fireEvent.scroll(history);
+    const emit = () => act(() => dispatchAgentStreamEvent({
+      requestId, sessionId: "sess_agent_1", agentId: "socratic-coach",
+      event: { kind: "text_delta", turn: 1, delta: "more" },
+    }));
+    emit();
+    expect(history.scrollTop).toBe(100);
+    const jump = { name: /回到最新消息|Jump to latest message/ };
+    fireEvent.click(screen.getByRole("button", jump));
+    expect(history.scrollTop).toBe(600);
+    expect(screen.queryByRole("button", jump)).toBeNull();
+    history.scrollTop = 200;
+    fireEvent.scroll(history);
+    history.scrollTop = 588;
+    fireEvent.scroll(history);
+    expect(screen.queryByRole("button", jump)).toBeNull();
+    emit();
+    expect(history.scrollTop).toBe(600);
+    await act(async () => finish(makeSnapshot()));
+    fireEvent.keyDown(screen.getByTestId("agent-modal-input"), { key: "Escape", isComposing: true });
+    expect(onClose).not.toHaveBeenCalled();
+    fireEvent.keyDown(screen.getByTestId("agent-modal-input"), { key: "Escape" });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
   it("streams live thinking trace, tool pills (running -> done/error), and text deltas filtered by sessionId", async () => {
     let resolveSend!: (snap: AgentSessionSnapshot) => void;
-    mockIPC((cmd) => {
+    let requestId: string | undefined;
+    mockIPC((cmd, args) => {
       if (cmd === "agent_session_start") {
         return makeSnapshot();
       }
       if (cmd === "agent_session_send") {
+        requestId = (args as { input: AgentSessionSendInput }).input.requestId;
         return new Promise<AgentSessionSnapshot>((res) => {
           resolveSend = res;
         });
@@ -880,6 +1101,11 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     // Unrelated sessionId and taskId-only events must be ignored!
     act(() => {
       dispatchAgentStreamEvent({
+        requestId: "previous-turn", sessionId: "sess_agent_1", agentId: "socratic-coach",
+        event: { kind: "text_delta", turn: 1, delta: "LEAKED_PREVIOUS_TURN" },
+      });
+      dispatchAgentStreamEvent({
+        requestId,
         sessionId: "other_session",
         agentId: "socratic-coach",
         event: { kind: "text_delta", turn: 1, delta: "LEAKED_OTHER_SESSION" },
@@ -895,16 +1121,19 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     // Matching sessionId streams turn, reasoning, tool start -> finish, and text deltas
     act(() => {
       dispatchAgentStreamEvent({
+        requestId,
         sessionId: "sess_agent_1",
         agentId: "socratic-coach",
         event: { kind: "turn_started", turn: 1 },
       });
       dispatchAgentStreamEvent({
+        requestId,
         sessionId: "sess_agent_1",
         agentId: "socratic-coach",
         event: { kind: "reasoning_delta", turn: 1, delta: "Checking prereq mastery first." },
       });
       dispatchAgentStreamEvent({
+        requestId,
         sessionId: "sess_agent_1",
         agentId: "socratic-coach",
         event: {
@@ -919,6 +1148,8 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
 
     expect(await screen.findByTestId("agent-live-stream")).toBeInTheDocument();
     expect(screen.getByTestId("agent-live-tool-call_kp")).toHaveAttribute("data-status", "running");
+    expect(screen.getByTestId("agent-live-tool-call_kp")).toHaveTextContent(/查看前置知识与掌握度|Checking prerequisites and mastery/);
+    expect(screen.getByTestId("agent-live-tool-call_kp")).toHaveAttribute("title", "get_kp_mastery_and_prereqs");
 
     // Collapsible thinking trace expands on click
     expect(screen.queryByTestId("agent-live-thinking-content")).not.toBeInTheDocument();
@@ -930,6 +1161,7 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
     // Tool finishes and live text deltas stream into bubble
     act(() => {
       dispatchAgentStreamEvent({
+        requestId,
         sessionId: "sess_agent_1",
         agentId: "socratic-coach",
         event: {
@@ -943,16 +1175,19 @@ describe("SpecializedAgentModal & Learning Agent Contextual Triggers", () => {
         },
       });
       dispatchAgentStreamEvent({
+        requestId,
         sessionId: "sess_agent_1",
         agentId: "socratic-coach",
         event: { kind: "turn_started", turn: 2 },
       });
       dispatchAgentStreamEvent({
+        requestId,
         sessionId: "sess_agent_1",
         agentId: "socratic-coach",
         event: { kind: "text_delta", turn: 2, delta: "很好！试想 " },
       });
       dispatchAgentStreamEvent({
+        requestId,
         sessionId: "sess_agent_1",
         agentId: "socratic-coach",
         event: { kind: "text_delta", turn: 2, delta: "如果 v = 0 会发生什么？" },

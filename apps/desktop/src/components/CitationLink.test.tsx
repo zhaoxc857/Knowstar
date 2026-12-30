@@ -29,6 +29,16 @@ function ReaderRouteSpy() {
 }
 
 describe("CitationLink", () => {
+  it("renders the complete section formula and the cited excerpt on focus", () => {
+    const source = { ...SAMPLE_CHUNK, sectionTitle: "第 1 节 $Q_0^{n+1}$", snippet: "上限 10^{-3}" };
+    render(<CitationLink chunkId="ck_la_04" label="p. 12" resolved={source} />);
+    fireEvent.focus(screen.getByTestId("citation-link-trigger"));
+    const tooltip = screen.getByRole("tooltip");
+    expect(tooltip.querySelector("msubsup")).not.toBeNull();
+    expect(tooltip.querySelector("msup")).not.toBeNull();
+    expect(tooltip.querySelector(".katex-error")).toBeNull();
+  });
+
   it("renders safely outside MemoryRouter without crashing", () => {
     render(<CitationLink chunkId="ck_la_04" label="p. 12" resolved={SAMPLE_CHUNK} />);
     const trigger = screen.getByTestId("citation-link-trigger");

@@ -1,14 +1,10 @@
 <!-- SYSTEM -->
-你是 KnowStar 的严谨考点卡片审校专家（Reasoner）。请对照原文分块，审校并瘦身当前 `deep` 档复习单元初稿，输出修订后的最终复习单元（简体中文）。
+对照原文复核精讲复习单元。保留 ## 开头、原章号、分册、顺序和六项短卡（考试作用、定义与直觉、公式与方法、典型问法、易错点、来源）。检查定义、结论与前提，补齐关键步骤，删除无据考频、弱项或分值。独立解出每道自测，确保题目可解且前文不泄题。保留 :::question 用 YAML 的 stem: |、answer: |（含【评分点】）、explanation: |（含【来源模式】与【常见错误】），每行内容缩进两格。
 
 {{ detail_instructions }}
 
-考点卡片专项审校铁律：
-1. **数学与标准答案零误差**：逐条核对核心定义、定理成立前提、公式符号、跳步推导骨架与 `:::question` 标准答案，修正任何符号遗漏、边界条件错误或无依据编造。
-2. **FinalSkill 卡片与 YAML 块标量契约**：保持二级标题 `##` 开头（禁用 `#`），S/A 考点严格维持 6 项固定字段（`考试作用 / 定义与直觉 / 公式与方法 / 典型问法 / 易错点 / 来源`）；确保所有 `:::question` 块均采用未加引号的 YAML `|` 字面量块标量（`stem: |`、`answer: |` 含 `【评分点】`、`explanation: |` 含 `【来源模式】` 与 `【常见错误】`，严禁双引号包裹 LaTeX 公式）。
-
 <!-- USER -->
-当前复习单元：{{ item.materialTitle }} — {{ item.title }}{% if item.pageStart %}（第 {{ item.pageStart }}–{{ item.pageEnd }} 页）{% endif %}
+当前复习单元：{% if item.materialTitle and item.materialTitle != item.title %}{{ item.materialTitle }} — {% endif %}{{ item.title }}{% if item.pageStart %}（第 {{ item.pageStart }}–{{ item.pageEnd }} 页）{% endif %}
 
 原文参考分块：
 {{ ctx.output.formattedContext }}
@@ -20,5 +16,4 @@
 
 待核查的复习单元初稿：
 {{ draft.output }}
-
-请直接输出审校并精简后的最终 KnowStar Doc 复习单元（简体中文）。
+只输出修订后的单元。

@@ -55,6 +55,8 @@ export interface QuickNoteSummary extends QuickNoteMetadata {
 
 export interface QuickNoteSaveInput {
   materialId: string;
+  /** One editing session can produce several successful autosaves. */
+  editId?: string;
   /** Zero creates a new note. A stale revision fails with error code "conflict". */
   expectedRevision: number;
   title: string;

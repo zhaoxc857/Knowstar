@@ -1,16 +1,22 @@
 from __future__ import annotations
 
-from collections import OrderedDict
 import copy
 import gc
 import hashlib
+import itertools
+import json
 import logging
 import re
 import threading
+import unicodedata
+from collections import Counter, OrderedDict
 from pathlib import Path
 from typing import Any
 
 from ks_sidecar.memory import touch_activity, trim_process_memory
+from ks_sidecar.pdf_clock_table import ClockTable, clock_tables
+from ks_sidecar.pdf_math import math_layout, normalize_table_symbols
+from ks_sidecar.pdf_overprint import restore_overprinted_bits
 from ks_sidecar.rpc import ProgressFn, RpcException
 
 logger = logging.getLogger(__name__)
@@ -280,9 +286,11 @@ def _is_garbled_pdf_text(raw_text: str, cleaned_text: str) -> bool:
     ext_latin = sum(1 for ch in cleaned_non_ws if 0x00A1 <= ord(ch) <= 0x00FF)
     ext_clusters = _EXT_LATIN_MOJIBAKE_CLUSTER_RE.findall(cleaned_non_ws)
     cjk_count = sum(1 for ch in cleaned_non_ws if "\u4e00" <= ch <= "\u9fff")
-    if ext_latin >= 8 and (ext_latin / len(cleaned_non_ws)) >= 0.15:
-        if len(ext_clusters) >= 3 or (cjk_count == 0 and sum(len(c) for c in ext_clusters) >= 6):
-            return True
+    if (
+        ext_latin >= 8 and (ext_latin / len(cleaned_non_ws)) >= 0.15
+        and (len(ext_clusters) >= 3 or (cjk_count == 0 and sum(len(c) for c in ext_clusters) >= 6))
+    ):
+        return True
 
     # CID / custom symbol font remapping where almost every glyph becomes raw punctuation/symbols.
     if len(cleaned_non_ws) >= 30:
@@ -425,7 +433,17 @@ def _order_pdf_blocks_two_column_aware(
     return ordered
 
 
-def _extract_pdf_page_markdown_from_dict(text_dict: dict[str, Any]) -> tuple[str, str]:
+def _extract_pdf_page_markdown_from_dict(
+    text_dict: dict[str, Any], page: Any = None, *, tables: list[ClockTable] | None = None
+) -> tuple[str, str]:
+    layout = math_layout(text_dict.get("blocks", ()), page)
+    if tables is not None:
+        try:
+            tables.extend(clock_tables(page, text_dict))
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Using original timing-table text: %s", exc)
+        # Only suppress spans emitted in a complete table block below.
+        layout.update((token, "") for t in tables for token in t.spans)
     page_w = float(text_dict.get("width") or 0.0)
     parsed_blocks: list[tuple[tuple[float, float, float, float], list[tuple[float, float, float, float, float, str]]]] = []
     all_sizes: list[float] = []
@@ -444,7 +462,7 @@ def _extract_pdf_page_markdown_from_dict(text_dict: dict[str, Any]) -> tuple[str
             parts: list[str] = []
             sizes: list[float] = []
             for span in line.get("spans", []):
-                t = _clean_pdf_span_text(str(span.get("text", "")))
+                t = _clean_pdf_span_text(str(layout.get(id(span), span.get("text", ""))))
                 if t:
                     sz = float(span.get("size", 0.0))
                     parts.append(t)
@@ -503,6 +521,8 @@ def _extract_pdf_page_markdown_from_dict(text_dict: dict[str, Any]) -> tuple[str
             if (
                 median_size > 0
                 and sz >= median_size * 1.25
+                and r"\frac{" not in txt
+                and not re.match(r"^(?:[A-Za-zΑ-ω][′']?(?:_\{[^}]+\})?(?:\([A-Za-z, ]+\))?)?\s*=", txt)
                 and 2 <= len(txt) <= 100
                 and not txt.startswith("#")
             ):
@@ -519,12 +539,12 @@ def _extract_pdf_page_markdown_from_dict(text_dict: dict[str, Any]) -> tuple[str
 
 
 def _extract_pdf_page_markdown(doc: Any, page_idx: int) -> str:
-    import pymupdf  # noqa: PLC0415
+    import pymupdf
 
     page = doc[page_idx]
     try:
         text_dict = page.get_text("dict", flags=_pdf_dict_flags(pymupdf))
-        joined_md, _ = _extract_pdf_page_markdown_from_dict(text_dict)
+        joined_md, _ = _extract_pdf_page_markdown_from_dict(text_dict, page)
         if joined_md:
             return joined_md
     except Exception as exc:  # noqa: BLE001
@@ -705,9 +725,7 @@ def _is_valid_academic_table(rows: list[list[str]]) -> bool:
     if len(non_empty_lengths) / max(1, total_slots) < 0.45:
         return False
     avg_len = sum(non_empty_lengths) / len(non_empty_lengths)
-    if avg_len > 80.0:
-        return False
-    return True
+    return avg_len <= 80.0
 
 
 def _bboxes_overlap_substantially(
@@ -726,26 +744,264 @@ def _bboxes_overlap_substantially(
     return inter / min(area_a, area_b) >= 0.45
 
 
-def _extract_pdf_page_tables(page: Any, page_num: int) -> list[dict[str, Any]]:
-    import pymupdf  # noqa: PLC0415
+def _cell_symbols(value: str) -> Counter[str]:
+    # Formula layout may reorder the text runs and add TeX decoration.
+    # A clipped bounding box can also contain the next cell's first digit.
+    text = unicodedata.normalize("NFKC", value.replace(r"\overline", ""))
+    return Counter(c for c in text if c.isalnum() and c not in "Τഥ")
 
+
+def _restore_table_labels(page: Any, table: Any, rows: list[list[str]], blocks: list[dict[str, Any]]) -> None:
+    """Restore precisely the same label in the table as in the native page text."""
+    layout = math_layout(blocks, page)
+    labels: dict[str, list[tuple[float, float, str]]] = {}
+    for block in blocks:
+        for line in block.get("lines", []):
+            for span in line.get("spans", []):
+                label = layout.get(id(span), "")
+                if not ("_{" in label or r"\overline{" in label):
+                    continue
+                bare = label.removeprefix(r"\overline{").removesuffix("}") if label.startswith(r"\overline{") else label
+                if not re.fullmatch(r"\d{0,2}[a-zA-Z]{1,5}(?:_\{[a-zA-Z0-9]{1,4}\})?", bare):
+                    continue
+                key = re.sub(r"[_{}]", "", bare)
+                x, y = span["origin"]
+                labels.setdefault(key, []).append((x, y, label))
+    if not labels:
+        return
+    for row, band in zip(rows, table.rows):
+        for j, (text, cell) in enumerate(zip(row, band.cells)):
+            if cell is None:
+                continue
+            x0, y0, x1, y1 = cell
+            candidates = [
+                label for x, y, label in labels.get("".join(text.split()), [])
+                if x0 <= x < x1 and y0 <= y < y1
+            ]
+            if len(candidates) == 1:
+                row[j] = candidates[0]
+
+
+def _native_table_rows(page: Any, table: Any) -> list[list[str]]:
+    """Recover broken Cambria Math accents and slashes using the page renderer."""
+    import pymupdf
+
+    rows = [[str(cell or "").strip() for cell in (row or [])] for row in (table.extract() or [])]
+    try:
+        restore_overprinted_bits(page, table, rows)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Keeping original table bits without paint evidence: %s", exc)
+    budget = 64
+    unresolved = False
+    math_table = any("ഥ" in c or "Τ" in c for r in rows for c in r)
+    geometry = None
+    for i, row in enumerate(rows):
+        for j, original in enumerate(row):
+            if not budget or not math_table:
+                break
+            accent = "ഥ" in original or "Τ" in original
+            if not accent and not any("\U0001d400" <= c <= "\U0001d7ff" for c in original):
+                continue
+            budget -= 1
+            try:
+                if geometry is None:
+                    geometry = getattr(table, "rows", None) or []
+                rect = geometry[i].cells[j] if i < len(geometry) else None
+                if not rect:
+                    continue
+                raw = page.get_text("dict", flags=_pdf_dict_flags(pymupdf), clip=rect)
+                if not any(
+                    span.get("font") == "CambriaMath"
+                    and (not accent or "ഥ" in span.get("text", "") or "Τ" in span.get("text", ""))
+                    for block in raw.get("blocks", ())
+                    for line in block.get("lines", ())
+                    for span in line.get("spans", ())
+                ):
+                    continue
+                if original == "ഥ":
+                    # A detached overbar in its own row is a drawing fragment.
+                    return []
+                _, repaired = _extract_pdf_page_markdown_from_dict(raw, page)
+                if not repaired or "ഥ" in repaired or "Τ" in repaired:
+                    continue
+                if "ഥ" in original and r"\overline{" not in repaired:
+                    continue
+                if "Τ" in original and "/" not in repaired:
+                    continue
+                if not accent and not any(s in repaired for s in (r"\overline{", "^{", "_{")):
+                    continue
+                if _cell_symbols(original) != _cell_symbols(repaired):
+                    unresolved |= accent
+                    continue
+                # Preserve synchronized row bands in booktabs tables.
+                lines = original.splitlines()
+                bands = repaired.split("\n\n")
+                if len(lines) == 1:
+                    row[j] = " ".join(repaired.split())
+                elif len(bands) == len(lines):
+                    row[j] = "\n".join(" ".join(part.split()) for part in bands)
+                elif accent:
+                    row[j] = repaired
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Using original table cell (%d, %d): %s", i, j, exc)
+    if unresolved and len(rows) >= 2 and not _is_valid_academic_table(rows):
+        # A sparse overlay on prose or a drawing can straddle glyphs in
+        # other cells. Its text remains available in the page extraction.
+        return []
+    rows = [r for r in rows if r]
+    blocks: list[dict[str, Any]] = []
+    have_labels = hasattr(table, "rows") and any(
+        re.fullmatch(r"(?:\d{1,2}\s*[A-Za-z]{1,5}(?:\s*\d{1,3})?|[A-Za-z]{1,5}\s+[A-Za-z0-9]{1,4})", c)
+        for row in rows for c in row
+    )
+    if have_labels or any(re.search("[\ue000-\uf8ffሻ]", cell) for row in rows for cell in row):
+        try:
+            data = page.get_text("dict", flags=_pdf_dict_flags(pymupdf))
+            blocks = data.get("blocks", [])
+            if have_labels:
+                _restore_table_labels(page, table, rows, blocks)
+        except (RuntimeError, ValueError, TypeError, AttributeError, OSError, LookupError, ArithmeticError) as exc:
+            logger.debug("Table font data unavailable: %s", exc)
+    return normalize_table_symbols(rows, blocks)
+
+
+def _restore_gray_axes(page: Any, table: Any, rows: list[list[str]]) -> list[list[str]]:
+    """Use the actual external labels of a bit grid, including rotated Gray codes."""
+    if len(rows) not in (2, 4) or len(rows[0]) != 4:
+        return rows
+    if not all(len(r) == 4 and all(v in ("0", "1", "x", "X", "×") for v in r) for r in rows):
+        return rows
+    import pymupdf
+
+    x, y, end, bottom = table.bbox
+    width = (end - x) / 4
+    height = (bottom - y) / len(rows)
+    if min(width, height) < 4:
+        return rows
+    around = pymupdf.Rect(x - 1.2 * width, y - height, end, bottom)
+    words = page.get_text("words", clip=around)
+
+    def labels(n: int, horizontal: bool) -> list[str]:
+        result = []
+        bits = 2 if n == 4 else 1
+        for i in range(n):
+            cx = x + width * (i + 0.5 if horizontal else -0.55)
+            cy = y + height * (-0.42 if horizontal else i + 0.5)
+            found = {
+                text for a, b, c, d, text, *_ in words
+                if abs((a + c) / 2 - cx) <= 0.34 * width
+                and abs((b + d) / 2 - cy) <= 0.34 * height
+                and len(text) == bits and not text.strip("01")
+            }
+            if len(found) != 1:
+                return []
+            result.append(found.pop())
+        if len(set(result)) != n or any(
+            (int(a, 2) ^ int(b, 2)).bit_count() != 1 for a, b in itertools.pairwise(result)
+        ):
+            return []
+        return result
+
+    columns = labels(4, True)
+    side = labels(len(rows), False)
+    if not columns or not side:
+        return rows
+    caption = ""
+    clip = pymupdf.Rect(x, bottom, end, bottom + height)
+    data = page.get_text("dict", flags=_pdf_dict_flags(pymupdf), clip=clip)
+    _, text = _extract_pdf_page_markdown_from_dict(data, page)
+    names = set(text.split())
+    if len(names) == 1 and re.fullmatch(r"[A-Z]_\{\d+\}\^\{[a-z](?:[+\-−]\d+)?\}", text.split()[0]):
+        caption = text.split()[0]
+    return [[caption, *columns], *[[label, *row] for label, row in zip(side, rows, strict=True)]]
+
+
+def _complete_binary_table(
+    page: Any, clip: Any, table: Any, rows: list[list[str]]
+) -> tuple[Any, list[list[str]]]:
+    """Recover ruled rows cut off by the extent of text-based column guides."""
+    import pymupdf
+
+    if not 3 <= len(rows) <= 256 or not 3 <= len(rows[0]) <= 32:
+        return table, rows
+    if not all(v in {"0", "1", "X", "x"} for row in rows for v in row):
+        return table, rows
+    cells = table.rows[0].cells
+    if len(cells) != len(rows[0]) or not all(cells):
+        return table, rows
+
+    # Text guides sit on the left edge of each bit, with the final guide at
+    # the last bit's right edge. A wider label can cross these boundaries.
+    half = (cells[-1][2] - cells[-1][0]) / 2
+    centers = [cell[0] + half for cell in cells]
+    if half <= 0 or any(b - a <= 2 * half for a, b in itertools.pairwise(centers)):
+        return table, rows
+    _, top, _, bottom = table.bbox
+    step = (bottom - top) / len(rows)
+    bounds = pymupdf.Rect(
+        clip.x0, max(clip.y0, top - 2.2 * step),
+        clip.x1, min(clip.y1, bottom + 1.2 * step),
+    )
+    # Stay inside the horizontal rules; the candidate clip includes padding.
+    guides = [bounds.x0 + 6]
+    guides.extend((a + b) / 2 for a, b in itertools.pairwise(centers))
+    guides.append(bounds.x1 - 6)
+    finder = page.find_tables(
+        clip=bounds, horizontal_strategy="lines", vertical_strategy="explicit",
+        vertical_lines=guides,
+    )
+    for candidate in finder.tables:
+        if candidate.col_count != len(cells) or not 1 <= candidate.row_count - len(rows) <= 3:
+            continue
+        recovered = _native_table_rows(page, candidate)
+        if len(recovered) != candidate.row_count:
+            continue
+        labels, body = recovered[0], recovered[1:]
+        if not all(re.fullmatch(r"[A-Za-z]{1,12}(?:_\{[A-Za-z0-9]+\})?", v) for v in labels):
+            continue
+        if not all(v in {"0", "1", "X", "x"} for row in body for v in row):
+            continue
+        # Require every original cell in order. At most one new data row
+        # may appear at either end. Never infer values from a pattern.
+        if any(
+            body[start:start + len(rows)] == rows
+            and len(body) - start - len(rows) in (0, 1)
+            for start in (0, 1)
+        ):
+            return candidate, recovered
+    return table, rows
+
+
+def _extract_pdf_page_tables(
+    page: Any, page_num: int, recovered: list[ClockTable] | None = None
+) -> list[dict[str, Any]]:
+    import pymupdf
+
+    blocks = [
+        _make_block(
+            "table", page_num, text=_rows_to_markdown_table(t.rows),
+            bbox=list(t.bbox), source="native",
+        )
+        for t in recovered or ()
+    ]
+    seen_bboxes = [list(t.bbox) for t in recovered or ()]
     has_grid, booktabs_rects = _inspect_pdf_table_candidates(page)
     if not has_grid and not booktabs_rects:
-        return []
-
-    blocks: list[dict[str, Any]] = []
-    seen_bboxes: list[list[float]] = []
+        return blocks
 
     if has_grid:
         try:
             finder = page.find_tables(strategy="lines_strict")
             tables = getattr(finder, "tables", None) or []
             for tbl in tables:
-                raw_rows = tbl.extract() or []
-                clean_rows = [
-                    [str(cell or "").strip() for cell in row] for row in raw_rows if row
-                ]
+                if any(_bboxes_overlap_substantially(tbl.bbox, t.bbox) for t in recovered or ()):
+                    continue
+                clean_rows = _native_table_rows(page, tbl)
                 clean_rows = [r for r in clean_rows if any(r)]
+                try:
+                    clean_rows = _restore_gray_axes(page, tbl, clean_rows)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Keeping original grid on page %d: %s", page_num, exc)
                 md_tbl = _rows_to_markdown_table(clean_rows)
                 if md_tbl and len(clean_rows) >= 2:
                     bbox = (
@@ -781,10 +1037,11 @@ def _extract_pdf_page_tables(page: Any, page_num: int) -> list[dict[str, Any]]:
                 tables = getattr(finder, "tables", None) or []
 
             for tbl in tables:
-                raw_rows = tbl.extract() or []
-                clean_rows = [
-                    [str(cell or "").strip() for cell in row] for row in raw_rows if row
-                ]
+                clean_rows = _native_table_rows(page, tbl)
+                try:
+                    tbl, clean_rows = _complete_binary_table(page, clip_rect, tbl, clean_rows)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Keeping original PDF table on page %d: %s", page_num, exc)
                 unrolled = _unroll_multiline_table_rows(clean_rows)
                 unrolled = [r for r in unrolled if any(r)]
                 if not _is_valid_academic_table(unrolled):
@@ -826,9 +1083,7 @@ def _is_valid_heading_candidate(text: str) -> bool:
         return False
     if cleaned.startswith(("•", "·", "-", "—", "*", "设 ", "若 ", "由 ", "则 ", "因为", "所以", "即 ")):
         return False
-    if _HEADING_NOISE_RE.match(cleaned):
-        return False
-    return True
+    return not _HEADING_NOISE_RE.match(cleaned)
 
 
 def _infer_pdf_heading_on_page(
@@ -841,7 +1096,7 @@ def _infer_pdf_heading_on_page(
     try:
         page_h = max(1.0, float(page.rect.height))
         if text_dict is None:
-            import pymupdf  # noqa: PLC0415
+            import pymupdf
 
             text_dict = page.get_text("dict", flags=_pdf_dict_flags(pymupdf))
         raw_lines: list[tuple[float, float, float, str]] = []
@@ -920,7 +1175,7 @@ def _infer_pdf_heading_on_page(
                 if sz >= median_size * 1.18 and _is_valid_heading_candidate(txt):
                     return txt
     except Exception:  # noqa: BLE001
-        pass
+        logger.debug("Native heading unavailable, checking other page text")
 
     if ocr_text:
         for raw_ln in ocr_text.splitlines():
@@ -937,8 +1192,8 @@ def _is_decorative_pdf_image(img_bytes: bytes, width: int, height: int) -> bool:
         return True
     if len(img_bytes) < 2048:
         try:
-            import numpy as np  # noqa: PLC0415
-            import pymupdf  # noqa: PLC0415
+            import numpy as np
+            import pymupdf
 
             pix = pymupdf.Pixmap(img_bytes)
             base_pix = pymupdf.Pixmap(pix, 0) if pix.alpha else pix
@@ -966,16 +1221,54 @@ def _has_safe_raster_magic(data: bytes) -> bool:
         return True
     if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return True
-    if data.startswith(b"BM"):
-        return True
-    return False
+    return data.startswith(b"BM")
 
 
 def _pixmap_to_rgb_no_alpha(pymupdf_mod: Any, pix: Any) -> Any:
-    no_alpha = pymupdf_mod.Pixmap(pix, 0) if pix.alpha else pix
-    if no_alpha.n != 3:
-        return pymupdf_mod.Pixmap(pymupdf_mod.csRGB, no_alpha)
-    return no_alpha
+    if pix.n - pix.alpha != 3:
+        pix = pymupdf_mod.Pixmap(pymupdf_mod.csRGB, pix)
+    if not pix.alpha:
+        return pix
+    # PyMuPDF stores premultiplied colors. Dropping the alpha byte turns
+    # the transparent background of a wiring diagram black.
+    import numpy as np
+
+    rgba = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(-1, 4)
+    rgb = rgba[:, :3] + (255 - rgba[:, 3:])
+    return pymupdf_mod.Pixmap(pymupdf_mod.csRGB, pix.width, pix.height, rgb.tobytes(), False)
+
+
+def _pdf_figure(doc: Any, raw: dict[str, Any], *, preview: bool = False) -> tuple[bytes, str]:
+    """Reassemble a PDF image and its soft mask before preview filtering."""
+    data, ext = raw["image"], str(raw["ext"]).lower()
+    mask = raw.get("smask")
+    if not mask:
+        return data, ext
+    import pymupdf
+
+    # Some slide generators use a 2x2 color swatch with a 180 MP soft mask.
+    # Check the *separate* plane before decoding it, not just the tiny swatch.
+    mw, mh = (int(doc.xref_get_key(mask, key)[1]) for key in ("Width", "Height"))
+    w, h = raw["width"], raw["height"]
+    if min(mw, mh, w, h) < 1 or max(mw, mh, w, h) > 32768 or max(mw * mh, w * h) > 16_000_000:
+        raise ValueError("Oversized PDF mask")
+    color = pymupdf.Pixmap(data)
+    if color.alpha:
+        color = pymupdf.Pixmap(color, 0)
+    if color.n not in (1, 3):
+        color = pymupdf.Pixmap(pymupdf.csRGB, color)
+    alpha = pymupdf.Pixmap(doc, mask)
+    if alpha.n != 1 or alpha.alpha:
+        raise ValueError("Invalid PDF mask")
+    if (w, h) != (mw, mh):
+        if mw * mh > w * h:
+            color = pymupdf.Pixmap(color, mw, mh)
+        else:
+            alpha = pymupdf.Pixmap(alpha, w, h)
+    merged = pymupdf.Pixmap(color, alpha)
+    if preview:
+        merged = _pixmap_to_rgb_no_alpha(pymupdf, merged)
+    return merged.tobytes("png"), "png"
 
 
 def _sanitize_extracted_image(
@@ -997,7 +1290,7 @@ def _sanitize_extracted_image(
             return out_bytes, out_ext
 
     try:
-        import pymupdf  # noqa: PLC0415
+        import pymupdf
 
         pix = pymupdf.Pixmap(img_bytes)
         if pix.width <= 0 or pix.height <= 0 or (pix.width * pix.height) > 36_000_000:
@@ -1023,7 +1316,7 @@ def _maybe_downscale_image_bytes(
     if len(img_bytes) < 120_000:
         return img_bytes, ext
     try:
-        import pymupdf  # noqa: PLC0415
+        import pymupdf
 
         pix = pymupdf.Pixmap(img_bytes)
         if pix.width <= 0 or pix.height <= 0:
@@ -1042,7 +1335,7 @@ def _maybe_downscale_image_bytes(
         if len(resized) < len(img_bytes) or max(pix.width, pix.height) > max_dim:
             return resized, "jpg"
     except Exception:  # noqa: BLE001
-        pass
+        logger.debug("Preview resizing unavailable, retaining original bitmap")
     return img_bytes, ext
 
 
@@ -1115,6 +1408,330 @@ def _render_ocr_staging_pixmap(pymupdf_mod: Any, page: Any) -> Any:
     return page.get_pixmap(dpi=150, colorspace=pymupdf_mod.csRGB, alpha=False)
 
 
+def handle_review_page(params: dict[str, Any]) -> dict[str, Any]:
+    """Return exactly one opt-in vision input, never the source document or a path."""
+    import base64
+
+    import pymupdf
+
+    try:
+        if params.get("renderer") != "pdf-page-v1":
+            raise ValueError
+        path = Path(params["path"])
+        page, pages = params["page"], params["pages"]
+        if type(page) is not int or type(pages) is not int or not 1 <= page <= pages:
+            raise ValueError
+        if not path.is_absolute() or path.suffix.lower() != ".pdf" or path.is_symlink():
+            raise ValueError
+        # Validate and parse the very same buffer, even if the file changes on disk.
+        limit = 512 * 1024 * 1024
+        size = path.stat().st_size
+        if not path.is_file() or not 0 < size <= limit:
+            raise ValueError
+        # Do not allocate a 512 MiB buffer for each slide. Reading one extra
+        # byte still rejects a file that grew between the stat and the read.
+        with path.open("rb") as f:
+            data = f.read(size + 1)
+        digest = hashlib.sha256(data).hexdigest()
+        if len(data) != size or digest != params["sha256"]:
+            raise ValueError
+        with pymupdf.open(stream=data, filetype="pdf") as doc:
+            if doc.needs_pass or doc.page_count != pages:
+                raise ValueError
+            pix = _render_ocr_staging_pixmap(pymupdf, doc[page - 1])
+            if not 0 < min(pix.width, pix.height) <= max(pix.width, pix.height) <= MAX_STAGED_OCR_DIM:
+                raise ValueError
+            image = pix.tobytes("png")
+        return {"page": page, "sha256": digest, "png": base64.b64encode(image).decode("ascii")}
+    except Exception as exc:
+        retryable = isinstance(exc, (OSError, RuntimeError, MemoryError)) and not isinstance(
+            exc, (FileNotFoundError, PermissionError, pymupdf.FileDataError)
+        )
+        code = "sidecar_unavailable" if retryable else "parse_failed"
+        raise RpcException(
+            -32002, "Cannot render the selected PDF page", {"error_code": code}
+        ) from exc
+
+
+def _bitmap_ext(data: bytes) -> str | None:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "gif"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "webp"
+    if data.startswith(b"BM"):
+        return "bmp"
+    return None
+
+
+def _running_band(rect: Any, bbox: Any) -> bool:
+    """A narrow banner or rule along a page edge, outside the slide body."""
+    if not bbox or rect.width <= 0 or rect.height <= 0:
+        return False
+    x0, y0, x1, y1 = bbox
+    return (
+        (y1 <= 0.08 * rect.height or y0 >= 0.92 * rect.height)
+        and y1 - y0 <= 0.07 * rect.height
+        and (x1 - x0 >= 0.55 * rect.width or y1 - y0 <= 0.005 * rect.height)
+    )
+
+
+def _has_body_drawing(page: Any) -> bool:
+    rect = page.rect
+    for op in page.get_cdrawings():
+        bbox = op.get("rect")
+        if _running_band(rect, bbox):
+            continue
+        items = op.get("items", [])
+        if bbox and len(items) == 1 and items[0][0] == "re":
+            # Single slide background or outer frame. Keep all component
+            # shapes, lines and bars inside the body, including logic negation.
+            x0, y0, x1, y1 = bbox
+            if x1 - x0 > 0.85 * rect.width and y1 - y0 > 0.60 * rect.height:
+                continue
+        return True
+    return False
+
+
+def _inline_pdf_blocks(page: Any, occurrences: list[dict[str, Any]]) -> dict[int, dict[str, Any]]:
+    """Extract a bounded image dictionary only for pages that need it."""
+    if not any(not i.get("xref") and not _running_band(page.rect, i.get("bbox")) for i in occurrences):
+        return {}
+    import pymupdf
+
+    try:
+        # A dict includes all images on the page, not just the inline one.
+        # An unrelated soft mask may be far larger than its color swatch.
+        budget = 16_000_000
+        for info in occurrences:
+            w, h = info["width"], info["height"]
+            if min(w, h) < 1 or max(w, h) > 32768:
+                return {}
+            budget -= w * h
+        for info in page.get_images():
+            mask = info[1]
+            if mask:
+                w, h = (int(page.parent.xref_get_key(mask, key)[1]) for key in ("Width", "Height"))
+                if min(w, h) < 1 or max(w, h) > 32768:
+                    return {}
+                budget -= w * h
+        if budget < 0:
+            return {}
+        blocks = page.get_text("dict", flags=pymupdf.TEXT_PRESERVE_IMAGES)["blocks"]
+        return {b["number"]: b for b in blocks if b["type"] == 1}
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def _inline_gradient(pix: Any) -> bool:
+    """Only classify smooth horizontal fills with pixel-identical columns."""
+    if not (12 <= pix.height <= 96 and pix.width >= 6 * pix.height):
+        return False
+    import numpy as np
+
+    rows = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    if pix.alpha and np.any(rows[:, 0, -1] != 255):
+        return False
+    if not np.all(rows == rows[:, :1, :]):
+        return False
+    # An abrupt change can be an overbar, wire, or other meaningful line.
+    steps = np.abs(np.diff(rows[:, 0, :].astype(np.int16), axis=0))
+    return bool(steps.max() <= 20 and np.count_nonzero(steps.max(axis=1)) >= pix.height // 2)
+
+
+def _header_shading(pix: Any, bbox: tuple[float, ...], rect: Any) -> bool:
+    """Candidates only: require a repeated, same-position mark before ignoring its warning."""
+    x0, y0, x1, y1 = bbox
+    if not (0 <= y0 < y1 <= 0.22 * rect.height and 0 <= x0 < x1 <= rect.width):
+        return False
+    icon = x1 <= 0.18 * rect.width and x1 - x0 <= 0.08 * rect.width and y1 - y0 <= 0.08 * rect.height
+    rule = x1 - x0 >= 0.55 * rect.width and y1 - y0 <= 0.01 * rect.height
+    if not (icon or rule) or pix.width * pix.height > 16_384 or min(pix.width, pix.height) < 2:
+        return False
+    import numpy as np
+
+    grid = np.frombuffer(pix.samples_mv, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    if pix.alpha and np.any(grid[:, :, -1] != 255):
+        return False
+    # Even in the margin, keep marks with strokes and lettering.
+    return all(np.abs(np.diff(grid.astype(np.int16), axis=axis)).max() <= 25 for axis in (0, 1))
+
+
+def _inline_tile_key(info: dict[str, Any]) -> tuple[Any, ...] | None:
+    """Same decoded pixels, placement and color interpretation within this PDF."""
+    digest = info.get("digest")
+    transform = info.get("transform")
+    if (
+        not isinstance(digest, bytes) or len(digest) != 16
+        or not isinstance(transform, (tuple, list)) or len(transform) != 6
+        or info.get("has-mask") is not False or info.get("bpc") != 8
+        or info.get("cs-name") not in ("DeviceRGB", "DeviceGray")
+        or info["width"] * info["height"] > 65_536
+    ):
+        return None
+    return (digest, info["width"], info["height"], info["cs-name"], tuple(info["bbox"]), tuple(transform))
+
+
+class _Originals:
+    """Store actual occurrences in page order independently of preview filtering."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root.resolve()
+        self.pages: list[dict[str, Any]] = []
+        self.files: set[str] = set()
+        self._marks: dict[tuple[str, tuple[float, ...]], list[int]] = {}
+        # At most 2 MiB of small, verified PNGs. Never read an oversized mask
+        # just to recover an unrelated repeated tile on a later slide.
+        self._inline_tiles: dict[tuple[Any, ...], dict[str, Any]] = {}
+        self.total = 0
+
+    def add(self, entry: dict[str, Any], data: bytes, ext: str, role: str) -> None:
+        ext = "jpg" if ext == "jpeg" else ext
+        if ext not in SAFE_IMAGE_EXTENSIONS or _bitmap_ext(data) != ext:
+            entry["warnings"].append("unsupported_image")
+            return
+        sha = hashlib.sha256(data).hexdigest()
+        name = f"figures/{sha}.{ext}"
+        if name not in self.files:
+            if len(data) > 32 * 1024 * 1024 or self.total + len(data) > 512 * 1024 * 1024:
+                entry["warnings"].append("oversized_image")
+                return
+            path = self.root / name
+            path.parent.mkdir(exist_ok=True)
+            if path.resolve() != path:
+                raise ValueError("Unexpected figure path")
+            path.write_bytes(data)
+            self.files.add(name)
+            self.total += len(data)
+        figures = entry["figures"]
+        mime = "image/jpeg" if ext == "jpg" else f"image/{ext}"
+        figures.append({"ord": len(figures), "file": name, "role": role, "mime": mime})
+
+    def _inline(
+        self, entry: dict[str, Any], info: dict[str, Any], blocks: dict[int, dict[str, Any]], rect: Any,
+    ) -> None:
+        import pymupdf
+
+        try:
+            # Numbers include intervening text blocks. Verify geometry as well
+            # before associating a bitmap with a particular page occurrence.
+            key = _inline_tile_key(info)
+            if not blocks and key is not None:
+                raw = self._inline_tiles[key]
+            else:
+                raw = blocks[info["number"]]
+            if any(raw[k] != info[k] for k in ("bbox", "width", "height")) or raw.get("mask"):
+                raise ValueError("Unmatched inline image")
+            data, ext = raw["image"], str(raw["ext"]).lower()
+            if ext == "jpeg":
+                ext = "jpg"
+            if len(data) > 32 * 1024 * 1024 or _bitmap_ext(data) != ext:
+                raise ValueError("Unsupported inline image")
+            pix = pymupdf.Pixmap(data)
+            if (pix.width, pix.height) != (info["width"], info["height"]):
+                raise ValueError("Inline image dimensions changed")
+            if (
+                blocks and key is not None and ext == "png" and len(data) <= 32 * 1024
+                and len(self._inline_tiles) < 64 and pix.digest == info["digest"]
+            ):
+                self._inline_tiles[key] = {k: raw[k] for k in ("bbox", "width", "height", "ext", "image")}
+            self.add(entry, data, ext, "embedded")
+            if entry["text"].strip():
+                if _inline_gradient(pix):
+                    return
+                if _header_shading(pix, info["bbox"], rect):
+                    mark = hashlib.sha256(data).hexdigest(), tuple(info["bbox"])
+                    self._marks.setdefault(mark, []).append(len(self.pages) - 1)
+        except Exception:  # noqa: BLE001
+            logger.debug("Inline bitmap unavailable, retaining page warning")
+        # Extraction and reading are distinct. Unknown or meaningful content
+        # still needs verification against the complete slide.
+        entry["warnings"].append("inline_image")
+
+    def collect(self, page: Any, number: int, blocks: list[dict[str, Any]]) -> dict[str, Any]:
+        warnings: list[str] = []
+        entry = {
+            "page": number, "readerPage": number, "hidden": False,
+            "text": "\n\n".join(b["text"] for b in blocks if b.get("text")),
+            "figures": [], "warnings": warnings,
+        }
+        self.pages.append(entry)
+        try:
+            if _has_body_drawing(page):
+                warnings.append("vector_graphics")
+        except Exception:  # noqa: BLE001 - a drawing error must not discard the text layer
+            warnings.append("vector_check_failed")
+        try:
+            occurrences = page.get_image_info(xrefs=True)
+        except Exception:  # noqa: BLE001 - preserve the text and whole-page alternative
+            warnings.append("image_extraction_failed")
+            return entry
+        inline = _inline_pdf_blocks(page, occurrences)
+        for info in occurrences:
+            xref = info.get("xref")
+            band = _running_band(page.rect, info.get("bbox"))
+            if not xref:
+                if not band:
+                    self._inline(entry, info, inline, page.rect)
+                continue
+            if info.get("width", 0) * info.get("height", 0) > 36_000_000:
+                warnings.append("oversized_image")
+                continue
+            try:
+                raw = page.parent.extract_image(xref)
+                if not band and (raw.get("smask") or info.get("has-mask")):
+                    bbox = info.get("bbox")
+                    if not bbox or bbox[2] - bbox[0] > 0.025 * page.rect.width or bbox[3] - bbox[1] > 0.045 * page.rect.height:
+                        warnings.append("image_mask")
+                try:
+                    image, ext = _pdf_figure(page.parent, raw)
+                except Exception:  # noqa: BLE001
+                    # Keep the original occurrence and its warning. The full
+                    # PDF is still available for rendering and recognition.
+                    warnings.append("image_mask")
+                    image, ext = raw["image"], str(raw["ext"]).lower()
+            except Exception:  # noqa: BLE001 - isolate failures to this occurrence
+                warnings.append("image_extraction_failed")
+                continue
+            self.add(entry, image, ext, "embedded")
+        return entry
+
+    def write(self) -> None:
+        for positions in self._marks.values():
+            if len(set(positions)) >= 4:
+                for i in positions:
+                    self.pages[i]["warnings"].remove("inline_image")
+        self._marks.clear()
+        path = self.root / "source-v1.json"
+        if path.resolve() != path:
+            raise ValueError("Unexpected source path")
+        path.write_text(json.dumps({"version": 1, "pages": self.pages}, ensure_ascii=False), encoding="utf-8")
+
+
+def _source_cache_valid(root: Path | None, cached: dict[str, Any]) -> bool:
+    if root is None:
+        return True
+    try:
+        root = root.resolve()
+        path = root / "source-v1.json"
+        if path.resolve() != path or _sha256_file(path) != cached.get("_manifest_sha"):
+            return False
+        manifest = json.loads(path.read_text(encoding="utf-8"))
+        if manifest["version"] != 1:
+            return False
+        files = {fig["file"] for page in manifest["pages"] for fig in page["figures"]}
+        for name in files:
+            image = root / name
+            if image.resolve() != image or image.parent != root / "figures" or _sha256_file(image) != image.stem:
+                return False
+        return True
+    except (KeyError, TypeError, ValueError, OSError):
+        return False
+
+
 def _parse_pdf(
     path: Path,
     ocr_mode: str,
@@ -1124,7 +1741,7 @@ def _parse_pdf(
     ocr_staging_dir: Path | None = None,
     title_hint: str | None = None,
 ) -> dict[str, Any]:
-    import pymupdf  # noqa: PLC0415
+    import pymupdf
 
     warnings: list[str] = []
     pending_ocr_pages: list[dict[str, Any]] = []
@@ -1146,6 +1763,7 @@ def _parse_pdf(
         if ocr_staging_dir is not None:
             ocr_staging_dir.mkdir(parents=True, exist_ok=True)
 
+        originals = _Originals(images_out_dir) if images_out_dir is not None else None
         xref_page_counts: dict[int, int] = {}
         cached_page_images: dict[int, list[Any]] = {}
         if images_out_dir is not None and page_count >= 4:
@@ -1170,6 +1788,7 @@ def _parse_pdf(
             raw_native_text = ""
             native_md = ""
             native_plain = ""
+            recovered: list[ClockTable] = []
             try:
                 text_dict = page.get_text("dict", flags=dict_flags)
                 raw_parts: list[str] = []
@@ -1182,25 +1801,31 @@ def _parse_pdf(
                             if st:
                                 raw_parts.append(str(st))
                 raw_native_text = "".join(raw_parts)
-                native_md, native_plain = _extract_pdf_page_markdown_from_dict(text_dict)
+                native_md, native_plain = _extract_pdf_page_markdown_from_dict(
+                    text_dict, page, tables=recovered
+                )
             except Exception as exc:  # noqa: BLE001
+                recovered.clear()
                 logger.debug("Single-pass PDF dict extraction failed on page %d: %s", page_num, exc)
 
-            if not native_md:
+            if not native_md and not recovered:
                 raw_fallback = page.get_text("text")
                 if not raw_native_text:
                     raw_native_text = raw_fallback
                 native_plain = _clean_pdf_span_text(raw_fallback)
                 native_md = native_plain
 
+            if recovered:
+                native_plain += "\n" + "\n".join(" ".join(row) for t in recovered for row in t.rows)
             native_garbled = _is_garbled_pdf_text(raw_native_text, native_plain)
             native_block_idx: int | None = None
             if native_md:
                 native_block_idx = len(blocks)
                 blocks.append(_make_block("text", page_num, text=native_md, source="native"))
 
-            table_blocks = _extract_pdf_page_tables(page, page_num)
+            table_blocks = _extract_pdf_page_tables(page, page_num, recovered)
             blocks.extend(table_blocks)
+            source = originals.collect(page, page_num, blocks) if originals else None
 
             if images_out_dir is not None:
                 seen_xrefs: set[int] = set()
@@ -1218,14 +1843,13 @@ def _parse_pdf(
                         extracted = doc.extract_image(xref)
                         w = int(extracted.get("width", 0))
                         h = int(extracted.get("height", 0))
-                        img_bytes = extracted["image"]
+                        img_bytes, ext = _pdf_figure(doc, extracted, preview=True)
                         if _is_decorative_pdf_image(img_bytes, w, h):
                             continue
                         img_hash = hashlib.sha256(img_bytes).hexdigest()
                         if img_hash in seen_doc_img_hashes:
                             continue
                         seen_doc_img_hashes.add(img_hash)
-                        ext = str(extracted.get("ext", "png")).lower()
                         sanitized = _sanitize_extracted_image(img_bytes, ext)
                         if sanitized is None:
                             continue
@@ -1280,28 +1904,33 @@ def _parse_pdf(
                                 should_ocr = True
 
             if should_ocr and ocr_mode != "off":
-                if ocr_staging_dir is not None:
+                if ocr_staging_dir is not None or originals:
                     pix = _render_ocr_staging_pixmap(pymupdf, page)
                     try:
-                        staged_png = ocr_staging_dir / f"ocr_page_{page_num}.png"
-                        staged_png.write_bytes(pix.tobytes("png"))
-                        pending_ocr_pages.append(
-                            {
-                                "page": page_num,
-                                "image_path": str(staged_png),
-                                "page_width_pt": round(float(page.rect.width), 2),
-                                "page_height_pt": round(float(page.rect.height), 2),
-                                "pix_width": int(pix.width),
-                                "pix_height": int(pix.height),
-                                "replace_native_garbled": bool(
-                                    native_garbled
-                                    or (native_block_idx is not None and len(native_plain) < 30)
-                                ),
-                            }
-                        )
+                        png = pix.tobytes("png")
+                        if originals and source:
+                            originals.add(source, png, "png", "page_render")
+                            source["warnings"].append("page_render")
+                        if ocr_staging_dir is not None:
+                            staged_png = ocr_staging_dir / f"ocr_page_{page_num}.png"
+                            staged_png.write_bytes(png)
+                            pending_ocr_pages.append(
+                                {
+                                    "page": page_num,
+                                    "image_path": str(staged_png),
+                                    "page_width_pt": round(float(page.rect.width), 2),
+                                    "page_height_pt": round(float(page.rect.height), 2),
+                                    "pix_width": int(pix.width),
+                                    "pix_height": int(pix.height),
+                                    "replace_native_garbled": bool(
+                                        native_garbled
+                                        or (native_block_idx is not None and len(native_plain) < 30)
+                                    ),
+                                }
+                            )
                     finally:
                         del pix
-                elif not ocr_staging_warned:
+                if ocr_staging_dir is None and not ocr_staging_warned:
                     warnings.append("scanned_page_needs_host_ocr")
                     ocr_staging_warned = True
 
@@ -1318,6 +1947,8 @@ def _parse_pdf(
             if emit_progress is not None:
                 emit_progress("parse", page_num, max(1, page_count))
 
+        if originals:
+            originals.write()
         if page_count == 0 and emit_progress is not None:
             emit_progress("parse", 1, 1)
 
@@ -1424,9 +2055,10 @@ def parse_document(
         if maybe_cached is not None:
             if not _has_degraded_ocr_warning(maybe_cached) and _cached_doctree_outputs_exist(
                 maybe_cached
-            ):
+            ) and _source_cache_valid(images_dir, maybe_cached):
                 _PARSE_CACHE.move_to_end(cache_key)
                 cached_hit = copy.deepcopy(maybe_cached)
+                cached_hit.pop("_manifest_sha", None)
             else:
                 global _PARSE_CACHE_TOTAL_BYTES
                 del _PARSE_CACHE[cache_key]
@@ -1454,6 +2086,8 @@ def parse_document(
                         0, _PARSE_CACHE_TOTAL_BYTES - _PARSE_CACHE_SIZES.pop(cache_key, 0)
                     )
                 _PARSE_CACHE[cache_key] = copy.deepcopy(result_doctree)
+                if images_dir is not None:
+                    _PARSE_CACHE[cache_key]["_manifest_sha"] = _sha256_file(images_dir / "source-v1.json")
                 _PARSE_CACHE_SIZES[cache_key] = entry_bytes
                 _PARSE_CACHE_TOTAL_BYTES += entry_bytes
                 _PARSE_CACHE.move_to_end(cache_key)
@@ -1481,7 +2115,7 @@ def parse_document(
         )
     except RpcException:
         raise
-    except Exception as exc:  # noqa: BLE001
+    except Exception as exc:
         raise RpcException(
             -32015,
             f"Failed to parse pdf document '{file_path.name}': {exc}",

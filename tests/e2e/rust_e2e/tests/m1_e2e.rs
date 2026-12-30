@@ -1148,6 +1148,47 @@ async fn t2_m1_05_4_more_than_10_images_processed_cleanly() {
     assert_eq!(server.received_requests().await.unwrap().len(), 12);
 }
 
+// Check the physical page and stored bytes for each one-page PNG fixture.
+// Return the source revision, original image path and image digest for replay.
+pub(super) fn local_page_image(
+    state: &AppState,
+    material: &knowstar_lib::materials::Material,
+    source: &Path,
+    expected_text: Option<&str>,
+) -> (String, std::path::PathBuf, String) {
+    use sha2::{Digest, Sha256};
+
+    assert!(!material.vision_used);
+    let original = std::fs::read(source).unwrap();
+    assert_eq!(material.sha256, format!("{:x}", Sha256::digest(&original)));
+    assert_eq!(std::fs::read(&material.file_path).unwrap(), original);
+    let (revision, text, rel_path, sha, byte_len): (String, String, String, String, i64) = state
+        .db_read()
+        .unwrap()
+        .query_one(
+            "SELECT s.revision, p.local_text, i.rel_path, i.sha256, i.byte_len
+             FROM rs_source s JOIN rs_page p USING(material_id,revision)
+             JOIN rs_page_image pi USING(material_id,revision,page)
+             JOIN rs_image i USING(material_id,image_id)
+             WHERE s.material_id=?1 AND s.source_sha=?2 AND s.is_current=1 AND s.page_count=1
+               AND p.page=1 AND p.reader_page=1 AND p.recognition_text IS NULL
+               AND pi.role='embedded' AND i.mime='image/png'",
+            [&material.id, &material.sha256],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .unwrap();
+    if let Some(label) = expected_text {
+        assert!(text.contains(label));
+    }
+    let path = state.data_dir.join(rel_path);
+    assert!(path.starts_with(Path::new(&material.file_path).with_extension("")));
+    let bytes = std::fs::read(&path).unwrap();
+    assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+    assert_eq!(bytes.len() as i64, byte_len);
+    assert_eq!(format!("{:x}", Sha256::digest(&bytes)), sha);
+    (revision, path, sha)
+}
+
 #[tokio::test]
 async fn t2_m1_05_5_dedup_reimport_skips_second_vision_call() {
     let server = MockServer::start().await;
@@ -1249,12 +1290,10 @@ async fn t2_m1_05_5_dedup_reimport_skips_second_vision_call() {
     )
     .await
     .unwrap();
-    assert!(m1.vision_used, "First import of image-bearing PDF must use Vision");
-    let count_after_first = server.received_requests().await.unwrap().len();
-    assert!(
-        count_after_first >= 1,
-        "Expected >= 1 vision HTTP call on first import, got {count_after_first}"
-    );
+    // Even a legacy true flag is not confirmation of a paid operation.
+    let label = Some("Figure 1 Architecture Diagram");
+    let first = local_page_image(&state, &m1, &pdf, label);
+    assert!(server.received_requests().await.unwrap().is_empty());
 
     let m2 = import_material(
         &state,
@@ -1266,11 +1305,10 @@ async fn t2_m1_05_5_dedup_reimport_skips_second_vision_call() {
     .await
     .unwrap();
     assert_eq!(m1.id, m2.id);
-    assert_eq!(
-        server.received_requests().await.unwrap().len(),
-        count_after_first,
-        "Duplicate SHA-256 re-import must make 0 additional vision HTTP calls"
-    );
+    assert_eq!(m1.sha256, m2.sha256);
+    assert_eq!(m1.file_path, m2.file_path);
+    assert_eq!(local_page_image(&state, &m2, &pdf, label), first);
+    assert!(server.received_requests().await.unwrap().is_empty());
 }
 
 // ---------------------------------------------------------------------------
@@ -2303,6 +2341,7 @@ async fn t5_g02_metalless_imports_preserve_file_stem_and_vision_upgrade_cleans_o
 
     let docx_path = dir.path().join("seminar_syllabus_notes.docx");
     let pptx_path = dir.path().join("vision_upgrade_deck.pptx");
+    let original_png;
     {
         use std::io::Write as _;
         use zip::write::SimpleFileOptions;
@@ -2468,7 +2507,8 @@ async fn t5_g02_metalless_imports_preserve_file_stem_and_vision_upgrade_cleans_o
             )
             .unwrap();
             zw.start_file("ppt/media/image1.png", opts).unwrap();
-            zw.write_all(&make_varied_rgb_png_64x64()).unwrap();
+            original_png = make_varied_rgb_png_64x64();
+            zw.write_all(&original_png).unwrap();
             zw.finish().unwrap();
         }
     }
@@ -2498,20 +2538,6 @@ async fn t5_g02_metalless_imports_preserve_file_stem_and_vision_upgrade_cleans_o
         );
     }
 
-    // Vision upgrade on PPTX must remove old <old_run_id>/ asset dir completely
-    let first = import_material(
-        &state,
-        pptx_path.to_string_lossy().to_string(),
-        None,
-        Some(false),
-        |_| {},
-    )
-    .await
-    .unwrap();
-    let old_file = std::path::PathBuf::from(&first.file_path);
-    let old_asset_dir = old_file.with_extension("");
-    assert!(old_asset_dir.is_dir(), "expected old asset dir before upgrade");
-
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
@@ -2532,7 +2558,23 @@ async fn t5_g02_metalless_imports_preserve_file_stem_and_vision_upgrade_cleans_o
         );
     }
 
-    let upgraded = import_material(
+    // The old flag cannot upgrade or discard the local source without confirmation.
+    let first = import_material(
+        &state,
+        pptx_path.to_string_lossy().to_string(),
+        None,
+        Some(false),
+        |_| {},
+    )
+    .await
+    .unwrap();
+    let old_asset_dir = Path::new(&first.file_path).with_extension("");
+    assert!(old_asset_dir.is_dir());
+    let saved = local_page_image(&state, &first, &pptx_path, None);
+    assert_eq!(std::fs::read(&saved.1).unwrap(), original_png);
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    let repeated = import_material(
         &state,
         pptx_path.to_string_lossy().to_string(),
         Some(first.course_id.clone()),
@@ -2541,12 +2583,11 @@ async fn t5_g02_metalless_imports_preserve_file_stem_and_vision_upgrade_cleans_o
     )
     .await
     .unwrap();
-    assert_eq!(upgraded.id, first.id);
-    assert_ne!(upgraded.file_path, first.file_path);
-    assert!(!old_file.exists(), "old file should be removed");
-    assert!(
-        !old_asset_dir.exists(),
-        "old asset dir {:?} must be removed after vision upgrade",
-        old_asset_dir
-    );
+    assert_eq!(repeated.id, first.id);
+    assert_eq!(repeated.sha256, first.sha256);
+    assert_eq!(repeated.file_path, first.file_path);
+    assert!(old_asset_dir.is_dir());
+    assert_eq!(local_page_image(&state, &repeated, &pptx_path, None), saved);
+    assert_eq!(std::fs::read(&saved.1).unwrap(), original_png);
+    assert!(server.received_requests().await.unwrap().is_empty());
 }

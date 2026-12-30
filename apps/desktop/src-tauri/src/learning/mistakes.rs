@@ -194,6 +194,7 @@ fn load_variant_question_ids(
              LEFT JOIN material qm ON qm.id = q.material_id
              WHERE (?1 IS NULL OR q.material_id = ?1)
                AND mv.mistake_id IN ({placeholders})
+               AND NOT EXISTS (SELECT 1 FROM rs_retest r WHERE r.question_id=q.id AND r.status='reserved')
                AND q.deleted_at IS NULL
                AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
              ORDER BY mv.created_at DESC, q.created_at DESC"
@@ -392,6 +393,7 @@ pub(crate) const MISTAKE_MATERIAL_SQL: &str = "COALESCE(
 fn mistake_scope_sql(filter: &MistakeListFilter) -> AppResult<(String, Vec<SqlValue>)> {
     let mut clauses = vec![
         "m.deleted_at IS NULL".to_string(),
+        "NOT EXISTS (SELECT 1 FROM rs_retest r WHERE r.question_id=m.question_id AND r.status='reserved')".to_string(),
         "c.deleted_at IS NULL AND c.is_implicit <> 2".to_string(),
         "(kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)".to_string(),
         "(q_raw.id IS NULL OR q_raw.material_id IS NULL OR qm.deleted_at IS NULL)".to_string(),

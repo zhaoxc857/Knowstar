@@ -1,3 +1,4 @@
+import { useStudyArea } from "@/features/studyCapture/areas";
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ArchiveRestore, Bold, Camera, Check, Copy, Eye, List, NotebookPen, PenLine, Plus, Sigma } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -20,6 +21,8 @@ interface Props {
   reader?: ReaderSource;
   onCapture?: () => void;
   onReference?: () => void;
+  focusRef?: { id: string };
+  onFocused?: () => void;
   message?: string;
   onRefresh?: () => void;
 }
@@ -56,12 +59,18 @@ export function QuickNoteEditor(props: Props) {
   return <NoteContent key={session.materialId} {...props} state={state} />;
 }
 
-function NoteContent({ session, editorRef, reader, onCapture, onReference, message, onRefresh, state }: Props & { state: NoteState }) {
+function NoteContent({ session, editorRef, reader, onCapture, onReference, focusRef, onFocused, message, onRefresh, state }: Props & { state: NoteState }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const navigate = useNavigate();
   const { note, status, pending, title, bodyMarkdown, backups } = state;
   const [preview, setPreview] = useState(false);
+  const studyArea = useStudyArea(!preview && !note?.deletedAt && status !== "conflict" ? {
+    kind: "note", entityId: note?.id, materialId: session.materialId,
+  } : null);
+  useLayoutEffect(() => {
+    if (focusRef) setPreview(false);
+  }, [focusRef]);
   const localControl = useRef<PaperEditor | null>(null);
   const control = editorRef ?? localControl;
   const [notice, setNotice] = useState("");
@@ -135,7 +144,7 @@ function NoteContent({ session, editorRef, reader, onCapture, onReference, messa
   }
   const sourceStatus = note?.sourceStatus;
   return (
-    <div className="flex h-full min-h-0 flex-1 flex-col text-foreground"
+    <div data-study-area={studyArea} className="flex h-full min-h-0 flex-1 flex-col text-foreground"
       onBlur={e => { if (!e.currentTarget.contains(e.relatedTarget)) void session.flush(); }}>
       <div className="flex items-center gap-1 pb-1 pl-4 pr-2 pt-2">
         <input aria-label={t("quickNotes.title")} title={title} value={title} maxLength={200}
@@ -156,6 +165,7 @@ function NoteContent({ session, editorRef, reader, onCapture, onReference, messa
         <div hidden={preview} className="h-full">
           <Suspense fallback={<p className="px-4 text-sm text-muted-foreground">{t("common.loading")}</p>}>
             <LiveNoteEditor session={session} state={state} control={control} onJump={ref => void jump(ref)}
+              focusRef={preview ? undefined : focusRef} onFocused={onFocused}
               onLimit={() => setNotice(t("quickNotes.tooLong"))} />
           </Suspense>
         </div>

@@ -2,6 +2,7 @@ import { markdown, markdownLanguage } from "@codemirror/lang-markdown";
 import { syntaxTree } from "@codemirror/language";
 import { EditorSelection, StateEffect, StateField, type EditorState, type Range } from "@codemirror/state";
 import { Decoration, EditorView, type WidgetType } from "@codemirror/view";
+import { bareScriptEnd } from "@/components/studyMath";
 import type { NoteSession } from "./noteSession";
 import { CheckWidget, FormulaWidget, LiteralDot, ReferenceWidget, type NoteRendering } from "./noteWidgets";
 
@@ -13,11 +14,14 @@ const language = markdown({
   pasteURLAsLink: false,
   completeHTMLTags: false,
   extensions: {
-    defineNodes: ["NoteMath", "NoteDisplayMath"],
+    defineNodes: ["NoteMath", "NoteDisplayMath", "NoteScript"],
     parseInline: [{
       name: "NoteMath",
       parse(cx, next, pos) {
-        if (next !== 36) return -1; // $
+        if (next !== 36) { // No $ delimiter. Capture both scripts before Markdown parses emphasis.
+          const end = bareScriptEnd(cx.text, pos - cx.offset);
+          return end < 0 || cx.hasOpenLink ? -1 : cx.addElement(cx.elt("NoteScript", pos, end + cx.offset));
+        }
         const display = cx.char(pos + 1) === 36;
         const start = pos + (display ? 2 : 1);
         for (let i = start; i < cx.end; i++) {
@@ -40,6 +44,7 @@ const focus = StateEffect.define<boolean>();
 function formulaAt(state: EditorState) {
   const { from, to } = state.selection.main;
   const node = syntaxTree(state).resolve(from, 1);
+  if (node.name === "NoteScript" && to <= node.to && (from > node.from || to > from)) return node;
   return (node.name === "NoteMath" || node.name === "NoteDisplayMath") &&
     from > node.from && to < node.to ? node : null;
 }
@@ -124,15 +129,15 @@ function renderPaper(state: EditorState, session: NoteSession, context: NoteRend
   syntaxTree(state).iterate({
     enter({ name, from, to, node }) {
       switch (name) {
+        case "NoteScript":
         case "NoteMath":
         case "NoteDisplayMath": {
           if (from === active) {
             marks.push(Decoration.mark({ class: "ks-note-math-edit" }).range(from, to));
           } else {
-            const display = name === "NoteDisplayMath";
-            const edge = display ? 2 : 1;
+            const edge = name === "NoteScript" ? 0 : name === "NoteDisplayMath" ? 2 : 1;
             const source = doc.sliceString(from + edge, to - edge);
-            replace(from, to, new FormulaWidget(source, display, context.t("quickNotes.editMath")));
+            replace(from, to, new FormulaWidget(source, edge, context.t("quickNotes.editMath")));
           }
           break;
         }

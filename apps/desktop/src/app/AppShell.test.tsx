@@ -236,6 +236,20 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(useTaskDrawerStore.getState().isOpen).toBe(true);
   });
 
+  it("keeps a keyboard-accessible profile link in both footer states", () => {
+    const sidebar = renderSidebar("/profile");
+    const profile = screen.getByRole("link", { name: "个人主页" });
+    expect(screen.getByTestId("sidebar-footer")).toContainElement(profile);
+    expect(profile).toHaveAttribute("href", "/profile");
+    expect(profile).toHaveAttribute("aria-current", "page");
+    expect(profile).toHaveAttribute("title", "个人主页");
+    expect(screen.getByTestId("app-topbar")).toHaveTextContent("个人主页");
+    fireEvent.click(screen.getByTestId("sidebar-collapse-toggle"));
+    expect(sidebar).toHaveClass("w-56");
+    expect(profile).toHaveTextContent("我的");
+    expect(screen.getByRole("link", { name: "设置" })).toBeInTheDocument();
+  });
+
   it("pins the hovered sidebar, restores the compact footer, syncs preset polarity, and revokes wallpaper blob URLs", async () => {
     let settings: AppSettings = {
       uiLang: "zh-CN",
@@ -593,14 +607,15 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(screen.getByTitle("切换主题")).toBeInTheDocument();
   });
 
-  it("starts the assistant workspace with one chat and allows reopening the tutor", () => {
+  it("starts the assistant workspace with one chat and allows reopening the tutor", async () => {
     useTutorDrawerStore.setState({ isOpen: true });
     renderSidebar("/playground");
     const toggle = screen.getByTestId("topbar-tutor-toggle");
     expect(toggle).toHaveAttribute("aria-pressed", "false");
     fireEvent.click(toggle);
     expect(toggle).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByTestId("tutor-drawer")).toBeInTheDocument();
+    await act(() => vi.dynamicImportSettled());
+    expect(await screen.findByTestId("tutor-drawer")).toBeInTheDocument();
   });
 
   it("consolidates sidebar into 4 primary spaces with collapsible Learning Hub sub-links and active route tracking", () => {
@@ -627,7 +642,7 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
     expect(screen.getByRole("link", { name: "学习计划" })).toBeInTheDocument();
 
     expect(screen.getByRole("link", { name: "AI 助手" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Skills" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "技能" })).toBeInTheDocument();
 
     // Collapse Learning Hub sub-links -> persists false in localStorage
     const toggle = screen.getByTestId("nav-learning-subnav-toggle");
@@ -656,6 +671,7 @@ describe("AppShell sidebar, topbar HUD, and dynamic wallpaper provider", () => {
 
     // Open docked right panel from topbar
     fireEvent.click(toggleBtn);
+    await act(() => vi.dynamicImportSettled());
     const panel = await screen.findByTestId("tutor-drawer");
     expect(sidebar).toHaveClass("w-16");
     expect(window.localStorage.getItem("knowstar.sidebarCollapsed")).toBe("false");

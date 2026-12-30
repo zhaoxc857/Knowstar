@@ -19,6 +19,15 @@ DESKTOP_DIR = REPO_ROOT / "apps" / "desktop"
 SRC_TAURI = DESKTOP_DIR / "src-tauri"
 SIDECAR_DIR = REPO_ROOT / "sidecar"
 
+def test_single_instance_guard_applies_to_installed_and_test_builds() -> None:
+    startup = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
+    blocker = "KNOWSTAR_DISABLE_SINGLE_INSTANCE"
+    assert blocker not in startup
+    assert startup.index("tauri_plugin_single_instance::init(") < startup.index(".setup(")
+    for script in ["tests/e2e/desktop_smoke.py", "scripts/check_windows_installer.py"]:
+        assert blocker not in (REPO_ROOT / script).read_text(encoding="utf-8")
+
+
 M0_COMMANDS = [
     "app_info",
     "settings_get",
@@ -1076,6 +1085,7 @@ EXPECTED_AGENT_IDS = {
     "feynman-examiner",
     "misconception-diagnostician",
     "socratic-coach",
+    "workspace-agent",
 }
 
 
@@ -1083,7 +1093,7 @@ EXPECTED_AGENT_IDS = {
 @pytest.mark.contracts
 @pytest.mark.tier1
 def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
-    """Verify migrations 0010/0011/0012, 3 learning agent YAML manifests + registry, and v2 IPC modules."""
+    """Verify the three teaching agents and the proposal-only workspace agent."""
     mig_10 = SRC_TAURI / "migrations" / "0010_agent_runtime_and_mastery.sql"
     mig_11 = SRC_TAURI / "migrations" / "0011_research_workbench.sql"
     mig_12 = SRC_TAURI / "migrations" / "0012_agent_memory_and_research_lifecycle.sql"
@@ -1161,6 +1171,11 @@ def test_wave1_to_3_migrations_agents_and_v2_ipc_parity() -> None:
     assert registered_agents == EXPECTED_AGENT_IDS, (
         f"agents/registry.rs mismatch: got={sorted(registered_agents)} expected={sorted(EXPECTED_AGENT_IDS)}"
     )
+    workspace = (agents_dir / "workspace-agent" / "agent.yaml").read_text(encoding="utf-8")
+    assert re.findall(r"^\s*-\s+(\S+)\s*$", workspace, re.MULTILINE) == ["workspace_propose"]
+    assert re.search(r"^\s*max_tool_calls:\s*1\s*$", workspace, re.MULTILINE)
+    assert "0025_workspace_agent.sql" in db_rs
+    assert re.search(r"version:\s*25\b", db_rs)
 
     lib_rs = (SRC_TAURI / "src" / "lib.rs").read_text(encoding="utf-8")
     rust_registered = _extract_rust_registered_commands(lib_rs)

@@ -159,6 +159,13 @@ fn resolve_allowed_study_courses_for_ctx(
     }
 }
 
+fn check_available_question(conn: &Connection, qid: &str) -> AppResult<()> {
+    if crate::learning::retest::is_reserved(conn, qid)? {
+        return Err(tool_access_denied("Question not available"));
+    }
+    Ok(())
+}
+
 fn verify_args_and_entity_course_in_ctx(
     conn: &Connection,
     ctx: &ToolContext,
@@ -168,6 +175,14 @@ fn verify_args_and_entity_course_in_ctx(
 ) -> AppResult<()> {
     let sk = ctx.scope_kind.trim().to_ascii_lowercase();
     let sid = ctx.scope_id.trim();
+    // The coach can receive a question either from its active context
+    // or from a tool argument. Check both under the same lock as the write.
+    for qid in [
+        (sk == "question").then_some(sid),
+        get_opt_str(args, &["question_id", "questionId"]),
+    ].into_iter().flatten() {
+        check_available_question(conn, qid)?;
+    }
     if sk == "course"
         && !sid.is_empty()
         && let Some(arg_cid) = get_opt_str(args, &["course_id", "courseId"])
@@ -1048,15 +1063,19 @@ impl AgentTool for QueueVariantDrillTool {
                     &format!("question '{qid}'"),
                 )?;
             }
-            if let Some(ref mid) = mistake_id_arg
-                && let Some(m_cid) = conn
+            if let Some(ref mid) = mistake_id_arg {
+                // An explicit drill target must never fall back to a different
+                // open mistake if it was deleted during a coaching session.
+                let m_cid: String = conn
                     .query_row(
                         "SELECT course_id FROM mistake WHERE id = ?1 AND deleted_at IS NULL",
                         [mid],
-                        |r| r.get::<_, String>(0),
+                        |r| r.get(0),
                     )
                     .optional()?
-            {
+                    .ok_or_else(|| {
+                        AppError::invalid_input("The selected mistake is unavailable")
+                    })?;
                 verify_args_and_entity_course_in_ctx(
                     &conn,
                     ctx,
@@ -1111,6 +1130,9 @@ impl AgentTool for QueueVariantDrillTool {
             }
 
             if let Some((mid, prev_notes, prev_kp, prev_q)) = existing_mistake {
+                if let Some(ref qid) = prev_q {
+                    check_available_question(&conn, qid)?;
+                }
                 let merged_notes = match prev_notes.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                     Some(existing) if existing.contains(&note_entry) => existing.to_string(),
                     Some(existing) => format!("{existing}\n{note_entry}"),
@@ -2425,6 +2447,80 @@ mod tests {
         .unwrap();
 
         (course.id, kp_id, prereq_kp_id, chunk_id, q_id)
+    }
+
+    #[tokio::test]
+    async fn reserved_question_cannot_be_used_by_coach_tools() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("tools.db")).unwrap();
+        let (course, kp, _, _, q) = seed_learning_fixtures(&conn);
+        conn.execute(
+            "INSERT INTO rs_retest(id,batch_id,course_id,kp_id,question_id,status,updated_at)
+             VALUES('hidden','batch',?1,?2,?3,'reserved',1)",
+            params![course, kp, q],
+        ).unwrap();
+        let state = test_state(conn, dir.path());
+        let reg = ToolRegistry::with_learning_tools();
+        for (scope, id, question) in [("kp", &kp, Some(&q)), ("question", &q, None)] {
+            let ctx = ToolContext {
+                state: state.clone(), scope_kind: scope.into(), scope_id: id.clone(),
+                session_id: None, task_id: None, agent_id: "socratic-coach".into(),
+            };
+            for name in ["log_scaffolding_session", "queue_variant_drill"] {
+                let args = json!({
+                    "kp_id": kp, "question_id": question, "score": 0.5,
+                    "focus_concept": "concept", "hints_used": 1
+                });
+                let result = reg.dispatch_allowed(
+                    &[name.to_string()],
+                    &ToolCall { id: "call".into(), name: name.into(), arguments_json: args.to_string() },
+                    &ctx,
+                ).await;
+                assert_eq!(result.err().map(|e| e.code), Some("tool_access_denied"), "{scope} {name}");
+            }
+        }
+        let conn = state.db.lock().unwrap();
+        for table in ["learning_evidence", "mistake"] {
+            let count: i64 = conn.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0)).unwrap();
+            assert_eq!(count, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_question_cannot_be_reached_through_a_linked_mistake() {
+        let dir = tempdir().unwrap();
+        let conn = open_db(&dir.path().join("tools.db")).unwrap();
+        let (course, kp, _, _, q) = seed_learning_fixtures(&conn);
+        conn.execute(
+            "INSERT INTO rs_retest(id,batch_id,course_id,kp_id,question_id,status,updated_at)
+             VALUES('hidden','batch',?1,?2,?3,'reserved',1)",
+            params![course, kp, q],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO mistake(id,course_id,kp_id,question_id,status,error_type,stem,created_at,updated_at)
+             VALUES('wrong',?1,?2,?3,'open','concept_unclear','Hidden',1,1)",
+            params![course, kp, q],
+        ).unwrap();
+        let ctx = ToolContext {
+            state: test_state(conn, dir.path()), scope_kind: "kp".into(), scope_id: kp.clone(),
+            session_id: None, task_id: None, agent_id: "socratic-coach".into(),
+        };
+        let reg = ToolRegistry::with_learning_tools();
+        let name = "queue_variant_drill";
+        for mid in [Some("wrong"), None] {
+            let args = json!({"kp_id": kp, "mistake_id": mid, "focus_concept": "concept"});
+            let result = reg.dispatch_allowed(
+                &[name.to_string()],
+                &ToolCall { id: "call".into(), name: name.into(), arguments_json: args.to_string() },
+                &ctx,
+            ).await;
+            assert_eq!(result.err().map(|e| e.code), Some("tool_access_denied"));
+        }
+        let db = ctx.state.db.lock().unwrap();
+        let unchanged: bool = db.query_row(
+            "SELECT updated_at=1 FROM mistake WHERE id='wrong'", [], |r| r.get(0)
+        ).unwrap();
+        assert!(unchanged);
     }
 
     #[tokio::test]

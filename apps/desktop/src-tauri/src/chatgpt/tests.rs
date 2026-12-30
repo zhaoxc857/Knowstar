@@ -16,6 +16,20 @@ fn grant(enabled: bool) -> oidc::Grant {
     }
 }
 
+pub(crate) fn register_test_plan(db: &mut rusqlite::Connection, store: &MemoryStore) {
+    storage::save(store, "p", None, grant(true)).unwrap();
+    db.execute("INSERT INTO provider (id,name,kind,base_url,created_at,updated_at)
+        VALUES ('p','ChatGPT','chatgpt','https://example.invalid',1,1)", []).unwrap();
+    providers::save_chatgpt_catalog(db, "p", &[ModelInfo {
+        id: "example".into(),
+        display_name: Some("Example".into()),
+        caps: ModelCaps {
+            context_window: Some(32_768),
+            ..providers::guess_model_caps("example")
+        },
+    }]).unwrap();
+}
+
 #[tokio::test]
 async fn credentials_are_separate_from_the_workspace_and_require_plan_consent() {
     let store = MemoryStore::new();

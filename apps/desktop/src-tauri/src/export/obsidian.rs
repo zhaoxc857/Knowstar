@@ -614,14 +614,16 @@ pub fn obsidian_push_artifacts(
     let mut warnings: Vec<String> = Vec::new();
     let mut seen_warnings: HashSet<String> = HashSet::new();
 
+    let mut missing_figures = 0;
     for art in &artifacts {
         let out_lang = if art.summary.out_lang.trim().is_empty() {
             settings.ui_lang.as_str()
         } else {
             art.summary.out_lang.as_str()
         };
-        let preprocessed = preprocess_knowstar_doc_with_bib(
-            &art.content_md,
+        let rendered = super::review::resolve(state, art, include_citations);
+        let mut preprocessed = preprocess_knowstar_doc_with_bib(
+            rendered.as_ref().map_or(&art.content_md, |doc| &doc.markdown),
             &art.citations,
             None,
             include_citations,
@@ -629,6 +631,19 @@ pub fn obsidian_push_artifacts(
             PreprocessTarget::ObsidianMarkdown,
             Some(&state.data_dir),
         );
+        if let Some(rendered) = rendered {
+            missing_figures += rendered.missing;
+            // Reuse the existing bounded conversion and vault writer for inline figures.
+            let (markdown, assets, skipped) = super::preprocess::materialize_data_uri_images_for_pandoc(
+                &preprocessed.markdown,
+                preprocessed.assets.len(),
+            );
+            preprocessed.markdown = markdown;
+            preprocessed.assets.extend(assets);
+            if skipped {
+                preprocessed.warnings.push("asset_skipped".to_string());
+            }
+        }
         for w in preprocessed.warnings {
             if seen_warnings.insert(w.clone()) {
                 warnings.push(w);
@@ -716,6 +731,7 @@ pub fn obsidian_push_artifacts(
         note_paths.push(dest_note.to_string_lossy().into_owned());
     }
 
+    super::review::warn_missing(&mut warnings, missing_figures, &settings.ui_lang);
     Ok(ObsidianPushResult {
         vault_path: vault_root.to_string_lossy().into_owned(),
         note_paths,

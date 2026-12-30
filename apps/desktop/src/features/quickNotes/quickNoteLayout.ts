@@ -81,6 +81,10 @@ export function useNoteWorkspace(visible: boolean) {
       const rail = document.querySelector("[data-quick-note-rail]");
       const chat = rail?.querySelector("[data-quick-note-tutor-messages]")?.parentElement;
       // Watch the chat structure, never the text nodes updated by streaming.
+      // Suspense replaces the whole loading rail, sometimes at the same width.
+      if (rail?.getAttribute("aria-busy") === "true" && rail.parentElement) {
+        children.observe(rail.parentElement, { childList: true });
+      }
       if (rail && tutorOpen) children.observe(rail, { childList: true });
       if (chat) children.observe(chat, { childList: true });
       document.querySelectorAll(

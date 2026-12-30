@@ -1,3 +1,4 @@
+import { studyShortcut, useStudyArea } from "@/features/studyCapture/areas";
 import {
   useCallback,
   useEffect,
@@ -21,11 +22,16 @@ import {
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
 import { DocRenderer } from "@/components/DocRenderer";
+import { DocExcerpt } from "@/components/DocExcerpt";
+import { mayContainMath } from "@/components/studyMath";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
 import { Input, Label, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
+import { GradeSelection } from "./GradeSelection";
+import { PracticeSource } from "./PracticeSource";
+import { useReviewAttempt } from "./useReviewAttempt";
 import { api, type AttemptView, type KnowledgePointView } from "@/lib/ipc";
 import { invalidateAfterPracticeAttempt } from "@/lib/learningCacheSync";
 import {
@@ -41,6 +47,13 @@ export interface QuizRunnerProps {
   initialQuestionId?: string | null;
   kpById: Map<string, KnowledgePointView>;
   onBackToBank: () => void;
+  /** One locally graded verification question inside a review sprint. */
+  sprint?: {
+    onPendingChange: (pending: boolean) => void;
+    onAnswered: () => void;
+    continueLabel: string;
+    unavailableLabel: string;
+  };
 }
 
 function buildOptionPrefixRegex(letter: string): RegExp {
@@ -105,11 +118,34 @@ function localizeObjectiveFeedback(raw: string, t: TFunction): string {
   return raw;
 }
 
+function submittedText(raw: string | null) {
+  if (!raw) return "";
+  try {
+    const answer = JSON.parse(raw);
+    if (typeof answer === "string") return answer;
+    if (typeof answer?.text === "string") return answer.text;
+  } catch { return raw; }
+  return raw;
+}
+
+function SubmittedAnswer({ value }: { value: string | null }) {
+  const { t } = useTranslation();
+  return (
+    <div>
+      <strong>{t("review.v1.guideOriginal")}</strong>
+      <div className="max-w-full overflow-x-auto whitespace-pre-wrap break-words py-1">
+        <DocExcerpt text={submittedText(value)} />
+      </div>
+    </div>
+  );
+}
+
 export function QuizRunner({
   questionIds,
   initialQuestionId,
   kpById,
   onBackToBank,
+  sprint,
 }: QuizRunnerProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -171,16 +207,42 @@ export function QuizRunner({
   const attemptsQuery = useQuery({
     queryKey: ["attempts", { questionId: currentQuestionId }],
     queryFn: () => api.attemptsList({ questionId: currentQuestionId }),
-    enabled: Boolean(currentQuestionId),
+    enabled: !sprint && Boolean(currentQuestionId),
   });
 
   const [selectedSingle, setSelectedSingle] = useState("");
   const [selectedMulti, setSelectedMulti] = useState<string[]>([]);
   const [textAnswer, setTextAnswer] = useState("");
-  const [showMathPreview, setShowMathPreview] = useState(false);
-  const [latestAttempt, setLatestAttempt] = useState<AttemptView | null>(null);
+  const [previewOverride, setPreviewOverride] = useState<boolean | null>(null);
+  const showMathPreview = previewOverride ?? mayContainMath(textAnswer);
+  const [selfScore,setSelfScore] = useState("");
+  const guide = useQuery({
+    queryKey: ["reviewGuideState", { questionIds: [currentQuestionId] }],
+    queryFn: () => api.reviewGuideState({ artifactId: null, questionIds: [currentQuestionId] }),
+    enabled: !sprint && Boolean(currentQuestionId),
+    retry: false,
+  });
+  const {card,send,pending,restart,error:reviewError} = useReviewAttempt({
+    questionId:currentQuestionId, artifactId:null, cardKey:null, state:guide.data?.[0]
+  });
+  const [sprintAttempt, setSprintAttempt] = useState<AttemptView | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
+  const group = useQuery({
+    queryKey: ["reviewGuideState", { questionIds }],
+    queryFn: () => api.reviewGuideState({ artifactId: null, questionIds }),
+    enabled: questionIds.length > 1,
+    retry: false,
+  });
+  const labels = new Map<string, string>();
+  const uncertainIds = new Set<string>();
+  questionIds.forEach((id, i) => {
+    const item = id === currentQuestionId ? card : group.data?.find(row => row.questionId === id);
+    if (item?.attemptId && item.source !== "objective") {
+      labels.set(item.attemptId, String(i + 1));
+      if (item.gradeUncertain) uncertainIds.add(item.attemptId);
+    }
+  });
   const [appealingAttemptId, setAppealingAttemptId] = useState<string | null>(null);
   const [appealReason, setAppealReason] = useState("");
   const [appealError, setAppealError] = useState<string | null>(null);
@@ -190,8 +252,9 @@ export function QuizRunner({
     setSelectedSingle("");
     setSelectedMulti([]);
     setTextAnswer("");
-    setShowMathPreview(false);
-    setLatestAttempt(null);
+    setPreviewOverride(null);
+    setSelfScore("");
+    setSprintAttempt(null);
     setSubmitError(null);
     setAppealingAttemptId(null);
     setAppealReason("");
@@ -199,13 +262,18 @@ export function QuizRunner({
     setSocraticOpen(false);
   }, [currentQuestionId]);
 
-  const submitMutation = useMutation({
+  const { mutate: submitSprint, isPending: sprintPending } = useMutation({
     mutationFn: ({ questionId, answerJson }: { questionId: string; answerJson: string }) =>
       api.questionSubmitAttempt(questionId, answerJson),
-    onMutate: () => setSubmitError(null),
+    onMutate: () => {
+      setSubmitError(null);
+      sprint?.onPendingChange(true);
+    },
+    onSettled: () => sprint?.onPendingChange(false),
     onSuccess: async (attempt, variables) => {
       if (currentQuestionIdRef.current === variables.questionId) {
-        setLatestAttempt(attempt);
+        setSprintAttempt(attempt);
+        sprint?.onAnswered();
       }
       await Promise.all([
         invalidateAfterPracticeAttempt(qc, variables.questionId),
@@ -229,11 +297,11 @@ export function QuizRunner({
       questionId: string;
     }) => api.attemptAppeal(attemptId, reason),
     onMutate: () => setAppealError(null),
-    onSuccess: async (updated, variables) => {
+    onSuccess: async (_updated, variables) => {
       if (currentQuestionIdRef.current === variables.questionId) {
         setAppealingAttemptId(null);
         setAppealReason("");
-        setLatestAttempt((prev) => (prev?.id === updated.id ? updated : prev));
+
       }
       await Promise.all([
         invalidateAfterPracticeAttempt(qc, variables.questionId),
@@ -255,6 +323,8 @@ export function QuizRunner({
   const isSingleChoice = q?.kind === "single_choice" || q?.kind === "mcq" || q?.kind === "tf";
   const isMultiChoice = q?.kind === "multi_choice";
   const isTextEntryKind = q?.kind === "fill_blank" || isSubjective;
+  const unavailable = Boolean(sprint && q && (q.source !== "variant" ||
+    !(isSingleChoice || isMultiChoice || q.kind === "fill_blank")));
 
   const choiceOptions = useMemo(() => {
     if (!q) return [];
@@ -262,10 +332,21 @@ export function QuizRunner({
     return q.kind === "tf" ? ["True", "False"] : [];
   }, [q]);
 
-  const isSubmittingCurrentQuestion =
-    submitMutation.isPending && submitMutation.variables?.questionId === q?.id;
+  const isSubmittingCurrentQuestion = sprint ? sprintPending : pending;
+  const frozen = !sprint && (card?.status === "submitted" || card?.status === "graded");
+  const frozenText = frozen && isTextEntryKind;
+  const latestAttempt = sprint ? sprintAttempt : card?.status === "graded" ? attempts.find(a=>a.id===card.attemptId) ?? {
+    questionId:card.questionId, score:card.score ?? 0, maxScore:1, feedback:card.feedback ?? "",
+    gradingMode:card.source==="ai"?"rubric":card.source, mistakeId:null,
+    rubricBreakdown:[], isCorrect:(card.score ?? 0)>=0.8,
+  } : undefined;
+  const legacyAvailable =
+    guide.isSuccess && !card?.sessionId && !guide.data[0]?.sessionId && Boolean(q?.answerKey);
   const isAppealingCurrentQuestion =
     appealMutation.isPending && appealMutation.variables?.questionId === q?.id;
+  const studyArea = useStudyArea(q && !isSubmittingCurrentQuestion && !isAppealingCurrentQuestion && !unavailable ? {
+    kind: "practice", entityId: q.id, courseId: q.courseId, materialId: q.materialId,
+  } : null);
 
   const hasAnswer = isSingleChoice
     ? Boolean(selectedSingle.trim())
@@ -274,6 +355,7 @@ export function QuizRunner({
       : Boolean(textAnswer.trim());
 
   const hasLatestResult = Boolean(q && latestAttempt && latestAttempt.questionId === q.id);
+  const locked = Boolean(sprint && (unavailable || hasLatestResult || isSubmittingCurrentQuestion));
 
   const currentLearnerDraft = isSingleChoice
     ? selectedSingle.trim() || null
@@ -283,21 +365,27 @@ export function QuizRunner({
         : null
       : textAnswer.trim() || null;
 
-  const { mutate: mutateSubmitAttempt } = submitMutation;
+
 
   const handleSubmit = useCallback(() => {
-    if (!q || !hasAnswer) return;
+    if (!q || !hasAnswer || locked || frozen || isSubmittingCurrentQuestion) return;
     const answerJson = isSingleChoice
       ? JSON.stringify({ selected: selectedSingle })
       : isMultiChoice
         ? JSON.stringify({ selected: [...selectedMulti].sort() })
         : JSON.stringify({ text: textAnswer });
-    mutateSubmitAttempt({ questionId: q.id, answerJson });
+    setSubmitError(null);
+    if (sprint) {
+      submitSprint({ questionId: q.id, answerJson });
+    } else {
+      void send("submit", { answerJson }).catch(() => {});
+    }
   }, [
     hasAnswer,
+    locked,
     isMultiChoice,
     isSingleChoice,
-    mutateSubmitAttempt,
+    send, frozen, isSubmittingCurrentQuestion, sprint, submitSprint,
     q,
     selectedMulti,
     selectedSingle,
@@ -379,7 +467,7 @@ export function QuizRunner({
   ]);
 
   useEffect(() => {
-    if (!currentQuestionId || questionIds.length === 0 || !q || socraticOpen) {
+    if (!currentQuestionId || questionIds.length === 0 || !q || socraticOpen || locked) {
       return;
     }
 
@@ -410,12 +498,14 @@ export function QuizRunner({
           return;
         }
         if (handleSubmitOrAdvanceOnEnter()) {
+          studyShortcut(e, studyArea);
           e.preventDefault();
         }
         return;
       }
 
       if (handleChoiceShortcutKey(e.key)) {
+        studyShortcut(e, studyArea);
         e.preventDefault();
       }
     };
@@ -427,9 +517,11 @@ export function QuizRunner({
     handleChoiceShortcutKey,
     handleSubmitOrAdvanceOnEnter,
     index,
+    locked,
     q,
     questionIds,
     socraticOpen,
+    studyArea,
   ]);
 
   if (!currentQuestionId || questionIds.length === 0) {
@@ -519,8 +611,8 @@ export function QuizRunner({
   };
 
   return (
-    <div className="min-w-0 space-y-4 [overflow-wrap:anywhere]" data-testid="practice-quiz-runner">
-      <div className="ks-glass-chrome flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-3">
+    <div data-study-area={studyArea} className="min-w-0 space-y-4 [overflow-wrap:anywhere]" data-testid="practice-quiz-runner">
+      {!sprint && <div className="ks-glass-chrome flex flex-wrap items-center justify-between gap-2 rounded-2xl border p-3">
         <Button type="button" variant="ghost" size="sm" onClick={onBackToBank}>
           <ArrowLeft className="size-4" />
           {t("practice.runner.backToBank")}
@@ -578,7 +670,7 @@ export function QuizRunner({
             </kbd>
           </Button>
         </div>
-      </div>
+      </div>}
 
       {questionQuery.isLoading ? (
         <div className="py-8 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
@@ -586,6 +678,8 @@ export function QuizRunner({
         <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
           {errorText(questionQuery.error)}
         </div>
+      ) : unavailable ? (
+        <p role="alert" className="text-sm text-muted-foreground">{sprint?.unavailableLabel}</p>
       ) : q ? (
         <>
           <Card ref={questionStart} className="scroll-mt-20" data-testid={`quiz-question-${q.id}`}>
@@ -599,7 +693,7 @@ export function QuizRunner({
                   const kp = kpById.get(kid);
                   return kp ? (
                     <Badge key={kid} className="max-w-full whitespace-normal [overflow-wrap:anywhere] border-primary/30 bg-primary/10 text-primary">
-                      {kp.title}
+                      <DocExcerpt text={kp.title} />
                     </Badge>
                   ) : null;
                 })}
@@ -608,23 +702,30 @@ export function QuizRunner({
 
             <CardContent className="space-y-4">
               <DocRenderer content={q.stem} autoResolveCitations={false} />
+              {!sprint && !frozen && !hasLatestResult && q.source === "ai" && (
+                <PracticeSource key={q.id} question={q} kpById={kpById} hint={{
+                  assisted: Boolean(card?.assisted),
+                  pending: pending || guide.isFetching || !guide.isSuccess,
+                  request: () => send("hint"),
+                }} />
+              )}
 
               <div className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
+                {!frozenText && <div className="flex flex-wrap items-center justify-between gap-2">
                   <Label htmlFor={isTextEntryKind ? "quiz-answer" : undefined}>{t("practice.runner.answerLabel")}</Label>
-                  {isSubjective && (
+                  {isTextEntryKind && (
                     <Button
                       type="button"
                       variant="ghost"
                       size="sm"
                       aria-pressed={showMathPreview}
-                      onClick={() => setShowMathPreview((p) => !p)}
+                      onClick={() => setPreviewOverride(!showMathPreview)}
                     >
                       <Eye className="size-3.5" />
                       {t("practice.runner.mathPreviewToggle")}
                     </Button>
                   )}
-                </div>
+                </div>}
 
                 {isSingleChoice && (
                   <div className="space-y-2.5">
@@ -642,6 +743,7 @@ export function QuizRunner({
                         >
                           <input
                             type="radio"
+                            disabled={locked}
                             name={`q-${q.id}`}
                             checked={checked}
                             onChange={() => setSelectedSingle(opt)}
@@ -684,6 +786,7 @@ export function QuizRunner({
                         >
                           <input
                             type="checkbox"
+                            disabled={locked}
                             checked={checked}
                             onChange={() => toggleMultiOption(opt)}
                             onKeyDown={handleChoiceInputKeyDown}
@@ -709,10 +812,11 @@ export function QuizRunner({
                   </div>
                 )}
 
-                {q.kind === "fill_blank" && (
+                {!frozen && q.kind === "fill_blank" && (
                   <div className="space-y-1.5">
                     <Input
                       id="quiz-answer"
+                      disabled={locked}
                       value={textAnswer}
                       onChange={(e) => setTextAnswer(e.target.value)}
                       onKeyDown={handleFillBlankKeyDown}
@@ -724,37 +828,39 @@ export function QuizRunner({
                   </div>
                 )}
 
-                {isSubjective && (
-                  <div className="space-y-2">
-                    <Textarea
-                      id="quiz-answer"
-                      className="max-h-[45vh] @max-[640px]/practice:h-24"
-                      rows={5}
-                      value={textAnswer}
-                      onChange={(e) => setTextAnswer(e.target.value)}
-                      onKeyDown={handleSubjectiveKeyDown}
-                      placeholder={t("practice.runner.answerPlaceholder")}
-                    />
-                    {showMathPreview && textAnswer.trim() && (
-                      <div className="rounded-lg border border-border bg-muted/30 p-3">
-                        <DocRenderer content={textAnswer} autoResolveCitations={false} />
-                      </div>
+                {!frozen && isSubjective && (
+                  <Textarea
+                    id="quiz-answer"
+                    className="max-h-[45vh] @max-[640px]/practice:h-24"
+                    rows={5}
+                    value={textAnswer}
+                    onChange={(e) => setTextAnswer(e.target.value)}
+                    onKeyDown={handleSubjectiveKeyDown}
+                    placeholder={t("practice.runner.answerPlaceholder")}
+                  />
+                )}
+                {isTextEntryKind && !frozen && showMathPreview && textAnswer.trim() && (
+                  <div data-testid="quiz-draft-preview" className="max-h-64 overflow-auto rounded-lg border border-border bg-muted/30 p-3">
+                    {previewOverride === true ? (
+                      <DocRenderer content={textAnswer} autoResolveCitations={false} />
+                    ) : (
+                      <DocExcerpt text={textAnswer} />
                     )}
                   </div>
                 )}
               </div>
 
-              {submitError && (
+              {(submitError || reviewError) && (
                 <div
                   role="alert"
                   className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive"
                 >
-                  {submitError}
+                  {submitError ?? errorText(reviewError)}
                 </div>
               )}
 
               <div className="flex flex-wrap items-center gap-3">
-                <Button
+                {!frozenText && <Button
                   type="button"
                   data-testid="quiz-submit-btn"
                   title={
@@ -762,7 +868,7 @@ export function QuizRunner({
                       ? t("practice.shortcuts.submitTextKeyHint")
                       : t("practice.shortcuts.submitHint")
                   }
-                  disabled={!hasAnswer || isSubmittingCurrentQuestion}
+                  disabled={!hasAnswer || isSubmittingCurrentQuestion || locked || frozen}
                   onClick={handleSubmit}
                 >
                   <Send className="size-4" />
@@ -777,18 +883,24 @@ export function QuizRunner({
                   >
                     {isTextEntryKind ? "Ctrl+Enter" : "Enter"}
                   </kbd>
-                </Button>
-                {!(latestAttempt && latestAttempt.questionId === q.id) && (
+                </Button>}
+                {!sprint && !frozen && !(latestAttempt && latestAttempt.questionId === q.id) && (
                   <Button
                     type="button"
                     variant="outline"
                     data-testid="quiz-socratic-hint-btn"
-                    onClick={() => setSocraticOpen(true)}
+                    disabled={pending}
+                    onClick={() => { void send("hint").then(()=>{
+                      if (currentQuestionIdRef.current===q.id) setSocraticOpen(true);
+                    }).catch(()=>{}); }}
                   >
                     <Sparkles className="size-4 text-amber-500" />
                     {t("agentsLearning.socraticHintTrigger")}
                   </Button>
                 )}
+                {card?.status==="graded" && <Button variant="outline" onClick={()=>{
+                  restart();setTextAnswer("");setPreviewOverride(null);setSelfScore("");setSelectedSingle("");setSelectedMulti([]);
+                }}>{t("practice.review.restart")}</Button>}
                 {isSubmittingCurrentQuestion && isSubjective && (
                   <span className="text-xs text-muted-foreground">
                     {t("practice.runner.gradingInProgress")}
@@ -798,6 +910,34 @@ export function QuizRunner({
             </CardContent>
           </Card>
 
+          {card?.status==="submitted" && (
+            <Card data-testid="quiz-self-grade"><CardContent className="space-y-3 pt-4">
+              <Badge>{t("practice.review.submitted")}</Badge>
+              <SubmittedAnswer value={card.answerJson} />
+              {card.answerKey && <div>
+                <strong>{t("practice.runner.referenceAnswer")}</strong>
+                <DocRenderer content={card.answerKey} autoResolveCitations={false} />
+              </div>}
+              {card.rubric && <div>
+                <strong>{t("review.v1.guideRubric")}</strong>
+                <DocRenderer content={card.rubric} autoResolveCitations={false} />
+              </div>}
+              <Label>{t("practice.review.selfScore")}
+                <Input type="number" min={0} max={1} step="any" value={selfScore}
+                  data-testid="quiz-self-score" onChange={e=>setSelfScore(e.target.value)}/>
+              </Label>
+              <Button data-testid="quiz-self-submit" disabled={pending || !selfScore || !(+selfScore>=0 && +selfScore<=1)}
+                onClick={()=>{void send("selfGrade",{score:+selfScore}).catch(()=>{});}}>
+                {t("practice.review.selfGrade")}
+              </Button>
+            </CardContent></Card>
+          )}
+          <GradeSelection
+            attemptIds={[...labels.keys()]}
+            labels={labels}
+            uncertainIds={uncertainIds}
+            onDone={() => {}}
+          />
           <SpecializedAgentModal
             isOpen={socraticOpen}
             onClose={() => setSocraticOpen(false)}
@@ -833,7 +973,7 @@ export function QuizRunner({
                       })}
                     </Badge>
                     <Badge className="bg-muted">
-                      {t(`practice.runner.gradingModes.${latestAttempt.gradingMode}`)}
+                      {latestAttempt.gradingMode==="self" ? t("practice.review.self") : t(`practice.runner.gradingModes.${latestAttempt.gradingMode}`)}
                     </Badge>
                     {latestAttempt.mistakeId && (
                       <Badge className="border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300">
@@ -844,6 +984,7 @@ export function QuizRunner({
                 </div>
               </CardHeader>
               <CardContent className="space-y-3 text-sm">
+                {frozenText && card?.answerJson && <SubmittedAnswer value={card.answerJson} />}
                 <div>
                   <p className="mb-1 text-xs font-medium text-muted-foreground">
                     {t("practice.runner.feedbackLabel")}
@@ -886,14 +1027,14 @@ export function QuizRunner({
                   </div>
                 )}
 
-                {q.answerKey && (
+                {(card?.answerKey || q.answerKey) && (
                   <div className="space-y-2 rounded-lg border border-border bg-muted/30 p-3.5 text-xs">
                     <div className="space-y-1">
                       <div className="font-semibold text-foreground">
                         {t("practice.runner.referenceAnswer")}
                       </div>
                       <DocRenderer
-                        content={q.answerKey}
+                        content={card?.answerKey || q.answerKey}
                         autoResolveCitations={false}
                         inline
                         className="text-xs"
@@ -914,11 +1055,17 @@ export function QuizRunner({
                     )}
                   </div>
                 )}
+                <PracticeSource key={q.id} question={q} kpById={kpById} />
+                {sprint && (
+                  <Button type="button" disabled={isSubmittingCurrentQuestion} onClick={onBackToBank}>
+                    {sprint.continueLabel}
+                  </Button>
+                )}
               </CardContent>
             </Card>
           )}
 
-          <Card data-testid="attempt-history-card">
+          {!sprint && <Card data-testid="attempt-history-card">
             <CardHeader className="pb-2">
               <CardTitle className="text-base">{t("practice.attempts.title")}</CardTitle>
             </CardHeader>
@@ -951,7 +1098,12 @@ export function QuizRunner({
                           </Badge>
                         </div>
 
-                        <Button
+                        {!legacyAvailable && a.id !== card?.attemptId && (
+                          <span data-testid={`legacy-disabled-${a.id}`} className="text-xs text-muted-foreground">
+                            {t("practice.review.legacyUnavailable")}
+                          </span>
+                        )}
+                        {legacyAvailable && ["objective", "rubric"].includes(a.gradingMode) && <Button
                           type="button"
                           variant="outline"
                           size="sm"
@@ -963,7 +1115,7 @@ export function QuizRunner({
                         >
                           <Flag className="size-3.5" />
                           {t("practice.attempts.appealAction")}
-                        </Button>
+                        </Button>}
                       </div>
 
                       <div className="text-xs text-muted-foreground">
@@ -1003,7 +1155,7 @@ export function QuizRunner({
                         </div>
                       )}
 
-                      {appealingAttemptId === a.id && (
+                      {legacyAvailable && appealingAttemptId === a.id && (
                         <div className="space-y-2 border-t border-border pt-2">
                           <Label htmlFor={`appeal-reason-${a.id}`} className="text-xs">
                             {t("practice.attempts.appealReasonLabel")}
@@ -1057,7 +1209,7 @@ export function QuizRunner({
                 })
               )}
             </CardContent>
-          </Card>
+          </Card>}
         </>
       ) : null}
     </div>

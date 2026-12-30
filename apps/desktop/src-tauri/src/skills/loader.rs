@@ -694,7 +694,7 @@ fn parse_skill_yaml(yaml_str: &str, persisted: bool) -> AppResult<(SkillDefiniti
     }
     if !matches!(
         def.stage.as_str(),
-        "preview" | "learn" | "practice" | "mistakes" | "review" | "any"
+        "preview" | "learn" | "practice" | "mistakes" | "review" | "tutor" | "any"
     ) {
         return Err(AppError::skill_invalid(format!(
             "Invalid skill stage: {}",
@@ -1233,6 +1233,11 @@ pub fn get_skill_bundle(conn: &Connection, skill_id_or_slug: &str) -> AppResult<
     let (definition, _) = parse_skill_yaml(&yaml, true)?;
     if !is_learning_skill(&slug, &source, &definition.stage) {
         return Err(AppError::skill_not_found(&slug));
+    }
+    if definition.stage == "tutor" {
+        return Err(AppError::skill_invalid(format!(
+            "Skill '{slug}' is available only in tutor conversations"
+        )));
     }
     let templates = if source == "builtin" {
         builtin_templates_map(&slug)
@@ -2930,6 +2935,44 @@ pub fn resolve_addon_skill_guidance(
     primary_slug: Option<&str>,
     addon_ids: &[String],
 ) -> AppResult<ResolvedAddonGuidance> {
+    resolve_guidance(conn, primary_slug, addon_ids, None)
+}
+
+// Keep the catalog, explicit selection and final prompt on the same boundary.
+// Entity and global chats have no corresponding selector filter in the UI.
+pub(crate) fn eligible_for_tutor(
+    slug: &str,
+    source: &str,
+    stage: &str,
+    scopes: &[String],
+    session_scope: &str,
+) -> bool {
+    matches!(source, "community" | "custom" | "skill_md")
+        && is_learning_skill(slug, source, stage)
+        && matches!(stage, "tutor" | "any")
+        && scopes.iter().any(|scope| match session_scope {
+            "material" | "course" | "plan" => scope == session_scope,
+            _ => matches!(
+                scope.as_str(),
+                "material" | "course" | "plan" | "section" | "mistake"
+            ),
+        })
+}
+
+pub(crate) fn resolve_tutor_guidance(
+    conn: &Connection,
+    session_scope: &str,
+    addon_ids: &[String],
+) -> AppResult<ResolvedAddonGuidance> {
+    resolve_guidance(conn, None, addon_ids, Some(session_scope))
+}
+
+fn resolve_guidance(
+    conn: &Connection,
+    primary_slug: Option<&str>,
+    addon_ids: &[String],
+    tutor_scope: Option<&str>,
+) -> AppResult<ResolvedAddonGuidance> {
     let normalized = normalize_addon_skill_ids(Some(addon_ids), primary_slug);
     if normalized.is_empty() {
         return Ok(ResolvedAddonGuidance {
@@ -2992,7 +3035,11 @@ pub fn resolve_addon_skill_guidance(
         })?;
         let scopes: Vec<String> = serde_json::from_str(&scope_json).unwrap_or_default();
         if !is_learning_skill(&slug, &source, &stage)
+            || (tutor_scope.is_none() && stage == "tutor")
             || !scopes.iter().any(|s| !matches!(s.as_str(), "paper" | "research_project"))
+            || tutor_scope.is_some_and(|scope| {
+                !eligible_for_tutor(&slug, &source, &stage, &scopes, scope)
+            })
         {
             return Err(AppError::skill_invalid(format!("Add-on skill '{raw_id}' unavailable")));
         }
@@ -3011,6 +3058,17 @@ pub fn resolve_addon_skill_guidance(
             )));
         }
 
+        if source == "community" {
+            let asset = COMMUNITY_SKILLS.iter().find(|asset| asset.slug == slug)
+                .ok_or_else(|| AppError::skill_invalid(format!("Retired add-on '{slug}'")))?;
+            let guidance = format!(
+                "KnowStar Runtime Adaptation: {} Keep the primary task's language, format, question count, time limit and answer visibility. Use no external files or tools for this add-on.",
+                asset.addon
+            );
+            resolved_ids.push(slug.clone());
+            sections.push((slug, guidance));
+            continue;
+        }
         let attribution = parse_attribution_json(attribution_raw.as_deref());
         let raw_body = if let Some(md) = stored_skill_md.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             match parse_skill_md_frontmatter(md) {
@@ -3936,12 +3994,12 @@ output: { type: document, from: "{{ ctx.output }}" }
         assert_eq!(save_builtin.message, "Cannot overwrite builtin skill");
 
         // Community overwrite via skill_save_custom (both slug=Some and slug=None) rejected
-        for orig in [Some("community.humanizer".to_string()), None] {
+        for orig in [Some("community.markdown-mermaid-writing".to_string()), None] {
             let err = skill_save_custom(
                 &conn,
                 SaveCustomSkillInput {
                     slug: orig,
-                    id: Some("community.humanizer".to_string()),
+                    id: Some("community.markdown-mermaid-writing".to_string()),
                     version: None,
                     stage: Some("any".to_string()),
                     scope: Some(vec!["material".to_string()]),
@@ -3963,8 +4021,8 @@ output: { type: document, from: "{{ ctx.output }}" }
         // Community overwrite via skill_import_md rejected
         let imp_err = skill_import_md(
             &conn,
-            "---\nid: community.brainstorming\nname: Spoof\n---\nSpoofed body.",
-            Some("brainstorming.md"),
+            "---\nid: community.scientific-critical-thinking\nname: Spoof\n---\nSpoofed body.",
+            Some("critical-thinking.md"),
         )
         .unwrap_err();
         assert_eq!(imp_err.code, "skill_invalid");
@@ -3981,7 +4039,7 @@ output: { type: document, from: "{{ ctx.output }}" }
         let disabled_err = resolve_addon_skill_guidance(
             &conn,
             Some("ks.learn.lecture-notes"),
-            &["community.humanizer-zh".to_string()],
+            &["community.i-have-adhd".to_string()],
         )
         .unwrap_err();
         assert_eq!(disabled_err.code, "skill_invalid");
@@ -3995,38 +4053,46 @@ output: { type: document, from: "{{ ctx.output }}" }
         .unwrap_err();
         assert_eq!(missing_err.code, "skill_invalid");
 
-        // Enable 5 community skills (including Chinese humanizer-zh > 4000 chars)
+        // All bundled add-ons are optional and only affect explicit selections.
         let five = [
-            "community.humanizer-zh",
-            "community.humanizer",
+            "community.i-have-adhd",
+            "community.markdown-mermaid-writing",
             "community.scientific-critical-thinking",
-            "community.frontend-slides",
+            "community.discernment-nudge",
             "community.obsidian-markdown",
         ];
         for s in five {
             skill_toggle(&conn, s, true).unwrap();
         }
 
-        // Single Chinese addon must summarize strictly on UTF-8 char boundaries <= MAX_ADDON_CHARS_PER_SKILL
+        // Keep add-ons short even when the upstream instructions include setup workflows.
+        assert_eq!(COMMUNITY_SKILLS.len(), five.len());
+        for slug in five {
+            let resolved = resolve_addon_skill_guidance(&conn, None, &[slug.into()]).unwrap();
+            assert!(resolved.guidance.chars().count() < 600, "{slug}");
+            assert!(resolved.guidance.contains("KnowStar Runtime Adaptation:"));
+            assert!(!resolved.guidance.contains("OPENROUTER_API_KEY"));
+            assert!(skill_get(&conn, slug).unwrap().skill_md.len() > 1_000);
+        }
         let zh_res = resolve_addon_skill_guidance(
             &conn,
             Some("ks.learn.lecture-notes"),
             &[
                 "ks.learn.lecture-notes".to_string(), // skipped primary
-                "community.humanizer-zh".to_string(),
-                "community.humanizer-zh".to_string(), // deduped
+                "community.i-have-adhd".to_string(),
+                "community.i-have-adhd".to_string(), // deduped
             ],
         )
         .unwrap();
-        assert_eq!(zh_res.skill_ids, vec!["community.humanizer-zh"]);
-        let header = "#### Add-on Skill: community.humanizer-zh\n";
+        assert_eq!(zh_res.skill_ids, vec!["community.i-have-adhd"]);
+        let header = "#### Add-on Skill: community.i-have-adhd\n";
         assert!(zh_res.guidance.starts_with(header));
         let zh_body = &zh_res.guidance[header.len()..];
         assert!(zh_body.chars().count() <= MAX_ADDON_CHARS_PER_SKILL);
         assert!(zh_body.contains("KnowStar Runtime Adaptation:"));
         assert!(zh_res.est_tokens > 0);
 
-        // 4 large addons must cap total guidance <= MAX_ADDON_CHARS_TOTAL strictly
+        // 4 addons must cap total guidance <= MAX_ADDON_CHARS_TOTAL strictly
         let four_res = resolve_addon_skill_guidance(
             &conn,
             Some("ks.learn.lecture-notes"),
@@ -4036,34 +4102,16 @@ output: { type: document, from: "{{ ctx.output }}" }
         assert_eq!(four_res.skill_ids.len(), 4);
         assert!(four_res.guidance.chars().count() <= MAX_ADDON_CHARS_TOTAL);
 
-        // Discernment-nudge tail Output format & Humanizer checklist/tail rules must survive summarization!
-        skill_toggle(&conn, "community.discernment-nudge", true).unwrap();
-        let nudge_res = resolve_addon_skill_guidance(
-            &conn,
-            Some("ks.learn.lecture-notes"),
-            &["community.discernment-nudge".to_string()],
-        )
-        .unwrap();
-        assert!(
-            nudge_res.guidance.contains("## Output format")
-                && nudge_res
-                    .guidance
-                    .contains("A few things worth a second look:"),
-            "discernment-nudge tail output format was lost: {}",
-            nudge_res.guidance
+        // User-authored instructions still keep UTF-8 boundaries and important tail rules.
+        let md = format!(
+            "---\nid: custom.long-zh\nname: 次序检查\n---\n先给练习。\n## Examples\n{}\n## Output format\n末尾核查步骤。",
+            "自测讲解。".repeat(1_500)
         );
-        let hum_res = resolve_addon_skill_guidance(
-            &conn,
-            Some("ks.learn.lecture-notes"),
-            &["community.humanizer".to_string()],
-        )
-        .unwrap();
-        assert!(
-            hum_res.guidance.contains("Chatbot residue")
-                && hum_res.guidance.contains("## When not to act"),
-            "humanizer checklist/tail rules were lost: {}",
-            hum_res.guidance
-        );
+        let custom = skill_import_md(&conn, &md, Some("long-zh.md")).unwrap();
+        let custom_res = resolve_addon_skill_guidance(&conn, None, &[custom.id]).unwrap();
+        let body = custom_res.guidance.split_once('\n').unwrap().1;
+        assert!(body.chars().count() <= MAX_ADDON_CHARS_PER_SKILL);
+        assert!(body.contains("先给练习。") && body.contains("末尾核查步骤。"));
 
         // 5 distinct non-primary addons must return skill_invalid
         let too_many_err = resolve_addon_skill_guidance(

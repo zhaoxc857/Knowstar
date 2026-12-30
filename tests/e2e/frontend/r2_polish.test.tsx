@@ -554,6 +554,11 @@ describe("R2 Frontend Polish & UX E2E Suite", () => {
       expect(turnRow.firstElementChild).toHaveClass("ml-auto", "w-fit");
       expect(await screen.findByTestId("tutor-stop-btn")).toBeInTheDocument();
 
+      const viewport = turnRow.closest<HTMLElement>("[data-quick-note-tutor-messages]")!;
+      Object.defineProperties(viewport, {
+        scrollHeight: { value: 950 },
+        clientHeight: { value: 300 },
+      });
       mockScrollIntoView.mockClear();
       await act(async () => {
         emitMockTauriEvent("llm:delta", {
@@ -565,7 +570,8 @@ describe("R2 Frontend Polish & UX E2E Suite", () => {
         });
       });
       expect(await screen.findByText("Partial streaming text")).toBeInTheDocument();
-      await waitFor(() => expect(mockScrollIntoView).toHaveBeenCalled());
+      await waitFor(() => expect(viewport.scrollTop).toBe(650));
+      expect(mockScrollIntoView).not.toHaveBeenCalled();
 
       expect(screen.getByTestId("tutor-stop-btn")).toBeInTheDocument();
 
@@ -707,6 +713,7 @@ describe("R2 Frontend Polish & UX E2E Suite", () => {
       await renderApp("/files");
       await screen.findByText("Implicit Two.md");
       const card2 = screen.getByTestId(`standalone-file-${implicitMat2.id}`);
+      fireEvent.click(screen.getByTestId(`standalone-manage-${implicitMat2.id}`));
       fireEvent.click(within(card2).getByRole("button", { name: /AI Generate|Generate/i }));
       await waitFor(() => {
         expect(window.location.hash).toContain(`materialId=${implicitMat2.id}`);

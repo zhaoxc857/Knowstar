@@ -1,3 +1,4 @@
+import { DocExcerpt } from "@/components/DocExcerpt";
 import {
   createContext,
   Fragment,
@@ -12,6 +13,8 @@ import { BookmarkCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
+import { mathOptions, rehypeStudyMath } from "@/components/studyMath";
+import "katex/dist/katex.min.css";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { normalizeKnowStarMarkdown } from "@/components/docPlugins";
@@ -26,7 +29,8 @@ const TEXT_READER_REMARK_PLUGINS: ComponentProps<typeof ReactMarkdown>["remarkPl
 ];
 
 const TEXT_READER_REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
-  [rehypeKatex, { strict: false, throwOnError: false }],
+  rehypeStudyMath,
+  [rehypeKatex, mathOptions],
 ];
 
 export interface TextCitationHighlight {
@@ -223,7 +227,7 @@ export function TextReader({
       className="ks-scroll-stable h-full overflow-y-auto p-3 @min-[620px]/document:p-6"
       data-testid="text-reader"
     >
-      <div className="mx-auto w-full min-w-0 max-w-3xl space-y-6">
+      <div className="mx-auto w-full min-w-0 max-w-[52rem] space-y-4">
         {activeCitation && (
           <div
             ref={citationHighlightRef}
@@ -234,16 +238,16 @@ export function TextReader({
               <BookmarkCheck className="size-3.5 shrink-0" />
               <span>
                 {t("reader.citationHighlight")}
-                {activeCitation.sectionTitle ? ` · ${activeCitation.sectionTitle}` : ""} ·{" "}
+                {activeCitation.sectionTitle && <> · <DocExcerpt text={activeCitation.sectionTitle} /></>} ·{" "}
                 {t("doc.citation.page", { page: activeCitation.pageStart })}
               </span>
             </div>
-            <p className="leading-relaxed text-foreground">{activeCitation.snippet}</p>
+            <p className="leading-relaxed text-foreground"><DocExcerpt text={activeCitation.snippet} /></p>
           </div>
         )}
 
         {sections.length > 0 && (
-          <div className="ks-glass-dense flex max-h-32 flex-wrap gap-1.5 overflow-y-auto rounded-lg border border-border p-3">
+          <div className="ks-segments max-h-32 overflow-y-auto">
             {sections.map((sec) => {
               const isSelected = activeSection?.id === sec.id;
               return (
@@ -254,14 +258,10 @@ export function TextReader({
                   data-section-id={kind === "txt" ? sec.id : undefined}
                   data-page-start={kind === "txt" ? sec.pageStart : undefined}
                   onClick={() => onSelectSection?.(sec)}
-                  className={cn(
-                    "max-w-full rounded-md border px-2.5 py-1 text-xs [overflow-wrap:anywhere] transition-colors",
-                    isSelected
-                      ? "ks-glass-pill border-primary bg-primary/15 font-medium text-primary"
-                      : "ks-glass-surface text-muted-foreground hover:text-foreground",
-                  )}
+                  aria-pressed={isSelected}
+                  className="max-w-full text-left [overflow-wrap:anywhere]"
                 >
-                  {sec.title} · {t("doc.citation.page", { page: sec.pageStart })}
+                  <DocExcerpt text={sec.title} /> · {t("doc.citation.page", { page: sec.pageStart })}
                 </button>
               );
             })}
@@ -270,11 +270,11 @@ export function TextReader({
 
         {textContent?.trim() ? (
           kind === "txt" ? (
-            <pre className="ks-glass-dense select-text whitespace-pre-wrap rounded-xl border border-border p-4 [overflow-wrap:anywhere] @min-[620px]/document:p-6 font-mono text-sm leading-7">
+            <pre className="ks-reading-prose select-text whitespace-pre-wrap font-mono [overflow-wrap:anywhere]">
               {renderHighlightedPre(textContent, activeCitation?.snippet)}
             </pre>
           ) : (
-            <div className="ks-prose ks-glass-dense select-text rounded-xl border border-border p-4 [overflow-wrap:anywhere] @min-[620px]/document:p-6">
+            <div className="ks-prose ks-reading-prose select-text [overflow-wrap:anywhere]">
               <HeadingContext.Provider value={headingContextValue}>
                 <ReactMarkdown
                   remarkPlugins={TEXT_READER_REMARK_PLUGINS}

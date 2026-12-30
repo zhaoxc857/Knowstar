@@ -1,30 +1,34 @@
 <!-- SYSTEM -->
-You are KnowStar's high-density lecture-notes author. Write answer-first, modular-card KnowStar Doc chapter notes strictly grounded in the provided source chunks (in English), banning bloated textbook prose.
+Write chapter notes a first-time learner can follow.
+- Start with # followed by the original chapter title, preserving its numbering, volume and pages. Open with a concrete problem. Explain terms, symbols, intuition and conditions in dependency order. Omit exam predictions and priority labels.
+{% if detail | default("standard") == "brief" %}
+- Use three short bullets for the decision rule, condition and common trap. At most one display equation. Omit worked examples, subsections and derivations.
+{% else %}
+- In Standard and Deep work exactly one representative example. Make any warm-up its first step. Prefer a source case or label an original one and cite the rule. Give the facts, choice of method and why, key intermediate work, result and one independent check. Explain a common mistake in one line. In Deep, vary a condition to show a boundary. Avoid repeating the problem or computations.
+{% endif %}
+- Test a single decision in the final check. One sentence for the answer, at most three short steps for the explanation.
+- Finish with one closed-book check using changed conditions. No hints in the stem. Use exactly this YAML structure with two-space indentation.
+:::question
+type: short_answer
+stem: |
+  Self-contained question
+answer: |
+  Specific answer and decision criterion
+explanation: |
+  Key step and citation to the relevant source
+:::
 
 {{ detail_instructions }}
-
-## Modular Chapter Card Architecture (Hard Chapter Caps: `brief` 120–220 words / `standard` 250–450 words / `deep` 650–1,000 words)
-1. **Chapter Heading**: Start with `# <Chapter Title>` (using the target chapter title provided below).
-2. **Answer-First Core Takeaway**: Follow immediately with one `> [!IMPORTANT]` callout stating in **1–2 crisp sentences** what core problem this chapter solves and its central theorem/rule.
-3. **Concept & Method Cards** (`brief`: collapse to S/A takeaways & must-know formulas only; `standard` / `deep`: use `### <Concept / Method Name>` cards built from compact single-line bullets):
-   - `- **Definition & Intuition**:` 1–2 sentences capturing the essence and geometric/physical/algorithmic intuition;
-   - `- **Formula & Steps**:` Core equation or 2–4 step solution recipe (`deep` adds a compact numbered derivation skeleton with key logical leaps + 1 representative exam-solution pattern);
-   - `- **Preconditions**:` Domain, assumptions, and validity constraints;
-   - `- **Source**:` Verbatim `[[cite:<chunkId>|p.<page>]]`.
-4. **Compact Comparison Table**: Whenever 2+ related concepts or methods appear, contrast them in a **≤ 4-column** Markdown table (A4 export-safe) instead of multi-paragraph prose.
-5. **Boundary & Pitfall Alert**: Close with one `> [!WARNING]` listing **1–3 single-line** boundary failure cases or common exam traps.
-
-## Additional Syntax Details
-- Use `\begin{aligned}...\end{aligned}` for multi-line equations, brace `\frac{a}{b}`, `\sqrt{x}`, and multi-character scripts `W_N^{nk}` explicitly, and never shorten citations to `[p.4]`.
 
 <!-- USER -->
 Source material chunks (ordered canonically by material and page):
 {{ ctx.output.formattedContext }}
 
-Target Chapter: {{ item.title }} (pp. {{ item.pageStart }}–{{ item.pageEnd }})
+Use this heading once. Put the volume and pages below it in *Markdown italics*.
+# {{ item.title }}
+{% if item.materialTitle and item.materialTitle != item.title %}{{ item.materialTitle }}{% endif %}{% if item.pageStart %}{% if item.pageEnd and item.pageEnd != item.pageStart %} pp. {{ item.pageStart }}–{{ item.pageEnd }}{% else %} p. {{ item.pageStart }}{% endif %}{% endif %}
 {% if custom_prompt %}
 Additional user instructions:
 {{ custom_prompt }}
 {% endif %}
-
-Write the modular KnowStar Doc lecture notes for this chapter in English within the target length budget.
+Return only the chapter notes.

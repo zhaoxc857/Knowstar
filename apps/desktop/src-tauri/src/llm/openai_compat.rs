@@ -26,6 +26,8 @@ use crate::llm::{
 };
 use crate::providers::{ProviderKind, guess_model_caps};
 
+pub(crate) mod ollama;
+
 #[derive(Debug, Deserialize)]
 struct ModelsResponse {
     #[serde(default)]
@@ -56,6 +58,8 @@ struct ChatCompletionRequest<'a> {
     model: &'a str,
     messages: &'a [ChatMessage],
     stream: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reasoning_effort: Option<&'static str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream_options: Option<StreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -584,6 +588,8 @@ pub struct OpenAICompatibleProvider {
     transport: Arc<dyn Transport>,
     limiter: Arc<Semaphore>,
     retry: RetryConfig,
+    review: bool,
+    response_schema: Option<serde_json::Value>,
 }
 
 impl OpenAICompatibleProvider {
@@ -607,7 +613,19 @@ impl OpenAICompatibleProvider {
             transport,
             limiter,
             retry,
+            review: false,
+            response_schema: None,
         }
+    }
+
+    pub(super) fn with_review_validation(mut self, enabled: bool) -> Self {
+        self.review = enabled;
+        self
+    }
+
+    pub(super) fn with_response_schema(mut self, schema: Option<serde_json::Value>) -> Self {
+        self.response_schema = schema;
+        self
     }
 
     fn from_legacy_http(http: &Client, base_url: &str, api_key: &str) -> Self {
@@ -620,6 +638,8 @@ impl OpenAICompatibleProvider {
             transport: Arc::new(DirectHttpTransport::new(http.clone())),
             limiter: Arc::new(Semaphore::new(8)),
             retry: RetryConfig::no_retry(),
+            review: false,
+            response_schema: None,
         }
     }
 
@@ -701,6 +721,8 @@ impl OpenAICompatibleProvider {
             .choices
             .into_iter()
             .next()
+            // Preserve metered usage, but never let a truncated JSON prefix pass validation.
+            .filter(|c| !self.review || c.finish_reason.as_deref().is_none_or(|s| s.eq_ignore_ascii_case("stop")))
             .and_then(|c| c.message)
             .and_then(|m| m.content)
             .unwrap_or_default();
@@ -787,6 +809,9 @@ impl OpenAICompatibleProvider {
         reasoning_effort: Option<&'static str>,
         cancel: CancellationToken,
     ) -> AppResult<CompletionResponse> {
+        if let Some(url) = ollama::endpoint(self.kind, &self.base_url) {
+            return self.ollama_text(url, req, reasoning_effort == Some("none"), cancel).await;
+        }
         let primary_url = format!("{}/chat/completions", normalize_base_url(&self.base_url));
         let is_reasoning = is_openai_native_reasoning_model(&req.model);
         let req_timeout = self.non_stream_timeout(180);
@@ -1317,6 +1342,10 @@ impl OpenAICompatibleProvider {
                 model: &req.model,
                 messages: &req.messages,
                 stream: true,
+                reasoning_effort: (ollama::endpoint(self.kind, &self.base_url).is_some()
+                    && ollama::plain_qwen(&req.model)
+                    && !self.capabilities(&req.model).reasoning)
+                    .then_some("none"),
                 stream_options: include_stream_opts.then_some(StreamOptions {
                     include_usage: true,
                 }),
@@ -1819,7 +1848,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let http = Client::new();
+        let http = crate::http_client();
         let messages = vec![ChatMessage {
             role: ChatRole::User,
             content: "Hi".to_string(),
@@ -1871,7 +1900,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let http = Client::new();
+        let http = crate::http_client();
         let messages = vec![ChatMessage {
             role: ChatRole::User,
             content: "Hi".to_string(),
@@ -1932,7 +1961,7 @@ mod tests {
             tokio::time::sleep(Duration::from_secs(10)).await;
         });
 
-        let http = Client::new();
+        let http = crate::http_client();
         let messages = vec![ChatMessage {
             role: ChatRole::User,
             content: "Hi".to_string(),
@@ -1985,7 +2014,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let http = Client::new();
+        let http = crate::http_client();
         let models = list_models(&http, &server.uri(), "sk-test").await.unwrap();
         assert_eq!(models, vec!["deepseek-chat", "deepseek-reasoner"]);
 
@@ -2020,7 +2049,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let http = Client::new();
+        let http = crate::http_client();
         let bal = fetch_deepseek_balance(&http, &server.uri(), "sk-ds")
             .await
             .unwrap();
@@ -2147,7 +2176,7 @@ mod tests {
             server.uri(),
             "sk-tool-test".to_string(),
             HashMap::new(),
-            Arc::new(DirectHttpTransport::new(Client::new())),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
             Arc::new(Semaphore::new(4)),
             RetryConfig::no_retry(),
         );
@@ -2257,7 +2286,7 @@ mod tests {
             server.uri(),
             String::new(),
             HashMap::new(),
-            Arc::new(DirectHttpTransport::new(Client::new())),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
             Arc::new(Semaphore::new(2)),
             RetryConfig::no_retry(),
         );
@@ -2345,7 +2374,7 @@ mod tests {
             .mount(&server)
             .await;
 
-        let http = Client::new();
+        let http = crate::http_client();
         let mut events = Vec::new();
         chat_stream(
             &http,
@@ -2434,7 +2463,7 @@ mod tests {
             server.uri(),
             "sk-test".to_string(),
             HashMap::new(),
-            Arc::new(DirectHttpTransport::new(Client::new())),
+            Arc::new(DirectHttpTransport::new(crate::http_client())),
             Arc::new(Semaphore::new(4)),
             RetryConfig::no_retry(),
         );

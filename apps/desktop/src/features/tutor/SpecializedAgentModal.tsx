@@ -1,4 +1,5 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
+import { useStudyArea } from "@/features/studyCapture/areas";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type KeyboardEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
   AlertCircle,
@@ -17,6 +18,7 @@ import {
   ShieldAlert,
   ShieldCheck,
   Sparkles,
+  Square,
   Stethoscope,
   Unlock,
   User,
@@ -26,8 +28,10 @@ import {
 import { useTranslation } from "react-i18next";
 import { useInRouterContext, useNavigate } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
+import { DocExcerpt, MathInputPreview } from "@/components/DocExcerpt";
 import { DocRenderer } from "@/components/DocRenderer";
 import { Badge } from "@/components/ui/card";
+import { useConversationScroll } from "./useConversationScroll";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/form";
 import {
@@ -41,7 +45,7 @@ import {
   type LiveAgentStreamState,
 } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
-import type { ResolvedChunk, TutorMessage } from "@/lib/ipc";
+import { api, isAppError, type ModelRef, type ResolvedChunk, type TutorMessage } from "@/lib/ipc";
 import { invalidateAfterAgentTurn } from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
 import { AgentMemoryModal } from "@/components/AgentMemoryModal";
@@ -52,6 +56,8 @@ export interface SpecializedAgentModalProps {
   isOpen: boolean;
   onClose: () => void;
   agentId: LearningAgentId;
+  model?: ModelRef;
+  resumeExisting?: boolean;
   title?: string | null;
   scopeKind?: string | null;
   scopeId?: string | null;
@@ -148,7 +154,7 @@ function AgentMessageBubble({
                 : t("agentsLearning.feynmanBadge")}
         </div>
         {isUser ? (
-          <div className="whitespace-pre-wrap break-words">{message.content}</div>
+          <div className="whitespace-pre-wrap break-words"><DocExcerpt text={message.content} /></div>
         ) : (
           <>
             <DocRenderer
@@ -169,6 +175,8 @@ export function SpecializedAgentModal({
   isOpen,
   onClose,
   agentId,
+  model,
+  resumeExisting,
   title,
   scopeKind,
   scopeId,
@@ -193,7 +201,10 @@ export function SpecializedAgentModal({
   const [pendingUserMessage, setPendingUserMessage] = useState<TutorMessage | null>(null);
   const [input, setInput] = useState("");
   const [isStarting, setIsStarting] = useState(false);
+  const [resumed, setResumed] = useState(false);
+  const freshRef = useRef(false);
   const [isSending, setIsSending] = useState(false);
+  const [stopState, setStopState] = useState<"idle" | "stopping" | "stopped">("idle");
   const [liveStream, setLiveStream] = useState<LiveAgentStreamState | null>(null);
   const [thinkingOpen, setThinkingOpen] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -204,14 +215,13 @@ export function SpecializedAgentModal({
   const epistemicRef = useRef(epistemicMode);
   epistemicRef.current = epistemicMode;
 
-  const reqSeqRef = useRef(0);
+  // A late opening from a previous modal can have the same agentId, and
+  // retrying a turn can even reuse the session. Match this invocation only.
+  const requestRef = useRef<{ id: string; sessionId: string | null; stopping?: boolean } | null>(null);
   const notifiedCompletedSessionRef = useRef<string | null>(null);
-  const messagesEndRef = useRef<HTMLDivElement | null>(null);
-  const snapshotSessionIdRef = useRef<string | null>(null);
-  snapshotSessionIdRef.current = snapshot?.session.id ?? null;
-  const openingSessionIdRef = useRef<string | null>(null);
-  const isStreamingActiveRef = useRef(false);
-  isStreamingActiveRef.current = isStarting || isSending;
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const composerRef = useRef<HTMLTextAreaElement>(null);
+  const { viewport, syncScroll, jumpToLatest, handleScroll, jumpButton } = useConversationScroll();
   const errorTextRef = useRef(errorText);
   errorTextRef.current = errorText;
   const onCompletedRef = useRef(onCompleted);
@@ -234,6 +244,32 @@ export function SpecializedAgentModal({
     await invalidateAfterAgentTurn(qc);
   }, [qc]);
 
+  const stopRequest = useCallback(() => {
+    const request = requestRef.current;
+    if (!request || request.stopping) return;
+    // Keep the turn occupied until the original IPC call acknowledges the
+    // stop. A tool may still be finishing an already-started write.
+    request.stopping = true;
+    setStopState("stopping");
+    setErrorMsg(null);
+    void api.tutorCancel("agent:" + request.id).catch(err => {
+      if (requestRef.current !== request) return;
+      request.stopping = false;
+      setStopState("idle");
+      setErrorMsg(errorTextRef.current(err));
+    });
+  }, []);
+
+  const handleFailure = useCallback((err: unknown) => {
+    if (isAppError(err) && err.code === "cancelled") {
+      setStopState("stopped");
+      setErrorMsg(null);
+    } else {
+      setStopState("idle");
+      setErrorMsg(errorTextRef.current(err));
+    }
+  }, []);
+
   const handleSnapshotUpdate = useCallback(
     async (next: AgentSessionSnapshot) => {
       setSnapshot(next);
@@ -252,18 +288,28 @@ export function SpecializedAgentModal({
     [invalidateLearningQueries],
   );
 
-  const startSession = useCallback(async () => {
-    const seq = ++reqSeqRef.current;
+  const modelId = model?.model;
+  const providerId = model?.providerId;
+  const startSession = useCallback(async (fresh = false) => {
+    if (requestRef.current) return;
+    jumpToLatest();
+    const request = { id: crypto.randomUUID(), sessionId: null };
+    requestRef.current = request;
+    freshRef.current = fresh;
+    setStopState("idle");
+    setResumed(false);
     setIsStarting(true);
     setLiveStream(null);
     setThinkingOpen(false);
-    openingSessionIdRef.current = null;
     setErrorMsg(null);
     setSnapshot(null);
     notifiedCompletedSessionRef.current = null;
     try {
       const next = await agentApi.sessionStart({
+        requestId: request.id,
         agentId,
+        ...(providerId && modelId ? { providerId, modelId } : {}),
+        ...(resumeExisting && !fresh ? { resumeExisting: true } : {}),
         scopeKind: scopeKind ?? null,
         scopeId: scopeId ?? null,
         questionId: questionId ?? null,
@@ -277,29 +323,36 @@ export function SpecializedAgentModal({
         outLang: langRef.current,
         generateOpening: true,
       });
-      if (reqSeqRef.current !== seq) return;
+      if (requestRef.current !== request) return;
+      setStopState("idle");
+      setErrorMsg(null);
+      setResumed(!!resumeExisting && !fresh && next.turnCount > 0);
       setLiveStream(null);
       setThinkingOpen(false);
-      openingSessionIdRef.current = null;
       await handleSnapshotUpdate(next);
     } catch (err) {
-      if (reqSeqRef.current !== seq) return;
+      if (requestRef.current !== request) return;
       setLiveStream(null);
       setThinkingOpen(false);
-      openingSessionIdRef.current = null;
-      setErrorMsg(errorTextRef.current(err));
+      handleFailure(err);
     } finally {
-      if (reqSeqRef.current === seq) {
+      if (requestRef.current === request) {
+        requestRef.current = null;
         setIsStarting(false);
       }
     }
   }, [
     agentId,
     defenseMode,
+    handleFailure,
     handleSnapshotUpdate,
+    jumpToLatest,
     kpId,
     mistakeId,
+    modelId,
+    providerId,
     questionId,
+    resumeExisting,
     scopeId,
     scopeKind,
     selectedText,
@@ -310,9 +363,9 @@ export function SpecializedAgentModal({
     setEpistemicMode(resolvedDefaultEpistemic);
 
     if (!isOpen) {
-      reqSeqRef.current += 1;
+      requestRef.current = null;
+      setStopState("idle");
       notifiedCompletedSessionRef.current = null;
-      openingSessionIdRef.current = null;
       setSnapshot(null);
       setPendingUserMessage(null);
       setLiveStream(null);
@@ -330,25 +383,28 @@ export function SpecializedAgentModal({
     setInput("");
     setIsSending(false);
     setMemoryModalOpen(false);
-    void startSession();
+    // StrictMode replays effects before the first microtask. Only the live
+    // mount should start a potentially billable opening.
+    let disposed = false;
+    queueMicrotask(() => {
+      if (!disposed) void startSession();
+    });
+    return () => {
+      disposed = true;
+      const pending = requestRef.current;
+      requestRef.current = null;
+      if (pending && !pending.stopping) void api.tutorCancel("agent:" + pending.id).catch(() => {});
+    };
   }, [isOpen, startSession, resolvedDefaultEpistemic]);
 
   useEffect(() => {
     if (!isOpen) return;
     return subscribeAgentStream((payload: AgentStreamPayload) => {
+      const request = requestRef.current;
+      if (!request || request.stopping || request.id !== payload.requestId || payload.agentId !== agentId) return;
       const sid = payload.sessionId?.trim();
-      if (!sid || !isStreamingActiveRef.current) return;
-      const activeSessionId = snapshotSessionIdRef.current;
-      if (activeSessionId) {
-        if (sid !== activeSessionId) return;
-      } else {
-        if (payload.agentId !== agentId) return;
-        if (!openingSessionIdRef.current) {
-          openingSessionIdRef.current = sid;
-        } else if (openingSessionIdRef.current !== sid) {
-          return;
-        }
-      }
+      if (!sid || (request.sessionId && request.sessionId !== sid)) return;
+      request.sessionId = sid;
       setLiveStream((prev) => reduceAgentStreamState(prev, payload));
     });
   }, [agentId, isOpen]);
@@ -356,34 +412,65 @@ export function SpecializedAgentModal({
   useEffect(() => {
     if (!isOpen) return;
     const handleKeyDown = (e: globalThis.KeyboardEvent) => {
+      if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
       if (e.key === "Escape" && !memoryModalOpen) {
-        onClose();
+        e.preventDefault();
+        if (e.repeat) return;
+        if (requestRef.current) stopRequest();
+        else onClose();
       }
     };
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [isOpen, memoryModalOpen, onClose]);
+  }, [isOpen, memoryModalOpen, onClose, stopRequest]);
 
-  useEffect(() => {
-    if (
-      (snapshot?.messages.length || pendingUserMessage || liveStream) &&
-      typeof messagesEndRef.current?.scrollIntoView === "function"
-    ) {
-      messagesEndRef.current.scrollIntoView({ behavior: "smooth" });
+  useLayoutEffect(() => {
+    if (!isOpen) return;
+    const launcher = document.activeElement;
+    dialogRef.current?.focus({ preventScroll: true });
+    return () => {
+      if (launcher instanceof HTMLElement && launcher.isConnected) launcher.focus({ preventScroll: true });
+    };
+  }, [isOpen]);
+
+  useLayoutEffect(() => {
+    if (!isOpen || memoryModalOpen) return;
+    const active = document.activeElement;
+    if (active !== document.body && active !== dialogRef.current) return;
+    const target = !snapshot || isStarting || isSending ? dialogRef.current : composerRef.current;
+    target?.focus({ preventScroll: true });
+  }, [isOpen, isStarting, isSending, memoryModalOpen, snapshot]);
+
+  useLayoutEffect(syncScroll, [liveStream, pendingUserMessage, snapshot, isStarting, isSending, syncScroll]);
+
+  function keepFocusInside(e: KeyboardEvent<HTMLDivElement>) {
+    if (e.key !== "Tab" || e.defaultPrevented || memoryModalOpen) return;
+    const focusable = Array.from(e.currentTarget.querySelectorAll<HTMLElement>(
+      "button, input, textarea, select, a[href], summary, [tabindex='0']",
+    )).filter(el => el.tabIndex >= 0 && !el.matches(":disabled") && el.checkVisibility?.() !== false);
+    const first = focusable[0];
+    const last = focusable.at(-1);
+    if (e.target === e.currentTarget || e.target === (e.shiftKey ? first : last)) {
+      e.preventDefault();
+      (e.shiftKey ? last : first)?.focus();
     }
-  }, [liveStream?.text.length, liveStream?.tools.length, pendingUserMessage, snapshot?.messages.length, liveStream]);
+  }
 
   const sendMessage = useCallback(
     async (
       content: string,
       opts?: { requestReveal?: boolean; finishAudit?: boolean },
     ) => {
-      if (!snapshot || isSending || isStarting) return;
+      if (!snapshot || isSending || isStarting || requestRef.current) return;
       const trimmed = content.trim();
       if (!trimmed) return;
 
-      const seq = ++reqSeqRef.current;
+      const request = { id: crypto.randomUUID(), sessionId: snapshot.session.id };
+      requestRef.current = request;
+      jumpToLatest();
       const isComposerTurn = !opts?.requestReveal && !opts?.finishAudit;
+      setStopState("idle");
+      setResumed(false);
       setIsSending(true);
       setLiveStream(null);
       setThinkingOpen(false);
@@ -392,7 +479,7 @@ export function SpecializedAgentModal({
         setInput("");
       }
       setPendingUserMessage({
-        id: `pending-user-${seq}`,
+        id: `pending-user-${request.id}`,
         sessionId: snapshot.session.id,
         role: "user",
         content: trimmed,
@@ -405,6 +492,7 @@ export function SpecializedAgentModal({
       });
       try {
         const next = await agentApi.sessionSend({
+          requestId: request.id,
           sessionId: snapshot.session.id,
           content: trimmed,
           requestReveal: opts?.requestReveal,
@@ -412,27 +500,35 @@ export function SpecializedAgentModal({
           epistemicMode: epistemicRef.current,
           outLang: langRef.current,
         });
-        if (reqSeqRef.current !== seq) return;
+        if (requestRef.current !== request) {
+          if (next.completed || next.toolEvents.length) void invalidateLearningQueries();
+          return;
+        }
+        setStopState("idle");
+        setErrorMsg(null);
         setPendingUserMessage(null);
         setLiveStream(null);
         setThinkingOpen(false);
         await handleSnapshotUpdate(next);
       } catch (err) {
-        if (reqSeqRef.current !== seq) return;
+        // A completed write can outlive the modal or the interrupted answer.
+        void invalidateLearningQueries();
+        if (requestRef.current !== request) return;
         setPendingUserMessage(null);
         setLiveStream(null);
         setThinkingOpen(false);
         if (isComposerTurn) {
           setInput((prev) => prev || trimmed);
         }
-        setErrorMsg(errorTextRef.current(err));
+        handleFailure(err);
       } finally {
-        if (reqSeqRef.current === seq) {
+        if (requestRef.current === request) {
+          requestRef.current = null;
           setIsSending(false);
         }
       }
     },
-    [handleSnapshotUpdate, isSending, isStarting, snapshot],
+    [handleFailure, handleSnapshotUpdate, invalidateLearningQueries, isSending, isStarting, jumpToLatest, snapshot],
   );
 
   const handleComposerKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -447,6 +543,8 @@ export function SpecializedAgentModal({
     }
   };
 
+  const studyArea = useStudyArea(isOpen && snapshot && !isStarting && !isSending && !memoryModalOpen
+    ? { kind: "tutor", entityId: snapshot.session.id } : null);
   if (!isOpen) return null;
 
   const baseVisibleMessages = (snapshot?.messages ?? []).filter(
@@ -489,10 +587,14 @@ export function SpecializedAgentModal({
     >
       <div
         role="dialog"
+        data-study-area={studyArea}
+        ref={dialogRef}
+        tabIndex={-1}
+        onKeyDown={keepFocusInside}
         aria-modal="true"
         aria-label={displayTitle}
         data-testid="specialized-agent-modal"
-        className="ks-glass-dense flex h-[min(86vh,760px)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--ks-glass-border)]"
+        className="ks-glass-dense flex h-[min(86vh,760px)] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-[var(--ks-glass-border)] outline-none"
       >
         {/* Header */}
         <div className="flex items-start justify-between gap-3 border-b border-border/60 px-5 py-4">
@@ -536,6 +638,13 @@ export function SpecializedAgentModal({
                 <Badge data-testid="agent-phase-pill" className="bg-muted text-foreground">
                   {snapshot.phaseTitle}
                 </Badge>
+              )}
+
+              {(snapshot?.session.modelId || modelId) && (
+                <span className="max-w-44 truncate text-xs text-muted-foreground"
+                  title={snapshot?.session.modelId || modelId}>
+                  {snapshot?.session.modelId || modelId}
+                </span>
               )}
 
               {isSocratic && snapshot && (
@@ -619,6 +728,7 @@ export function SpecializedAgentModal({
               variant="outline"
               size="sm"
               data-testid="agent-memory-trigger-btn"
+              aria-label={t("agentMemory.triggerBtn")}
               onClick={() => setMemoryModalOpen(true)}
             >
               <Brain className="size-3.5 text-primary" />
@@ -712,9 +822,11 @@ export function SpecializedAgentModal({
         {isFeynman && snapshot && !snapshot.completed && (
           <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border bg-muted/30 px-5 py-2 text-xs">
             <span className="text-muted-foreground">
-              {isTransferDefense
-                ? t("p2Learning.inputPlaceholderDefense")
-                : t("agentsLearning.inputPlaceholderFeynman")}
+              {snapshot.turnCount > 0
+                ? t("agentsLearning.auditContinue")
+                : isTransferDefense
+                  ? t("agentsLearning.auditTransfer")
+                  : t("agentsLearning.auditStart")}
             </span>
             <Button
               type="button"
@@ -913,7 +1025,22 @@ export function SpecializedAgentModal({
         )}
 
         {/* Conversation Body */}
-        <div className="flex-1 space-y-4 overflow-y-auto px-5 py-4">
+        <div
+          ref={viewport}
+          data-testid="agent-modal-history"
+          className="flex-1 space-y-4 overflow-y-auto overscroll-contain px-5 py-4"
+          onScroll={handleScroll}
+        >
+          {resumed && snapshot && !isStarting && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3 py-1.5 text-xs text-muted-foreground">
+              {t("agentsLearning.resumed")}
+              <Button type="button" size="sm" variant="ghost" data-testid="agent-fresh-start"
+                onClick={() => void startSession(true)}>
+                <RefreshCw className="size-3.5" />
+                {t("agentsLearning.freshStart")}
+              </Button>
+            </div>
+          )}
           {isStarting && !liveStream && (
             <div
               data-testid="agent-modal-loading"
@@ -924,7 +1051,7 @@ export function SpecializedAgentModal({
             </div>
           )}
 
-          {!isStarting && errorMsg && !snapshot && (
+          {errorMsg && !snapshot && (
             <div
               role="alert"
               data-testid="agent-modal-error"
@@ -934,15 +1061,15 @@ export function SpecializedAgentModal({
                 <AlertCircle className="mt-0.5 size-4 shrink-0" />
                 <span>{errorMsg}</span>
               </div>
-              <Button
+              {!isStarting && <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                onClick={() => void startSession()}
+                onClick={() => void startSession(freshRef.current)}
               >
                 <RefreshCw className="size-3.5" />
                 {t("agentsLearning.retryStart")}
-              </Button>
+              </Button>}
             </div>
           )}
 
@@ -1043,7 +1170,7 @@ export function SpecializedAgentModal({
                         key={tool.callId}
                         data-testid={`agent-live-tool-${tool.callId}`}
                         data-status={tool.status}
-                        title={tool.argsPreview || tool.toolName}
+                        title={tool.toolName}
                         className={cn(
                           "text-[11px]",
                           tool.status === "running"
@@ -1061,7 +1188,7 @@ export function SpecializedAgentModal({
                           <AlertCircle className="mr-1 size-3" />
                         )}
                         {tool.status === "running"
-                          ? `${tool.toolName} · ${t("agentStream.toolRunning")}`
+                          ? t("agentStream.tools." + tool.toolName, { defaultValue: t("agentStream.toolRunning") })
                           : tool.outputPreview?.trim() || tool.toolName}
                       </Badge>
                     ))}
@@ -1141,6 +1268,20 @@ export function SpecializedAgentModal({
             </div>
           )}
 
+          {stopState === "stopped" && (
+            <div role="status" data-testid="agent-modal-stopped"
+              className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3 py-2 text-xs text-muted-foreground">
+              {t("agentsLearning.stopped")}
+              {!snapshot && (
+                <Button type="button" size="sm" variant="outline" data-testid="agent-modal-retry"
+                  onClick={() => void startSession(freshRef.current)}>
+                  <RefreshCw className="size-3.5" />
+                  {t("agentsLearning.retryStart")}
+                </Button>
+              )}
+            </div>
+          )}
+
           {errorMsg && snapshot && (
             <div
               role="alert"
@@ -1152,13 +1293,15 @@ export function SpecializedAgentModal({
             </div>
           )}
 
-          <div ref={messagesEndRef} />
         </div>
 
         {/* Composer */}
-        <div className="ks-glass-surface border-t border-border/60 px-5 py-3">
+        <div className="ks-glass-surface relative border-t border-border/60 px-5 py-3">
+          {jumpButton}
+          <MathInputPreview text={input} />
           <div className="flex items-end gap-2">
             <Textarea
+              ref={composerRef}
               rows={2}
               value={input}
               onChange={(e) => setInput(e.target.value)}
@@ -1176,19 +1319,23 @@ export function SpecializedAgentModal({
               }
               className="min-h-12 flex-1 resize-none text-sm"
             />
-            <Button
-              type="button"
-              data-testid="agent-modal-send-btn"
-              disabled={!snapshot || isStarting || isSending || !input.trim()}
-              onClick={() => void sendMessage(input)}
-            >
-              {isSending ? (
-                <Loader2 className="size-4 animate-spin" />
-              ) : (
+            {isStarting || isSending ? (
+              <Button type="button" variant="outline" data-testid="agent-modal-stop"
+                disabled={stopState === "stopping"} onClick={stopRequest} aria-keyshortcuts="Escape">
+                {stopState === "stopping" ? <Loader2 className="size-4 animate-spin" /> : <Square className="size-3.5" />}
+                {t(stopState === "stopping" ? "agentsLearning.stopping" : "common.stop")}
+              </Button>
+            ) : (
+              <Button
+                type="button"
+                data-testid="agent-modal-send-btn"
+                disabled={!snapshot || !input.trim()}
+                onClick={() => void sendMessage(input)}
+              >
                 <Send className="size-4" />
-              )}
-              {t("agentsLearning.send")}
-            </Button>
+                {t("agentsLearning.send")}
+              </Button>
+            )}
           </div>
         </div>
 

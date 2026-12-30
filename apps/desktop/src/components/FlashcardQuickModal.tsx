@@ -1,4 +1,5 @@
 import { useEffect, useId, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { MathInputPreview } from "@/components/DocExcerpt";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookmarkPlus, CheckCircle2, X } from "lucide-react";
@@ -14,6 +15,7 @@ export interface FlashcardQuickModalProps {
   onClose: () => void;
   initialFront?: string;
   initialBack?: string;
+  source?: { page: number; sourceHash: string };
   courseId?: string | null;
   materialId?: string | null;
   planId?: string | null;
@@ -26,6 +28,7 @@ export function FlashcardQuickModal({
   onClose,
   initialFront = "",
   initialBack = "",
+  source,
   courseId,
   materialId,
   planId,
@@ -39,6 +42,7 @@ export function FlashcardQuickModal({
       onClose={onClose}
       initialFront={initialFront}
       initialBack={initialBack}
+      source={source}
       courseId={courseId}
       materialId={materialId}
       planId={planId}
@@ -56,6 +60,7 @@ function FlashcardQuickModalInner({
   onClose,
   initialFront = "",
   initialBack = "",
+  source,
   courseId,
   materialId,
   planId,
@@ -99,7 +104,7 @@ function FlashcardQuickModalInner({
         .map((s) => s.trim())
         .filter(Boolean);
       const resolvedCourseId = courseId ?? (selectedCourseId.trim() || null);
-      return api.flashcardCreate({
+      const input = {
         courseId: resolvedCourseId,
         materialId: materialId ?? null,
         planId: planId ?? null,
@@ -107,7 +112,8 @@ function FlashcardQuickModalInner({
         front: front.trim(),
         back: back.trim(),
         tags: parsedTags.length > 0 ? parsedTags : null,
-      });
+      };
+      return source ? api.flashcardCreate(input, source) : api.flashcardCreate(input);
     },
     onMutate: () => {
       setErrorMsg(null);
@@ -172,7 +178,7 @@ function FlashcardQuickModalInner({
         aria-modal="true"
         aria-labelledby={titleId}
         data-testid="flashcard-quick-modal"
-        className="ks-glass-dense flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border"
+        className="flex max-h-[90vh] w-full max-w-lg flex-col overflow-hidden rounded-2xl border border-border bg-background shadow-2xl"
       >
         <div className="flex items-center justify-between gap-3 border-b border-border px-5 py-3.5">
           <div className="flex items-center gap-2">
@@ -239,6 +245,7 @@ function FlashcardQuickModalInner({
                 setSavedCard(null);
               }}
             />
+            <MathInputPreview text={front} />
           </div>
 
           <div className="space-y-1.5">
@@ -255,6 +262,7 @@ function FlashcardQuickModalInner({
                 setSavedCard(null);
               }}
             />
+            <MathInputPreview text={back} />
           </div>
 
           <div className="space-y-1.5">

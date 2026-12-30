@@ -1,11 +1,13 @@
+import { QueryClient } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { Route, useLocation } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { buildPracticeTabSearchParams } from "@/components/learning/LearningWorkspaceTabs";
 import { QUICK_CLIP_PREFILL_EVENT } from "@/components/QuickClipModal";
-import { POMODORO_STORAGE_KEY, UI_STYLE_STORAGE_KEY } from "@/stores/uiStyleStore";
+import { POMODORO_STORAGE_KEY, setWidgetStyle, UI_STYLE_STORAGE_KEY } from "@/stores/uiStyleStore";
 import { HomePage, formatLocalDateYmd } from "@/features/home/HomePage";
+import { SingleFilePage } from "@/features/singlefile/SingleFilePage";
 import { OPEN_ONBOARDING_EVENT } from "@/features/onboarding/OnboardingModal";
 import { formatLocalDateYmd as formatPlanLocalDateYmd } from "@/features/plans/PlanSchedulePanel";
 import type {
@@ -30,10 +32,69 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     vi.useRealTimers();
     vi.restoreAllMocks();
     window.localStorage.removeItem(UI_STYLE_STORAGE_KEY);
+    window.localStorage.removeItem("knowstar.panel.home.overview");
+    window.localStorage.removeItem("knowstar.panel.home.classicOverview");
     window.localStorage.removeItem(POMODORO_STORAGE_KEY);
     delete document.documentElement.dataset.widgetStyle;
     delete document.documentElement.dataset.chromeLayout;
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
+  });
+
+  it("shows a shared overdue occurrence once, updates just its row, and refreshes every source", async () => {
+    const invalidate = vi.spyOn(QueryClient.prototype, "invalidateQueries");
+    const row: PlanDailyTaskView = {
+      id: "shared",
+      planId: "daily",
+      planTitle: "Daily",
+      courseId: "digital",
+      kpId: "logic",
+      stage: "review",
+      title: "Review Logic",
+      scheduledDate: "2020-01-01",
+      ord: 0,
+      minutes: 20,
+      locked: true,
+      occurrenceKey: "round-1",
+      sourcePlanIds: ["daily", "sprint"],
+      completed: false,
+      createdAt: 1,
+      updatedAt: 2,
+    };
+    const calls: unknown[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "home_today_tasks") return [{ ...row }];
+      if (cmd === "plan_daily_task_update_status") {
+        calls.push(args);
+        row.completed = (args as { completed: boolean }).completed;
+        return { ...row };
+      }
+      if (cmd.startsWith("review_attempt")) calls.push(cmd);
+      return undefined;
+    });
+    renderWithProviders(<HomePage />);
+    const item = await screen.findByTestId("today-task-shared");
+    expect(screen.getAllByTestId(/^today-task-/)).toHaveLength(1);
+    expect(item).toHaveTextContent("20 分钟");
+    expect(item).toHaveTextContent("锁定");
+    expect(item).toHaveTextContent("2 份计划");
+    expect(item).toHaveTextContent("逾期");
+    expect(item.querySelector("a")).toHaveAttribute(
+      "href",
+      buildPlanTaskDeepLink("daily", "review", "logic"),
+    );
+    const check = item.querySelector("input")!;
+    fireEvent.click(check);
+    await waitFor(() => expect(check).toBeChecked());
+    await waitFor(() => expect(check).toBeEnabled());
+    fireEvent.click(check);
+    await waitFor(() => expect(check).not.toBeChecked());
+    expect(calls).toEqual([
+      { taskId: "shared", completed: true },
+      { taskId: "shared", completed: false },
+    ]);
+    for (const key of ["planSchedule", "todayTasks", "homeDashboardSummary", "reviewPlanState"]) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: [key] });
+    }
   });
 
   it("renders today's tasks checklist and toggles task completion", async () => {
@@ -75,6 +136,23 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     await waitFor(() => {
       expect((screen.getByTestId("today-task-dt1").querySelector('input[type="checkbox"]') as HTMLInputElement).checked).toBe(true);
     });
+  });
+
+  it("keeps the full daily task list reachable when only four are initially visible", async () => {
+    const tasks = Array.from({ length: 6 }, (_, ord): PlanDailyTaskView => ({
+      id: `dt${ord}`, planId: "p1", title: `Task ${ord}`, ord,
+      courseId: "c1", kpId: null, stage: "practice", scheduledDate: "2026-12-02",
+      createdAt: 1000, updatedAt: 1000, completed: false,
+    }));
+    mockIPC((cmd) => cmd === "home_today_tasks" ? tasks : []);
+    renderWithProviders(<HomePage />);
+    const toggle = await screen.findByRole("button", { name: "展开全部（6）" });
+    expect(screen.getAllByTestId(/^today-task-dt/)).toHaveLength(4);
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(screen.getByTestId("today-task-dt5")).toBeVisible();
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("today-task-dt5")).toBeNull();
   });
 
   it("displays an accessible alert when toggling today's task fails", async () => {
@@ -123,6 +201,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
 
     mockIPC((cmd) => {
       if (cmd === "plan_list") return [plan];
+      if (cmd === "usage_summary") return { todayRequests: 0, todayCostCny: 0 };
       if (cmd === "course_list") return [];
       if (cmd === "home_today_tasks") return [];
       return undefined;
@@ -143,10 +222,21 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     expect(screen.queryByTestId("home-context-courses")).not.toBeInTheDocument();
     expect(screen.getByTestId("pomodoro-sessions-today")).toBeEmptyDOMElement();
     expect(screen.queryByTestId("pomodoro-focus-telemetry")).not.toBeInTheDocument();
-    expect(screen.getByTestId("bento-widget-modelQuota")).toHaveTextContent("暂无使用记录");
+    expect(screen.getByTestId("bento-widget-modelQuota")).toHaveTextContent("今日暂无用量");
 
     expect(screen.queryByTestId("home-quick-import-card")).not.toBeInTheDocument();
     expect(screen.queryByTestId("home-stage-launcher-preview")).not.toBeInTheDocument();
+  });
+
+  it("distinguishes an unavailable usage summary from an idle day", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "usage_summary") throw new Error("usage unavailable");
+      if (cmd === "plan_list" || cmd === "course_list" || cmd === "home_today_tasks") return [];
+    });
+    renderWithProviders(<HomePage />);
+    const quota = await screen.findByTestId("bento-widget-modelQuota");
+    expect(quota).toHaveTextContent("今日花费 —");
+    expect(quota).not.toHaveTextContent(/暂无用量|¥0\.00|usage unavailable/);
   });
 
   it("formats local YYYY-MM-DD (avoiding UTC midnight shift) and passes local date to home_today_tasks", async () => {
@@ -417,7 +507,16 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
 
     expect(screen.getByTestId("home-hero-greeting").closest(".ks-glass-chrome")).toBeNull();
     expect(screen.getByTestId("home-command-composer")).toBeVisible();
-    expect(await screen.findByTestId("home-bento-grid")).toBeInTheDocument();
+    const desktop = await screen.findByTestId("home-widget-desktop");
+    const toggle = screen.getByTestId("home-overview-toggle");
+    expect(screen.getByTestId("home-widget-pomodoro")).toBeVisible();
+    fireEvent.click(toggle);
+    expect(screen.queryByTestId("home-widget-pomodoro")).not.toBeInTheDocument();
+    expect(screen.getByTestId("home-today-tasks-card")).toBeVisible();
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    expect(desktop).toBeVisible();
+    expect(localStorage.getItem("knowstar.panel.home.overview")).toBe("1");
     expect(document.documentElement.dataset.widgetStyle).toBe("bento");
     expect(screen.getByTestId("bento-widget-todayPulse")).toHaveTextContent(
       "今日进度",
@@ -439,22 +538,23 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     expect(screen.queryByTestId("bento-widget-todayPulse")).not.toBeInTheDocument();
     expect(screen.queryByTestId("bento-widget-libraryTelemetry")).not.toBeInTheDocument();
 
-    // Reset widgets restores all 5 tiles
+    // Reset restores all seven widgets
     fireEvent.click(screen.getByTestId("home-bento-reset-btn"));
     expect(screen.getByTestId("bento-widget-todayPulse")).toBeInTheDocument();
     expect(screen.getByTestId("bento-widget-libraryTelemetry")).toBeInTheDocument();
 
-    // Switch to Classic mode hides Bento grid while preserving primary dashboard cards
-    fireEvent.click(screen.getByTestId("home-style-classic"));
+    // Changing the global style through Appearance preserves both primary dashboard cards.
+    fireEvent.keyDown(window, { key: "Escape" });
+    act(() => { setWidgetStyle("classic"); });
     expect(document.documentElement.dataset.widgetStyle).toBe("classic");
-    expect(screen.queryByTestId("home-bento-grid")).not.toBeInTheDocument();
+    expect(screen.queryByTestId("home-widget-pomodoro")).not.toBeInTheDocument();
     expect(screen.getByTestId("home-today-tasks-card")).toBeInTheDocument();
     expect(screen.getByTestId("home-study-plans-card")).toBeInTheDocument();
 
     // Switch back to Bento mode
-    fireEvent.click(screen.getByTestId("home-style-bento"));
+    act(() => { setWidgetStyle("bento"); });
     expect(document.documentElement.dataset.widgetStyle).toBe("bento");
-    expect(screen.getByTestId("home-bento-grid")).toBeInTheDocument();
+    expect(screen.getByTestId("home-widget-pomodoro")).toBeVisible();
   });
 
   it("runs Pomodoro 25m/45m/15m presets, pause/resume/reset, 1s completion session increment, and pipeline launchers", async () => {
@@ -494,6 +594,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
 
     renderWithProviders(<HomePage />);
 
+    expect(screen.getByTestId("pomodoro-countdown")).toBeVisible();
     expect(screen.getByTestId("pomodoro-countdown")).toHaveTextContent("25:00");
 
     fireEvent.click(screen.getByTestId("pomodoro-preset-45"));
@@ -509,6 +610,9 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     act(() => {
       vi.advanceTimersByTime(5_000);
     });
+    fireEvent.click(screen.getByTestId("home-overview-toggle"));
+    expect(screen.getByTestId("home-pomodoro-shortcut")).toHaveTextContent("14:55");
+    fireEvent.click(screen.getByTestId("home-pomodoro-shortcut"));
     expect(screen.getByTestId("pomodoro-countdown")).toHaveTextContent("14:55");
 
     // Pause
@@ -624,6 +728,137 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     expect(screen.getByTestId("home-composer-result-artifact-a-recent-1")).toBeInTheDocument();
   });
 
+  it("opens the exact due standalone file in Review instead of its hidden course", async () => {
+    const file: Material = {
+      id: "file/2&tab=practice#1",
+      courseId: "implicit",
+      kind: "pdf",
+      title: "Logic",
+      filePath: "/docs/logic.pdf",
+      sha256: "sha-logic",
+      pageCount: 2,
+      parseStatus: "ready",
+      lang: "en",
+      visionUsed: false,
+      visionSkippedReason: null,
+      warnings: [],
+      createdAt: 1,
+      updatedAt: 1,
+    };
+    const due = vi.fn();
+    mockIPC((cmd, args) => {
+      if (cmd === "home_dashboard_summary")
+        return {
+          coursesCount: 0,
+          materialsCount: 2,
+          plansCount: 0,
+          artifactsCount: 0,
+          activeTasksCount: 0,
+          dueReviewCardsCount: 1,
+          firstDueCourseId: file.courseId,
+          firstDueMaterialId: file.id,
+          recentMaterials: [],
+          recentArtifacts: [],
+        };
+      if (cmd === "material_list") return [{ ...file, id: "other", courseId: "another" }, file];
+      if (cmd === "review_due_cards") due(args);
+      return [];
+    });
+    renderWithProviders(<HomePage />, {
+      path: "/",
+      extraRoutes: [
+        <Route key="implicit" path="/courses/:courseId" element={<RouteProbe testId="due-dest" />} />,
+        <Route
+          key="files"
+          path="/files"
+          element={
+            <>
+              <RouteProbe testId="due-dest" />
+              <SingleFilePage />
+            </>
+          }
+        />,
+      ],
+    });
+    fireEvent.click(await screen.findByTestId("bento-due-reviews-btn"));
+    expect((await screen.findByTestId("due-dest")).textContent).toBe(
+      "/files?tab=review&materialId=file%2F2%26tab%3Dpractice%231",
+    );
+    await screen.findByTestId("review-panel");
+    expect(due).toHaveBeenCalledWith(
+      expect.objectContaining({ courseId: file.courseId, materialId: file.id, planId: null }),
+    );
+    expect(due).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    [true, "hidden/1&tab=practice", null, "/files?tab=review&courseId=hidden%2F1%26tab%3Dpractice"],
+    [true, "hidden", "known", "/files?tab=review&materialId=known"],
+    [true, null, null, "/review-studio"],
+    [false, "visible", null, "/courses/visible?tab=review"],
+    ["true", "visible", null, "/courses/visible?tab=review"],
+  ])(
+    "routes due cards with standalone=%j, course=%j, material=%j to %s",
+    async (firstDueStandalone, firstDueCourseId, firstDueMaterialId, destination) => {
+      mockIPC((cmd) => {
+        if (cmd === "home_dashboard_summary")
+          return {
+            coursesCount: 0,
+            materialsCount: 1,
+            plansCount: 0,
+            artifactsCount: 0,
+            activeTasksCount: 0,
+            dueReviewCardsCount: 1,
+            firstDueStandalone,
+            firstDueCourseId,
+            firstDueMaterialId,
+            recentMaterials: [],
+            recentArtifacts: [],
+          };
+        return [];
+      });
+      renderWithProviders(<HomePage />, {
+        path: "/",
+        extraRoutes: [<Route key="dest" path="*" element={<RouteProbe testId="due-dest" />} />],
+      });
+      fireEvent.click(await screen.findByTestId("bento-due-reviews-btn"));
+      expect((await screen.findByTestId("due-dest")).textContent).toBe(destination);
+    },
+  );
+
+  it("opens the first visible due course instead of the paused course at the top of the list", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "home_dashboard_summary") {
+        return {
+          coursesCount: 2,
+          materialsCount: 0,
+          plansCount: 0,
+          artifactsCount: 0,
+          activeTasksCount: 0,
+          dueReviewCardsCount: 3,
+          firstDueCourseId: "english",
+          recentMaterials: [],
+          recentArtifacts: [],
+        };
+      }
+      if (cmd === "course_list")
+        return [
+          { id: "digital", title: "数电" },
+          { id: "english", title: "英语" },
+        ];
+      if (cmd === "home_today_tasks" || cmd === "plan_list") return [];
+      return undefined;
+    });
+    renderWithProviders(<HomePage />, {
+      path: "/",
+      extraRoutes: [
+        <Route key="due" path="/courses/:courseId" element={<RouteProbe testId="due-dest" />} />,
+      ],
+    });
+    fireEvent.click(await screen.findByTestId("bento-due-reviews-btn"));
+    expect(await screen.findByTestId("due-dest")).toHaveTextContent("/courses/english?tab=review");
+  });
+
   it("surfaces dueReviewCardsCount pill in todayPulse, preserves singleton '今日任务', and navigates to course/plan/studio review destination", async () => {
     const course: Course = {
       id: "c-review",
@@ -729,6 +964,59 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     expect(await screen.findByTestId("due-review-studio-dest")).toHaveTextContent(
       "/review-studio",
     );
+  });
+
+  it.each([
+    ["second", "first-due", "/courses/second?tab=review"],
+    ["implicit", "first-due", "/files?materialId=scan%23a&tab=review"],
+    ["implicit", "different", "/files"],
+  ])("opens the earliest due card from %s with a scoped match of %s", async (courseId, scopedId, destination) => {
+    const reviewRequests: (string | null)[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "home_dashboard_summary") return {
+        coursesCount: 2, materialsCount: 1, plansCount: 0, artifactsCount: 0, activeTasksCount: 0,
+        dueReviewCardsCount: 3, recentMaterials: [], recentArtifacts: [],
+      };
+      if (cmd === "course_list") return [{ id: "first", title: "First" }, { id: "second", title: "Second" }];
+      if (cmd === "plan_list" || cmd === "home_today_tasks") return [];
+      if (cmd === "material_list") {
+        expect(args).toMatchObject({ courseId: "implicit", onlyImplicit: true });
+        return [{ id: "scan#a", courseId }];
+      }
+      if (cmd === "review_due_cards") {
+        const { materialId, limit } = args as { materialId: string | null; limit: number };
+        expect(limit).toBe(1);
+        reviewRequests.push(materialId);
+        return [{ id: materialId ? scopedId : "first-due", courseId }];
+      }
+      return undefined;
+    });
+    renderWithProviders(<HomePage />, {
+      path: "/",
+      extraRoutes: [<Route key="dest" path="*" element={<RouteProbe testId="review-route" />} />],
+    });
+    const btn = await screen.findByTestId("bento-due-reviews-btn");
+    expect(reviewRequests).toEqual([]);
+    fireEvent.click(btn);
+    expect((await screen.findByTestId("review-route")).textContent).toBe(destination);
+    expect(reviewRequests).toEqual(courseId === "implicit" ? [null, "scan#a"] : [null]);
+  });
+
+  it("refreshes a stale due count without leaving home when the queue is empty", async () => {
+    let due = 2;
+    mockIPC((cmd) => {
+      if (cmd === "home_dashboard_summary") return {
+        coursesCount: 0, materialsCount: 0, plansCount: 0, artifactsCount: 0, activeTasksCount: 0,
+        dueReviewCardsCount: due, recentMaterials: [], recentArtifacts: [],
+      };
+      if (cmd === "review_due_cards") due = 0;
+      if (["course_list", "plan_list", "home_today_tasks", "review_due_cards"].includes(cmd)) return [];
+      return undefined;
+    });
+    renderWithProviders(<HomePage />);
+    fireEvent.click(await screen.findByTestId("bento-due-reviews-btn"));
+    await waitFor(() => expect(screen.queryByTestId("bento-due-reviews-btn")).not.toBeInTheDocument());
+    expect(screen.getByTestId("home-today-tasks-card")).toBeVisible();
   });
 
   it("preserves kpId deep-links on practice Today's Tasks and shares navigation/search-param helpers", async () => {

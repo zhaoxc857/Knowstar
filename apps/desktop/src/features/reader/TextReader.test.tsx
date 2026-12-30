@@ -47,6 +47,8 @@ describe("TextReader", () => {
     expect(reader.querySelector(".katex-display")).not.toBeNull();
     expect(reader.textContent).not.toContain("\\(E = mc^2\\)");
     expect(container).toHaveTextContent("Formula Section · 第 3 页");
+    expect(screen.getByRole("button", { name: "Formula Section · 第 3 页" })).toHaveAttribute("aria-pressed", "true");
+    expect(screen.getByRole("heading", { name: "Formula Section" })).toHaveAttribute("data-section-id", "sec-1");
   });
 
   it("propagates optional scopeKind and scopeId into SelectionActionMenu for Socratic Coach (R2-03)", async () => {

@@ -11,7 +11,6 @@ import {
   type TutorMessage,
   type TutorSendInput,
   type TutorSessionDetail,
-  type Usage,
 } from "@/lib/ipc";
 
 const DELTA_FLUSH_MS = 16;
@@ -25,6 +24,8 @@ interface PendingStop {
 }
 
 export interface PendingTutorTurn {
+  // Stable across the optimistic -> acknowledged ID transition, unique per surface.
+  run?: symbol;
   sessionId: string;
   userMessageId: string;
   assistantMessageId: string;
@@ -34,6 +35,8 @@ export interface PendingTutorTurn {
   stopped?: boolean;
   stopping?: boolean;
   assistantContent: string;
+  progress?: LlmDeltaPayload["progress"];
+  contextTrimmed?: boolean;
   reasoning: string;
   citations: ResolvedChunk[];
   autoSelectedSkillIds?: string[];
@@ -55,7 +58,6 @@ export function useTutorStream() {
   const [streamId, setStreamId] = useState<string | null>(null);
   const [isStreaming, setIsStreaming] = useState(false);
   const [pendingTurn, setPendingTurn] = useState<PendingTutorTurn | null>(null);
-  const [lastUsage, setLastUsage] = useState<Usage | null>(null);
   const [streamError, setStreamError] = useState<string | null>(null);
 
   const activeStreamIdRef = useRef<string | null>(null);
@@ -75,6 +77,7 @@ export function useTutorStream() {
   const stoppingRef = useRef<PendingStop | null>(null);
   const mountedRef = useRef(true);
   const activeSessionIdRef = useRef<string | null>(null);
+  const activeMessageIdRef = useRef<string | null>(null);
   const pendingDeltaRef = useRef("");
   const pendingReasoningRef = useRef("");
   const hasFlushedFirstDeltaRef = useRef(false);
@@ -146,7 +149,6 @@ export function useTutorStream() {
     setIsStreaming(false);
     setPendingTurn(null);
     setStreamError(null);
-    setLastUsage(null);
     if (activeId) {
       void api.tutorCancel(activeId).catch(() => {});
     }
@@ -158,7 +160,6 @@ export function useTutorStream() {
       if (!activeStreamIdRef.current && inFlightSendEpochRef.current === null) {
         releaseStop();
         setPendingTurn(null);
-        setLastUsage(null);
         setStreamError(null);
         cancelledStreamIdsRef.current.clear();
       }
@@ -219,12 +220,26 @@ export function useTutorStream() {
     if (activeId) await stopAcknowledgedStream(activeId, pendingTurn?.userMessageId);
   }, [flushPendingDeltas, pendingTurn?.userMessageId, stopAcknowledgedStream]);
 
+  // A stream can emit before its IPC acknowledgement. Filter by session then,
+  // and require the confirmed answer ID when replaying or handling live events.
+  const matchesTurn = useCallback((event: LlmDeltaPayload | LlmDonePayload | LlmErrorPayload) =>
+    event.sessionId === activeSessionIdRef.current &&
+    (activeMessageIdRef.current === null || event.messageId === activeMessageIdRef.current), []);
+
   const processDelta = useCallback(
     (payload: LlmDeltaPayload) => {
-      if (cancelledStreamIdsRef.current.has(payload.streamId)) {
+      if (!matchesTurn(payload) || cancelledStreamIdsRef.current.has(payload.streamId)) {
         return;
       }
       if (activeStreamIdRef.current && payload.streamId === activeStreamIdRef.current) {
+        const { progress } = payload;
+        if (progress) {
+          setPendingTurn(prev => prev && !prev.done ? {
+            ...prev,
+            progress,
+            contextTrimmed: progress.phase === "generating" ? progress.contextTrimmed : prev.contextTrimmed,
+          } : prev);
+        }
         if (payload.delta) {
           pendingDeltaRef.current += payload.delta;
         }
@@ -251,11 +266,12 @@ export function useTutorStream() {
         bufferedEventsRef.current.set(payload.streamId, queue);
       }
     },
-    [flushPendingDeltas, scheduleFlush],
+    [flushPendingDeltas, matchesTurn, scheduleFlush],
   );
 
   const processDone = useCallback(
     (payload: LlmDonePayload) => {
+      if (!matchesTurn(payload)) return;
       const wasCancelled = cancelledStreamIdsRef.current.has(payload.streamId);
       const isActive =
         Boolean(activeStreamIdRef.current) && payload.streamId === activeStreamIdRef.current;
@@ -282,9 +298,6 @@ export function useTutorStream() {
         activeStreamIdRef.current = null;
         setStreamId(null);
         setIsStreaming(false);
-      }
-      if (isActive && payload.usage) {
-        setLastUsage(payload.usage);
       }
 
       setPendingTurn((prev) => {
@@ -375,11 +388,12 @@ export function useTutorStream() {
       void qc.invalidateQueries({ queryKey: ["usageSummary"] });
       void qc.invalidateQueries({ queryKey: ["providerBalance"] });
     },
-    [flushPendingDeltas, qc, releaseStop],
+    [flushPendingDeltas, matchesTurn, qc, releaseStop],
   );
 
   const processError = useCallback(
     (payload: LlmErrorPayload) => {
+      if (!matchesTurn(payload)) return;
       const wasCancelled = cancelledStreamIdsRef.current.has(payload.streamId);
       const isActive =
         Boolean(activeStreamIdRef.current) && payload.streamId === activeStreamIdRef.current;
@@ -414,7 +428,7 @@ export function useTutorStream() {
       void qc.invalidateQueries({ queryKey: ["tutorSession", payload.sessionId] });
       void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
     },
-    [flushPendingDeltas, qc, releaseStop],
+    [flushPendingDeltas, matchesTurn, qc, releaseStop],
   );
 
   useEffect(() => {
@@ -460,9 +474,10 @@ export function useTutorStream() {
   }, [clearPendingDeltas, releaseStop]);
 
   const sendMessage = useCallback(
-    async (input: TutorSendInput) => {
+    async (input: TutorSendInput, queuedRun?: symbol) => {
       const text = input.content.trim();
       if (!text) return null;
+      const run = queuedRun ?? Symbol();
       if (stoppingRef.current && activeSessionIdRef.current !== input.sessionId) resetStream();
       const epoch = streamEpochRef.current;
       if (stoppingRef.current) {
@@ -481,10 +496,12 @@ export function useTutorStream() {
       setIsStreaming(true);
       inFlightSendEpochRef.current = epoch;
       activeSessionIdRef.current = input.sessionId;
+      activeMessageIdRef.current = null;
 
       const optimisticUserMsgId = `pending-user-${Date.now()}`;
       const optimisticAstMsgId = `pending-ast-${Date.now()}`;
       const optimistic: PendingTutorTurn = {
+        run,
         sessionId: input.sessionId,
         userMessageId: optimisticUserMsgId,
         assistantMessageId: optimisticAstMsgId,
@@ -542,6 +559,7 @@ export function useTutorStream() {
           void api.tutorCancel(res.streamId).catch(() => {});
           return null;
         }
+        activeMessageIdRef.current = res.assistantMessageId;
         const stopping = !!stoppingRef.current;
         if (!stopping) {
           activeStreamIdRef.current = res.streamId;
@@ -583,6 +601,10 @@ export function useTutorStream() {
         setIsStreaming(false);
         if (input.replaceFromMessageId) {
           void qc.invalidateQueries({ queryKey: ["tutorSession", input.sessionId] });
+        } else if (queuedRun) {
+          // A rejected follow-up is still editable in the queue. A second
+          // retry action in the history could send it twice.
+          setPendingTurn(prev => prev?.run === queuedRun ? null : prev);
         } else {
           setPendingTurn((prev) => (prev ? { ...prev, error: msg, done: true, stopping: false } : prev));
         }
@@ -596,7 +618,6 @@ export function useTutorStream() {
     streamId,
     isStreaming,
     pendingTurn,
-    lastUsage,
     streamError,
     sendMessage,
     cancelStream,

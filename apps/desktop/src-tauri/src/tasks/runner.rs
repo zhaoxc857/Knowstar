@@ -1,3 +1,5 @@
+pub(crate) mod chapter_quote;
+pub(crate) mod guide;
 mod study_history;
 
 use std::collections::HashMap;
@@ -19,8 +21,8 @@ use crate::skills::executor::{
     execute_render_step, execute_retrieve_step, execute_validate_step, execute_vision_step,
     persist_document_artifact_with_addons, persist_flashcards_from_skill,
     persist_knowledge_points, persist_mistake_classification, persist_questions_from_skill,
-    persist_questions_from_skill_returning_ids, plan_section_batches, resolve_ctx_ref,
-    resolve_scope_context_with_options,
+    persist_questions_from_skill_returning_ids, resolve_ctx_ref,
+    ScopeOrder, resolve_scope_context_in_order,
 };
 use crate::skills::loader::{
     SkillDefinition, SkillStepDef, StepKind, extract_addon_ids_from_extra_params, get_skill_bundle,
@@ -31,11 +33,11 @@ use crate::skills::template::{
     resolve_out_lang,
 };
 use crate::state::{AppState, WorkspaceLease};
-use crate::tasks::estimator::estimate_skill_cost_with_addons;
+use crate::tasks::estimator::estimate_with_rewrite;
 use crate::tasks::repo::{
     NewTaskStep, TaskStepRecord, approve_checkpoint_and_claim, checkpoint_step_awaiting_approval,
     checkpoint_step_completed, checkpoint_step_failed, checkpoint_step_running,
-    checkpoint_step_skipped, claim_task_for_resume, create_task_with_steps,
+    checkpoint_step_skipped, claim_task_for_resume, create_task_with_steps_in_tx,
     finalize_task_completed, finalize_task_failed, get_task_record, get_task_step_records,
     get_task_view, mark_task_cancelled_with_flag, reset_failed_steps_and_claim,
 };
@@ -49,6 +51,8 @@ const MAP_CONCURRENCY: usize = 4;
 #[serde(rename_all = "camelCase")]
 struct PersistedTaskParams {
     pub request: RunSkillRequest,
+    #[serde(default)]
+    scope_order: ScopeOrder,
     pub out_lang: String,
     pub detail: String,
     pub custom_prompt: Option<String>,
@@ -58,6 +62,23 @@ struct PersistedTaskParams {
     practice_policy: Option<u8>,
     #[serde(default)]
     pub extra_params: serde_json::Value,
+}
+
+impl PersistedTaskParams {
+    fn resolve_scope(
+        &self,
+        conn: &rusqlite::Connection,
+        allow_empty_materials: bool,
+    ) -> AppResult<ScopeContext> {
+        resolve_scope_context_in_order(
+            conn,
+            &self.request.scope_kind,
+            &self.request.scope_id,
+            self.request.section_ids.as_deref(),
+            allow_empty_materials,
+            self.scope_order,
+        )
+    }
 }
 
 pub(crate) fn resolve_detail_param(def: &SkillDefinition, req: &RunSkillRequest) -> AppResult<String> {
@@ -88,7 +109,7 @@ pub(crate) fn resolve_detail_param(def: &SkillDefinition, req: &RunSkillRequest)
     Ok(raw)
 }
 
-fn materialize_steps(
+pub(super) fn materialize_steps(
     def: &SkillDefinition,
     scope: &ScopeContext,
     detail: &str,
@@ -106,7 +127,7 @@ fn materialize_steps(
                         .get("max_batch_tokens")
                         .and_then(|v| v.as_u64())
                         .unwrap_or(20_000) as usize;
-                    plan_section_batches(&scope.sections, max_tokens)
+                    scope.plan_batches(max_tokens)
                 }
                 _ => scope.sections.clone(),
             };
@@ -186,15 +207,38 @@ pub(crate) fn step_output_for_context(raw_output_json: &str) -> serde_json::Valu
     }
 }
 
+enum Launch {
+    Background,
+    ToCompletion,
+}
+
 fn create_and_prepare_task(
     state: &Arc<AppState>,
     req: &RunSkillRequest,
     mut extra_params: serde_json::Value,
+    launch: Launch,
 ) -> AppResult<(TaskView, CancellationToken, WorkspaceLease)> {
     let lease = state.begin_workspace_lease()?;
     let (task_view, cancel) = {
         let mut conn = state.db_write_in_generation(lease.generation())?;
+        let chapter_quote = extra_params.as_object_mut()
+            .and_then(|o| o.remove("chapterQuoteId"))
+            .and_then(|id| id.as_str().map(str::to_owned))
+            .map(|id| (id, req, extra_params.clone()));
+        let rewrite = extra_params
+            .get("rewriteGuideUnit")
+            .map(|raw| guide::prepare_rewrite(&conn, req, serde_json::from_value(raw.clone())?))
+            .transpose()?;
+        let req = if let Some(plan) = &rewrite {
+            extra_params = plan.extra_params.clone();
+            &plan.request
+        } else {
+            req
+        };
         let skill = get_skill_bundle(&conn, &req.skill_id)?;
+        if matches!(launch, Launch::Background) && chapter_quote.is_none() {
+            super::review::run::guard_legacy(&skill.definition.id)?;
+        }
         if !skill.definition.scope.iter().any(|s| s == &req.scope_kind) {
             return Err(AppError::invalid_input(format!(
                 "Skill '{}' does not support scopeKind '{}'",
@@ -229,15 +273,17 @@ fn create_and_prepare_task(
         let allow_empty_materials =
             matches!(skill.definition.stage.as_str(), "mistakes" | "review")
                 && skill.definition.id != "ks.review.study-guide";
-        let scope = resolve_scope_context_with_options(
+        let scope_order = rewrite.as_ref().map_or(ScopeOrder::Chapter, |plan| plan.scope_order);
+        let scope = resolve_scope_context_in_order(
             &conn,
             &req.scope_kind,
             &req.scope_id,
             req.section_ids.as_deref(),
             allow_empty_materials,
+            scope_order,
         )?;
 
-        let estimate = estimate_skill_cost_with_addons(
+        let estimate = estimate_with_rewrite(
             &conn,
             state.secrets.as_ref(),
             req,
@@ -246,6 +292,8 @@ fn create_and_prepare_task(
             } else {
                 Some(resolved_addons.skill_ids.as_slice())
             },
+            rewrite.as_ref().map(|plan| plan.index),
+            scope_order,
         )?;
         let skill_display = skill
             .definition
@@ -264,6 +312,7 @@ fn create_and_prepare_task(
 
         let persisted_params = PersistedTaskParams {
             request: req.clone(),
+            scope_order,
             practice_policy: (skill.definition.id == "ks.practice.generate").then_some(1),
             out_lang,
             detail: detail.clone(),
@@ -275,8 +324,12 @@ fn create_and_prepare_task(
         let steps = materialize_steps(&skill.definition, &scope, &detail)?;
         let task_id = Uuid::now_v7().to_string();
 
-        let view = create_task_with_steps(
-            &mut conn,
+        let tx = conn.transaction()?;
+        if let Some((id, quoted_req, options)) = chapter_quote {
+            chapter_quote::consume(&tx, &id, quoted_req, &options, &estimate)?;
+        }
+        let view = create_task_with_steps_in_tx(
+            &tx,
             &task_id,
             "skill",
             Some(&skill.definition.id),
@@ -288,7 +341,9 @@ fn create_and_prepare_task(
             estimate.completion_tokens as i64,
             estimate.estimated_cost_cny,
             &steps,
+            rewrite.as_ref().map(|plan| &plan.reused),
         )?;
+        tx.commit()?;
         (view, CancellationToken::new())
     };
 
@@ -350,7 +405,8 @@ pub async fn start_skill_task_bg_with_params(
     extra_params: serde_json::Value,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let (task_view, cancel, lease) = create_and_prepare_task(&state, &req, extra_params)?;
+    let (task_view, cancel, lease) =
+        create_and_prepare_task(&state, &req, extra_params, Launch::Background)?;
     emit(TaskEvent::Started {
         task: task_view.clone(),
     });
@@ -380,7 +436,10 @@ pub async fn run_skill_task_to_completion_with_params(
     extra_params: serde_json::Value,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
-    let (task_view, cancel, lease) = create_and_prepare_task(&state, &req, extra_params)?;
+    // The standalone executor also serves legacy export fixtures. Desktop task
+    // launch commands only enter via the background flow.
+    let (task_view, cancel, lease) =
+        create_and_prepare_task(&state, &req, extra_params, Launch::ToCompletion)?;
     emit(TaskEvent::Started {
         task: task_view.clone(),
     });
@@ -394,8 +453,13 @@ pub async fn run_skill_task_to_completion_with_params(
 
 fn ensure_task_skill_enabled(conn: &rusqlite::Connection, task_id: &str) -> AppResult<()> {
     let rec = get_task_record(conn, task_id)?;
+    if rec.view.kind == super::review::run::KIND {
+        return super::review::run::guard_resume(conn, &rec.view);
+    }
     if let Some(ref skill_id) = rec.view.skill_id {
-        let _ = get_skill_bundle(conn, skill_id)?;
+        // The desktop checks explicit chapter confirmation before entering
+        // this path. Page reviews above always use the separate send journal.
+        get_skill_bundle(conn, skill_id)?;
     }
     if let Ok(persisted) = serde_json::from_str::<PersistedTaskParams>(&rec.params_json) {
         let raw_addons = extract_addon_ids_from_extra_params(&persisted.extra_params);
@@ -699,19 +763,19 @@ fn build_checkpoint_payload_json(
 }
 
 pub fn cancel_task(state: &Arc<AppState>, task_id: &str, emit: &TaskEmitter) -> AppResult<TaskView> {
-    let token = {
-        let mut tasks = state
-            .tasks
-            .lock()
-            .map_err(|_| AppError::unknown("Tasks registry lock poisoned"))?;
-        tasks.remove(task_id)
-    };
-    if let Some(cancel) = token {
-        cancel.cancel();
-    }
-
     let (view, transitioned) = {
         let mut conn = state.db_write()?;
+        // The worker still owns this slot until it finishes unwinding. An early
+        // removal could let a resume race the old worker's final cancellation.
+        let token = state
+            .tasks
+            .lock()
+            .map_err(|_| AppError::unknown("Tasks registry lock poisoned"))?
+            .get(task_id)
+            .cloned();
+        if let Some(cancel) = token {
+            cancel.cancel();
+        }
         mark_task_cancelled_with_flag(&mut conn, task_id)?
     };
     if transitioned {
@@ -768,6 +832,11 @@ async fn execute_single_step_record(
         }
     }
 
+    if ctx_val["skillId"] == guide::ID && step_def.step_use == StepKind::Llm {
+        let conn = state.db_read()?;
+        guide::check_visible(&conn, task_id, scope)?;
+        guide::validate_retrieval(&conn, item, &ctx_val["ctx"]["output"])?;
+    }
     let total_steps = {
         let conn = state.db_write()?;
         checkpoint_step_running(&conn, task_id, &step_rec.view.id)?;
@@ -833,6 +902,19 @@ async fn execute_single_step_record(
         }
     };
 
+    let mut rejected_usage = (0, 0, 0.0);
+    let exec_result = exec_result.and_then(|(out, pt, ct, cost)| {
+        if ctx_val["skillId"] == guide::ID {
+            if step_def.step_use == StepKind::Retrieve {
+                let conn = state.db_read()?;
+                guide::validate_retrieval(&conn, item, &out)?;
+            } else if step_def.step_use == StepKind::Llm {
+                rejected_usage = (pt, ct, cost);
+                guide::validate_text(&out)?;
+            }
+        }
+        Ok((out, pt, ct, cost))
+    });
     match exec_result {
         Ok((out_val, pt, ct, cost)) => {
             if cancel.is_cancelled() {
@@ -869,6 +951,7 @@ async fn execute_single_step_record(
                         &step_rec.view.id,
                         err.code,
                         &err.message,
+                        rejected_usage,
                     );
                 }
                 emit(TaskEvent::StepFailed {
@@ -884,17 +967,80 @@ async fn execute_single_step_record(
     }
 }
 
-async fn execute_task_loop(
+pub(super) async fn execute_task_loop(
     state: &Arc<AppState>,
     task_id: &str,
     cancel: CancellationToken,
     lease: &WorkspaceLease,
     emit: TaskEmitter,
 ) -> AppResult<TaskView> {
+    execute_with_review_retry(state, task_id, cancel, lease, emit, None).await
+}
+
+// A conversation can pause a bound review while its worker unwinds.
+// Check under the same write guard as finalization, so neither a late
+// cancellation nor an in-flight failure can overwrite the saved checkpoint.
+fn bound_review_paused(conn: &rusqlite::Connection, id: &str) -> AppResult<bool> {
+    let task = get_task_view(conn, id)?;
+    Ok(task.kind == super::review::run::KIND
+        && task.status == TaskStatus::Paused
+        && conn
+            .prepare("SELECT 1 FROM wa_guide WHERE task_id=?")?
+            .exists([id])?)
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn bound_review_pause_survives_worker_exit_and_can_still_be_cancelled() -> AppResult<()> {
+    let tmp = tempfile::tempdir()?;
+    let state = crate::backup::tests::make_file_backed_state(tmp.path());
+    let lease = state.begin_workspace_lease()?;
+    {
+        let db = state.db_write_in_generation(lease.generation())?;
+        db.execute_batch(
+            "INSERT INTO course(id,title,created_at,updated_at) VALUES('c','Course',1,1);
+            INSERT INTO tutor_session(id,title,scope_type,scope_id,created_at,updated_at)
+                VALUES('s','Chat','course','c','1','1');
+            INSERT INTO task(id,kind,skill_id,scope_kind,scope_id,status,created_at,updated_at)
+                VALUES('bound','review_v1','ks.review.study-guide','course','c','paused',1,1),
+                      ('ordinary','review_v1','ks.review.study-guide','course','c','running',1,1);
+            INSERT INTO wa_guide(session_id,task_id) VALUES('s','bound');",
+        )?;
+    }
+    let emit = crate::tasks::noop_emitter();
+    for (id, status) in [("bound", TaskStatus::Paused), ("ordinary", TaskStatus::Cancelled)] {
+        let token = CancellationToken::new();
+        token.cancel();
+        assert!(execute_task_loop(&state, id, token, &lease, emit.clone()).await.is_err());
+        let db = state.db_write_in_generation(lease.generation())?;
+        assert_eq!(get_task_view(&db, id)?.status, status);
+    }
+    assert_eq!(cancel_task(&state, "bound", &emit)?.status, TaskStatus::Cancelled);
+    Ok(())
+}
+
+pub(super) async fn execute_with_review_retry(
+    state: &Arc<AppState>,
+    task_id: &str,
+    cancel: CancellationToken,
+    lease: &WorkspaceLease,
+    emit: TaskEmitter,
+    retry: Option<super::review::run::Retry>,
+) -> AppResult<TaskView> {
     let generation = lease.generation();
     lease
         .scope(async {
             let run_res: AppResult<TaskView> = async {
+                let is_review = {
+                    let conn = state.db_read()?;
+                    get_task_view(&conn, task_id)?.kind == super::review::run::KIND
+                };
+                if is_review {
+                    return super::review::run::execute(state, task_id, &cancel, lease, &emit, retry).await;
+                }
+                if retry.is_some() {
+                    return Err(super::review::run::stale());
+                }
                 let (
                     task_rec,
                     step_recs,
@@ -920,13 +1066,10 @@ async fn execute_task_loop(
                 skill_bundle.definition.stage.as_str(),
                 "mistakes" | "review"
             ) && skill_bundle.definition.id != "ks.review.study-guide";
-            let scope = resolve_scope_context_with_options(
-                &conn,
-                &persisted.request.scope_kind,
-                &persisted.request.scope_id,
-                persisted.request.section_ids.as_deref(),
-                allow_empty_materials,
-            )?;
+            let scope = persisted.resolve_scope(&conn, allow_empty_materials)?;
+            if skill_slug == guide::ID {
+                guide::validate_plan(&conn, &scope, &skill_bundle.definition, &persisted.detail, &step_recs)?;
+            }
             let mut extra_map = serde_json::Map::new();
             extra_map.insert(
                 "skillId".to_string(),
@@ -1097,6 +1240,7 @@ async fn execute_task_loop(
         }
 
         let mut map_results: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+        let is_guide = skill_bundle.definition.id == guide::ID;
 
         for step_def in &skill_bundle.definition.steps {
             if cancel.is_cancelled() {
@@ -1293,17 +1437,30 @@ async fn execute_task_loop(
                                         }
                                     }
 
+                                    // A topical outline can omit the number present on the file.
+                                    let title = if is_guide && item.material_title != item.title {
+                                        format!("{} — {}", item.material_title, item.title)
+                                    } else {
+                                        item.title
+                                    };
                                     (
                                         idx,
                                         Ok(serde_json::json!({
                                             "itemIndex": idx,
-                                            "itemTitle": item.title,
+                                            "itemTitle": title,
                                             "output": last_output.unwrap_or(serde_json::Value::Null),
                                         })),
                                     )
                                 }
                             })
-                            .buffer_unordered(MAP_CONCURRENCY)
+                            // A guide pauses at its first failed unit. No later paid call
+                            // starts until the user explicitly resumes the task.
+                            .buffer_unordered(if is_guide { 1 } else { MAP_CONCURRENCY })
+                            .inspect(|(_, result)| {
+                                if is_guide && result.is_err() {
+                                    map_cancel.cancel();
+                                }
+                            })
                             .collect()
                             .await;
 
@@ -1518,6 +1675,10 @@ async fn execute_task_loop(
                             .get(from_id)
                             .cloned()
                             .unwrap_or_default();
+                        if is_guide && step_def.id == "overview" {
+                            let conn = state.db_read()?;
+                            guide::check_visible(&conn, task_id, &scope)?;
+                        }
 
                         let cur_task = {
                             let conn = state.db_write_in_generation(generation)?;
@@ -1533,6 +1694,7 @@ async fn execute_task_loop(
                             total_steps: cur_task.total_steps,
                         });
 
+                        let mut rejected_usage = (0, 0, 0.0);
                         let (out_val, usage, cost) = match execute_reduce_step(
                             state,
                             ReduceInputs {
@@ -1546,6 +1708,13 @@ async fn execute_task_loop(
                             &cancel,
                         )
                         .await
+                        .and_then(|(out, usage, cost)| {
+                            if is_guide && step_def.id == "overview" {
+                                rejected_usage = (usage.prompt_tokens, usage.completion_tokens, cost);
+                                guide::validate_text(&out)?;
+                            }
+                            Ok((out, usage, cost))
+                        })
                         {
                             Ok(res) => res,
                             Err(e) => {
@@ -1557,6 +1726,7 @@ async fn execute_task_loop(
                                             &rec.view.id,
                                             e.code,
                                             &e.message,
+                                            rejected_usage,
                                         );
                                     }
                                     emit(TaskEvent::StepFailed {
@@ -1828,6 +1998,9 @@ async fn execute_task_loop(
             if err.code == "cancelled" || cancel.is_cancelled() {
                 let cancelled_view = {
                     if let Ok(mut conn) = state.db_write_in_generation(generation) {
+                        if bound_review_paused(&conn, task_id)? {
+                            return Err(err);
+                        }
                         Some(mark_task_cancelled_with_flag(&mut conn, task_id)?)
                     } else {
                         None
@@ -1840,12 +2013,15 @@ async fn execute_task_loop(
             } else {
                 let failed_view = {
                     if let Ok(conn) = state.db_write_in_generation(generation) {
+                        if bound_review_paused(&conn, task_id)? {
+                            return Err(err);
+                        }
                         Some(finalize_task_failed(&conn, task_id, err.code, &err.message)?)
                     } else {
                         None
                     }
                 };
-                if let Some(view) = failed_view {
+                if let Some(view) = failed_view.filter(|v| v.status == TaskStatus::Failed) {
                     emit(TaskEvent::Failed {
                         task: view,
                         code: err.code.to_string(),

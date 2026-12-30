@@ -23,6 +23,8 @@ interface Props {
   control: RefObject<PaperEditor | null>;
   onJump: (source: QuickNoteRef) => void;
   onLimit: () => void;
+  focusRef?: { id: string };
+  onFocused?: () => void;
 }
 
 const sourceInserted = Annotation.define<QuickNoteRef>();
@@ -57,7 +59,7 @@ function format(view: EditorView, kind: Format) {
   return true;
 }
 
-export default function LiveNoteEditor({ session, state, control, onJump, onLimit }: Props) {
+export default function LiveNoteEditor({ session, state, control, onJump, onLimit, focusRef, onFocused }: Props) {
   const { t } = useTranslation();
   const client = useQueryClient();
   const host = useRef<HTMLDivElement>(null);
@@ -158,6 +160,18 @@ export default function LiveNoteEditor({ session, state, control, onJump, onLimi
   useLayoutEffect(() => {
     editor.current?.dispatch({ effects: refreshNoteMarkup.of() });
   }, [state.note?.refs, state.pending.length]);
+
+  useLayoutEffect(() => {
+    const view = editor.current;
+    if (!view || !focusRef) return;
+    for (const ref of session.links.references(view.state.doc.toString())) {
+      if (ref.id !== focusRef.id) continue;
+      view.dispatch({ selection: { anchor: ref.from, head: ref.to }, effects: EditorView.scrollIntoView(ref.from, { y: "center" }) });
+      view.focus();
+      break;
+    }
+    onFocused?.();
+  }, [focusRef, onFocused, session]);
 
   return <div ref={host} className="ks-note-editor h-full" />;
 }

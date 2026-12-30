@@ -69,6 +69,16 @@ describe("exported HTML reader.js interactivity", () => {
     vi.restoreAllMocks();
   });
 
+  it("adapts partial rules and grouped colors only on the rendered copy of a formula", () => {
+    const render = vi.fn();
+    (window as unknown as Record<string, unknown>).katex = { render };
+    const tex = String.raw`\begin{array}{r|r@{\quad}r}2&53&\\ \cline{2-2}2&26&\color{blue}{1}\end{array}`;
+    mountInteractiveShell('<div class="math-block">$$' + tex + '$$</div>');
+    new Function(readFileSync(READER_JS_PATH, "utf8"))();
+    expect(document.querySelector(".math-block")?.getAttribute("data-latex")).toBe(tex);
+    expect(render.mock.calls[0][0]).toBe(String.raw`\begin{array}{r|rr}2&53&\\  2&26&\textcolor{blue}{1}\end{array}`);
+  });
+
   it("renders KaTeX math, Mermaid cards, TOC, citations, quiz toggle, table filter/sort, checklists, and search", async () => {
     const katexRender = vi.fn((tex: string, el: HTMLElement) => {
       el.innerHTML = `<span class="katex">${tex}</span>`;
@@ -104,6 +114,8 @@ describe("exported HTML reader.js interactivity", () => {
         <ul><li>A. 0</li><li>B. 1</li></ul>
         <p><strong>参考答案</strong>: A</p>
         <p><strong>解析</strong>: 标准正态分布均值为 0。</p>
+        <ol><li>使用对称性</li></ol>
+        <p>独立验算完毕。</p>
       </blockquote>
       <ul>
         <li><input type="checkbox" class="ks-task-cb" /> 完成清单 1</li>
@@ -119,7 +131,7 @@ describe("exported HTML reader.js interactivity", () => {
       <div class="table-wrap">
         <table>
           <thead><tr><th>序号</th><th>资料</th><th>章节</th><th>页码</th><th>摘录</th></tr></thead>
-          <tbody><tr><td>[1]</td><td>概率论教材</td><td>第3章</td><td>p.83</td><td>正态分布密度函数性质</td></tr></tbody>
+          <tbody><tr><td>[1]</td><td>概率论教材</td><td>第3章 <span class="math-inline">$X_i$</span></td><td>p.83</td><td>正态分布密度函数性质 <span class="math-inline">$Q_3^{n+1}$</span> <a href="#other">原文</a></td></tr></tbody>
         </table>
       </div>
     `);
@@ -129,7 +141,7 @@ describe("exported HTML reader.js interactivity", () => {
     new Function(scriptSrc)();
 
     // 1. KaTeX rendered both inline & block math
-    expect(katexRender).toHaveBeenCalledTimes(2);
+    expect(katexRender).toHaveBeenCalledTimes(4);
     expect(document.querySelector(".math-block")?.getAttribute("data-latex")).toBe("E = mc^2");
 
     // 2. Mermaid card created and rendered asynchronously
@@ -148,6 +160,11 @@ describe("exported HTML reader.js interactivity", () => {
     const popover = document.getElementById("ks-cite-popover")!;
     expect(popover.classList.contains("is-open")).toBe(true);
     expect(popover.textContent).toContain("概率论教材");
+    expect(popover.querySelector(".ks-cite-pop-sec .katex")).toHaveTextContent("X_i");
+    expect(popover.querySelector(".ks-cite-pop-excerpt .katex")).toHaveTextContent("Q_3^{n+1}");
+    expect(popover.querySelector(".ks-cite-pop-excerpt a")).toBeNull();
+    expect(popover.querySelector(".ks-cite-pop-excerpt")).toHaveTextContent("原文");
+    expect(popover.textContent).not.toContain("$");
 
     // 5. Callout respected data-fold="closed" and toggles on click
     const callout = document.querySelector("blockquote.callout")!;
@@ -159,7 +176,13 @@ describe("exported HTML reader.js interactivity", () => {
     const quizCard = document.querySelector(".ks-quiz-card")!;
     const solution = quizCard.querySelector(".ks-quiz-solution")!;
     expect(solution.classList.contains("is-revealed")).toBe(false);
-    (quizCard.querySelector(".ks-quiz-toggle-btn") as HTMLButtonElement).click();
+    expect(solution.textContent).toContain("使用对称性");
+    expect(solution.textContent).toContain("独立验算完毕");
+    expect(quizCard.querySelectorAll(".ks-quiz-options")).toHaveLength(1);
+    const toggle = quizCard.querySelector<HTMLButtonElement>(".ks-quiz-toggle-btn")!;
+    expect(toggle.getAttribute("aria-expanded")).toBe("false");
+    toggle.click();
+    expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(solution.classList.contains("is-revealed")).toBe(true);
 
     // 7. Table filter toolbar filters large table (>= 5 rows)

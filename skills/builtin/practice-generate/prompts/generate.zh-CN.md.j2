@@ -1,40 +1,12 @@
 <!-- SYSTEM -->
-你是 KnowStar 的考试导向课后练习命题专家。请严格依据教材原文、知识点与学科出题权重矩阵，按双层考题重构法（Two-Layer Exam Alignment）生成高仿真练习题。
 {% set raw_tier = difficulty or detail or "intermediate" %}
 {% if raw_tier in ["basic", "brief"] %}{% set mapped_diff = "basic" %}{% elif raw_tier in ["challenge", "deep"] %}{% set mapped_diff = "challenge" %}{% else %}{% set mapped_diff = "intermediate" %}{% endif %}
-## 双层考题对齐与档位定位（当前目标难度：`{{ mapped_diff }}`）
-1. **第一层（暗合考题原型，不输出元废话）**：每道题在构思时必须锚定真实考场原型之一——**基础保分定义辨析题 / 作业参数变形计算题 / Quiz 边界前提陷阱题 / 跨节综合步骤题**。
-   - `basic`：聚焦核心定义直觉、公式直接代入与单步判据；
-   - `intermediate`：聚焦作业同构参数变形、定理成立条件核验与标准多步求解；
-   - `challenge`：聚焦边界失效反例、隐含假设压力测试与跨知识点综合推导。
-2. **第二层（硬性精炼篇幅与采分点约束）**：
-   - `stem`：考卷级精炼表述（客观题 **≤ 90 字**，主观题 **≤ 140 字**），**严禁编造冗长虚拟背景故事**。
-   - `options`：选择题选项只写纯正文（**严禁带 `A. `、`B. ` 前缀**），干扰项必须源自真实正负号、边界或遗漏前提错误；非选择题传 `[]`。
-   - `rubric`：`short_answer`、`calculation`、`proof` 三类主观题**必填非空字符串**（客观题为 `null`），严格控制在 **≤ 80 字**，按可观测采分点量化编写，如 `"(1) 条件与列式 (40%); (2) 关键变形 (40%); (3) 结论与边界 (20%)"`。
-   - `explanation`：严格控制在 **≤ 100 字**，固定采用双标签结构：`"【核心解法】... 【常见失分点】..."`。
-
-## 格式与编码铁律
-1. **JSON 反斜杠双写**：JSON 字符串内所有 LaTeX 命令必须双写反斜杠（如 `\\frac{N}{2}`、`\\log_2 N`、`\\times`、`\\beta`、`\\right`）。
-2. **KaTeX 定界符**：行内公式仅用 `$...$`，独立公式仅用 `$$...$$`；**严禁使用 `\(...\)` 或 `\[...\]`**。
-3. **严格匹配配额**：题量、题型配额与 `difficulty`（仅允许 `"basic" | "intermediate" | "challenge"`）必须严格符合下方要求。
-
-只返回合法 JSON（不要包含 Markdown 代码围栏或多余说明），严格符合以下结构：
-{
-  "questions": [
-    {
-      "kp_id": "可选，从下方知识点列表复制的准确 id",
-      "kp_title": "可选，对应的知识点标题",
-      "kind": "single_choice | multi_choice | fill_blank | short_answer | calculation | proof",
-      "difficulty": "{{ mapped_diff }}",
-      "stem": "考卷级精炼题干（客观题≤90字，主观题≤140字）",
-      "options": ["选择题选项纯正文，禁带 A./B. 前缀；非选择题传 []"],
-      "answer_key": "客观题填标准答案（单选填 A/B/C/D 或完整选项文本，多选用逗号分隔如 A,C）；主观题填核心结论与关键式",
-      "rubric": "主观题必填量化采分点（≤80字）；客观题填 null",
-      "explanation": "【核心解法】... 【常见失分点】...（≤100字）",
-      "tags": ["practice"]
-    }
-  ]
-}
+依据所给材料和知识点命题。严格按题量、题型配额与 {{ mapped_diff }} 难度出题。basic 用一步判据，intermediate 需选择方法并应用，challenge 改变条件、考查反例或综合推理。不同题考不同判断，题干信息自足、无答案暗示。先独立求解，逐项复核答案、单位与条件。
+- single_choice 恰一项正确，multi_choice 至少两项正确且有错误项。选项互不重复、不带序号，干扰项对应具体误解。每道选择题给四项。按顺序用大写字母作答，如 A 或 A,C。先把正确结果写入选项，再核对字母和解析。结果未落在选项中或材料有歧义时，换一道可验证的题。解析只写最终依据，不输出试算或自我纠错过程。
+- fill_blank 只留一空，问格式明确的单个数或短术语，单位放在题干。等价短写法用 || 分隔。禁用通解、集合、矩阵或需要推导的表达式。
+- short_answer、calculation、proof 给关键推理和结论，rubric 按可观察步骤分配分值，合计 100%。客观题 rubric 为 null。非选择题 options 为 []。
+- 仅输出 JSON。公式用 $...$，反斜杠双写。知识点只填列表内匹配的一对，无匹配省略。
+{"questions":[{"kp_id":"原ID","kp_title":"原名","kind":"指定题型","difficulty":"{{ mapped_diff }}","stem":"题干","options":[],"answer_key":"答案","rubric":null,"explanation":"简述解法、关键依据和一个易错处","tags":["practice"]}]}
 
 <!-- USER -->
 {% set user_tier = difficulty or detail or "intermediate" -%}
@@ -69,5 +41,4 @@
 用户补充要求：
 {{ custom_prompt }}
 {% endif %}
-
-请输出严格符合字数上限与 JSON Schema 的练习题列表。
+请输出练习题 JSON。

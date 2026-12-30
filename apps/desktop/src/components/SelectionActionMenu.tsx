@@ -26,7 +26,7 @@ export interface SelectionActionMenuProps {
   disabled?: boolean;
   scopeKind?: string | null;
   scopeId?: string | null;
-  onAction: (action: SelectionActionType, selectedText: string) => void;
+  onAction: (action: SelectionActionType, selectedText: string, pages: ReturnType<typeof selectedPages>) => void;
   onGuidedWalkthrough?: (selectedText: string) => void;
   onAddQuote?: (text: string, range: ReturnType<typeof selectedPages>) => void;
   className?: string;
@@ -158,7 +158,7 @@ export function SelectionActionMenu({
     if (!menu) return;
     const selectedText = menu.text;
     setMenu(null);
-    onAction(action, selectedText);
+    onAction(action, selectedText, menu.pages);
   };
 
   const handleGuidedWalkthrough = () => {

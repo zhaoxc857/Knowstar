@@ -1,6 +1,48 @@
 use super::*;
 use tempfile::tempdir;
 
+#[test]
+fn study_context_keeps_questions_and_examples_but_hides_solutions() {
+    let text = r#"Principle
+:::question
+stem: |
+  Find $v$.
+options:
+  - A
+  - B
+answer: SECRET
+explanation: |
+  SECRET [[cite:hidden|p.3]]
+:::
+~~~ks-question
+{"question":"Why?","answer":"SECRET","explanation":"SECRET"}
+~~~
+> :::question
+> stem: Again?
+> answer: SECRET
+> :::
+```md
+:::question
+answer: literal example
+:::
+```
+Conclusion
+"#;
+    let visible = without_question_solutions(text);
+    for expected in ["Principle", "Find $v$.", "A", "B", "Why?", "Again?", "literal example", "Conclusion"] {
+        assert!(visible.contains(expected), "{visible}");
+    }
+    assert!(!visible.contains("SECRET") && !visible.contains("[[cite:hidden"));
+    assert_eq!(without_question_solutions(&visible), visible);
+    for broken in [
+        ":::question\nstem: [\nanswer: SECRET\n:::\n",
+        ":::question\nanswer: SECRET",
+        "```ks-question\nanswer: SECRET",
+    ] {
+        assert!(!without_question_solutions(broken).contains("SECRET"));
+    }
+}
+
 fn sample_citations() -> HashMap<String, ResolvedChunk> {
     let mut map = HashMap::new();
     map.insert(
@@ -18,6 +60,92 @@ fn sample_citations() -> HashMap<String, ResolvedChunk> {
         },
     );
     map
+}
+
+#[test]
+fn escaped_table_citations_match_regular_references() {
+    let cites = sample_citations();
+    let id = cites.keys().next().unwrap();
+    let table = format!("| Rule | Source |\n| --- | --- |\n| Vector | [[cite:{id}\\|p.4]] |");
+    let mixed = format!("{table}\n\n[[cite:{id}|p.4]]");
+    assert_eq!(crate::tasks::repo::extract_citation_chunk_ids(&mixed), vec![id.clone()]);
+    for target in [PreprocessTarget::Markdown, PreprocessTarget::PandocDocx, PreprocessTarget::PandocTypst] {
+        let doc = preprocess_knowstar_doc(&table, &cites, true, "en-US", target, None);
+        assert_eq!(doc.missing_citations, 0);
+        assert!(doc.markdown.contains("Linear Algebra"), "{}", doc.markdown);
+    }
+}
+
+#[test]
+fn printed_sources_are_numbered_paragraphs_and_treat_course_text_as_plain_text() {
+    let mut cites = sample_citations();
+    let c = cites.values_mut().next().unwrap();
+    c.snippet = "A **literal**\n![img](asset) <test> $10 | value.".into();
+    let citation = format!("[[cite:{}|p.4]]", c.chunk_id);
+    let text = format!("{citation} and again {citation}");
+    for target in [PreprocessTarget::PandocTypst, PreprocessTarget::PandocDocx] {
+        let out = preprocess_knowstar_doc(&text, &cites, true, "en-US", target, None).markdown;
+        let (body, refs) = out.split_once("## References").unwrap();
+        assert_eq!(body.matches("(#ks_ref1)").count(), 2);
+        assert_eq!(refs.matches("{#ks_ref1}").count(), 1);
+        assert!(body.contains("[p.4]\u{2060}[1]"));
+        assert!(!refs.contains("| --- |"));
+        assert_eq!(refs.matches("Linear Algebra").count(), 1);
+        assert!(refs.contains("**[1] Linear Algebra · Chapter 1 \\| Vectors · pp. 4–5**"), "{refs}");
+        assert!(refs.contains(r"A \*\*literal\*\* !\[img\](asset) \<test\> \$10 \| value."), "{refs}");
+    }
+    let out = preprocess_knowstar_doc(&text, &cites, true, "zh-CN", PreprocessTarget::PandocTypst, None);
+    assert!(out.markdown.contains("第 4–5 页"));
+    assert!(out.markdown.contains("::: {.ks-source}"));
+}
+
+#[test]
+fn primed_signal_indices_are_grouped_without_touching_code_and_links() {
+    let text = "本拍 Q′_3、下拍 Q'_{3}^{n+1}。x''_1^2、y‴_3^{n+1}、β″_i。\n\n公式 $Q'_3^{n+1}=D_3$、$x′′_i^2$、$y'''_{j}^{k+1}$。\n\n$$\nQ′_{i}^{k+1}\n$$\n\n`Q'_3 Q'_4` [文件](https://study.test/Q'_3) run_Q'_3.txt\n\n```txt\nQ'_3\n```";
+    for target in [
+        PreprocessTarget::PandocDocx, PreprocessTarget::PandocTypst,
+        PreprocessTarget::Markdown, PreprocessTarget::MarkdownZip, PreprocessTarget::ObsidianMarkdown,
+    ] {
+        let doc = preprocess_knowstar_doc(text, &Default::default(), false, "en-US", target, None);
+        for expected in [
+            r"本拍 $Q'_{3}$、下拍 $", r"{Q'}_{3}^{n+1}$",
+            r"${Q'}_{3}^{n+1}=D_3$", r"{Q'}_{i}^{k+1}",
+            r"${x''}_{1}^{2}$", r"${y'''}_{3}^{n+1}$", r"$β''_{i}$",
+            r"${x''}_{i}^{2}$", r"${y'''}_{j}^{k+1}$",
+            "`Q'_3 Q'_4`", "https://study.test/Q'_3", "run_Q'_3.txt", "```txt\nQ'_3\n```",
+        ] {
+            assert!(doc.markdown.contains(expected), "{target:?}: {expected} missing from {}", doc.markdown);
+        }
+    }
+}
+
+#[test]
+fn citation_excerpt_math_is_typeset_without_trusting_source_markup() {
+    let mut cites = sample_citations();
+    let c = cites.values_mut().next().unwrap();
+    c.section_title = r"输出 Q_3^{n+1}".into();
+    c.snippet = concat!(
+        r"Q_{3}^{n+1}=\overline{Q′}，N_{OH}=\lvert\frac{I_{OHmax}}{I_{IHmax}}\rvert",
+        r"，$x_1^2+y_2$，电压 \(\frac{U}{R}\)。满量程的 1/2^{n}，路径 dir/2^{n}。",
+        r" 代码 `z_{a}` main_file.rs | ![link](test) \overline{\input{p}} $15",
+    ).into();
+    let text = format!("[[cite:{}|p.4]]", c.chunk_id);
+    for target in [
+        PreprocessTarget::PandocDocx, PreprocessTarget::PandocTypst,
+        PreprocessTarget::Markdown, PreprocessTarget::MarkdownZip, PreprocessTarget::ObsidianMarkdown,
+    ] {
+        let doc = preprocess_knowstar_doc(&text, &cites, true, "en-US", target, None);
+        let (_, refs) = doc.markdown.split_once("## References").unwrap();
+        for expected in [
+            r"输出 $Q_{3}^{n+1}$", r"$Q_{3}^{n+1}$=$\overline{Q′}$",
+            r"$N_{OH}$=$\lvert\frac{I_{OHmax}}{I_{IHmax}}\rvert$",
+            r"$x_1^2+y_2$", r"$\frac{U}{R}$", r"$1/2^{n}$", r"dir/2\^\{n\}",
+        ] {
+            assert!(refs.contains(expected), "{target:?}: {refs}");
+        }
+        assert!(!refs.contains(r"$z_{a}$") && !refs.contains(r"$\overline{\input"));
+        assert!(!refs.contains("![link]") && refs.contains(r"\|") && refs.contains(r"\$15"));
+    }
 }
 
 #[test]
@@ -124,6 +252,57 @@ fn preprocess_callouts_all_five_kinds_and_custom_title() {
     assert!(obs_out.markdown.contains("> [!abstract]- Executive Summary\n> Folded body"));
     assert!(obs_out.markdown.contains("> [!question]+ Open Problem\n> Expanded body"));
     assert!(obs_out.markdown.contains("> [!note] Custom Note Title\n> Body one"));
+}
+
+#[test]
+fn self_check_keeps_entire_worked_answer_inside_the_exported_card() {
+    let raw = ":::question\ntype: short_answer\ndifficulty: basic\nstem: |\n  试举例。\n  说明理由。\nanswer: |\n  答案\n\n  $$\n  P=I\n  $$\nexplanation: |\n  先验证。\n\n  1. 非零\n  2. 线性无关\n:::\n";
+    for target in [PreprocessTarget::MarkdownZip, PreprocessTarget::Markdown, PreprocessTarget::ObsidianMarkdown] {
+        let doc = preprocess_knowstar_doc(raw, &HashMap::new(), true, "zh-CN", target, None);
+        let md = doc.markdown.trim();
+        assert!(md.lines().all(|line| line.starts_with('>')), "{md}");
+        assert!(md.contains("> $$\n> P=I\n> $$"));
+        assert!(md.contains("> 2. 线性无关"));
+        assert!(md.contains("简答题") && md.contains("基础"));
+    }
+    let doc = preprocess_knowstar_doc(raw, &HashMap::new(), false, "en-US", PreprocessTarget::PandocDocx, None);
+    assert!(doc.markdown.contains("Short answer") && doc.markdown.contains("Basic"));
+    assert!(doc.markdown.contains("$$\nP=I\n$$"));
+}
+
+#[test]
+fn print_self_checks_keep_work_and_group_solutions_before_sources() {
+    let cites = sample_citations();
+    let id = cites.keys().next().unwrap();
+    let raw = format!(concat!(
+        ":::question\nstem: First?\noptions:\n  - Yes\n  - No\nanswer: Correct\n",
+        "explanation: |\n  1. Step one\n  2. Check [[cite:{}|p.4]]\n:::\n\n",
+        ":::question\nstem: Reflect on this.\n:::\n\n",
+        "```ks-question\n{{\"stem\":\"Second?\",\"explanation\":\"$$x=1$$\"}}\n```\n\n",
+        "```md\n:::question\nstem: Literal\nanswer: Keep me\n:::\n```\n\n",
+        "End [[cite:{}|p.4]]",
+    ), id, id);
+    for target in [PreprocessTarget::PandocDocx, PreprocessTarget::PandocTypst] {
+        let out = preprocess_knowstar_doc(&raw, &cites, true, "en-US", target, None);
+        let (body, key) = out.markdown.split_once("## Answer key {.ks-answer-key}").unwrap();
+        assert!(body.contains("[Question 1]") && body.contains("- Yes\n- No"));
+        assert!(body.contains("Reflect on this.") && body.contains("[Question 2]"));
+        assert!(body.contains("answer: Keep me") && body.contains("End [[p.4]\u{2060}[1]](#ks_ref1)"));
+        assert!(!body.contains("Correct") && !body.contains("Step one") && !body.contains("x=1"));
+        let (key, refs) = key.split_once("## References").unwrap();
+        let (first, second) = key.split_once("### Question 2").unwrap();
+        assert!(first.contains("### Question 1") && first.contains("Correct"));
+        assert!(first.contains("1. Step one\n2. Check [[p.4]\u{2060}[1]](#ks_ref1)"));
+        assert!(second.contains("$$x=1$$") && !second.contains("Question 3"));
+        assert_eq!(refs.matches("Linear Algebra").count(), 1);
+        let zh = preprocess_knowstar_doc(&raw, &cites, false, "zh-CN", target, None);
+        assert!(zh.markdown.contains("## 参考答案与解析 {.ks-answer-key}"));
+        assert!(zh.markdown.contains("### 练习题 2"));
+        let prompt = ":::question\nstem: Your notes?\nanswer: ''\n:::\n";
+        let no_key = preprocess_knowstar_doc(prompt, &cites, false, "en-US", target, None);
+        assert!(!no_key.markdown.contains("ks-answer-key"));
+        assert!(no_key.markdown.contains(".ks-prompt "));
+    }
 }
 
 #[test]
@@ -245,7 +424,7 @@ fn preprocess_callout_fenced_code_preserves_literal_citations() {
         None,
     );
     assert!(out.markdown.contains(&format!("let s = \"[[cite:{ck}|p.14]]\";")));
-    assert!(out.markdown.contains("Outside [p.15][1]."));
+    assert!(out.markdown.contains("Outside [[p.15]\u{2060}[1]](#ks_ref1)."));
 }
 
 #[test]

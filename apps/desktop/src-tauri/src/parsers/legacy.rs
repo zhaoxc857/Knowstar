@@ -274,10 +274,19 @@ pub(crate) fn parse_legacy(
             ))
         })?;
 
+    parse_converted(opts, kind, &converted_path, on_progress)
+}
+
+pub(super) fn parse_converted(
+    opts: &NonPdfParseOptions,
+    kind: &str,
+    converted_path: &Path,
+    on_progress: ParseProgressFn<'_>,
+) -> AppResult<RawParsedDocument> {
     let effective_hint = fallback_title_for(&opts.path, opts.title_hint.as_deref());
-    let mut parsed = if target_ext == "pptx" {
+    let mut parsed = if kind == "ppt" {
         pptx::parse_pptx(
-            &converted_path,
+            converted_path,
             opts.render_slides,
             opts.slides_out_dir.as_deref(),
             opts.images_out_dir.as_deref(),
@@ -286,13 +295,22 @@ pub(crate) fn parse_legacy(
         )?
     } else {
         docx::parse_docx(
-            &converted_path,
+            converted_path,
             opts.images_out_dir.as_deref(),
             Some(&effective_hint),
             on_progress,
         )?
     };
 
+    if kind == "ppt"
+        && let Some(root) = opts.images_out_dir.as_deref()
+    {
+        let mut manifest = crate::sidecar::read_source_manifest(root)?;
+        for page in &mut manifest.pages {
+            page.warnings.push("converted_ppt".into());
+        }
+        manifest.write(root)?;
+    }
     parsed.kind = kind.to_string();
     parsed
         .warnings

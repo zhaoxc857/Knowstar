@@ -13,6 +13,7 @@ import type {
 } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { renderWithProviders } from "@/test/testUtils";
+import { api } from "@/lib/ipc";
 import { GenerationPanel } from "./GenerationPanel";
 
 const SKILLS: SkillView[] = [
@@ -83,6 +84,40 @@ describe("GenerationPanel", () => {
     vi.restoreAllMocks();
   });
 
+  it.each(["ks.review.study-guide","ks.review.cram-sheet"])("routes %s through the shared form", async id=>{
+    const calls:string[]=[];
+    mockIPC(cmd=>{
+      calls.push(cmd);
+      if (cmd==="skill_list") return [...SKILLS,{...SKILLS[0], stage:"review",id}];
+      if (cmd==="material_get") return DETAIL_M1;
+      return [];
+    });
+    const start = vi.spyOn(api, "reviewStart");
+    renderWithProviders(<GenerationPanel scopeKind="course" scopeId="c1" materials={MATERIALS}/>);
+    await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    const button=screen.getByTestId("skill-option-"+id);
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(screen.getAllByRole("dialog")).toHaveLength(1);
+    expect(screen.getByTestId(id.endsWith("cram-sheet") ? "review-style-cram" : "review-primary-skill-ks.review.study-guide")).toHaveAttribute("aria-pressed", "true");
+    expect(start).not.toHaveBeenCalled();
+    expect(calls).not.toContain("task_start_skill");
+    expect(calls).not.toContain("skill_recommend_for_review");
+  });
+
+  it("retains custom review document skills with a legacy scope notice",async()=>{
+    mockIPC(cmd=>{
+      if(cmd==="skill_list") return [{...SKILLS[0],id:"custom.abc",source:"custom",stage:"review"}];
+      if(cmd==="material_get")return DETAIL_M1;
+      return [];
+    });
+    const launch=vi.spyOn(api,"taskStartSkill").mockRejectedValue(new Error("fixture"));
+    renderWithProviders(<GenerationPanel scopeKind="course" scopeId="c1" materials={MATERIALS}/>);
+    await screen.findByTestId("generate-legacy-notice");
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+    await waitFor(()=>expect(launch).toHaveBeenCalledWith(expect.objectContaining({skillId:"custom.abc",scopeId:"c1"}),expect.any(Function)));
+  });
+
   it("handles skill selection, detail tier toggle, chapter multi-select, debounced cost estimate, and task start", async () => {
     const estimateCalls: RunSkillRequest[] = [];
     const startedReqs: RunSkillRequest[] = [];
@@ -144,22 +179,32 @@ describe("GenerationPanel", () => {
     // Wait for initial debounced estimate ("All chapters" -> sectionIds: null)
     await waitFor(() => expect(estimateCalls.length).toBeGreaterThanOrEqual(1));
     expect(estimateCalls[estimateCalls.length - 1].sectionIds).toBeNull();
-    expect(await screen.findByText("预估 ¥0.0180")).toBeInTheDocument();
+    expect(await screen.findByText("预估费用 ¥0.02")).toBeInTheDocument();
+    expect(screen.getByTestId("cost-estimate-box")).not.toHaveTextContent(/tokens|deepseek|步骤|6000|2000/i);
 
     // Switch to custom chapter selection and uncheck Chapter 1
     fireEvent.click(screen.getByTestId("chapters-mode-custom"));
     const ch1Checkbox = await screen.findByLabelText(/Chapter 1: Vectors/);
     fireEvent.click(ch1Checkbox);
+    expect(screen.getByTestId("cost-estimate-box")).not.toHaveTextContent("¥0.02");
 
     // Switch detail tier to deep & set output language + custom prompt
     fireEvent.click(screen.getByTestId("detail-tier-deep"));
     fireEvent.change(screen.getByLabelText("输出语言"), { target: { value: "en-US" } });
-    fireEvent.change(screen.getByLabelText("补充要求（可选）"), {
-      target: { value: "Include spectral theorem proof" },
-    });
+    const options = screen.getByText("更多设置");
+    const prompt = screen.getByLabelText("补充要求（可选）");
+    expect(prompt).not.toBeVisible();
+    fireEvent.click(options);
+    expect(prompt).toBeVisible();
+    fireEvent.change(prompt, { target: { value: "Include spectral theorem proof" } });
+    fireEvent.click(options);
+    expect(prompt).not.toBeVisible();
+    expect(prompt).toHaveValue("Include spectral theorem proof");
+    expect(options).toHaveTextContent("补充要求");
+    expect(screen.getByTestId("cost-estimate-box")).toBeVisible();
 
     await waitFor(() =>
-      expect(screen.getByText("预估 ¥0.0360")).toBeInTheDocument(),
+      expect(screen.getByText("预估费用 ¥0.04")).toBeInTheDocument(),
     );
 
     // Start generation -> sends explicit sectionIds: ["sec2"] and opens TaskDrawer
@@ -276,6 +321,48 @@ describe("GenerationPanel", () => {
     expect(startedReqs[0].sectionIds).toEqual(["sec_B1"]);
   });
 
+  it("uses the logical chapter order for preview and generation without changing reader pages", async () => {
+    const estimates: RunSkillRequest[] = [];
+    const started: RunSkillRequest[] = [];
+    mockIPC((cmd, args) => {
+      if (cmd === "skill_list") return SKILLS;
+      if (cmd === "material_get") {
+        return {
+          ...DETAIL_M1,
+          sections: [
+            { ...DETAIL_M1.sections[0], title: "Chapter 10" },
+            { ...DETAIL_M1.sections[1], title: "Chapter 2" },
+          ],
+          generationOrder: [1, 0],
+        };
+      }
+      if (cmd === "skill_estimate_cost") {
+        estimates.push((args as { req: RunSkillRequest }).req);
+        return { estimatedCostCny: 0.01, currency: "CNY" };
+      }
+      if (cmd === "task_start_skill") {
+        started.push((args as { req: RunSkillRequest }).req);
+        return { id: "ordered-notes" };
+      }
+      return undefined;
+    });
+    renderWithProviders(
+      <GenerationPanel scopeKind="material" scopeId="m1" materials={MATERIALS} />,
+      { route: "/files", path: "/files" },
+    );
+    await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    fireEvent.click(screen.getByTestId("chapters-mode-custom"));
+    const chapterTwo = await screen.findByLabelText(/Chapter 2/);
+    expect(chapterTwo.closest("label")).toHaveTextContent("41");
+    expect(chapterTwo.compareDocumentPosition(screen.getByLabelText(/Chapter 10/)) &
+      Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    fireEvent.click(chapterTwo);
+    fireEvent.click(chapterTwo);
+    await waitFor(() => expect(estimates.at(-1)?.sectionIds).toEqual(["sec2", "sec1"]));
+    fireEvent.click(screen.getByTestId("start-generation-btn"));
+    await waitFor(() => expect(started[0].sectionIds).toEqual(["sec2", "sec1"]));
+  });
+
   it("initializes custom chapter selection once material_get finishes loading", async () => {
     const deferred: { resolve: ((d: MaterialDetail) => void) | null } = { resolve: null };
     mockIPC((cmd) => {
@@ -306,6 +393,7 @@ describe("GenerationPanel", () => {
     );
 
     await screen.findByTestId("skill-option-ks.learn.lecture-notes");
+    expect(deferred.resolve).toBeNull();
     fireEvent.click(screen.getByTestId("chapters-mode-custom"));
     expect(screen.getByTestId("start-generation-btn")).toBeDisabled();
 

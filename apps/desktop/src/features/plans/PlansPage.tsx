@@ -6,22 +6,22 @@ import {
   FileText,
   Flame,
   Layers,
-  Pencil,
   Plus,
   Sparkles,
-  Trash2,
 } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState, PageHeader, useWidgetStyleMode } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
+import { CardActions } from "@/components/CardActions";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type Material, type StudyPlan } from "@/lib/ipc";
-import { cn } from "@/lib/utils";
+import { invalidateAfterPlanMutation } from "@/lib/learningCacheSync";
+import { AllocationEditor } from "./AllocationEditor";
 
 type PlanFilterMode = "all" | "upcoming" | "withCourse";
 
@@ -89,11 +89,7 @@ export function PlansPage() {
     onSuccess: async () => {
       setEditing(null);
       setFormError(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["plans"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
-      ]);
+      await invalidateAfterPlanMutation(qc);
     },
     onError: (err) => setFormError(errorText(err)),
   });
@@ -103,11 +99,7 @@ export function PlansPage() {
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       setActionError(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["plans"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
-      ]);
+      await invalidateAfterPlanMutation(qc);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -246,7 +238,7 @@ export function PlansPage() {
   }, [courseMap, coursesQuery.data, planFilter, plans]);
 
   return (
-    <div className="@container/plans min-w-0 space-y-5">
+    <div className="@container/plans min-w-0 space-y-4">
       <LearningSpaceTabs activeTab="plans" />
       <PageHeader
         title={t("plans.title")}
@@ -372,7 +364,7 @@ export function PlansPage() {
                         <div className="text-xs font-semibold text-muted-foreground">
                           {group.label}
                         </div>
-                        <div className="grid gap-1.5 sm:grid-cols-2">
+                        <div className="grid gap-1.5 @min-[600px]/plans:grid-cols-2">
                           {group.items.map((m) => (
                             <label
                               key={m.id}
@@ -408,6 +400,26 @@ export function PlansPage() {
                 </Button>
               </div>
             </form>
+            <div className="mt-4">
+              {editing === "new" ||
+              (editing.courseId ?? "") !== courseId ||
+              msToDateInput(editing.deadline) !== deadline ||
+              editing.materialIds.length !== selectedIds.length ||
+              editing.materialIds.some((mid) => !selectedIds.includes(mid)) ? (
+                <p className="text-xs text-muted-foreground">
+                  {i18n.language.startsWith("zh")
+                    ? "保存计划后，可在编辑或日程中分配每天的学习时间。"
+                    : "Save the plan first, then set a daily budget here or in the schedule."}
+                </p>
+              ) : (
+                <AllocationEditor
+                  key={editing.id}
+                  plan={editing}
+                  courses={courses}
+                  materials={materials.filter((m) => selectedIds.includes(m.id))}
+                />
+              )}
+            </div>
           </CardContent>
         </Card>
       )}
@@ -466,7 +478,7 @@ export function PlansPage() {
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div
               data-testid="plans-filter-bar"
-              className="inline-flex flex-wrap items-center gap-1"
+              className="ks-segments"
             >
               {(
                 [
@@ -490,12 +502,6 @@ export function PlansPage() {
                   data-testid={`plans-filter-${item.id}`}
                   aria-pressed={planFilter === item.id}
                   onClick={() => setPlanFilter(item.id)}
-                  className={cn(
-                    "rounded-full px-3.5 py-2 text-xs font-medium transition-colors",
-                    planFilter === item.id
-                      ? "bg-primary/12 text-primary-text"
-                      : "text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
-                  )}
                 >
                   {item.label}
                 </button>
@@ -550,28 +556,12 @@ export function PlansPage() {
                       >
                         {t("common.open")}
                       </Link>
-                      <div className="flex items-center gap-1">
-                        <Button
-                          type="button"
-                          variant="ghost"
-                          size="icon"
-                          className="text-muted-foreground"
-                          aria-label={t("common.edit")}
-                          onClick={() => startEdit(plan)}
-                        >
-                          <Pencil className="size-4" />
-                        </Button>
-                        <Button
-                          type="button"
-                          variant="destructiveGhost"
-                          size="icon"
-                          aria-label={t("common.delete")}
-                          disabled={deleteMutation.isPending}
-                          onClick={() => setConfirmDeletePlan(plan)}
-                        >
-                          <Trash2 className="size-4" />
-                        </Button>
-                      </div>
+                      <CardActions
+                        title={plan.title}
+                        onEdit={() => startEdit(plan)}
+                        onRequestDelete={() => setConfirmDeletePlan(plan)}
+                        deleting={deleteMutation.isPending}
+                      />
                     </CardContent>
                   </Card>
                 );

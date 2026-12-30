@@ -1,3 +1,4 @@
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useCallback, useMemo, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookMarked, Brain, ExternalLink, Search, ShieldCheck } from "lucide-react";
@@ -223,7 +224,7 @@ export function KnowledgePointsPanel({
               <Card data-testid={`kp-card-${kp.id}`}>
                 <CardHeader className="pb-2">
                   <div className="flex flex-wrap items-start justify-between gap-2">
-                    <CardTitle className="text-base">{kp.title}</CardTitle>
+                    <CardTitle className="min-w-0 text-base [overflow-wrap:anywhere]"><DocExcerpt text={kp.title} /></CardTitle>
                     <div className="flex flex-wrap items-center gap-1.5">
                       <Badge className="bg-muted">
                         {t("kp.difficulty", { value: kp.difficulty })}
@@ -235,7 +236,7 @@ export function KnowledgePointsPanel({
                   </div>
                 </CardHeader>
                 <CardContent className="space-y-2.5 text-sm">
-                  <p className="leading-relaxed text-muted-foreground">{kp.summary}</p>
+                  <p className="leading-relaxed text-muted-foreground"><DocExcerpt text={kp.summary} /></p>
 
                   {kp.tags.length > 0 && (
                     <div className="flex flex-wrap gap-1.5">
@@ -250,7 +251,7 @@ export function KnowledgePointsPanel({
                   {prereqs.length > 0 && (
                     <div className="text-xs text-muted-foreground">
                       <span className="font-medium text-foreground">{t("kp.prereqs")}: </span>
-                      {prereqs.map((p) => p.title).join(" · ")}
+                      <DocExcerpt text={prereqs.map((p) => p.title).join(" · ")} />
                     </div>
                   )}
 
@@ -313,11 +314,11 @@ export function KnowledgePointsPanel({
                               className="block w-full rounded-md border border-border bg-muted/30 p-2 text-left text-xs transition-colors hover:border-primary/50 hover:bg-accent/50"
                             >
                               <div className="font-medium text-primary">
-                                {chunk.materialTitle} · {chunk.sectionTitle} ·{" "}
+                                {chunk.materialTitle} · <DocExcerpt text={chunk.sectionTitle} /> ·{" "}
                                 {t("doc.citation.page", { page: chunk.pageStart })}
                               </div>
                               <div className="mt-0.5 line-clamp-2 text-muted-foreground">
-                                {chunk.snippet}
+                                <DocExcerpt text={chunk.snippet} />
                               </div>
                             </button>
                           ))

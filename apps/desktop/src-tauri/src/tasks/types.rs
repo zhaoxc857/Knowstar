@@ -83,6 +83,8 @@ impl TaskStepStatus {
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct CostEstimate {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chapter_quote_id: Option<String>,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub estimated_cost_cny: f64,
@@ -131,6 +133,8 @@ pub struct TaskStepView {
     pub attempts: i64,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review_reply_rejected: Option<bool>,
     pub checkpoint_payload_json: Option<String>,
     pub checkpoint_decision_json: Option<String>,
     pub created_at: i64,
@@ -142,6 +146,17 @@ pub struct TaskStepView {
 pub struct TaskDetailView {
     pub task: TaskView,
     pub steps: Vec<TaskStepView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guide_units: Option<Vec<GuideUnit>>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct GuideUnit {
+    pub index: usize,
+    pub title: String,
+    pub material_title: String,
+    pub content_md: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -275,6 +290,9 @@ pub const AGENT_STREAM_EVENT_NAME: &str = "ks:agent-stream";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentStreamPayload {
+    /// Identifies one frontend invocation, including an opening before it has a session ID.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

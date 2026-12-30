@@ -738,7 +738,7 @@ describe("M5 Skills Manager & SKILL.md Frontend E2E (M5-01, M5-02, M5-03)", () =
       await screen.findByText("今日任务"),
     ).toBeInTheDocument();
 
-    fireEvent.click(screen.getByRole("link", { name: "Skills" }));
+    fireEvent.click(screen.getByRole("link", { name: "技能" }));
     expect(
       await screen.findByText("管理内置技能、自定义学习工作流与 SKILL.md 导入导出。"),
     ).toBeInTheDocument();

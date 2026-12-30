@@ -176,6 +176,24 @@ describe("ExportModal", () => {
     expect(screen.queryByTestId("export-error")).not.toBeInTheDocument();
   });
 
+  it("allows PDF with Pandoc and XeLaTeX alone, without prompting to install Typst", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "export_check_tools") return {
+        ...ALL_TOOLS_READY, typstAvailable: false, typstPath: null, typstVersion: null,
+        xelatexAvailable: true, xelatexPath: "/usr/bin/xelatex",
+      };
+      return undefined;
+    });
+    renderWithProviders(
+      <ExportModal isOpen onClose={vi.fn()} artifacts={[SAMPLE_ARTIFACT]} />,
+    );
+    await screen.findByText("Pandoc 就绪");
+    fireEvent.click(screen.getByTestId("export-format-pdf"));
+    expect(screen.getByTestId("export-submit-btn")).not.toBeDisabled();
+    expect(screen.queryByTestId("export-tool-missing-banner")).toBeNull();
+    expect(screen.getByText(/XeLaTeX/)).toBeInTheDocument();
+  });
+
   it("gates PDF when typst is missing and shows non-blocking font warning when CJK fonts are absent", async () => {
     let status: ExportToolsStatus = {
       pandocAvailable: true,
@@ -294,6 +312,41 @@ describe("ExportModal", () => {
     expect(exportSpy).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["zh-CN", "练习已排成题卡", "部分图片未能导出", "部分公式保留为源码"],
+    ["en-US", "Exercises appear as question cards", "Some images could not be exported", "Some formulas appear as source text"],
+  ])("separates normal exercise layout from actionable export warnings in %s", async (locale, cards, images, math) => {
+    await i18n.changeLanguage(locale);
+    const warnings = ["question_rendered_as_card"];
+    mockIPC((cmd, args) => {
+      if (cmd === "export_check_tools") return ALL_TOOLS_READY;
+      if (cmd !== "export_artifact") return;
+      const { req } = args as { req: ExportArtifactRequest };
+      return {
+        outputPath: req.outputPath, format: req.format, bytesWritten: 460,
+        artifactCount: 1, missingCitations: 0, warnings: [...warnings],
+      };
+    });
+    renderWithProviders(<ExportModal isOpen onClose={vi.fn()} artifacts={[SAMPLE_ARTIFACT]} />);
+    fireEvent.change(screen.getByTestId("export-output-path"), { target: { value: "notes.md" } });
+    fireEvent.click(screen.getByTestId("export-submit-btn"));
+    const success = await screen.findByTestId("export-success");
+    expect(success).toHaveTextContent(cards);
+    expect(success).not.toHaveTextContent("question_rendered_as_card");
+    expect(screen.queryByTestId("export-result-warnings")).toBeNull();
+    warnings.push("asset_skipped", "typst_math_degraded", "xelatex_fallback",
+      "mermaid_kept_as_source", "citeproc_fallback", "external_refs_stripped", "missing_citations_omitted");
+    fireEvent.click(screen.getByTestId("export-submit-btn"));
+    const issues = await screen.findByTestId("export-result-warnings");
+    expect(issues).toHaveTextContent(images);
+    expect(issues).toHaveTextContent(math);
+    expect(issues).toHaveTextContent("XeLaTeX");
+    expect(issues).not.toHaveTextContent(cards);
+    expect(issues.querySelectorAll("li")).toHaveLength(7);
+    for (const code of warnings) expect(issues).not.toHaveTextContent(code);
+    expect(screen.getByTestId("export-success")).toHaveTextContent(cards);
+  });
+
   it("displays export warnings and missingCitations details in success state and portals modal to document.body", async () => {
     vi.mocked(save).mockResolvedValue("C:\\exports\\warned.md");
     mockIPC((cmd, args) => {
@@ -306,7 +359,7 @@ describe("ExportModal", () => {
           bytesWritten: 1536,
           artifactCount: 1,
           missingCitations: 3,
-          warnings: ["Skipped unresolved figure asset fig2.png"],
+          warnings: ["missing_citations_omitted", "Skipped unresolved figure asset fig2.png"],
         };
       }
       return undefined;
@@ -327,6 +380,7 @@ describe("ExportModal", () => {
     const warningsBox = await screen.findByTestId("export-result-warnings");
     expect(warningsBox).toHaveTextContent("3");
     expect(warningsBox).toHaveTextContent("Skipped unresolved figure asset fig2.png");
+    expect(warningsBox.querySelectorAll("li")).toHaveLength(2);
   });
 
   it("prefills configured Obsidian Vault and pushes artifacts via obsidian_push_artifacts", async () => {

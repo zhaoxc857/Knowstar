@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import { ChevronDown, ChevronUp, FileUp, FolderOpen, RotateCcw, SlidersHorizontal, Sparkles } from "lucide-react";
@@ -406,11 +407,11 @@ export function QuestionGeneratorCard({
           {draft && (
             <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border bg-muted/25 p-2 text-sm">
               <span className="min-w-0 [overflow-wrap:anywhere]">
-                {staleDraft
+                <DocExcerpt text={staleDraft
                   ? t("practice.insight.unavailable")
                   : t("practice.insight.draft", {
                       topics: draftTopics.map((kp) => kp.title).join(", ") || t("practice.insight.allTopics"),
-                    })}
+                    })} />
               </span>
               <Button type="button" variant="outline" size="sm" onClick={() => setDraft(null)}>
                 <RotateCcw />
@@ -636,7 +637,7 @@ export function QuestionGeneratorCard({
                           checked={selectedKpIds.includes(kp.id)}
                           onChange={() => toggleKp(kp.id)}
                         />
-                        <span className="truncate">{kp.title}</span>
+                        <span className="min-w-0 leading-relaxed [overflow-wrap:anywhere]"><DocExcerpt text={kp.title} /></span>
                       </label>
                     ))}
                   </div>

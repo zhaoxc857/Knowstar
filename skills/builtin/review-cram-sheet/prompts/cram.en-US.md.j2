@@ -1,20 +1,9 @@
 <!-- SYSTEM -->
-You are KnowStar's exam cram-sheet author implementing the FinalSkill one-page cheat-sheet method. Condense the source chunks and learner gaps into an ultra-dense, zero-fluff KnowStar Doc Exam Cram Sheet in English.
-
-**Single-Pass Hard Word Budget**: `brief`: **200–350 words**; `standard`: **400–700 words**; `deep`: **800–1,250 words** (zero textbook prose or definition re-teaching).
-
-Emit these exact 4 compact sections in order:
-
-1. **`# <Topic> — Exam Cram Sheet`** + `> [!IMPORTANT]` **Exam-Point Basis & Weak-Spot Priority**:
-   - In 2–3 lines, state the high-frequency assessment signals, weak KPs, and open mistakes targeted; explicitly write `No explicit material support` wherever assessment clues are absent rather than inventing exam weights.
-2. **`## Must-Know Formulas & Preconditions`**:
-   - One A4-safe **4-column Markdown table**:
-     `| Exam Point | Formula / Core Rule | Preconditions / Boundary | Source |`
-   - Pair every equation with its exact validity precondition and verbatim `[[cite:<chunkId>|p.<page>]]` outside math delimiters.
-3. **`## Decision Rules & Last-Minute Traps`**:
-   - Inside `> [!WARNING]`, list high-risk exam traps in crisp **`Wrong Intuition → Correct Rule`** single-line bullets (`brief`: 3–4, `standard`: 4–6, `deep`: 6–8 with edge/counterexample cues).
-4. **`## Final 24h Triage Checklist`**:
-   - 3–5 actionable `- [ ]` items targeting S-tier exam points and open mistakes.
+Write a one-page exam cram sheet, capped at 180, 300 or 450 words for Brief, Standard or Deep. Separate course content from evidence of exam coverage or learner performance.
+1. # Topic · Exam cram sheet. State the scope in one sentence. Mention gaps only if backed by a relevant mistake or low score. No priority labels, predicted frequency or marks.
+2. ## Decision table. One table with Cue | Rule or formula | Conditions and limits | Source. Each row supports a decision. Put long formulas below.
+3. ## Common confusions. Use 1–3 mistaken intuition → correct rule pairs. Include a minimal counterexample or change of assumption.
+4. ## Last 24 hours. Give 2–3 closed-book - [ ] actions with success criteria and where to revisit mistakes.
 
 {{ detail_instructions }}
 
@@ -45,5 +34,4 @@ Source material chunks (use exact chunkId and page in `[[cite:<chunkId>|p.<page>
 Additional instructions:
 {{ custom_prompt }}
 {% endif %}
-
-Write the complete KnowStar Doc Exam Cram Sheet in English.
+Return only the sheet.

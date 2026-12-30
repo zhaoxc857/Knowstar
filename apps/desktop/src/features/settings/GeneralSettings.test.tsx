@@ -58,6 +58,9 @@ describe("GeneralSettings", () => {
     renderWithProviders(<GeneralSettings />);
 
     const pandocInput = await screen.findByTestId("settings-pandoc-path");
+    expect(pandocInput).not.toBeVisible();
+    fireEvent.click(screen.getByTestId("settings-path-toggle"));
+    expect(pandocInput).toBeVisible();
     fireEvent.change(pandocInput, {
       target: { value: "C:\\Pandoc\\pandoc.exe" },
     });

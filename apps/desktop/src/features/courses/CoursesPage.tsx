@@ -1,17 +1,18 @@
 import { useMemo, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BookOpen, FileText, FolderPlus, Pencil, Plus, Search, Trash2 } from "lucide-react";
+import { BookOpen, FileText, FolderPlus, Plus, Search } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState, PageHeader, useWidgetStyleMode } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
+import { CardActions } from "@/components/CardActions";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input, Label, Textarea } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
+import { invalidateMaterialScopeQueries } from "@/components/learning/LearningWorkspaceTabs";
 import { api, type Course } from "@/lib/ipc";
-import { cn } from "@/lib/utils";
 
 type CourseFilterMode = "all" | "withMaterials" | "emptyOnly";
 
@@ -60,29 +61,7 @@ export function CoursesPage() {
     onMutate: () => setActionError(null),
     onSuccess: async () => {
       setActionError(null);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["courses"] }),
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["material"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgePoints"] }),
-        qc.invalidateQueries({ queryKey: ["knowledgeGraph"] }),
-        qc.invalidateQueries({ queryKey: ["prereqCheck"] }),
-        qc.invalidateQueries({ queryKey: ["questions"] }),
-        qc.invalidateQueries({ queryKey: ["question"] }),
-        qc.invalidateQueries({ queryKey: ["attempts"] }),
-        qc.invalidateQueries({ queryKey: ["flashcards"] }),
-        qc.invalidateQueries({ queryKey: ["reviewDueCards"] }),
-        qc.invalidateQueries({ queryKey: ["mistakes"] }),
-        qc.invalidateQueries({ queryKey: ["artifacts"] }),
-        qc.invalidateQueries({ queryKey: ["artifact"] }),
-        qc.invalidateQueries({ queryKey: ["plans"] }),
-        qc.invalidateQueries({ queryKey: ["planSchedule"] }),
-        qc.invalidateQueries({ queryKey: ["planDailyTasks"] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["homeTodayTasks"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSessions"] }),
-        qc.invalidateQueries({ queryKey: ["tutorSession"] }),
-      ]);
+      await invalidateMaterialScopeQueries(qc);
     },
     onError: (err) => setActionError(errorText(err)),
   });
@@ -127,7 +106,7 @@ export function CoursesPage() {
   }, [courseFilter, courses, searchQuery]);
 
   return (
-    <div className="@container/courses min-w-0 space-y-5">
+    <div className="@container/courses min-w-0 space-y-4">
       <LearningSpaceTabs activeTab="courses" />
       <PageHeader
         title={t("courses.title")}
@@ -237,7 +216,7 @@ export function CoursesPage() {
             data-testid="courses-filter-bar"
             className="flex flex-wrap items-center justify-between gap-3"
           >
-            <div className="inline-flex flex-wrap items-center gap-1">
+            <div className="ks-segments">
               {(
                 [
                   {
@@ -260,12 +239,6 @@ export function CoursesPage() {
                   data-testid={`courses-filter-${item.id}`}
                   aria-pressed={courseFilter === item.id}
                   onClick={() => setCourseFilter(item.id)}
-                  className={cn(
-                    "rounded-full px-3.5 py-2 text-xs font-medium transition-colors",
-                    courseFilter === item.id
-                      ? "bg-primary/12 text-primary-text"
-                      : "text-foreground/75 hover:bg-foreground/5 hover:text-foreground",
-                  )}
                 >
                   {item.label}
                 </button>
@@ -336,28 +309,12 @@ export function CoursesPage() {
                     >
                       {t("common.open")}
                     </Link>
-                    <div className="flex items-center gap-1">
-                      <Button
-                        type="button"
-                        variant="ghost"
-                        size="icon"
-                        className="text-muted-foreground"
-                        aria-label={t("common.edit")}
-                        onClick={() => startEdit(course)}
-                      >
-                        <Pencil className="size-4" />
-                      </Button>
-                      <Button
-                        type="button"
-                        variant="destructiveGhost"
-                        size="icon"
-                        aria-label={t("common.delete")}
-                        disabled={deleteMutation.isPending}
-                        onClick={() => setConfirmDeleteCourse(course)}
-                      >
-                        <Trash2 className="size-4" />
-                      </Button>
-                    </div>
+                    <CardActions
+                      title={course.title}
+                      onEdit={() => startEdit(course)}
+                      onRequestDelete={() => setConfirmDeleteCourse(course)}
+                      deleting={deleteMutation.isPending}
+                    />
                   </CardContent>
                 </Card>
               ))}

@@ -51,6 +51,19 @@ describe("SearchPanel", () => {
     vi.restoreAllMocks();
   });
 
+  it("keeps the source coordinates when typesetting formulas in search results", async () => {
+    const result = { ...HITS[0], sectionTitle: "大数定律 $X_i^2$" };
+    vi.spyOn(api, "ragSearch").mockResolvedValue([result]);
+    const go = vi.fn();
+    renderWithProviders(<SearchPanel materialId="m1" onSelectHit={go} />);
+    fireEvent.change(screen.getByLabelText("检索与引用"), { target: { value: "大数定律" } });
+    fireEvent.click(screen.getByRole("button", { name: "检索" }));
+    const hit = (await screen.findByText(result.snippet)).closest("button")!;
+    expect(hit.querySelector("msubsup")).not.toBeNull();
+    fireEvent.click(hit);
+    expect(go).toHaveBeenCalledWith(result);
+  });
+
   it("sorts search results by page ascending by default and supports switching to relevance", async () => {
     vi.spyOn(api, "ragSearch").mockResolvedValue(HITS);
 

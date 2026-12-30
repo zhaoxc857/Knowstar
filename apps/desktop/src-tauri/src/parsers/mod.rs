@@ -7,6 +7,7 @@ pub mod image_prep;
 pub mod legacy;
 pub mod md;
 pub mod pptx;
+pub(crate) mod source_manifest;
 pub mod txt;
 
 use std::collections::HashSet;
@@ -1211,6 +1212,73 @@ mod tests {
         };
         let (_, ext, _) = sanitize_extracted_image_bytes(&tiff_patterned, false).unwrap();
         assert_eq!(ext, "png");
+    }
+
+    #[test]
+    fn physical_slides_and_original_figures_survive_missing_relationships_and_legacy_conversion() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("slides.pptx");
+        let root = dir.path().join("images");
+        let first = make_patterned_png_bytes(220, 160, 42);
+        let second = make_patterned_png_bytes(40, 56, 72);
+        let rels = br#"<Relationships><Relationship Id="x" Target="../media/a.png" Type="r/image"/><Relationship Id="y" Target="../media/b.png" Type="r/image"/><Relationship Id="z" Target="../media/spoof.jpg" Type="r/image"/></Relationships>"#;
+        write_zip_entries(&path,&[
+            ("ppt/presentation.xml", br#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst><p:sldId r:id="3"/><p:sldId r:id="1"/><p:sldId r:id="lost"/><p:sldId r:id="2"/></p:sldIdLst></p:presentation>"#),
+            ("ppt/_rels/presentation.xml.rels", br#"<Relationships><Relationship Id="1" Target="slides/slide1.xml"/><Relationship Id="2" Target="slides/slide2.xml"/><Relationship Id="3" Target="slides/slide3.xml"/></Relationships>"#),
+            ("ppt/slides/slide1.xml",br#"<p:sld xmlns:p="p" show="0"><p:sp><a:t>Hidden</a:t></p:sp></p:sld>"#),
+            ("ppt/slides/slide2.xml",br#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:r="r"><a:blip r:embed="x"/><a:blip r:embed="y"/><a:blip r:embed="z"/></p:sld>"#),
+            ("ppt/slides/slide3.xml",br#"<p:sld xmlns:p="p" xmlns:a="a" xmlns:r="r"><p:sp><p:txBody><a:p><a:r><a:t>First</a:t></a:r></a:p></p:txBody></p:sp><a:blip r:embed="x"/></p:sld>"#),
+            ("ppt/slides/_rels/slide2.xml.rels",rels),("ppt/slides/_rels/slide3.xml.rels",rels),
+            ("ppt/media/a.png",&first),("ppt/media/b.png",&second),("ppt/media/spoof.jpg",&first),
+        ]);
+        let opts = NonPdfParseOptions {
+            path: path.clone(),
+            kind: Some("pptx".into()),
+            render_slides: false,
+            slides_out_dir: None,
+            images_out_dir: Some(root.clone()),
+            title_hint: None,
+        };
+        // Even when the manifest root is writable, a blocked figures directory
+        // must abort the import rather than publishing an incomplete source.
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("figures"), b"blocked").unwrap();
+        assert!(parse_non_pdf_with_options(&opts, |_, _, _| {}).is_err());
+        std::fs::remove_file(root.join("figures")).unwrap();
+        let out = parse_non_pdf_with_options(&opts, |_, _, _| {}).unwrap();
+        assert_eq!(out.doctree.page_count, 2);
+        let manifest = crate::sidecar::read_source_manifest(&root).unwrap();
+        let pages = &manifest.pages;
+        assert_eq!(
+            pages.iter().map(|p| p.reader_page).collect::<Vec<_>>(),
+            vec![Some(1), None, None, Some(2)]
+        );
+        assert!(pages[0].text.contains("First"));
+        assert!(pages[1].hidden && pages[1].text.is_empty() && pages[1].figures.is_empty());
+        assert!(!pages[2].hidden && !pages[2].warnings.is_empty());
+        assert_eq!(pages[0].figures.len(), 1);
+        assert_eq!(pages[3].figures.len(), 2);
+        assert!(!pages[3].warnings.is_empty());
+        assert_eq!(pages[0].figures[0].file, pages[3].figures[0].file);
+        assert_eq!(
+            std::fs::read(root.join(&pages[0].figures[0].file)).unwrap(),
+            first
+        );
+        assert_eq!(
+            std::fs::read(root.join(&pages[3].figures[1].file)).unwrap(),
+            second
+        );
+        assert_eq!(std::fs::read_dir(root.join("figures")).unwrap().count(), 2);
+
+        // Supply the converted payload at the real post-conversion boundary.
+        legacy::parse_converted(&opts, "ppt", &path, &mut |_, _, _| {}).unwrap();
+        let converted = crate::sidecar::read_source_manifest(&root).unwrap();
+        assert!(
+            converted
+                .pages
+                .iter()
+                .all(|p| p.warnings.iter().any(|w| w == "converted_ppt"))
+        );
     }
 
     #[test]

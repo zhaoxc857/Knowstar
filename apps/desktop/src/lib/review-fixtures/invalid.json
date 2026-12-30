@@ -1,0 +1,101 @@
+[
+  {
+    "path": "parts.0.range.startPage",
+    "value": -1
+  },
+  {
+    "path": "parts.0.range.endPage",
+    "value": 9007199254740992
+  },
+  {
+    "path": "parts.0.style",
+    "value": "magic"
+  },
+  {
+    "path": "parts",
+    "value": []
+  },
+  {
+    "path": "addonSkillIds",
+    "value": [
+      "x",
+      "x"
+    ]
+  },
+  {
+    "path": "parts.0.range.revision",
+    "value": "old"
+  },
+  {
+    "path": "scopeId",
+    "value": "outside"
+  },
+  {
+    "path": "parts.1.range.endPage",
+    "value": 15
+  },
+  {
+    "path": "scopeKind",
+    "remove": true
+  },
+  {
+    "path": "scopeId",
+    "value": null
+  },
+  {
+    "path": "parts.1.range.startPage",
+    "value": 15
+  },
+  {
+    "path": "parts.0.range.materialId",
+    "value": "foreign"
+  },
+  {
+    "path": "prepareRetests",
+    "value": "true"
+  },
+  {
+    "path": "forceReanalysis",
+    "value": "true"
+  },
+  {
+    "path": "addonSkillIds",
+    "value": [
+      "x",
+      " x "
+    ]
+  },
+  {
+    "path": "scopeKind",
+    "value": "plan"
+  },
+  {
+    "path": "parts.0.style",
+    "value": "Primer"
+  },
+  {
+    "path": "parts",
+    "value": [
+      {
+        "range": {
+          "materialId": "beta",
+          "revision": "b1",
+          "startPage": 2,
+          "endPage": 2
+        },
+        "style": "layered"
+      }
+    ]
+  },
+  {
+    "path": "personal",
+    "value": {
+      "baseArtifactId": null,
+      "selections": []
+    }
+  },
+  {
+    "path": "personal",
+    "remove": true
+  }
+]

@@ -34,18 +34,36 @@ impl From<&super::KpMasteryMetric> for PracticeInsight {
         Self {
             priority: metric.study_priority(),
             guidance: metric.guidance,
-            distinct_questions: profile.distinct_questions,
-            first_try_correct: profile.first_try_correct,
-            latest_correct: profile.latest_correct,
+            distinct_questions: profile.distinct_questions + profile.coached.questions,
+            first_try_correct: profile.first_try_correct + profile.coached.first_correct,
+            latest_correct: profile.latest_correct + profile.coached.latest_correct,
             recommendation: recommend(std::slice::from_ref(metric)),
             strategy: profile.strategy.as_ref().map(Into::into),
         }
     }
 }
 
+// Preserve descriptive counts for the chart even when coaching disqualifies
+// a result from the evidence used to recommend a harder exercise.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Coached {
+    questions: usize,
+    first_correct: usize,
+    latest_correct: usize,
+}
+
+impl Coached {
+    fn is_empty(&self) -> bool {
+        self.questions == 0 && self.latest_correct == 0
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct LearningProfile {
+    #[serde(default, skip_serializing_if = "Coached::is_empty")]
+    coached: Coached,
     pub distinct_questions: usize,
     pub distinct_open_items: usize,
     pub first_try_correct: usize,
@@ -96,6 +114,7 @@ struct Item {
     latest: (Key, bool),
     non_basic: bool,
     coached: bool,
+    latest_coached: bool,
 }
 
 impl ProfileBuilder {
@@ -128,12 +147,26 @@ impl ProfileBuilder {
             latest: result,
             non_basic,
             coached: false,
+            latest_coached: false,
         });
         if key < item.first.0 {
             item.first = result;
+            item.coached = false;
         }
         if key > item.latest.0 {
             item.latest = result;
+            item.latest_coached = false;
+        }
+    }
+
+    pub(super) fn assisted(&mut self, key: Key, question: i64) {
+        if let Some(item) = self.items.get_mut(&question) {
+            if item.first.0 == key {
+                item.coached = true;
+            }
+            if item.latest.0 == key {
+                item.latest_coached = true;
+            }
         }
     }
 
@@ -196,10 +229,9 @@ impl ProfileBuilder {
             self.last_setback = self.last_setback.max(Some(at));
             // A hint may predate the bounded timeline. Later coaching must not
             // retroactively invalidate a first answer that had already arrived.
-            if let Some(item) = context.question.and_then(|q| self.items.get_mut(&q))
-                && at <= item.first.0.0
-            {
-                item.coached = true;
+            if let Some(item) = context.question.and_then(|q| self.items.get_mut(&q)) {
+                item.coached |= at <= item.first.0.0;
+                item.latest_coached |= at <= item.latest.0.0;
             }
         }
         if let Some(timeline) = &mut self.timeline
@@ -243,9 +275,17 @@ impl ProfileBuilder {
             {
                 fresh_correct += 1;
             }
+            if item.latest.1 && (item.coached || item.latest_coached) {
+                self.profile.coached.latest_correct += 1;
+            }
+            if item.coached {
+                self.profile.coached.questions += 1;
+                self.profile.coached.first_correct += usize::from(item.first.1);
+                continue;
+            }
             self.profile.distinct_questions += 1;
             self.profile.first_try_correct += usize::from(item.first.1);
-            if item.latest.1 {
+            if item.latest.1 && !item.latest_coached {
                 self.profile.latest_correct += 1;
                 self.profile.non_basic_correct += usize::from(item.non_basic);
                 self.profile.corrected_on_retry += usize::from(!item.first.1);

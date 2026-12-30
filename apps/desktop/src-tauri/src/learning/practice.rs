@@ -277,6 +277,7 @@ pub fn questions_list_filtered(
 ) -> AppResult<Vec<QuestionView>> {
     let mut conds = vec![
         "q.deleted_at IS NULL".to_string(),
+        "NOT EXISTS (SELECT 1 FROM rs_retest r WHERE r.question_id=q.id AND r.status='reserved')".to_string(),
         "c.deleted_at IS NULL AND c.is_implicit <> 2".to_string(),
         "(q.material_id IS NULL OR qm.deleted_at IS NULL)".to_string(),
         ACTIVE_QUESTION_KP_VISIBILITY_SQL.to_string(),
@@ -494,6 +495,7 @@ pub fn question_get(conn: &Connection, question_id: &str) -> AppResult<QuestionV
          JOIN course c ON c.id = q.course_id
          LEFT JOIN material qm ON qm.id = q.material_id
          WHERE q.id = ?1
+           AND NOT EXISTS (SELECT 1 FROM rs_retest r WHERE r.question_id=q.id AND r.status='reserved')
            AND q.deleted_at IS NULL
            AND c.deleted_at IS NULL AND c.is_implicit <> 2
            AND (q.material_id IS NULL OR qm.deleted_at IS NULL)
@@ -566,14 +568,61 @@ pub fn question_get(conn: &Connection, question_id: &str) -> AppResult<QuestionV
     )
 }
 
+pub(crate) struct ShortAnswerDraft<'a> {
+    pub course: &'a str,
+    pub material: Option<&'a str>,
+    pub kp_id: Option<&'a str>,
+    pub mistake_id: Option<&'a str>,
+    pub stem: &'a str,
+    pub answer: &'a str,
+    pub tags: &'a [String],
+}
+
+/// Creating a draft never starts a review session or generates an attempt.
+pub(crate) fn insert_short_answer_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    input: ShortAnswerDraft<'_>,
+    now: i64,
+) -> AppResult<QuestionView> {
+    let id = uuid::Uuid::now_v7().to_string();
+    let source = if input.mistake_id.is_some() {
+        "variant"
+    } else {
+        "ai"
+    };
+    tx.execute(
+        "INSERT INTO question(id,course_id,material_id,source,kind,stem,answer_key,tags_json,created_at,updated_at)
+         VALUES (?1,?2,?3,?4,'short_answer',?5,?6,?7,?8,?8)",
+        params![id, input.course, input.material, source, input.stem, input.answer,
+            serde_json::to_string(input.tags)?, now],
+    )?;
+    if let Some(kp) = input.kp_id {
+        tx.execute(
+            "INSERT INTO question_kp(question_id,kp_id) VALUES (?1,?2)",
+            params![id, kp],
+        )?;
+    }
+    if let Some(mistake) = input.mistake_id {
+        tx.execute(
+            "INSERT INTO mistake_variant(mistake_id,question_id,created_at) VALUES (?1,?2,?3)",
+            params![mistake, id, now],
+        )?;
+    }
+    question_get(tx, &id)
+}
+
 pub fn question_delete(conn: &Connection, question_id: &str) -> AppResult<()> {
+    question_delete_at(conn, question_id, now_millis())
+}
+
+pub(crate) fn question_delete_at(conn: &Connection, question_id: &str, now: i64) -> AppResult<()> {
     let trimmed = question_id.trim();
     if trimmed.is_empty() {
         return Err(AppError::question_not_found(question_id));
     }
-    let now = now_millis();
     let changed = conn.execute(
-        "UPDATE question SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL",
+        "UPDATE question SET deleted_at = ?1, updated_at = ?1 WHERE id = ?2 AND deleted_at IS NULL
+         AND NOT EXISTS (SELECT 1 FROM rs_retest WHERE question_id=?2 AND status='reserved')",
         params![now, trimmed],
     )?;
     if changed == 0 {
@@ -717,8 +766,8 @@ pub(crate) fn apply_practice_plan(
     ctx.insert("count".into(), count.into());
     if let Some(plan) = recommendation {
         ctx.insert("practiceGuidance".into(), plan.guidance(is_zh).into());
-        // Only adaptive fields participate in JSON repair. Explicit
-        // preferences keep the same schema checks as before.
+        // Record adaptive fields separately. The generator also validates
+        // the resolved count and any explicit type allocation.
         let mut targets = serde_json::Map::new();
         if requested_tier.is_none() {
             targets.insert("difficulty".into(), difficulty.into());
@@ -1295,6 +1344,18 @@ mod tests {
             let single = question_get(&conn, &q.id).unwrap();
             assert_eq!(*q, single);
         }
+        // Both sides of the 200-row association fetch boundary must disappear
+        // before batching. The rest of the list and its order stay intact.
+        for row in &listed[199..201] {
+            conn.execute(
+                "INSERT INTO rs_retest(id,batch_id,course_id,kp_id,question_id,status,updated_at)
+                 VALUES(?1,'early',?2,'kp_high_early',?1,'reserved',1)",
+                params![row.id, course.id],
+            ).unwrap();
+            assert!(question_get(&conn, &row.id).is_err());
+        }
+        let expected = [&listed[..199], &listed[201..]].concat();
+        assert_eq!(questions_list(&conn, Some(&course.id), None, None).unwrap(), expected);
     }
 
     #[test]

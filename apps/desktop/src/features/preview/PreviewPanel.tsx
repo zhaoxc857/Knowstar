@@ -3,7 +3,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, BookOpen, ExternalLink, FileCheck2, Play, Sparkles } from "lucide-react";
 import { Link } from "react-router";
 import { useTranslation } from "react-i18next";
-import { DocRenderer } from "@/components/DocRenderer";
+import { StudyDocument } from "@/components/StudyDocument";
 import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { EmptyState } from "@/components/common";
@@ -11,6 +11,7 @@ import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Label, Select } from "@/components/ui/form";
 import { PrereqReadinessCard } from "@/features/preview/PrereqReadinessCard";
+import { CourseModeControl } from "@/features/plans/CourseModeControl";
 import { useErrorText } from "@/lib/errors";
 import { api, type Material, type QuestionSource } from "@/lib/ipc";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
@@ -164,6 +165,12 @@ export function PreviewPanel({
         </div>
       </div>
 
+      <CourseModeControl
+        planId={planId}
+        courseId={courseId ?? (scopeKind === "course" ? scopeId : null)}
+        materials={materials}
+      />
+
       {!hasReadyMaterials && (
         <div className="flex items-center gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-sm text-amber-800 dark:text-amber-300">
           <AlertTriangle className="size-4 shrink-0" />
@@ -189,7 +196,7 @@ export function PreviewPanel({
         compact
       />
 
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="grid gap-4 @min-[680px]/workspace:grid-cols-2">
         <Card>
           <CardHeader className="pb-3">
             <CardTitle className="flex items-center gap-2 text-base">
@@ -308,7 +315,8 @@ export function PreviewPanel({
             {artifactDetailQuery.isLoading ? (
               <div className="py-6 text-sm text-muted-foreground">{t("common.loading")}</div>
             ) : artifactDetailQuery.data ? (
-              <DocRenderer
+              <StudyDocument
+                summary={artifactDetailQuery.data.summary}
                 content={artifactDetailQuery.data.contentMd}
                 citations={artifactDetailQuery.data.citations}
                 autoResolveCitations={false}

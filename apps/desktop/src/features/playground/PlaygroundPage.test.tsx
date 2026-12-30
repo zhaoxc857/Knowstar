@@ -248,8 +248,7 @@ describe("PlaygroundPage", () => {
 
   it("scopes chat to the course, right-aligns questions, batches deltas, cancels on New chat and flushes citations", async () => {
     vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
-    const scrollIntoViewMock = vi.fn();
-    Element.prototype.scrollIntoView = scrollIntoViewMock;
+
 
     const courses: Course[] = [
       {
@@ -310,6 +309,8 @@ describe("PlaygroundPage", () => {
 
     await waitFor(() => expect(screen.getByTestId("tutor-stop-btn")).toBeInTheDocument());
 
+    const viewport = document.querySelector<HTMLElement>("[data-quick-note-tutor-messages]")!;
+    Object.defineProperties(viewport, { scrollHeight: { value: 900 }, clientHeight: { value: 350 } });
     act(() => {
       emitTauriEvent("llm:delta", {
         streamId: "stream-pg-1",
@@ -328,7 +329,7 @@ describe("PlaygroundPage", () => {
     });
 
     await waitFor(() => expect(screen.getByText("Hello batched world")).toBeInTheDocument());
-    expect(scrollIntoViewMock).toHaveBeenCalled();
+    expect(viewport.scrollTop).toBe(550);
 
     // New chat mid-stream cancels active stream and rejects late zombie deltas
     fireEvent.click(screen.getByTestId("playground-new-session-btn"));
@@ -372,7 +373,8 @@ describe("PlaygroundPage", () => {
     });
 
     expect(screen.getByText(/Immediate final/)).toBeInTheDocument();
-    expect(screen.getByText(/10/)).toBeInTheDocument();
+    expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument();
+    expect(screen.queryByText(/input 10|输入 10|输出 5 tokens/i)).not.toBeInTheDocument();
     expect(screen.getByTestId("tutor-citation-list")).toHaveTextContent("Linear Algebra");
   });
 
@@ -565,7 +567,18 @@ describe("PlaygroundPage", () => {
   });
 
   it("renders AI Learning Coaches launcher strip, launches specialized coaches with current scope, and jumps to context route", async () => {
-    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    mockModels();
+    const listKps = vi.spyOn(api, "knowledgePointsList").mockResolvedValue([{
+      id: "kp-coach", courseId: "c_coach", materialId: null, sectionId: null,
+      title: "Spin states", summary: "Compare two states", tags: [], chunkIds: [], prereqIds: [],
+      difficulty: 2, importance: 3, createdAt: 0, updatedAt: 0,
+    }]);
+    const listMistakes = vi.spyOn(api, "mistakesList").mockResolvedValue([{
+      id: "mistake-coach", courseId: "c_coach", questionId: null, attemptId: null,
+      kpId: "kp-coach", status: "open", errorType: "concept", errorReason: null, diagnosis: null,
+      stem: "Which spin is allowed?", sourceImagePath: null, notes: null,
+      variantQuestionIds: [], variantCount: 0, createdAt: 0, updatedAt: 0,
+    }]);
     vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
     vi.spyOn(api, "courseList").mockResolvedValue([
       {
@@ -647,7 +660,11 @@ describe("PlaygroundPage", () => {
       expect(screen.getByTestId("playground-scope-target")).toHaveValue("c_coach"),
     );
 
-    // Launch Socratic Coach
+    // An explicit model applies to specialist sessions, without changing global settings.
+    fireEvent.click(screen.getByTestId("tutor-model-trigger"));
+    const search = within(await screen.findByRole("dialog")).getByRole("combobox");
+    fireEvent.change(search, { target: { value: "offline" } });
+    fireEvent.keyDown(search, { key: "Enter" });
     fireEvent.click(screen.getByTestId("playground-coach-socratic-coach"));
     expect(await screen.findByTestId("specialized-agent-modal")).toBeInTheDocument();
     await waitFor(() => expect(startCalls).toHaveLength(1));
@@ -655,6 +672,8 @@ describe("PlaygroundPage", () => {
       agentId: "socratic-coach",
       scopeKind: "course",
       scopeId: "c_coach",
+      providerId: "offline",
+      modelId: "deepseek-chat",
     });
     fireEvent.click(screen.getByTestId("agent-modal-close"));
     await waitFor(() =>
@@ -663,13 +682,30 @@ describe("PlaygroundPage", () => {
 
     // Launch Feynman Examiner & Misconception Diagnostician
     fireEvent.click(screen.getByTestId("playground-coach-feynman-examiner"));
+    expect(await screen.findByText("Spin states")).toBeVisible();
+    expect(startCalls).toHaveLength(1);
+    expect(listKps).toHaveBeenCalledWith({ courseId: "c_coach" });
+    const topicSearch = within(screen.getByTestId("coach-target-picker")).getByRole("searchbox");
+    fireEvent.keyDown(topicSearch, { key: "Enter", isComposing: true });
+    expect(topicSearch).toBeInTheDocument();
+    // A browser can apply the original Enter to the newly focused coach textarea.
+    expect(fireEvent.keyDown(topicSearch, { key: "Enter" })).toBe(false);
     await waitFor(() => expect(startCalls).toHaveLength(2));
-    expect(startCalls[1].agentId).toBe("feynman-examiner");
+    expect(startCalls[1]).toMatchObject({ agentId: "feynman-examiner", kpId: "kp-coach", providerId: "offline" });
     fireEvent.click(screen.getByTestId("agent-modal-close"));
 
     fireEvent.click(screen.getByTestId("playground-coach-misconception-diagnostician"));
+    const mistake = await screen.findByText("Which spin is allowed?");
+    expect(startCalls).toHaveLength(2);
+    expect(listMistakes).toHaveBeenCalledWith({ courseId: "c_coach" });
+    const mistakeSearch = within(screen.getByTestId("coach-target-picker")).getByRole("searchbox");
+    fireEvent.keyDown(mistakeSearch, { key: "ArrowDown" });
+    expect(mistake.closest("button")).toHaveFocus();
+    fireEvent.keyDown(document.activeElement!, { key: "ArrowUp" });
+    expect(mistakeSearch).toHaveFocus();
+    fireEvent.click(mistake);
     await waitFor(() => expect(startCalls).toHaveLength(3));
-    expect(startCalls[2].agentId).toBe("misconception-diagnostician");
+    expect(startCalls[2]).toMatchObject({ agentId: "misconception-diagnostician", mistakeId: "mistake-coach" });
     fireEvent.click(screen.getByTestId("agent-modal-close"));
 
     // Context jump navigates directly to selected course

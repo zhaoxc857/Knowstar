@@ -15,6 +15,7 @@ pub mod export;
 pub mod home_summary;
 pub mod interactive;
 pub mod learning;
+mod learning_activity;
 pub mod llm;
 pub mod materials;
 pub mod ocr;
@@ -22,6 +23,7 @@ pub mod parsers;
 pub mod providers;
 pub mod quick_notes;
 pub mod rag;
+pub mod review_contract;
 pub mod download;
 pub mod secrets;
 pub mod settings;
@@ -32,6 +34,7 @@ pub mod tasks;
 pub mod tools;
 pub mod tutor;
 pub mod updater;
+pub mod workspace_agent;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -61,32 +64,49 @@ pub fn http_client_builder() -> reqwest::ClientBuilder {
     reqwest::Client::builder()
 }
 
+// Run after migrations, before a workspace can accept new confirmations.
+fn recover_review_on_startup(conn: &rusqlite::Connection) -> error::AppResult<usize> {
+    let tx = conn.unchecked_transaction()?;
+    let count = recover_interrupted_reviews(&tx)?;
+    tx.commit()?;
+    Ok(count)
+}
+
+fn recover_interrupted_reviews(tx: &rusqlite::Transaction<'_>) -> error::AppResult<usize> {
+    // A prior process may already have sent each claimed request. Never
+    // restore a claim to a state in which it can be replayed.
+    let preparation = materials::review_prepare::recover_interrupted(tx)?;
+    let grading = tx.execute(
+        "UPDATE rs_grade_item SET state='unknown', code='review_usage_uncertain' WHERE state='running'",
+        [],
+    )?;
+    let generation = tx.execute(
+        "UPDATE rs_retest SET status='failed' WHERE status='generating'",
+        [],
+    )?;
+    Ok(preparation + grading + generation)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     init_tls_provider();
-    let disable_single_instance = std::env::var("KNOWSTAR_DISABLE_SINGLE_INSTANCE")
-        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
-        .unwrap_or(false);
-
-    let mut builder = tauri::Builder::default()
+    // Focus the existing window before logging, storage or sidecar setup.
+    // Isolated test profiles must observe the same single-instance rule.
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            if let Some(window) = app.get_webview_window("main") {
+                let _ = window.unminimize();
+                let _ = window.show();
+                let _ = window.set_focus();
+            }
+        }))
         .plugin(
             tauri_plugin_log::Builder::default()
                 .level(log::LevelFilter::Info)
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_opener::init());
-
-    if !disable_single_instance {
-        builder = builder.plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
-            if let Some(window) = app.get_webview_window("main") {
-                let _ = window.unminimize();
-                let _ = window.set_focus();
-            }
-        }));
-    }
-
-    builder
+        .plugin(tauri_plugin_opener::init())
         .setup(|app| {
             let data_dir = match std::env::var("KNOWSTAR_DATA_DIR") {
                 Ok(raw) if !raw.trim().is_empty() => std::path::PathBuf::from(raw.trim()),
@@ -116,6 +136,11 @@ pub fn run() {
 
             let db_path = data_dir.join("knowstar.db");
             let conn = db::open_db(&db_path)?;
+            learning_activity::sessions::interrupt(&conn)?;
+            let interrupted = recover_review_on_startup(&conn)?;
+            if interrupted > 0 {
+                log::warn!("Closed {interrupted} interrupted review operation(s) without retry");
+            }
             if let Ok(recovered) = materials::recover_interrupted_imports(&conn)
                 && recovered > 0
             {
@@ -201,6 +226,37 @@ pub fn run() {
             materials::annotations::handle_ks_material_request(state.inner(), &req)
         })
         .invoke_handler(tauri::generate_handler![
+            learning_activity::commands::study_growth,
+            learning_activity::commands::study_goals_get,
+            learning_activity::commands::study_goals_save,
+            learning_activity::commands::study_goal_progress,
+            learning_activity::commands::study_report_export,
+            learning_activity::commands::profile_get,
+            learning_activity::commands::profile_update,
+            learning_activity::commands::profile_avatar_prepare,
+            learning_activity::commands::study_capture_settings_get,
+            learning_activity::commands::study_capture_settings_update,
+            learning_activity::commands::study_session_pulse,
+            learning_activity::commands::study_activity_summary,
+            learning_activity::commands::study_activity_records,
+            learning_activity::commands::study_manual_preview,
+            learning_activity::commands::study_manual_save,
+            learning_activity::commands::study_record_delete,
+            learning_activity::commands::study_records_clear,
+            learning_activity::commands::study_history_import,
+            learning_activity::commands::study_activity_export,
+            workspace_agent::workspace_agent_start,
+            workspace_agent::workspace_agent_estimate,
+            workspace_agent::workspace_agent_action,
+            workspace_agent::workspace_agent_context,
+            workspace_agent::workspace_agent_list,
+            workspace_agent::workspace_agent_get,
+            workspace_agent::workspace_agent_sessions,
+            workspace_agent::workspace_agent_guides,
+            workspace_agent::workspace_agent_bind_guide,
+            workspace_agent::workspace_agent_pause_guide,
+            workspace_agent::preferences::workspace_agent_preferences,
+            workspace_agent::preferences::workspace_agent_reminders,
             commands::app_info,
             commands::pomodoro_window_set_visible,
             commands::settings_get,
@@ -228,6 +284,28 @@ pub fn run() {
             commands::course_update,
             commands::course_delete,
             commands::course_promote,
+            commands::review_bundle_create,
+            commands::review_source_list,
+            commands::review_transcript_get,
+            commands::review_transcript_save,
+            commands::review_image_get,
+            commands::review_chapter_save,
+            commands::review_prepare_estimate,
+            commands::review_prepare_apply,
+            commands::review_estimate,
+            commands::review_start,
+            commands::review_guide_state,
+            commands::review_attempt_event,
+            commands::review_grade_quote,
+            commands::review_grade_apply,
+            commands::review_stages,
+            commands::review_retest_quote,
+            commands::review_retest_apply,
+            commands::review_retest_start,
+            commands::review_plan_state,
+            commands::review_plan_preview,
+            commands::review_plan_apply,
+            commands::review_course_mode,
             commands::material_import,
             commands::material_scan_paths,
             commands::material_list,
@@ -291,6 +369,10 @@ pub fn run() {
             commands::mistake_export,
             commands::review_due_cards,
             commands::review_submit_rating,
+            commands::figure_cards_create,
+            commands::figure_review_get,
+            commands::figure_review_reveal,
+            commands::material_page_links,
             commands::flashcards_list,
             commands::knowledge_graph_get,
             commands::plan_generate_schedule,

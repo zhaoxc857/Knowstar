@@ -73,6 +73,7 @@ vi.mock("pdfjs-dist/legacy/build/pdf.mjs", () => {
     cancel() {}
   }
   return {
+    GlobalWorkerOptions: { workerSrc: "" },
     TextLayer: MockTextLayer,
     default: { TextLayer: MockTextLayer },
   };
@@ -481,6 +482,14 @@ describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tut
     );
 
     const select = await screen.findByTestId("flashcard-course-select");
+    const modal = screen.getByTestId("flashcard-quick-modal");
+    fireEvent.change(screen.getByTestId("flashcard-front-input"), { target: { value: "求 $P_1^{n+1}$" } });
+    const back = String.raw`$P(A|B)=\frac{P(B|A)P(A)}{P(B)}$`;
+    fireEvent.change(screen.getByTestId("flashcard-back-input"), { target: { value: back } });
+    await waitFor(() => expect(modal.querySelector("msubsup")).toBeTruthy());
+    expect(modal.querySelector("mfrac")).toBeTruthy();
+    fireEvent.change(screen.getByTestId("flashcard-front-input"), { target: { value: "Bayes theorem" } });
+    await waitFor(() => expect(modal.querySelector("msubsup")).toBeNull());
     await waitFor(() => expect((select as HTMLSelectElement).value).toBe("c-fallback"));
     fireEvent.change(screen.getByTestId("flashcard-tags-input"), {
       target: { value: "prob, bayes" },
@@ -491,6 +500,7 @@ describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tut
     expect(createdCards[0]).toMatchObject({
       courseId: "c-fallback",
       front: "Bayes theorem",
+      back,
       tags: ["prob", "bayes"],
     });
     expect(await screen.findByTestId("flashcard-quick-success")).toBeInTheDocument();
@@ -571,7 +581,6 @@ describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tut
         messages={msgs}
         pendingTurn={null}
         isStreaming={false}
-        lastUsage={null}
         hasModel
         onSend={vi.fn(async () => {})}
         onCancel={vi.fn()}
@@ -662,7 +671,7 @@ describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tut
     expect(within(drawer).getByTestId("tutor-context-snippet")).toHaveTextContent(
       "Eigenvalues satisf",
     );
-    const explainBox = within(drawer).getByPlaceholderText(/Ask the AI tutor/i) as HTMLTextAreaElement;
+    const explainBox = within(drawer).getByPlaceholderText(/Ask the AI assistant/i) as HTMLTextAreaElement;
     await waitFor(() => expect(explainBox.value).toContain("Eigenvalues satisf"));
 
     act(() => {
@@ -677,7 +686,7 @@ describe("M4-B Interactive Studio, ArtifactDetailPage, SelectionActionMenu & Tut
     expect(within(drawer).getByTestId("tutor-context-snippet")).toHaveTextContent(
       "Eigenvalues satisf",
     );
-    const quizBox = within(drawer).getByPlaceholderText(/Ask the AI tutor/i) as HTMLTextAreaElement;
+    const quizBox = within(drawer).getByPlaceholderText(/Ask the AI assistant/i) as HTMLTextAreaElement;
     await waitFor(() => expect(quizBox.value).toMatch(/practice question/i));
   });
 

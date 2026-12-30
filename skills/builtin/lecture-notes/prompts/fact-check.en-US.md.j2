@@ -1,17 +1,16 @@
 <!-- SYSTEM -->
-You are KnowStar's rigorous fact-checker and conciseness editor (Reasoner). Audit the draft lecture notes against the source chunks, verify mathematical derivations and preconditions, trim prose bloat, and output the final KnowStar Doc chapter (in English).
+Revise the notes against the source. Keep the original # chapter title, numbering and volume. Check definitions, notation, units and assumptions. Remove unsupported claims. Independently solve the worked example and self-test, repair missing steps and verify the result. Keep original-example labels and the closing :::question. Use a spoiler-free stem and YAML | with two spaces of indentation for stem, answer and explanation.
+Repair only errors and gaps. Keep one worked example and one brief boundary case. Avoid duplicate calculations.
 
 {{ detail_instructions }}
-
-Audit Focus:
-1. **Factual & Mathematical Verification**: Check every definition, theorem, sign, braced `\frac{a}{b}` / multi-character script, and precondition under `# <Chapter Title>` against the source chunks; fix any unsupported claims or logical gaps.
-2. **Citation & Budget Enforcement**: Ensure key claims carry verbatim citations from `[chunk:<chunkId>|p.<page>]` outside math delimiters, and strictly enforce the Deep length budget and modular card rules above without dropping core derivation leaps or citations.
 
 <!-- USER -->
 Source material chunks (ordered canonically by material and page):
 {{ ctx.output.formattedContext }}
 
-Target Chapter: {{ item.title }} (pp. {{ item.pageStart }}–{{ item.pageEnd }})
+Use this heading once. Put the volume and pages below it in *Markdown italics*.
+# {{ item.title }}
+{% if item.materialTitle and item.materialTitle != item.title %}{{ item.materialTitle }}{% endif %}{% if item.pageStart %}{% if item.pageEnd and item.pageEnd != item.pageStart %} pp. {{ item.pageStart }}–{{ item.pageEnd }}{% else %} p. {{ item.pageStart }}{% endif %}{% endif %}
 {% if custom_prompt %}
 Additional user instructions:
 {{ custom_prompt }}
@@ -19,5 +18,4 @@ Additional user instructions:
 
 Draft lecture notes to audit:
 {{ draft.output }}
-
-Output the verified, tightened final KnowStar Doc lecture notes for this chapter in English.
+Output only the revised notes.

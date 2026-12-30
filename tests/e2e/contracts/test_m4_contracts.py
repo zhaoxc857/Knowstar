@@ -193,12 +193,11 @@ def test_t1_m4_02_1_tutor_ipc_dtos_events_and_locale_parity() -> None:
     assert "errors.tutor_session_not_found" in zh_flat
     tutor_en_keys = [k for k in en_flat if k.startswith("tutor.")]
     assert len(tutor_en_keys) >= 10, f"Expected >=10 tutor.* locale keys, got {len(tutor_en_keys)}"
-    assert "助教" in zh_flat.get("home.stages.learn.desc", ""), (
-        "zh-CN home.stages.learn.desc must mention AI 助教"
-    )
-    assert "tutor" in en_flat.get("home.stages.learn.desc", "").lower(), (
-        "en-US home.stages.learn.desc must mention AI tutor"
-    )
+    for locale in (zh_flat, en_flat):
+        assistant = locale["tutor.drawerTitle"].casefold()
+        assert assistant and assistant in locale["home.stages.learn.desc"].casefold(), (
+            "Learning overview should use the same assistant name as the sidebar"
+        )
 
     readme_zh = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     readme_en = (REPO_ROOT / "README.en.md").read_text(encoding="utf-8")

@@ -9,6 +9,9 @@ vi.mock("@tauri-apps/api/webview", () => ({
 import { Route } from "react-router";
 import i18n from "@/i18n";
 import { api, type ImportEvent, type Material } from "@/lib/ipc";
+import prepare from "@/lib/review-fixtures/prepare.json";
+import source from "@/lib/review-fixtures/source.json";
+import { decodeApplyResult, decodePrepareQuote, decodeSourceList } from "@/lib/reviewIpc";
 import { renderWithProviders } from "@/test/testUtils";
 import { MaterialImportPanel } from "./MaterialImportPanel";
 import { TaskDrawer } from "./TaskDrawer";
@@ -30,6 +33,28 @@ const SAMPLE_MAT: Material = {
   createdAt: 1000,
   updatedAt: 1000,
 };
+
+function mockOutlineImport(files: unknown) {
+  const rows = decodeSourceList(files);
+  vi.mocked(open).mockResolvedValueOnce(rows.map((row) => row.materialId));
+  vi.spyOn(api, "materialImport").mockImplementation(async ({ path }) => ({
+    ...SAMPLE_MAT, id: path, title: rows.find((row) => row.materialId === path)!.title,
+  }));
+  vi.spyOn(api, "settingsGet").mockResolvedValue({
+    uiLang: "zh-CN", outputLang: null, theme: "system", roles: {},
+  });
+  vi.spyOn(api, "providersList").mockResolvedValue([]);
+  const list = vi.spyOn(api, "reviewSourceList").mockResolvedValue(rows);
+  const estimate = vi.spyOn(api, "reviewPrepareEstimate").mockImplementation(async (req) => {
+    const lines = prepare.quote.lines.filter((line) => line.kind === "outline" &&
+      req.items.some((item) => item.materialId === line.materialId));
+    return decodePrepareQuote({ ...prepare.quote, lines }, req);
+  });
+  const apply = vi.spyOn(api, "reviewPrepareApply").mockResolvedValue(decodeApplyResult({
+    items: prepare.result.items.filter((item) => item.kind === "outline"),
+  }));
+  return { list, estimate, apply };
+}
 
 describe("MaterialImportPanel", () => {
   afterEach(async () => {
@@ -157,7 +182,7 @@ describe("MaterialImportPanel", () => {
     await waitFor(() => expect(screen.queryByTestId("import-progress")).not.toBeInTheDocument());
   });
 
-  it("serializes different courses and keeps their original destinations and vision settings", async () => {
+  it("serializes different courses and keeps their original destinations while always parsing locally", async () => {
     let finishFirst!: (m: Material) => void;
     vi.spyOn(api, "materialScanPaths").mockImplementation(async (paths) => paths);
     const submit = vi.spyOn(api, "materialImport")
@@ -168,7 +193,7 @@ describe("MaterialImportPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "导入" }));
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(1));
     rerender(<MaterialImportPanel key="c2" courseId="c2" />);
-    fireEvent.click(screen.getByRole("checkbox"));
+    expect(screen.queryByRole("checkbox")).toBeNull();
     fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "B.pdf" } });
     fireEvent.click(screen.getByRole("button", { name: "导入" }));
     await screen.findByText(/已加入队列/);
@@ -178,7 +203,7 @@ describe("MaterialImportPanel", () => {
     await waitFor(() => expect(submit).toHaveBeenCalledTimes(2));
     expect(submit.mock.calls.map(([input]) => input)).toEqual([
       { courseId: "c1", path: "A.pdf", enableVision: false },
-      { courseId: "c2", path: "B.pdf", enableVision: true },
+      { courseId: "c2", path: "B.pdf", enableVision: false },
     ]);
   });
 
@@ -295,8 +320,7 @@ describe("MaterialImportPanel", () => {
       path: "/courses/:courseId",
     });
 
-    const visionCheckbox = screen.getByRole("checkbox");
-    expect(visionCheckbox).not.toBeChecked();
+    expect(screen.queryByRole("checkbox")).toBeNull();
 
     fireEvent.click(screen.getByRole("button", { name: "选择文件" }));
 
@@ -342,9 +366,9 @@ describe("MaterialImportPanel", () => {
       expect(container.querySelectorAll("label label")).toHaveLength(0);
       await waitFor(() => expect(captured.onDrop).not.toBeNull());
 
-      // Update courseId and toggle enableVision BEFORE drop to verify zero stale closure
+      // Update courseId BEFORE drop to verify zero stale closure
       rerender(<MaterialImportPanel courseId="c2" />);
-      fireEvent.click(screen.getByRole("checkbox"));
+      expect(screen.queryByRole("checkbox")).toBeNull();
 
       act(() => {
         captured.onDrop?.({
@@ -357,9 +381,9 @@ describe("MaterialImportPanel", () => {
 
       await waitFor(() => expect(importedCalls).toHaveLength(3));
       expect(importedCalls).toEqual([
-        { path: "C:\\drop\\first.pdf", courseId: "c2", enableVision: true },
-        { path: "C:\\drop\\second.pdf", courseId: "c2", enableVision: true },
-        { path: "C:\\drop\\third.md", courseId: "c2", enableVision: true },
+        { path: "C:\\drop\\first.pdf", courseId: "c2", enableVision: false },
+        { path: "C:\\drop\\second.pdf", courseId: "c2", enableVision: false },
+        { path: "C:\\drop\\third.md", courseId: "c2", enableVision: false },
       ]);
     } finally {
       if (!hadTauriInternals) {
@@ -402,13 +426,93 @@ describe("MaterialImportPanel", () => {
 
     const cta = await screen.findByTestId("import-review-doc-cta");
     expect(cta).toHaveTextContent("2");
+    const studyGroup = screen.getByRole("group", { name: "学习和练习的资料" });
+    expect(studyGroup).toContainElement(screen.getByRole("combobox", { name: "学习和练习的资料" }));
+    expect(studyGroup).toContainElement(screen.getByTestId("import-study"));
+    expect(studyGroup).toContainElement(screen.getByTestId("import-practice"));
+    expect(studyGroup).not.toContainElement(screen.getByTestId("import-generate-review-doc-btn"));
+    expect(screen.getByTestId("import-outline-open")).toBeEnabled();
+    expect(screen.getByTestId("import-study")).toHaveAttribute("href", "/reader/mat_1");
+    expect(screen.getByTestId("import-practice")).toHaveAttribute("href", "/courses/c1?tab=practice&materialId=mat_1");
+    fireEvent.change(screen.getByRole("combobox", { name: "学习和练习的资料" }), { target: { value: "mat_2" } });
+    expect(screen.getByTestId("import-study")).toHaveAttribute("href", "/reader/mat_2");
+    expect(screen.getByTestId("import-practice")).toHaveAttribute("href", "/courses/c1?tab=practice&materialId=mat_2");
+    expect(onGenerateReviewDoc).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByTestId("import-generate-review-doc-btn"));
     expect(onGenerateReviewDoc).toHaveBeenCalledTimes(1);
+    expect(onGenerateReviewDoc.mock.calls[0][1]).toEqual(expect.any(Number));
     expect(onGenerateReviewDoc.mock.calls[0][0].map((m: Material) => m.id)).toEqual([
       "mat_1",
       "mat_2",
     ]);
+  });
+
+  it("quotes selected outlines only after opt-in and runs the course batch only after confirmation", async () => {
+    const files = [
+      ...source,
+      ...["ai", "manual"].map((origin) => ({
+        ...source[0], materialId: origin, title: origin, chapters: [{ ...source[0].chapters[0], origin }],
+      })),
+      { materialId: "old", title: "旧版", revision: "", pageCount: 0, pages: [], chapters: [] },
+    ];
+    const { list, estimate, apply } = mockOutlineImport(files);
+    renderWithProviders(<MaterialImportPanel courseId="c1" />);
+    fireEvent.click(screen.getByTestId("import-browse-files-btn"));
+    const start = await screen.findByTestId("import-outline-open");
+    expect(list).not.toHaveBeenCalled();
+    expect(estimate).not.toHaveBeenCalled();
+    fireEvent.click(start);
+    await waitFor(() => expect(screen.getByTestId("outline-confirm")).toBeEnabled());
+    expect(list).toHaveBeenCalledWith({ materialIds: files.map((file) => file.materialId) });
+    const items = prepare.request.items.map((item) => ({ ...item, pages: [] }));
+    expect(estimate).toHaveBeenLastCalledWith({ items });
+    expect(screen.getByRole("checkbox", { name: /ai/ })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /manual/ })).not.toBeChecked();
+    expect(screen.getByRole("checkbox", { name: /旧版/ })).toBeDisabled();
+    expect(screen.getByText(/¥0\.0400/)).toBeInTheDocument();
+
+    const beta = screen.getByRole("checkbox", { name: "数电乙" });
+    fireEvent.click(beta);
+    expect(screen.getByTestId("outline-confirm")).toBeDisabled();
+    await waitFor(() => expect(estimate).toHaveBeenLastCalledWith({ items: [items[0]] }));
+    expect(await screen.findByText(/¥0\.0200/)).toBeInTheDocument();
+    fireEvent.click(beta);
+    await waitFor(() => expect(screen.getByTestId("outline-confirm")).toBeEnabled());
+    expect(estimate).toHaveBeenLastCalledWith({ items });
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("outline-confirm"));
+    expect(await screen.findByTestId("import-outline-done")).toHaveTextContent("数电甲");
+    expect(screen.getByTestId("import-outline-skipped")).toHaveTextContent("数电乙");
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledWith(prepare.apply);
+
+    list.mockResolvedValue(decodeSourceList([
+      { ...files[0], revision: "a2", chapters: [{ ...files[0].chapters[0], origin: "ai" }] },
+      ...files.slice(1),
+    ]));
+    fireEvent.click(screen.getByTestId("import-outline-open"));
+    await waitFor(() => expect(screen.getByRole("checkbox", { name: /数电甲/ })).not.toBeChecked());
+    await waitFor(() => expect(estimate).toHaveBeenLastCalledWith({ items: [items[1]] }));
+  });
+
+  it("allows explicit reprocessing of an existing outline and rejects unrelated page receipts", async () => {
+    const { estimate, apply } = mockOutlineImport([
+      { ...source[0], chapters: [{ ...source[0].chapters[0], origin: "manual" }] },
+    ]);
+    apply.mockResolvedValue(decodeApplyResult(prepare.result));
+    renderWithProviders(<MaterialImportPanel courseId={null} />);
+    fireEvent.click(screen.getByTestId("import-browse-files-btn"));
+    fireEvent.click(await screen.findByTestId("import-outline-open"));
+    const existing = await screen.findByRole("checkbox", { name: /数电甲/ });
+    expect(existing).not.toBeChecked();
+    expect(screen.queryByTestId("outline-confirm")).toBeNull();
+    expect(estimate).not.toHaveBeenCalled();
+    fireEvent.click(existing);
+    await waitFor(() => expect(screen.getByTestId("outline-confirm")).toBeEnabled());
+    fireEvent.click(screen.getByTestId("outline-confirm"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(i18n.t("errors.review_output_invalid"));
+    expect(screen.queryByTestId("import-outline-done")).toBeNull();
   });
 
   it("supports one-click folder import via materialScanPaths and reports empty folders clearly", async () => {
@@ -422,6 +526,7 @@ describe("MaterialImportPanel", () => {
 
     const importedPaths: string[] = [];
     vi.spyOn(api, "materialImport").mockImplementation(async (params) => {
+      expect(params.enableVision).toBe(false);
       importedPaths.push(params.path);
       return {
         ...SAMPLE_MAT,

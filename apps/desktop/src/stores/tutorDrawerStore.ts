@@ -5,6 +5,8 @@ export interface TutorContext {
   scopeType: TutorScopeType;
   scopeId?: string | null;
   materialId?: string | null;
+  materialRevision?: string | null;
+  selectionRect?: { x: number; y: number; width: number; height: number };
   kpId?: string | null;
   mistakeId?: string | null;
   artifactId?: string | null;
@@ -81,6 +83,7 @@ interface TutorDrawerState {
   readerContext: TutorContext | null;
   selectedSessionId: string | null;
   draftPrompt: string;
+  beforePrompt?: TutorContext;
   smartSkillMode: boolean;
   openTutor: (
     ctx?: TutorContext,
@@ -93,7 +96,7 @@ interface TutorDrawerState {
   setContext: (ctx: TutorContext) => void;
   setReaderContext: (ctx: TutorContext | null) => void;
   selectSession: (sessionId: string | null) => void;
-  setDraftPrompt: (prompt: string) => void;
+  finishDraftPrompt: (keepDraft?: boolean) => void;
   setSmartSkillMode: (enabled: boolean) => void;
   hydrateSmartSkillMode: () => void;
 }
@@ -144,7 +147,9 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
         isOpen: true,
         context: nextContext,
         selectedSessionId: nextSessionId,
-        draftPrompt: opts?.draftPrompt ?? state.draftPrompt,
+        draftPrompt: opts?.draftPrompt ?? "",
+        beforePrompt: opts?.draftPrompt && !scopeChanged
+          ? state.beforePrompt ?? state.context : undefined,
         smartSkillMode: readPersistedSmartSkillMode(state.smartSkillMode),
       };
     }),
@@ -162,6 +167,7 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
         isOpen: true,
         context: !ctx && samePage ? state.context : nextContext,
         selectedSessionId: scopeChanged ? null : state.selectedSessionId,
+        ...((!samePage || ctx) && { draftPrompt: "", beforePrompt: undefined }),
         smartSkillMode: readPersistedSmartSkillMode(state.smartSkillMode),
       };
     }),
@@ -174,7 +180,7 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
     writePersistedPanelWidth(DEFAULT_TUTOR_PANEL_WIDTH);
     set({ panelWidth: DEFAULT_TUTOR_PANEL_WIDTH });
   },
-  setContext: (context) => set({ context }),
+  setContext: (context) => set({ context, draftPrompt: "", beforePrompt: undefined }),
   setReaderContext: (readerContext) =>
     set((state) => {
       // Scrolling must not open the drawer or replace a conversation in another scope.
@@ -189,14 +195,20 @@ export const useTutorDrawerStore = create<TutorDrawerState>((set) => ({
       }
       return {
         readerContext,
+        ...(!samePage && { draftPrompt: "", beforePrompt: undefined }),
         context: {
           ...readerContext,
           selectionText: samePage ? state.context.selectionText : null,
+          ...(samePage && state.context.selectionRect && { selectionRect: state.context.selectionRect }),
         },
       };
     }),
-  selectSession: (selectedSessionId) => set({ selectedSessionId }),
-  setDraftPrompt: (draftPrompt) => set({ draftPrompt }),
+  selectSession: (selectedSessionId) => set({ selectedSessionId, draftPrompt: "", beforePrompt: undefined }),
+  finishDraftPrompt: (keepDraft) => set(state => ({
+    draftPrompt: "",
+    beforePrompt: undefined,
+    ...(keepDraft && { context: state.beforePrompt ?? { ...state.context, selectionText: null } }),
+  })),
   setSmartSkillMode: (enabled) => {
     writePersistedSmartSkillMode(enabled);
     set({ smartSkillMode: enabled });

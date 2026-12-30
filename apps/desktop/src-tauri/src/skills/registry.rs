@@ -552,10 +552,16 @@ mod tests {
                 "prompt ({lang}) must include Spot the Flaw challenge instructions"
             );
             assert!(
-                sys.contains("<details>"),
-                "prompt ({lang}) must wrap answer key in collapsible details"
+                [":::question", "stem: |", "answer: |", "explanation: |"]
+                    .iter().all(|marker| sys.contains(marker)),
+                "prompt ({lang}) must use the native collapsible answer card"
             );
             assert!(usr.contains("Eigenvalues"));
+            assert!(!usr.contains("}}"), "unrendered transfer inputs: {usr}");
+            assert!(
+                sys.contains("不同数据") || sys.contains("different data"),
+                "the candidate solution must not solve the original task"
+            );
             assert!(usr.contains("Zero vector as eigenvector?"));
             assert!(usr.contains("[chunk:ck_1|p.4]"));
         }
@@ -646,6 +652,16 @@ mod tests {
             }
         }
 
+        let mut brief = unit_ctx.clone();
+        brief["detail"] = json!("brief");
+        brief["detail_instructions"] = json!("Short");
+        for (lang, forbidden, required) in [("zh-CN", "定义与直觉", "只用一张表"), ("en-US", "Definition & Intuition", "one table")] {
+            let name = format!("prompts/unit.{lang}.md.j2");
+            let prompt = render_named_template(&env, &name, &brief).unwrap();
+            assert!(!prompt.contains(forbidden), "{lang}");
+            assert!(prompt.contains(required) && prompt.contains(":::question"));
+        }
+
         // Verify FinalSkill 5-pillar markers in zh-CN & en-US
         let ov_zh = render_named_template(&env, "prompts/overview.zh-CN.md.j2", &overview_ctx).unwrap();
         assert!(ov_zh.contains("我是如何判断考点的"));
@@ -681,6 +697,48 @@ mod tests {
         assert_eq!(bundle.source, "builtin");
         assert_eq!(bundle.definition.id, "ks.review.study-guide");
         assert_eq!(bundle.templates.len(), 6);
+    }
+
+    #[test]
+    fn study_documents_include_checks_without_requiring_a_new_schema_for_old_tasks() {
+        for lang in ["zh-CN", "en-US"] {
+            let env = build_jinja_env(&builtin_templates_map("ks.preview.prereq-check")).unwrap();
+            let rendered = render_named_template(&env, &format!("prompts/render.{lang}.md.j2"), &json!({
+                "analyze": { "output": { "prerequisites": [
+                    {"topic":"Old", "reason":"Review this", "chunk_id":"src0"},
+                    {"topic":"New", "status":"untested", "check":"Compute $2+3$\nnow",
+                     "answer":"$5$", "chunk_id":"src1", "reason":"Practice sums"}
+                ] } }
+            })).unwrap();
+            assert!(rendered.contains("Review this"));
+            assert_eq!(rendered.matches(":::question").count(), 1);
+            let card = rendered.split_once(":::question").unwrap().1;
+            assert!(card.contains("stem: |\n  Compute $2+3$ now"));
+            assert!(card.contains("answer: |\n  $5$"));
+            assert!(!rendered.contains("\n\n\n"));
+            let env = build_jinja_env(&builtin_templates_map("ks.learn.lecture-notes")).unwrap();
+            let prompt = render_named_template(&env, &format!("prompts/lecture.{lang}.md.j2"), &json!({
+                "item":{"title":"Vectors"}, "ctx":{"output":{"formattedContext":"[chunk:src1|p.3]"}}
+            })).unwrap();
+            assert!(prompt.contains(":::question") && prompt.contains("answer: |"));
+            assert!(prompt.contains("[chunk:ID|p.N]") && prompt.contains("[[cite:ID|p.N]]"));
+            let brief = render_named_template(&env, &format!("prompts/lecture.{lang}.md.j2"), &json!({
+                "detail":"brief", "out_lang":lang,
+                "item":{"title":"Vectors"}, "ctx":{"output":{"formattedContext":"[chunk:src1|p.3]"}}
+            })).unwrap();
+            let example = if lang == "zh-CN" { "代表题" } else { "representative example" };
+            assert!(prompt.contains(example) && !brief.contains(example));
+            assert!(brief.contains(":::question") && brief.contains("answer: |"));
+            for pass in ["lecture", "fact-check"] {
+                let rendered = render_named_template(&env, &format!("prompts/{pass}.{lang}.md.j2"), &json!({
+                    "item":{"materialTitle":"Volume 2","title":"10. Vectors","pageStart":3,"pageEnd":3},
+                    "ctx":{"output":{"formattedContext":"[chunk:src1|p.3]"}},
+                    "draft":{"output":"Notes"}
+                })).unwrap();
+                assert!(rendered.contains("\n# 10. Vectors\n"));
+                assert!(rendered.contains("Volume 2") && !rendered.contains("3–3"));
+            }
+        }
     }
 
     #[test]

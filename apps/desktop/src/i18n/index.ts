@@ -9,6 +9,11 @@ export const LANG_LABELS: Record<Lang, string> = {
   "en-US": "English",
 };
 
+export function languageLabel(code: string): string {
+  const lang = SUPPORTED_LANGS.find(value => value === code);
+  return lang ? LANG_LABELS[lang] : code;
+}
+
 const localeLoaders: Record<Lang, () => Promise<{ default: Record<string, unknown> }>> = {
   "zh-CN": () => import("@/locales/zh-CN.json"),
   "en-US": () => import("@/locales/en-US.json"),

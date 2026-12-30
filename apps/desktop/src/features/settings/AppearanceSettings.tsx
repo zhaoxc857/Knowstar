@@ -264,7 +264,7 @@ export function AppearanceSettings() {
           </div>
         </CardHeader>
         <CardContent>
-          <div className="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+          <div className="grid gap-2.5 @min-[520px]/workspace:grid-cols-2 @min-[940px]/workspace:grid-cols-4">
             {THEME_PRESETS.map((preset) => {
               const active = appearance.themePreset === preset.id;
               const wp = BUILTIN_WALLPAPERS.find((w) => w.id === preset.wallpaperId);
@@ -365,7 +365,7 @@ export function AppearanceSettings() {
             <Label className="text-xs text-muted-foreground">
               {t("settings.appearance.builtinWallpapers")}
             </Label>
-            <div className="grid gap-2.5 sm:grid-cols-3 lg:grid-cols-6">
+            <div className="grid gap-2.5 @min-[520px]/workspace:grid-cols-3 @min-[940px]/workspace:grid-cols-6">
               {BUILTIN_WALLPAPERS.map((wp) => {
                 const selected =
                   appearance.wallpaperKind === "builtin" &&
@@ -444,7 +444,7 @@ export function AppearanceSettings() {
                 {t("settings.appearance.noLocalWallpapers")}
               </p>
             ) : (
-              <div className="grid gap-2 sm:grid-cols-2">
+              <div className="grid gap-2 @min-[520px]/workspace:grid-cols-2">
                 {wallpapers.map((wp) => {
                   const selected =
                     appearance.wallpaperKind === "local" &&
@@ -607,7 +607,7 @@ export function AppearanceSettings() {
           ) : (
             <div
               data-testid="appearance-workshop-grid"
-              className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3"
+              className="grid gap-3 @min-[520px]/workspace:grid-cols-2 @min-[940px]/workspace:grid-cols-3"
             >
               {workshopItems.map((item) => {
                 const selected =
@@ -695,7 +695,7 @@ export function AppearanceSettings() {
           </Button>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-3">
+          <div className="grid gap-4 @min-[520px]/workspace:grid-cols-3">
             <label className="space-y-1.5 text-xs">
               <div className="flex items-center justify-between">
                 <span className="font-medium text-foreground">
@@ -787,7 +787,7 @@ export function AppearanceSettings() {
           {showAdvancedGlass && (
             <div
               data-testid="appearance-advanced-panel"
-              className="ks-glass-surface grid gap-4 rounded-2xl border p-4 sm:grid-cols-3"
+              className="ks-glass-surface grid gap-4 rounded-2xl border p-4 @min-[520px]/workspace:grid-cols-3"
             >
               <label className="space-y-1.5 text-xs">
                 <div className="flex items-center justify-between">
@@ -904,7 +904,7 @@ export function AppearanceSettings() {
             </div>
           )}
 
-          <div className="grid gap-3 border-t border-border/60 pt-3 sm:grid-cols-2">
+          <div className="grid gap-3 border-t border-border/60 pt-3 @min-[520px]/workspace:grid-cols-2">
             <label
               htmlFor={highContrastId}
               className="ks-glass-surface flex cursor-pointer items-start gap-2.5 rounded-xl border p-3"

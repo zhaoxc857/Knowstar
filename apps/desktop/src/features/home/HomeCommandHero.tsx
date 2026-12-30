@@ -1,5 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ChatGptUsage } from "@/components/ChatGptUsage";
+import { Select } from "@/components/ui/form";
 import type { ProviderView } from "@/lib/ipc";
 import {
   ArrowUp,
@@ -240,7 +241,7 @@ export function HomeCommandHero({
   return (
     <section
       data-testid="home-command-hero"
-      className="@container/hero relative z-20 min-w-0 pt-5 pb-2"
+      className="@container/hero relative z-20 min-w-0 pt-2 pb-1"
     >
       <div className="relative mx-auto flex w-full max-w-3xl flex-col items-center">
         {/* Time-of-day Greeting */}
@@ -251,7 +252,7 @@ export function HomeCommandHero({
           {greetingText}
         </h1>
 
-        <div className="mt-4 flex w-full max-w-2xl flex-wrap items-center justify-between gap-2 px-1 text-[13px] text-muted-foreground">
+        <div className="mt-2 flex w-full max-w-2xl flex-wrap items-center justify-between gap-2 px-1 text-[13px] text-muted-foreground">
           <div className="flex flex-wrap items-center gap-2 tabular-nums">
             {courses.length > 0 && (
               <span data-testid="home-context-courses">
@@ -307,7 +308,7 @@ export function HomeCommandHero({
             e.preventDefault();
             executeComposerSubmit();
           }}
-          className="ks-composer @container/search relative z-10 mt-2 w-full max-w-2xl rounded-[20px] border px-2.5 pb-2 pt-3"
+          className="ks-composer group/composer @container/search relative z-10 mt-2 w-full max-w-2xl rounded-[20px] border px-2.5 pb-2 pt-3"
         >
           <div className="flex items-center gap-2 px-1.5">
             <Search aria-hidden="true" className="size-4 shrink-0 text-muted-foreground" />
@@ -368,7 +369,7 @@ export function HomeCommandHero({
 
           {/* Bottom Action Bar */}
           <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+            <div className="flex min-w-0 flex-1 items-center gap-2">
               <button
                 type="button"
                 data-testid="home-composer-clip-btn"
@@ -394,7 +395,8 @@ export function HomeCommandHero({
                 <Plus className="size-[19px]" />
               </button>
 
-              <select
+              <Select
+                variant="inline"
                 data-testid="home-composer-course-select"
                 value={selectedCourseId}
                 onChange={(e) => {
@@ -405,7 +407,7 @@ export function HomeCommandHero({
                 aria-label={t("home.hero.composerAllCourses", {
                   defaultValue: "全部课程",
                 })}
-                className="h-8 max-w-[min(220px,100%)] min-w-0 truncate rounded-lg bg-transparent px-1.5 text-[13px] text-muted-foreground hover:bg-foreground/5 focus-visible:outline-primary [field-sizing:content]"
+                className="ks-home-course-select h-8 w-40 min-w-0 truncate rounded-lg bg-transparent px-3 text-[13px] text-muted-foreground hover:bg-foreground/5 focus-visible:outline-primary open:bg-foreground/6 open:text-foreground"
               >
                 <option value="">
                   {t("home.hero.composerAllCourses", {
@@ -417,7 +419,7 @@ export function HomeCommandHero({
                     {course.title}
                   </option>
                 ))}
-              </select>
+              </Select>
             </div>
 
             <button
@@ -436,7 +438,7 @@ export function HomeCommandHero({
           {showSearchDropdown && (
             <div
               data-testid="home-composer-results"
-              className="ks-glass-dense absolute left-0 right-0 top-full z-30 mt-2 max-h-72 overflow-y-auto rounded-2xl border p-1.5"
+              className="ks-glass-dense absolute left-0 right-0 top-full z-30 mt-2 max-h-72 overflow-y-auto rounded-2xl border p-1.5 group-has-[select:open]/composer:hidden"
             >
               {searchResults.length === 0 ? (
                 <button
@@ -544,7 +546,7 @@ export function HomeCommandHero({
           )}
         </form>
 
-        <div className="mt-2 grid w-full max-w-2xl grid-cols-2 gap-2 @min-[670px]/hero:flex @min-[670px]/hero:justify-center">
+        <div className="mt-2 flex w-full max-w-2xl flex-wrap justify-center gap-x-1 gap-y-0.5">
           {[
             { id: "importCourseware", icon: FileUp, run: () => navigate("/files") },
             { id: "reviewStudio", icon: BookOpenCheck, run: () => navigate("/review-studio") },

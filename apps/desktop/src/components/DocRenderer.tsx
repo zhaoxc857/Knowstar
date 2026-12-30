@@ -7,6 +7,7 @@ import {
   useContext,
   useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -28,9 +29,17 @@ import {
 } from "lucide-react";
 import ReactMarkdown, { type Components } from "react-markdown";
 import rehypeKatex from "rehype-katex";
+import { mathOptions, rehypeStudyMath } from "./studyMath";
+import { typesetLongDocument } from "./longStudyMath";
+import "katex/dist/katex.min.css";
+import { ReviewSourceBlock } from "./review/ReviewSourceBlock";
+import { GuideDocument, GuideQuestion } from "./review/GuideQuestion";
+import type { ReviewContext } from "./review/reviewMeta";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import { useTranslation } from "react-i18next";
+import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/form";
 import { isSafeWebUrl, openExternalWebUrl } from "@/lib/external";
 import { api, type ResolvedChunk } from "@/lib/ipc";
 import { useDocumentDark } from "@/lib/useDocumentDark";
@@ -51,6 +60,7 @@ import {
   remarkGitHubCallouts,
   remarkKnowStarCitations,
   remarkQuestionDirectives,
+  remarkReviewSources,
   type CalloutKind,
 } from "./docPlugins";
 
@@ -103,6 +113,8 @@ export interface DocSelectionContext {
 }
 
 export interface DocRendererProps {
+  review?: ReviewContext;
+  reviewPractice?: ReactNode;
   content: string;
   citations?: Record<string, ResolvedChunk>;
   autoResolveCitations?: boolean;
@@ -111,6 +123,7 @@ export interface DocRendererProps {
   className?: string;
   onNavigateCitation?: (resolved: ResolvedChunk) => void;
   enableSelectionMenu?: boolean;
+  interactiveTasks?: boolean;
   selectionContext?: DocSelectionContext;
   depth?: number;
 }
@@ -140,8 +153,11 @@ function buildSelectionPrompt(
 }
 
 const REHYPE_PLUGINS: ComponentProps<typeof ReactMarkdown>["rehypePlugins"] = [
-  [rehypeKatex, { strict: false, throwOnError: false }],
+  rehypeStudyMath,
+  [rehypeKatex, mathOptions],
 ];
+
+export { DocExcerpt } from "./DocExcerpt";
 
 function safeDocUrlTransform(url: string, key: string): string {
   const trimmed = (url ?? "").trim();
@@ -184,7 +200,7 @@ const MemoizedMarkdown = memo(function MemoizedMarkdown({
     <ReactMarkdown
       urlTransform={safeDocUrlTransform}
       remarkPlugins={remarkPlugins}
-      rehypePlugins={REHYPE_PLUGINS}
+      rehypePlugins={components === LONG_STUDY_COMPONENTS ? [rehypeStudyMath] : REHYPE_PLUGINS}
       components={components}
     >
       {content}
@@ -640,12 +656,26 @@ function parseQuestionBlock(raw: string): ParsedQuestion | null {
   return parseSimpleYamlQuestion(trimmed);
 }
 
-function QuestionPreviewCard({ raw, depth }: { raw: string; depth: number }) {
+function QuestionPreviewCard({
+  raw,
+  depth,
+  guideNumber,
+}: {
+  raw: string;
+  depth: number;
+  guideNumber?: number;
+}) {
   const { t } = useTranslation();
+  const { review, askAboutQuestion, isDark } = useContext(DocRenderConfigContext);
+  const theme = isDark ? "dark" : "light";
   const [showAnswer, setShowAnswer] = useState(false);
+  const [attempt, setAttempt] = useState("");
+  const panelId = useId();
+  const noteId = useId();
 
   const parsed = useMemo(() => parseQuestionBlock(raw), [raw]);
   const nextDepth = depth + 1;
+  const guidePayload = review && /"cardKey"\s*:/.test(raw);
 
   if (!parsed) {
     return (
@@ -657,101 +687,155 @@ function QuestionPreviewCard({ raw, depth }: { raw: string; depth: number }) {
           <HelpCircle className="size-3.5" />
           <span>{t("doc.question.invalidNotice")}</span>
         </div>
-        <pre className="m-0 overflow-x-auto rounded bg-muted p-2.5 text-xs">
-          <code>{raw}</code>
-        </pre>
+        {!guidePayload && (
+          <pre className="m-0 overflow-x-auto rounded bg-muted p-2.5 text-xs">
+            <code>{raw}</code>
+          </pre>
+        )}
       </div>
     );
   }
 
-  const hasAnswer = Boolean(parsed.answer || parsed.explanation);
+  const question = [parsed.stem, ...parsed.options].join("\n");
+  const ask = (button: HTMLButtonElement, draft: string) => {
+    const card = button.closest("[data-study-question]");
+    askAboutQuestion?.(question, draft);
+    // Docking the assistant rewraps the preceding pages. Keep the exercise
+    // visible once, without pinning the document during later replies.
+    requestAnimationFrame(() => card?.scrollIntoView?.({ block: "nearest" }));
+  };
+  const hasAnswer = !guidePayload && Boolean(parsed.answer || parsed.explanation);
+  const renderOption = (option: string) => (
+    <DocRenderer
+      content={option}
+      theme={theme}
+      autoResolveCitations={false}
+      inline
+      depth={nextDepth}
+      className="text-xs"
+    />
+  );
+  const options = parsed.options.length > 0 && (
+    <ul className="my-2 list-none space-y-1.5 pl-0">
+      {parsed.options.map((opt, idx) => (
+        <li
+          key={idx}
+          className="rounded border border-border/70 bg-muted/30 px-2.5 py-1.5 text-xs text-foreground"
+        >
+          {renderOption(opt)}
+        </li>
+      ))}
+    </ul>
+  );
 
   return (
     <div
       data-testid="question-preview-card"
-      className="ks-glass-surface my-3 rounded-xl border p-4"
+      data-study-question=""
+      className="ks-glass-surface my-4 min-w-0 rounded-xl border p-4"
     >
-      <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
-            <HelpCircle className="size-3.5" />
-            {t("doc.question.badge")}
+      <div className="mb-2 flex flex-wrap items-center gap-2">
+        <span className="inline-flex items-center gap-1 rounded-full bg-primary/10 px-2 py-0.5 text-xs font-medium text-primary">
+          <HelpCircle className="size-3.5" />
+          {t("doc.question.badge")}
+        </span>
+        {parsed.type && (
+          <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+            {t(`practice.kinds.${parsed.type}`, { defaultValue: parsed.type })}
           </span>
-          {parsed.type && (
-            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-              {parsed.type}
-            </span>
-          )}
-          {parsed.difficulty !== undefined && (
-            <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
-              {String(parsed.difficulty)}
-            </span>
-          )}
-        </div>
-
-        {hasAnswer && (
-          <button
-            type="button"
-            onClick={() => setShowAnswer((v) => !v)}
-            className="ks-glass-surface inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs font-medium hover:bg-accent/65"
-          >
-            {showAnswer ? t("doc.question.hideAnswer") : t("doc.question.showAnswer")}
-            {showAnswer ? <ChevronUp className="size-3.5" /> : <ChevronDown className="size-3.5" />}
-          </button>
+        )}
+        {parsed.difficulty !== undefined && (
+          <span className="rounded bg-muted px-1.5 py-0.5 text-[11px] text-muted-foreground">
+            {t(`practice.generate.difficulties.${parsed.difficulty}`, {
+              defaultValue: String(parsed.difficulty),
+            })}
+          </span>
         )}
       </div>
 
       <div className="my-0 text-sm font-medium text-foreground">
-        <DocRenderer content={parsed.stem} autoResolveCitations={false} inline depth={nextDepth} />
+        <DocRenderer content={parsed.stem} theme={theme} autoResolveCitations={false} inline depth={nextDepth} />
       </div>
 
-      {parsed.options.length > 0 && (
-        <ul className="my-2 list-none space-y-1.5 pl-0">
-          {parsed.options.map((opt, idx) => (
-            <li
-              key={idx}
-              className="rounded border border-border/70 bg-muted/30 px-2.5 py-1.5 text-xs text-foreground"
+      {guideNumber ? (
+        <GuideQuestion number={guideNumber} options={parsed.options} renderOption={renderOption}>
+          {options}
+        </GuideQuestion>
+      ) : (
+        options
+      )}
+
+      {hasAnswer && (
+        <div className="mt-3 space-y-2">
+          <Textarea
+            aria-label={t("doc.question.draft")}
+            aria-describedby={noteId}
+            onChange={askAboutQuestion ? event => setAttempt(event.target.value) : undefined}
+            autoComplete="off"
+            rows={2}
+            className="block resize-y leading-relaxed"
+            placeholder={t("doc.question.draftPrompt")}
+          />
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-muted-foreground" id={noteId}>
+              {t(askAboutQuestion ? "doc.question.draftNote" : "doc.question.localNote")}
+            </span>
+            {askAboutQuestion && (
+              <div className="ml-auto flex flex-wrap gap-1">
+                <Button type="button" size="sm" variant="ghost"
+                  onClick={event => ask(event.currentTarget, "/hint " + t("doc.question.hintPrompt"))}>
+                  {t("doc.question.hint")}
+                </Button>
+                {attempt.trim() && (
+                  <Button type="button" size="sm" variant="ghost"
+                    onClick={event => ask(event.currentTarget, "/check " + attempt.trim())}>
+                    {t("doc.question.check")}
+                  </Button>
+                )}
+              </div>
+            )}
+            <Button
+              type="button"
+              variant="subtle"
+              size="sm"
+              aria-expanded={showAnswer}
+              aria-controls={showAnswer ? panelId : undefined}
+              onClick={() => setShowAnswer((v) => !v)}
             >
-              <DocRenderer
-                content={opt}
-                autoResolveCitations={false}
-                inline
-                depth={nextDepth}
-                className="text-xs"
-              />
-            </li>
-          ))}
-        </ul>
+              {showAnswer ? t("doc.question.hideAnswer") : t("doc.question.showAnswer")}
+              {showAnswer ? <ChevronUp /> : <ChevronDown />}
+            </Button>
+          </div>
+        </div>
       )}
 
       {showAnswer && hasAnswer && (
         <div
           data-testid="question-answer-panel"
-          className="mt-3 space-y-1.5 rounded-md border border-primary/30 bg-primary/5 p-2.5 text-xs"
+          id={panelId}
+          className="mt-3 space-y-3 rounded-lg bg-primary/5 p-3 text-sm"
         >
           {parsed.answer && (
             <div className="space-y-0.5">
-              <span className="font-semibold text-primary">{t("doc.question.answer")}: </span>
+              <span className="text-xs font-semibold text-primary-text">{t("doc.question.answer")}</span>
               <DocRenderer
                 content={parsed.answer}
                 autoResolveCitations={false}
                 inline
                 depth={nextDepth}
-                className="inline-block text-xs"
               />
             </div>
           )}
           {parsed.explanation && (
-            <div className="space-y-0.5 text-muted-foreground">
-              <span className="font-semibold text-foreground">
-                {t("doc.question.explanation")}:{" "}
+            <div className="space-y-0.5">
+              <span className="text-xs font-semibold text-primary-text">
+                {t("doc.question.explanation")}
               </span>
               <DocRenderer
                 content={parsed.explanation}
                 autoResolveCitations={false}
                 inline
                 depth={nextDepth}
-                className="text-xs text-muted-foreground"
               />
             </div>
           )}
@@ -848,9 +932,12 @@ function DocCiteNode(
 }
 
 interface DocRenderConfigContextValue {
+  review?: ReviewContext;
+  reviewPractice?: ReactNode;
   isDark: boolean;
   effectiveDepth: number;
   allowQuestionDirectives: boolean;
+  askAboutQuestion?: (question: string, draft: string) => void;
 }
 
 const DocRenderConfigContext = createContext<DocRenderConfigContextValue>({
@@ -1001,17 +1088,55 @@ function DocPreNode(props: ComponentPropsWithoutRef<"pre">) {
     const codeClass = codeEl.props.className ?? "";
     const rawCode = extractPlainTextFromReactNode(codeEl.props.children).replace(/\n$/, "");
 
+    if (codeClass.split(/\s+/).includes("language-math")) {
+      return <span key={rawCode} data-ks-formula={rawCode} data-display="1" />;
+    }
     if (/\blanguage-mermaid\b/.test(codeClass)) {
       return <MermaidBlock code={rawCode} isDark={isDark} />;
     }
     if (allowQuestionDirectives && /\blanguage-ks-question\b/.test(codeClass)) {
-      return <QuestionPreviewCard raw={rawCode} depth={effectiveDepth} />;
+      return <QuestionPreviewCard key={rawCode} raw={rawCode} depth={effectiveDepth} />;
     }
   }
   return <pre {...props} />;
 }
 
+const DocSectionNode: NonNullable<Components["section"]> = ({ node: _node, ...props }) => {
+  const { review, reviewPractice, effectiveDepth } = useContext(DocRenderConfigContext);
+  const attrs = props as Record<string, unknown>;
+  const order = attrs["data-guide-order"];
+  if (review && typeof order === "string") {
+    if (review.meta.kind !== "general") return <>{props.children}</>;
+    return (
+      <GuideDocument
+        key={review.artifactId}
+        artifactId={review.artifactId}
+        entries={JSON.parse(order)}
+        practice={reviewPractice}
+      >
+        {props.children}
+      </GuideDocument>
+    );
+  }
+  const raw = attrs["data-guide-raw"];
+  if (review && typeof raw === "string") {
+    return (
+      <QuestionPreviewCard
+        raw={raw}
+        depth={effectiveDepth}
+        guideNumber={Number(attrs["data-guide-number"])}
+      />
+    );
+  }
+  const marker = attrs["data-review-keys"];
+  if (!review || typeof marker !== "string") return <section {...props} />;
+  // The remark plugin creates this attribute exclusively for validated string arrays.
+  const keys = JSON.parse(marker) as string[];
+  return <ReviewSourceBlock review={review} keys={keys} />;
+};
+
 const DOC_MARKDOWN_COMPONENTS: Components = {
+  section: DocSectionNode,
   a: DocAnchorNode,
   img: DocImgNode,
   blockquote: DocBlockquoteNode,
@@ -1019,7 +1144,30 @@ const DOC_MARKDOWN_COMPONENTS: Components = {
   cite: DocCiteNode,
 };
 
+const STUDY_COMPONENTS: Components = {
+  ...DOC_MARKDOWN_COMPONENTS,
+  input: ({ type, checked }) => type === "checkbox"
+    ? <input type="checkbox" data-study-task="" defaultChecked={Boolean(checked)} />
+    : null,
+};
+
+// In a whole course, expanding every formula into a React tree up front
+// can produce hundreds of thousands of nodes before the first paint.
+const LONG_STUDY_COMPONENTS: Components = {
+  ...STUDY_COMPONENTS,
+  code: ({ node: _node, className, children, ...rest }) => {
+    const names = className?.split(/\s+/) ?? [];
+    if (!names.some(name => ["language-math", "math-inline", "math-display"].includes(name))) {
+      return <code className={className} {...rest}>{children}</code>;
+    }
+    const tex = extractPlainTextFromReactNode(children);
+    return <span key={tex} data-ks-formula={tex} data-display={names.includes("math-display") ? "1" : undefined} />;
+  },
+};
+
 export function DocRenderer({
+  review: reading,
+  reviewPractice,
   content,
   citations,
   autoResolveCitations = true,
@@ -1028,12 +1176,16 @@ export function DocRenderer({
   className,
   onNavigateCitation,
   enableSelectionMenu = false,
+  interactiveTasks = false,
   selectionContext,
   depth,
 }: DocRendererProps) {
   const { i18n } = useTranslation();
   const inheritedDepth = useContext(DocRenderDepthContext);
+  const parentCitations = useContext(DocCitationContext);
   const effectiveDepth = depth ?? inheritedDepth;
+  const review = !inline && effectiveDepth === 0 ? reading : undefined;
+  const allowReview = Boolean(review);
   const allowQuestionDirectives = effectiveDepth < MAX_DOC_RENDER_DEPTH;
   const isDark = useDocumentDark(theme);
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
@@ -1041,6 +1193,8 @@ export function DocRenderer({
   const [flashcardSeed, setFlashcardSeed] = useState<{ front: string; back: string } | null>(null);
 
   const normalizedContent = useMemo(() => normalizeKnowStarMarkdown(content), [content]);
+  const study = interactiveTasks && effectiveDepth === 0;
+  const longStudy = study && normalizedContent.length >= 80_000 && typeof IntersectionObserver !== "undefined";
 
   const [fetchedMap, setFetchedMap] = useState<Record<string, ResolvedChunk | null>>({});
   const [resolving, setResolving] = useState(false);
@@ -1072,11 +1226,16 @@ export function DocRenderer({
       remarkGfm,
       remarkMath,
       ...(allowQuestionDirectives ? [remarkQuestionDirectives] : []),
+      ...(allowReview ? [remarkReviewSources] : []),
       remarkGitHubCallouts,
       [remarkKnowStarCitations, { onExtractIds: handleExtractedCitations }],
     ],
-    [allowQuestionDirectives, handleExtractedCitations],
+    [allowQuestionDirectives, allowReview, handleExtractedCitations],
   );
+
+  useLayoutEffect(() => {
+    if (longStudy && containerRef.current) return typesetLongDocument(containerRef.current);
+  }, [normalizedContent, longStudy, remarkPlugins]);
 
   useEffect(() => {
     if (!autoResolveCitations) {
@@ -1176,7 +1335,11 @@ export function DocRenderer({
   }, [autoResolveCitations, citations, fetchedMap, normalizedContent]);
 
   const effectiveCitations = useMemo(() => {
-    const merged: Record<string, ResolvedChunk | null> = {};
+    // Inline self-checks share the enclosing document's resolved sources.
+    // A whole course may have over a thousand source entries and thousands
+    // of options. Only allocate a new lookup when this fragment adds entries.
+    if (!citations && !Object.keys(fetchedMap).length) return parentCitations.effectiveCitations;
+    const merged: Record<string, ResolvedChunk | null> = { ...parentCitations.effectiveCitations };
     for (const [k, v] of Object.entries(fetchedMap)) {
       merged[k] = v;
     }
@@ -1186,24 +1349,15 @@ export function DocRenderer({
       }
     }
     return merged;
-  }, [citations, fetchedMap]);
-
-  const renderConfigCtx = useMemo<DocRenderConfigContextValue>(
-    () => ({
-      isDark,
-      effectiveDepth,
-      allowQuestionDirectives,
-    }),
-    [allowQuestionDirectives, effectiveDepth, isDark],
-  );
+  }, [citations, fetchedMap, parentCitations.effectiveCitations]);
 
   const citationCtx = useMemo<DocCitationContextValue>(
     () => ({
       effectiveCitations,
-      isResolving: autoResolveCitations && resolving,
-      onNavigateCitation,
+      isResolving: (autoResolveCitations && resolving) || parentCitations.isResolving,
+      onNavigateCitation: onNavigateCitation ?? parentCitations.onNavigateCitation,
     }),
-    [autoResolveCitations, effectiveCitations, onNavigateCitation, resolving],
+    [autoResolveCitations, effectiveCitations, onNavigateCitation, parentCitations, resolving],
   );
 
   const scopeKind = selectionContext?.planId
@@ -1216,33 +1370,38 @@ export function DocRenderer({
   const scopeId =
     selectionContext?.planId || selectionContext?.materialId || selectionContext?.courseId || null;
 
+  const askTutor = useCallback((selectionText: string, draftPrompt: string) => {
+    openTutor({
+      scopeType: scopeKind,
+      scopeId,
+      materialId: selectionContext?.materialId ?? null,
+      artifactId: selectionContext?.artifactId ?? null,
+      selectionText,
+      label: selectionContext?.label ?? null,
+    }, { draftPrompt });
+  }, [openTutor, scopeKind, scopeId, selectionContext]);
+
+  const renderConfigCtx = useMemo<DocRenderConfigContextValue>(
+    () => ({
+      isDark,
+      effectiveDepth,
+      allowQuestionDirectives,
+      review,
+      reviewPractice,
+      askAboutQuestion: !inline && effectiveDepth === 0 && selectionContext?.artifactId ? askTutor : undefined,
+    }),
+    [allowQuestionDirectives, askTutor, effectiveDepth, inline, isDark, review, reviewPractice, selectionContext?.artifactId],
+  );
+
   const handleSelectionAction = useCallback(
     (action: SelectionActionType, selectedText: string) => {
       if (action === "addFlashcard") {
         setFlashcardSeed({ front: selectedText, back: "" });
         return;
       }
-      const ctx = selectionContext;
-      const scopeType = ctx?.planId
-        ? "plan"
-        : ctx?.courseId
-          ? "course"
-          : ctx?.materialId
-            ? "material"
-            : "global";
-      openTutor(
-        {
-          scopeType,
-          scopeId: ctx?.planId || ctx?.courseId || ctx?.materialId || null,
-          materialId: ctx?.materialId ?? null,
-          artifactId: ctx?.artifactId ?? null,
-          selectionText: selectedText,
-          label: ctx?.label ?? null,
-        },
-        { draftPrompt: buildSelectionPrompt(action, selectedText, i18n.language) },
-      );
+      askTutor(selectedText, buildSelectionPrompt(action, selectedText, i18n.language));
     },
-    [i18n.language, openTutor, selectionContext],
+    [askTutor, i18n.language],
   );
 
   return (
@@ -1251,13 +1410,13 @@ export function DocRenderer({
         <DocCitationContext.Provider value={citationCtx}>
           <div
             ref={containerRef}
-            className={cn("ks-prose", inline && "ks-prose-inline", className)}
+            className={cn("ks-prose", inline && "ks-prose-inline", longStudy && review && "ks-course-guide", className)}
             data-testid="doc-renderer"
           >
             <MemoizedMarkdown
               content={normalizedContent}
               remarkPlugins={remarkPlugins}
-              components={DOC_MARKDOWN_COMPONENTS}
+              components={longStudy ? LONG_STUDY_COMPONENTS : study ? STUDY_COMPONENTS : DOC_MARKDOWN_COMPONENTS}
             />
             {enableSelectionMenu && !inline && (
               <>

@@ -37,7 +37,7 @@ def _send(proc: subprocess.Popen[str], payload: str) -> dict:
 
 
 def test_only_minimal_pdf_and_bge_m3_rpc_methods_registered() -> None:
-    assert set(METHODS.keys()) == {"ping", "shutdown", "parse", "embed"}
+    assert set(METHODS.keys()) == {"ping", "shutdown", "parse", "embed", "render_review_page"}
 
 
 @pytest.mark.parametrize("explicit", [False, True], ids=["stdin-eof", "shutdown"])

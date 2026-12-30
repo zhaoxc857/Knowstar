@@ -25,11 +25,23 @@ pub struct PlanDailyTaskView {
     pub completed: bool,
     pub created_at: i64,
     pub updated_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub minutes: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurrence_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_plan_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_day: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub completed_day_estimated: bool,
 }
 
 const SCHEDULER_BATCH_SIZE: usize = 200;
 
-fn local_date_from_millis(ms: i64) -> NaiveDate {
+pub(super) fn local_date_from_millis(ms: i64) -> NaiveDate {
     DateTime::from_timestamp_millis(ms)
         .map(|dt| dt.with_timezone(&Local).date_naive())
         .unwrap_or_else(|| Local::now().date_naive())
@@ -63,12 +75,12 @@ struct FsrsDueInfo {
     due_today_count: i64,
 }
 
-struct KpPrereqGraph {
-    prereqs: HashMap<String, Vec<String>>,
+pub(super) struct KpPrereqGraph {
+    pub(super) prereqs: HashMap<String, Vec<String>>,
     depths: HashMap<String, usize>,
 }
 
-fn compute_kp_prereqs_and_depths(
+pub(super) fn compute_kp_prereqs_and_depths(
     conn: &Connection,
     kp_ids: &[String],
 ) -> AppResult<KpPrereqGraph> {
@@ -358,7 +370,7 @@ fn order_day_items_interleaved(items: Vec<DraftDailyItem>) -> Vec<DraftDailyItem
     out
 }
 
-fn resolve_schedule_is_zh(conn: &Connection, locale: Option<&str>) -> AppResult<bool> {
+pub(super) fn resolve_schedule_is_zh(conn: &Connection, locale: Option<&str>) -> AppResult<bool> {
     if let Some(raw) = locale.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = raw.to_ascii_lowercase();
         if lower.starts_with("zh") {
@@ -375,7 +387,7 @@ fn resolve_schedule_is_zh(conn: &Connection, locale: Option<&str>) -> AppResult<
     Ok(app_settings.ui_lang.to_ascii_lowercase().starts_with("zh"))
 }
 
-fn localized_stage_prefix(stage: &str, is_zh: bool) -> &'static str {
+pub(super) fn localized_stage_prefix(stage: &str, is_zh: bool) -> &'static str {
     if is_zh {
         match stage {
             "preview" => "预习：",
@@ -790,6 +802,16 @@ pub fn plan_generate_schedule_with_locale(
     }
 
     let tx = conn.transaction()?;
+    if tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM rs_course_policy p WHERE p.owner_plan_id=?1
+           OR p.course_id=(SELECT course_id FROM study_plan WHERE id=?1)
+           OR p.course_id IN (SELECT m.course_id FROM plan_material pm
+                              JOIN material m ON m.id=pm.material_id WHERE pm.plan_id=?1 AND m.deleted_at IS NULL)
+           OR p.course_id IN (SELECT course_id FROM plan_daily_task WHERE plan_id=?1 AND deleted_at IS NULL))
+         OR EXISTS(SELECT 1 FROM rs_task_slot s JOIN plan_daily_task t ON t.id=s.task_id
+                   WHERE t.plan_id=?1 AND t.deleted_at IS NULL)",[trimmed],|r|r.get::<_,bool>(0))?{
+        return Err(super::guide::conflict());
+    }
     tx.execute(
         "UPDATE plan_daily_task
          SET deleted_at = ?1, updated_at = ?1
@@ -928,13 +950,20 @@ pub fn plan_daily_tasks_list(
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([trimmed], map_plan_daily_task_row)?;
 
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut visible = rows.collect::<Result<Vec<_>, _>>()?;
+    add_sources(conn, &mut visible)?;
+    Ok(visible)
 }
 
-const PLAN_DAILY_TASK_SELECT_PREFIX: &str =
+pub(super) const PLAN_DAILY_TASK_SELECT_PREFIX: &str =
     "SELECT t.id, t.plan_id, sp.title, t.course_id, t.kp_id, kp.title,
             t.stage, t.title, t.scheduled_date, t.ord, t.completed,
-            t.created_at, t.updated_at
+            t.created_at, t.updated_at, sl.minutes, sl.manual, sl.occurrence_key,
+            sl.completed_day, sl.completed_day_estimated, sl.start_minute, sl.material_id,
+            EXISTS(SELECT 1 FROM rs_day_budget b, json_each(b.allocations_json) a
+                   WHERE b.day=t.scheduled_date AND a.key=t.course_id
+                     AND json_extract(a.value,'$.lockedMinutes') IS NOT NULL),
+            coalesce(sm.course_id<>t.course_id,0) AS moved_history
      FROM plan_daily_task t
      JOIN study_plan sp ON sp.id = t.plan_id
      LEFT JOIN course sc ON sc.id = sp.course_id
@@ -942,13 +971,34 @@ const PLAN_DAILY_TASK_SELECT_PREFIX: &str =
      LEFT JOIN knowledge_point kp ON kp.id = t.kp_id AND kp.deleted_at IS NULL
      LEFT JOIN knowledge_point kp_raw ON kp_raw.id = t.kp_id
      LEFT JOIN material km ON km.id = kp_raw.material_id
+     LEFT JOIN rs_task_slot sl ON sl.task_id=t.id
+     LEFT JOIN material sm ON sm.id=sl.material_id
+     LEFT JOIN course destination ON destination.id=sm.course_id
      WHERE t.deleted_at IS NULL
+       AND (sl.material_id IS NULL OR (
+            sm.deleted_at IS NULL AND destination.deleted_at IS NULL AND destination.is_implicit<>2
+            AND (sm.course_id=t.course_id OR (
+                t.completed=1 AND sl.completed_day IS NOT NULL
+                AND (t.kp_id IS NULL OR kp_raw.course_id=sm.course_id)
+                AND (sp.course_id=sm.course_id OR EXISTS(
+                    SELECT 1 FROM plan_material pm WHERE pm.plan_id=sp.id AND pm.material_id=sm.id
+                ))
+            ))
+       ))
        AND sp.deleted_at IS NULL
        AND (sp.course_id IS NULL OR sc.deleted_at IS NULL AND sc.is_implicit <> 2)
+       AND (t.completed=1 OR sl.task_id IS NULL OR (
+           sp.course_id=t.course_id AND NOT EXISTS(SELECT 1 FROM plan_material WHERE plan_id=sp.id)
+           OR EXISTS(SELECT 1 FROM plan_material pm JOIN material m ON m.id=pm.material_id
+                     WHERE pm.plan_id=sp.id AND m.deleted_at IS NULL AND m.course_id=t.course_id
+                       AND m.id=coalesce(sl.material_id,kp_raw.material_id,m.id))
+       ))
        AND (t.course_id IS NULL OR c.deleted_at IS NULL AND c.is_implicit <> 2)
        AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))";
 
-fn map_plan_daily_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlanDailyTaskView> {
+pub(super) fn map_plan_daily_task_row(
+    r: &rusqlite::Row<'_>,
+) -> rusqlite::Result<PlanDailyTaskView> {
     Ok(PlanDailyTaskView {
         id: r.get(0)?,
         plan_id: r.get(1)?,
@@ -963,7 +1013,79 @@ fn map_plan_daily_task_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PlanDailyT
         completed: r.get::<_, i64>(10)? != 0,
         created_at: r.get(11)?,
         updated_at: r.get(12)?,
+        minutes: r.get(13)?,
+        locked: match r.get::<_, Option<bool>>(14)? {
+            Some(m) => Some(m || r.get::<_, bool>(20)?),
+            None => None,
+        },
+        occurrence_key: r.get(15)?,
+        source_plan_ids: Vec::new(),
+        completed_day: r.get(16)?,
+        completed_day_estimated: r.get::<_, Option<bool>>(17)?.unwrap_or(false),
     })
+}
+
+fn add_sources(conn: &Connection, rows: &mut [PlanDailyTaskView]) -> AppResult<()> {
+    let keys: HashSet<_> = rows
+        .iter()
+        .filter_map(|r| r.occurrence_key.as_deref())
+        .collect();
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut stmt=conn.prepare(&format!(
+        "SELECT occurrence_key,plan_id FROM ({PLAN_DAILY_TASK_SELECT_PREFIX}
+         AND sl.occurrence_key IN (SELECT value FROM json_each(?))) GROUP BY occurrence_key,plan_id ORDER BY plan_id"
+    ))?;
+    let mut map: HashMap<String, Vec<String>> = HashMap::new();
+    let mut cursor = stmt.query([serde_json::to_string(&keys)?])?;
+    while let Some(r) = cursor.next()? {
+        map.entry(r.get(0)?).or_default().push(r.get(1)?);
+    }
+    for row in rows {
+        if let Some(ids) = row.occurrence_key.as_ref().and_then(|k| map.get(k)) {
+            row.source_plan_ids = ids.clone();
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn sync_completion(
+    conn: &Connection,
+    key: Option<&str>,
+    id: Option<&str>,
+    completed: bool,
+    now: i64,
+) -> AppResult<()> {
+    let date = completed.then(|| local_date_from_millis(now).to_string());
+    let sql = format!(
+        "{PLAN_DAILY_TASK_SELECT_PREFIX}
+       AND ((?1 IS NOT NULL AND sl.occurrence_key=?1) OR (?1 IS NULL AND t.id=?2))
+       AND t.completed<>?3"
+    );
+    let ids = conn
+        .prepare(&sql)?
+        .query_map(params![key, id, completed], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, bool>("moved_history")?))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    // A moved material's completed record belongs to its historical
+    // course. Undo would create a pending task outside that course.
+    if ids.iter().any(|(_, moved)| *moved) {
+        return Err(super::guide::conflict());
+    }
+    for (task, _) in &ids {
+        conn.execute(
+            "UPDATE plan_daily_task SET completed=?,updated_at=? WHERE id=?",
+            params![completed, now, task],
+        )?;
+        conn.execute("UPDATE rs_task_slot SET completed_day=?,completed_day_estimated=0,version=? WHERE task_id=?",
+           params![date,Uuid::new_v4().to_string(),task])?;
+    }
+    if let Some((task, _)) = ids.first() {
+        crate::learning_activity::events::task(conn, task, completed, now);
+    }
+    Ok(())
 }
 
 pub fn plan_daily_task_update_status(
@@ -971,44 +1093,27 @@ pub fn plan_daily_task_update_status(
     task_id: &str,
     completed: bool,
 ) -> AppResult<PlanDailyTaskView> {
-    let trimmed = task_id.trim();
-    if trimmed.is_empty() {
+    let id = task_id.trim();
+    if id.is_empty() {
         return Err(AppError::invalid_input("taskId cannot be empty"));
     }
-
-    let now = now_millis();
-    let changed = conn.execute(
-        "UPDATE plan_daily_task
-         SET completed = ?1, updated_at = ?2
-         WHERE id = ?3
-           AND deleted_at IS NULL
-           AND EXISTS (
-               SELECT 1
-               FROM plan_daily_task t
-               JOIN study_plan sp ON sp.id = t.plan_id
-               LEFT JOIN course sc ON sc.id = sp.course_id
-               LEFT JOIN course c ON c.id = t.course_id
-               LEFT JOIN knowledge_point kp_raw ON kp_raw.id = t.kp_id
-               LEFT JOIN material km ON km.id = kp_raw.material_id
-               WHERE t.id = plan_daily_task.id
-                 AND t.deleted_at IS NULL
-                 AND sp.deleted_at IS NULL
-                 AND (sp.course_id IS NULL OR sc.deleted_at IS NULL AND sc.is_implicit <> 2)
-                 AND (t.course_id IS NULL OR c.deleted_at IS NULL AND c.is_implicit <> 2)
-                 AND (kp_raw.id IS NULL OR (kp_raw.deleted_at IS NULL AND (kp_raw.material_id IS NULL OR km.deleted_at IS NULL)))
-           )",
-        params![i64::from(completed), now, trimmed],
+    let tx = conn.unchecked_transaction()?;
+    let sql = format!("{PLAN_DAILY_TASK_SELECT_PREFIX} AND t.id=?1");
+    let before = tx
+        .query_row(&sql, [id], map_plan_daily_task_row)
+        .optional()?
+        .ok_or_else(|| AppError::plan_task_not_found(id))?;
+    sync_completion(
+        &tx,
+        before.occurrence_key.as_deref(),
+        Some(id),
+        completed,
+        now_millis(),
     )?;
-    if changed == 0 {
-        return Err(AppError::plan_task_not_found(trimmed));
-    }
-
-    let select_sql = format!("{PLAN_DAILY_TASK_SELECT_PREFIX} AND t.id = ?1");
-    let row: Option<PlanDailyTaskView> = conn
-        .query_row(&select_sql, [trimmed], map_plan_daily_task_row)
-        .optional()?;
-
-    row.ok_or_else(|| AppError::plan_task_not_found(trimmed))
+    let mut row = tx.query_row(&sql, [id], map_plan_daily_task_row)?;
+    add_sources(&tx, std::slice::from_mut(&mut row))?;
+    tx.commit()?;
+    Ok(row)
 }
 
 pub fn home_today_tasks(
@@ -1024,12 +1129,22 @@ pub fn home_today_tasks(
     let sql = format!(
         "{PLAN_DAILY_TASK_SELECT_PREFIX}
            AND (t.scheduled_date = ?1 OR (t.scheduled_date < ?1 AND t.completed = 0))
+           AND (t.completed=1 OR NOT EXISTS (
+                SELECT 1 FROM rs_course_policy p WHERE p.course_id=t.course_id AND p.mode='free'))
          ORDER BY t.completed ASC, t.scheduled_date ASC, t.ord ASC, t.created_at ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([&today], map_plan_daily_task_row)?;
 
-    Ok(rows.collect::<Result<Vec<_>, _>>()?)
+    let mut visible = rows.collect::<Result<Vec<_>, _>>()?;
+    let mut seen = HashSet::new();
+    visible.retain(|r| {
+        r.occurrence_key
+            .as_ref()
+            .is_none_or(|key| seen.insert(key.clone()))
+    });
+    add_sources(conn, &mut visible)?;
+    Ok(visible)
 }
 
 #[cfg(test)]
@@ -1039,6 +1154,45 @@ mod tests {
     use super::*;
     use crate::db::open_db;
     use crate::materials::{StudyPlanInput, course_create, course_delete, material_delete, plan_delete, plan_upsert};
+
+    #[test]
+    fn completed_history_is_read_only_across_a_valid_material_move() -> AppResult<()> {
+        let db = crate::learning::guide::tests::fixture()?;
+        db.execute_batch("INSERT INTO study_plan(id,course_id,title,created_at,updated_at) VALUES('p','d','P',1,1);
+            INSERT INTO plan_material VALUES('p','m',0);
+            INSERT INTO plan_daily_task VALUES('done','p','c','k','learn','Done','2032-03-01',0,1,1,1,NULL),
+              ('undone','p','c','k','learn','Not done','2032-03-01',1,0,1,1,NULL);
+            INSERT INTO rs_task_slot(task_id,occurrence_key,minutes,manual,completed_day,version,material_id)
+                 VALUES('done','done-key',20,0,'2032-03-01','old','m'),('undone','undone-key',20,0,NULL,'old','m');
+            UPDATE material SET course_id='d' WHERE id='m';
+            UPDATE knowledge_point SET course_id='d' WHERE material_id='m';")?;
+        let rows = plan_daily_tasks_list(&db, "p")?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].id, "done");
+        assert!(plan_daily_task_update_status(&db, "done", false).is_err());
+        assert!(plan_daily_task_update_status(&db, "undone", true).is_err());
+        assert!(plan_daily_tasks_list(&db, "p")?[0].completed);
+        db.execute("UPDATE study_plan SET course_id=NULL WHERE id='p'", [])?;
+        for (hide, restore) in [
+            (
+                "UPDATE course SET is_implicit=2 WHERE id='d'",
+                "UPDATE course SET is_implicit=0 WHERE id='d'",
+            ),
+            (
+                "UPDATE course SET deleted_at=2 WHERE id='c'",
+                "UPDATE course SET deleted_at=NULL WHERE id='c'",
+            ),
+            (
+                "UPDATE material SET deleted_at=2 WHERE id='m'",
+                "UPDATE material SET deleted_at=NULL WHERE id='m'",
+            ),
+        ] {
+            db.execute(hide, [])?;
+            assert!(plan_daily_tasks_list(&db, "p")?.is_empty(), "{hide}");
+            db.execute(restore, [])?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn plan_daily_task_update_status_rejects_hidden_tasks_without_mutating_db() {

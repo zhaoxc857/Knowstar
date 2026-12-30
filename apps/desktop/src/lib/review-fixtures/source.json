@@ -1,0 +1,499 @@
+[
+  {
+    "materialId": "alpha",
+    "revision": "a1",
+    "title": "数电甲",
+    "pageCount": 50,
+    "pages": [
+      {
+        "page": 1,
+        "readerPage": 1,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 2,
+        "readerPage": 2,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 3,
+        "readerPage": 3,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 4,
+        "readerPage": 4,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 5,
+        "readerPage": 5,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 6,
+        "readerPage": 6,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 7,
+        "readerPage": 7,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 8,
+        "readerPage": 8,
+        "state": "ready",
+        "imageIds": [
+          "alpha-8-figure"
+        ],
+        "warnings": []
+      },
+      {
+        "page": 9,
+        "readerPage": 9,
+        "state": "ready",
+        "imageIds": [
+          "alpha-9-figure"
+        ],
+        "warnings": []
+      },
+      {
+        "page": 10,
+        "readerPage": 10,
+        "state": "ready",
+        "imageIds": [
+          "alpha-10-figure"
+        ],
+        "warnings": []
+      },
+      {
+        "page": 11,
+        "readerPage": 11,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 12,
+        "readerPage": 12,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 13,
+        "readerPage": 13,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 14,
+        "readerPage": 14,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 15,
+        "readerPage": 15,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 16,
+        "readerPage": 16,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 17,
+        "readerPage": 17,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 18,
+        "readerPage": 18,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 19,
+        "readerPage": 19,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 20,
+        "readerPage": 20,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 21,
+        "readerPage": 21,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 22,
+        "readerPage": 22,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 23,
+        "readerPage": 23,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 24,
+        "readerPage": 24,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 25,
+        "readerPage": 25,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 26,
+        "readerPage": 26,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 27,
+        "readerPage": 27,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 28,
+        "readerPage": 28,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 29,
+        "readerPage": 29,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 30,
+        "readerPage": 30,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 31,
+        "readerPage": 31,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 32,
+        "readerPage": 32,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 33,
+        "readerPage": 33,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 34,
+        "readerPage": 34,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 35,
+        "readerPage": 35,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 36,
+        "readerPage": 36,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 37,
+        "readerPage": 37,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 38,
+        "readerPage": 38,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 39,
+        "readerPage": 39,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 40,
+        "readerPage": 40,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 41,
+        "readerPage": 41,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 42,
+        "readerPage": 42,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 43,
+        "readerPage": 43,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 44,
+        "readerPage": 44,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 45,
+        "readerPage": 45,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 46,
+        "readerPage": 46,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 47,
+        "readerPage": 47,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 48,
+        "readerPage": 48,
+        "state": "partial",
+        "imageIds": [
+          "left",
+          "right"
+        ],
+        "warnings": [
+          "diagram_incomplete"
+        ]
+      },
+      {
+        "page": 49,
+        "readerPage": 49,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 50,
+        "readerPage": 50,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      }
+    ],
+    "chapters": [
+      {
+        "id": "alpha-c",
+        "title": "卡诺图",
+        "startPage": 8,
+        "endPage": 10,
+        "origin": "local"
+      }
+    ]
+  },
+  {
+    "materialId": "beta",
+    "revision": "b1",
+    "title": "数电乙",
+    "pageCount": 14,
+    "pages": [
+      {
+        "page": 1,
+        "readerPage": 1,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 2,
+        "readerPage": null,
+        "state": "hidden",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 3,
+        "readerPage": 2,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 4,
+        "readerPage": 3,
+        "state": "ready",
+        "imageIds": [
+          "beta-figure"
+        ],
+        "warnings": []
+      },
+      {
+        "page": 5,
+        "readerPage": 4,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 6,
+        "readerPage": 5,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 7,
+        "readerPage": 6,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 8,
+        "readerPage": 7,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 9,
+        "readerPage": 8,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 10,
+        "readerPage": 9,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 11,
+        "readerPage": 10,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 12,
+        "readerPage": 11,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 13,
+        "readerPage": 12,
+        "state": "ready",
+        "imageIds": [],
+        "warnings": []
+      },
+      {
+        "page": 14,
+        "readerPage": 13,
+        "state": "ready",
+        "imageIds": [
+          "beta-figure"
+        ],
+        "warnings": []
+      }
+    ],
+    "chapters": [
+      {
+        "id": "beta-c",
+        "title": "卡诺图",
+        "startPage": 14,
+        "endPage": 14,
+        "origin": "local"
+      }
+    ]
+  }
+]

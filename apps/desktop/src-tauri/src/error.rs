@@ -16,6 +16,28 @@ impl AppError {
         }
     }
 
+    /// Keep the stable code for localization, never the upstream body, paths
+    /// or database details. Apply at the review IPC and event boundaries.
+    pub fn for_review(self) -> Self {
+        Self::new(self.code, "")
+    }
+
+    /// Only the estimate may identify a selected target. Zero means outline.
+    pub(crate) fn for_prepare_estimate(self) -> Self {
+        let number = |s: &str, min| {
+            s.parse::<i32>().is_ok_and(|n| n >= min && n.to_string() == s)
+        };
+        if matches!(self.code,
+            "review_image_unavailable" | "review_prepare_unavailable" | "review_scope_invalid"
+        ) && self.message.strip_prefix("prepare:")
+            .and_then(|s| s.split_once(':'))
+            .is_some_and(|(index, page)| number(index, 1) && number(page, 0))
+        {
+            return self;
+        }
+        self.for_review()
+    }
+
     pub fn provider_not_found(id: &str) -> Self {
         Self::new("provider_not_found", format!("Provider not found: {id}"))
     }

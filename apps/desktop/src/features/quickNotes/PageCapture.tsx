@@ -70,7 +70,7 @@ export function PageCapture({ region, page, finish }: {
         {area && <div className="pointer-events-none absolute border-2 border-primary bg-primary/10"
           style={{ left: area.x * 100 + "%", top: area.y * 100 + "%", width: area.width * 100 + "%", height: area.height * 100 + "%" }} />}
       </div>, target.parentElement)}
-    <button type="button" className="inline-flex items-center gap-1 rounded-md bg-primary/10 px-2 py-1 text-xs text-primary-text"
+    <button type="button" className="absolute left-1/2 top-full z-30 mt-2 inline-flex max-w-[96%] -translate-x-1/2 items-center gap-2 rounded-full border bg-background px-3 py-2 text-xs text-primary-text shadow-md hover:bg-muted"
       onClick={() => finish()}>{t("quickNotes.cropHint")} <X className="size-3.5" /></button>
   </>;
 }

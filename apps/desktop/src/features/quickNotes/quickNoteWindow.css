@@ -117,7 +117,8 @@
 .ks-note-snapshot { display: inline-block; margin: 3px 0; }
 .ks-note-snapshot > span { display: block; margin-bottom: 4px; }
 .ks-note-snapshot img { max-width: 100%; height: auto; border-radius: 6px; }
-.ks-note-formula { cursor: text; overflow-x: auto; vertical-align: middle; }
+/* Leave room for the overhang of stacked scripts before scrolling long equations. */
+.ks-note-formula { cursor: text; overflow-x: auto; padding: 0.33em 0.16em; vertical-align: middle; }
 .ks-note-formula .katex { font-size: 1.06em; line-height: 1.25; padding-inline: 0.08em; }
 .ks-note-formula .katex-display { margin: 0.4em 0; }
 

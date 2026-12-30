@@ -2,7 +2,7 @@
 
 KnowStar is licensed under **GNU Affero General Public License v3.0 only (`AGPL-3.0-only`)** (see repository root `LICENSE`).
 
-This directory bundles 9 curated, opt-in (default `enabled = false`) community agent skills from canonical upstream GitHub repositories. Each `skills/community/<name>/SKILL.md` file is stored **byte-for-byte verbatim** from the pinned 40-character commit SHA listed below. All 9 skills carry **MIT** or **Apache-2.0** licenses verified compatible with `AGPL-3.0-only` on **2026-12-05 UTC** (GitHub star counts are snapshots verified on `2026-12-05`).
+This directory bundles 5 curated, opt-in (default `enabled = false`) community agent skills from canonical upstream GitHub repositories. Each `skills/community/<name>/SKILL.md` file is stored **byte-for-byte verbatim** from the pinned 40-character commit SHA listed below. All 5 skills carry **MIT** or **Apache-2.0** licenses verified compatible with `AGPL-3.0-only` on **2026-12-05 UTC** (GitHub star counts are snapshots verified on `2026-12-05`).
 
 ---
 
@@ -16,6 +16,8 @@ The vendored upstream `SKILL.md` files themselves are **unmodified**. When KnowS
 2. Prompt delimiter neutralization (`<!-- KS_SYSTEM -->` / `<!-- KS_USER -->`) and MiniJinja `{% raw %}...{% endraw %}` endraw escaping.
 3. Standard KnowStar output, language (`out_lang`), math delimiter (`$...$` / `$$...$$`), and verbatim citation (`[[cite:<chunkId>|p.<page>]]`) rules.
 
+When attached to a document or tutor reply, a bundled skill uses a short KnowStar instruction in `community.rs`. This keeps the primary task’s format, language, timing and answer visibility intact. Standalone runs and the skill detail view retain the upstream body.
+
 The full text of the Apache License, Version 2.0 (copied verbatim from `anthropics/skills/skills/discernment-nudge/LICENSE.txt` at commit `c82f95bc9d46711013adb11f692bcd915f559ce0`, 11,345 bytes) is included alongside this file at [`LICENSE-APACHE-2.0.txt`](./LICENSE-APACHE-2.0.txt).
 
 ---
@@ -25,14 +27,10 @@ The full text of the Apache License, Version 2.0 (copied verbatim from `anthropi
 | # | KnowStar Slug | Upstream Repo (`branch`) | Stars (`2026-12-05`) | License (SPDX) | Pinned Commit SHA | Upstream Path | Copyright / Author Notice | Verbatim `SKILL.md` Bytes & SHA-256 |
 |---:|---|---|---:|---|---|---|---|---|
 | 1 | `community.obsidian-markdown` | [obsidianmd/obsidian-skills](https://github.com/obsidianmd/obsidian-skills) (`main`) | 56,284 | `MIT` | `9c9560a870fd490b0e1a847f2c8401a50e2d931d` | `plugins/obsidian/skills/obsidian-markdown/SKILL.md` | Copyright (c) 2026 Steph Ango (`@kepano`) | 6,120 B — `f1c4ff5257d3f9743af797d755cabeef129f553704d5ff67ebf1239f9569f081` |
-| 2 | `community.humanizer` | [blader/humanizer](https://github.com/blader/humanizer) (`main`) | 77,165 | `MIT` | `a32f24407364c74c812b43c15926d638bee1e072` | `SKILL.md` | Copyright (c) 2025 Siqi Chen (v4.0.0) | 33,628 B — `3013910ef5433dab12f0d2b86d9cf9e3421a253ef986518a68ef07aa29629bdc` |
-| 3 | `community.humanizer-zh` | [op7418/Humanizer-zh](https://github.com/op7418/Humanizer-zh) (`main`) | 24,386 | `MIT` | `f4518a8eab97b8bfebc66a89d34320a89bef6930` | `SKILL.md` | Copyright (c) 2026 歸藏 (`@op7418`) | 20,527 B — `95627fd4437d886f98032ccc62d79136e6310f1fc04e354bb86431795ff206df` |
-| 4 | `community.scientific-critical-thinking` | [K-Dense-AI/scientific-agent-skills](https://github.com/K-Dense-AI/scientific-agent-skills) (`main`) | 59,598 | `MIT` | `4c84072e38c381581b8217a314211d24cc20a4d3` | `skills/scientific-critical-thinking/SKILL.md` | Copyright (c) 2025 K-Dense Inc. | 13,146 B — `563af70571b7dcd6a96bf2e303bedfdcba623b4e9f082d58f04aacbc961fdae4` |
-| 5 | `community.markdown-mermaid-writing` | [K-Dense-AI/scientific-agent-skills](https://github.com/K-Dense-AI/scientific-agent-skills) (`main`) | 59,598 | `Apache-2.0`* | `4c84072e38c381581b8217a314211d24cc20a4d3` | `skills/markdown-mermaid-writing/SKILL.md` | Clayton Young / Superior Byte Works, LLC (`@borealBytes`) & K-Dense Team (upstream origin: `SuperiorByteWorks-LLC/agent-project`) | 16,691 B — `c28a9d602fc5b55e9fa80cff493b045bb70d3cec47e2288e38051744337214c4` |
-| 6 | `community.discernment-nudge` | [anthropics/skills](https://github.com/anthropics/skills) (`main`) | 204,489 | `Apache-2.0` | `c82f95bc9d46711013adb11f692bcd915f559ce0` | `skills/discernment-nudge/SKILL.md` | Anthropic PBC (`skills/discernment-nudge/LICENSE.txt`) | 10,592 B — `9191177c4a8ef11a20dace786d708506b22d43e748c71287bb823de0dc812dad` |
-| 7 | `community.i-have-adhd` | [ayghri/i-have-adhd](https://github.com/ayghri/i-have-adhd) (`main`) | 64,429 | `MIT` | `f53642f735fc59f0b869111816cdb9b2ee958820` | `skills/i-have-adhd/SKILL.md` | Copyright (c) 2026 Ayoub Ghriss | 7,201 B — `88955c019bbb1419ff4b49dbb1f80a867467de6233d7865af2e06a7d7b76c7d3` |
-| 8 | `community.brainstorming` | [obra/superpowers](https://github.com/obra/superpowers) (`main`) | 332,962 | `MIT` | `22f0b463e7a5e579904dd6211a520321035526f7` | `skills/brainstorming/SKILL.md` | Copyright (c) 2025 Jesse Vincent | 15,190 B — `2c9ca71f94886f9ca9f4aef055f7cafb3e1a9bdf3aeebf8f4cb547c69405d207` |
-| 9 | `community.frontend-slides` | [zarazhangrui/frontend-slides](https://github.com/zarazhangrui/frontend-slides) (`main`) | 33,795 | `MIT` | `9906a34d640d2111f724544cbc50f7f130569ae1` | `SKILL.md` | Copyright (c) 2025 Zara Zhang | 28,187 B — `832994fe1dfcce2aa7ceca9a1b7b708eca94becef242713999855f4e946cf4d5` |
+| 2 | `community.scientific-critical-thinking` | [K-Dense-AI/scientific-agent-skills](https://github.com/K-Dense-AI/scientific-agent-skills) (`main`) | 59,598 | `MIT` | `4c84072e38c381581b8217a314211d24cc20a4d3` | `skills/scientific-critical-thinking/SKILL.md` | Copyright (c) 2025 K-Dense Inc. | 13,146 B — `563af70571b7dcd6a96bf2e303bedfdcba623b4e9f082d58f04aacbc961fdae4` |
+| 3 | `community.markdown-mermaid-writing` | [K-Dense-AI/scientific-agent-skills](https://github.com/K-Dense-AI/scientific-agent-skills) (`main`) | 59,598 | `Apache-2.0`* | `4c84072e38c381581b8217a314211d24cc20a4d3` | `skills/markdown-mermaid-writing/SKILL.md` | Clayton Young / Superior Byte Works, LLC (`@borealBytes`) & K-Dense Team (upstream origin: `SuperiorByteWorks-LLC/agent-project`) | 16,691 B — `c28a9d602fc5b55e9fa80cff493b045bb70d3cec47e2288e38051744337214c4` |
+| 4 | `community.discernment-nudge` | [anthropics/skills](https://github.com/anthropics/skills) (`main`) | 204,489 | `Apache-2.0` | `c82f95bc9d46711013adb11f692bcd915f559ce0` | `skills/discernment-nudge/SKILL.md` | Anthropic PBC (`skills/discernment-nudge/LICENSE.txt`) | 10,592 B — `9191177c4a8ef11a20dace786d708506b22d43e748c71287bb823de0dc812dad` |
+| 5 | `community.i-have-adhd` | [ayghri/i-have-adhd](https://github.com/ayghri/i-have-adhd) (`main`) | 64,429 | `MIT` | `f53642f735fc59f0b869111816cdb9b2ee958820` | `skills/i-have-adhd/SKILL.md` | Copyright (c) 2026 Ayoub Ghriss | 7,201 B — `88955c019bbb1419ff4b49dbb1f80a867467de6233d7865af2e06a7d7b76c7d3` |
 
 \* `K-Dense-AI/scientific-agent-skills` carries a root `LICENSE.md` (`MIT`), while `skills/markdown-mermaid-writing/SKILL.md` declares per-skill `license: Apache-2.0` in its frontmatter with original authorship attributed to Clayton Young / Superior Byte Works, LLC (`@borealBytes`) at `https://github.com/SuperiorByteWorks-LLC/agent-project` and K-Dense Team (`K-Dense Inc.`). KnowStar honors the more explicit per-skill `Apache-2.0` terms and preserves full upstream attribution.
 
@@ -42,22 +40,14 @@ The full text of the Apache License, Version 2.0 (copied verbatim from `anthropi
 
 ### MIT-Licensed Components
 
-The following 7 skills (7 canonical repositories) are licensed under the MIT License:
+The following 3 skills (3 canonical repositories) are licensed under the MIT License:
 
 1. **`obsidian-markdown`** — `https://github.com/obsidianmd/obsidian-skills` (`LICENSE` at `9c9560a870fd490b0e1a847f2c8401a50e2d931d`)
    - Copyright (c) 2026 Steph Ango (`@kepano`)
-2. **`humanizer`** — `https://github.com/blader/humanizer` (`LICENSE` at `a32f24407364c74c812b43c15926d638bee1e072`)
-   - Copyright (c) 2025 Siqi Chen
-3. **`humanizer-zh`** — `https://github.com/op7418/Humanizer-zh` (`LICENSE` at `f4518a8eab97b8bfebc66a89d34320a89bef6930`)
-   - Copyright (c) 2026 歸藏 (`@op7418`)
-4. **`scientific-critical-thinking`** — `https://github.com/K-Dense-AI/scientific-agent-skills` (`LICENSE.md` at `4c84072e38c381581b8217a314211d24cc20a4d3`)
+2. **`scientific-critical-thinking`** — `https://github.com/K-Dense-AI/scientific-agent-skills` (`LICENSE.md` at `4c84072e38c381581b8217a314211d24cc20a4d3`)
    - Copyright (c) 2025 K-Dense Inc.
-5. **`i-have-adhd`** — `https://github.com/ayghri/i-have-adhd` (`LICENSE` at `f53642f735fc59f0b869111816cdb9b2ee958820`)
+3. **`i-have-adhd`** — `https://github.com/ayghri/i-have-adhd` (`LICENSE` at `f53642f735fc59f0b869111816cdb9b2ee958820`)
    - Copyright (c) 2026 Ayoub Ghriss
-6. **`brainstorming`** — `https://github.com/obra/superpowers` (`LICENSE` at `22f0b463e7a5e579904dd6211a520321035526f7`)
-   - Copyright (c) 2025 Jesse Vincent
-7. **`frontend-slides`** — `https://github.com/zarazhangrui/frontend-slides` (`LICENSE` at `9906a34d640d2111f724544cbc50f7f130569ae1`)
-   - Copyright (c) 2025 Zara Zhang
 
 #### MIT License Text
 

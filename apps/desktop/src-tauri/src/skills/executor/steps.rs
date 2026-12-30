@@ -20,14 +20,65 @@ use crate::skills::template::{
     render_inline_template, render_named_template, split_system_user_messages,
 };
 use crate::state::AppState;
+use crate::tutor::citations::{align_document_sources, extract_citation_ids, restore_source_keys};
 
 use super::context::{
     compute_prompt_token_budget, enforce_prompt_token_budget, inject_adaptive_learner_context,
     inject_addon_guidance_into_messages, parse_model_role, resolve_ctx_ref, resolve_role_target,
 };
+use super::question_quality;
 use super::sanitize::{detect_garbled_llm_output, sanitize_generated_markdown};
 use super::schema::validate_json_against_schema;
-use super::types::{KnowledgePointPayloadItem, KnowledgePointsEnvelope, ReduceInputs};
+use super::types::{
+    KnowledgePointPayloadItem, KnowledgePointsEnvelope, ReduceInputs, ResolvedRoleTarget,
+};
+
+// Fix links in the step output, before saving the checkpoint. Rebuilding a
+// single chapter must reproduce the rest of the document byte for byte.
+pub(super) fn ground_document(text: String, ctx: &serde_json::Value) -> String {
+    // Only the subtitle emitted by the lecture template is metadata. HTML
+    // shown later in a programming lesson, for instance, must stay literal.
+    let text = if ctx["skillId"] == "ks.learn.lecture-notes"
+        && text.starts_with("# ")
+        && let Some((heading, body)) = text.split_once('\n')
+        && let Some(line) = body.lines().find(|line| !line.trim().is_empty())
+        && let Some(info) = line.trim().strip_prefix("<small>").and_then(|s| s.strip_suffix("</small>"))
+    {
+        format!("{heading}\n{}", body.replacen(line, &format!("*{info}*"), 1))
+    } else {
+        text
+    };
+    if (!text.contains("[cite:") && !text.contains("[chunk:")) || !matches!(
+        ctx["skillId"].as_str(),
+        Some("ks.learn.lecture-notes" | "ks.preview.guide" | "ks.preview.prereq-check"
+            | "ks.review.study-guide" | "ks.review.cram-sheet" | "ks.practice.transfer-challenge")
+    ) {
+        return text;
+    }
+    let chunks = ctx["ctx"]["output"]["chunks"].as_array();
+    let pages = chunks.into_iter().flatten().filter_map(|chunk| {
+        Some((chunk["id"].as_str()?, i32::try_from(chunk["pageStart"].as_i64()?).ok()?))
+    }).collect();
+    align_document_sources(&text, &pages, ctx["out_lang"].as_str().unwrap_or("zh-CN"))
+}
+
+fn text_provider(
+    state: &AppState,
+    target: &ResolvedRoleTarget,
+    manual_retry: bool,
+) -> Arc<dyn ChatProvider> {
+    if manual_retry {
+        state.llm.provider_with_retry(
+            &target.config,
+            target.model_caps.clone(),
+            crate::llm::gateway::RetryConfig::no_retry(),
+        )
+    } else {
+        state
+            .llm
+            .provider_for(&target.config, target.model_caps.clone())
+    }
+}
 
 pub(super) async fn complete_text_with_garble_guard(
     provider: &dyn ChatProvider,
@@ -35,6 +86,7 @@ pub(super) async fn complete_text_with_garble_guard(
     messages: Vec<ChatMessage>,
     out_lang: Option<&str>,
     step_id: &str,
+    retry_garbled: bool,
     cancel: &CancellationToken,
 ) -> AppResult<(String, Usage)> {
     let first = provider
@@ -54,6 +106,11 @@ pub(super) async fn complete_text_with_garble_guard(
     let Some(first_reason) = detect_garbled_llm_output(&first.content, out_lang) else {
         return Ok((sanitize_generated_markdown(&first.content), total_usage));
     };
+    if !retry_garbled {
+        // Preserve reported usage. The guide runner rejects this empty result and
+        // checkpoints the failure instead of starting a second billable request.
+        return Ok((String::new(), total_usage));
+    }
 
     log::warn!(
         "Detected garbled/degenerated LLM output ({first_reason}) on step '{step_id}' (model='{model}'); retrying once with stricter decoding"
@@ -123,9 +180,9 @@ pub(super) async fn complete_text_with_garble_guard(
     }
 }
 
-// Apply only the controls chosen by the scoped practice policy. Keep the shared
-// questions_v1 schema unchanged for imports, other skills and manual settings.
-fn validate_practice_targets(
+// Only fresh, built-in questions go through repair. Uploaded sets and saved
+// questions retain their grading rules.
+pub(super) fn validate_generated_questions(
     parsed: &serde_json::Value,
     targets: &serde_json::Value,
 ) -> Result<(), String> {
@@ -153,11 +210,81 @@ fn validate_practice_targets(
             "Rewrite mismatched items to fit difficulty '{tier}' and set every difficulty field to '{tier}'"
         ));
     }
+    if question_quality::wrong_quota(targets, questions) {
+        corrections.push(format!(
+            "Follow the exact counts for each kind in {}",
+            targets["typeAllocation"]
+        ));
+    }
+    let mut stems = std::collections::HashSet::new();
+    for (i, question) in questions.iter().enumerate() {
+        if let Some(stem) = question["stem"].as_str()
+            && !stems.insert(stem.split_whitespace().collect::<Vec<_>>().join(" "))
+        {
+            corrections.push(format!("Replace duplicate questions[{i}] with a different problem"));
+        }
+        if question_quality::suspect_answer(question) {
+            corrections.push(format!(
+                "Re-solve questions[{i}] independently. Check signed values, ensure the correct answer is among the options and agrees with answer_key. Replace the problem if unsure. Give only a concise, verified explanation"
+            ));
+        }
+        let kind = question["kind"]
+            .as_str()
+            .and_then(super::types::normalize_question_kind);
+        match kind {
+            Some("fill_blank") => {
+                // The local grader compares exact alternatives, not mathematical
+                // equivalence. Ask for one scalar instead of a family or a matrix.
+                let key: String = question["answerKey"].as_str()
+                    .or_else(|| question["answer_key"].as_str()).unwrap_or_default()
+                    .chars().filter(|c| !c.is_whitespace()).collect();
+                if [r"\begin{", r"\in\mathbb", r"\in\mathbf", "∈ℝ", "∈ℂ", "∈ℤ", "∈ℕ"]
+                    .iter().any(|pattern| key.contains(pattern)) {
+                    corrections.push(format!(
+                        "Rewrite questions[{i}] as a fill_blank with one unambiguous number or short term and explicit format. No matrix, set or parametric family"
+                    ));
+                }
+            }
+            Some("mcq" | "single_choice" | "multi_choice" | "tf") => {
+                let mut seen = std::collections::HashSet::new();
+                if question["options"].as_array().into_iter().flatten()
+                    .filter_map(|v| v.as_str()).map(str::trim)
+                    .any(|option| option.is_empty() || !seen.insert(option)) {
+                    corrections.push(format!(
+                        "Make questions[{i}].options nonempty and distinct. Recheck answer_key"
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
     if corrections.is_empty() {
         Ok(())
     } else {
         Err(corrections.join(". "))
     }
+}
+
+#[cfg(test)]
+#[test]
+fn generated_practice_rejects_ungradable_families_and_duplicate_choices() {
+    use serde_json::json;
+
+    let validate = |question| validate_generated_questions(
+        &json!({"questions":[question]}),
+        &serde_json::Value::Null,
+    );
+    let family = json!({"kind":"fill_blank", "answer_key":r"$t(1,-1)^T,\ t\in\mathbb{R},\ t\ne0$"});
+    assert!(validate(family).unwrap_err().contains("fill_blank"));
+    let matrix = json!({"kind":"fill_blank", "answerKey":r"$\begin{pmatrix}1\\0\end{pmatrix}$"});
+    assert!(validate(matrix).is_err());
+    assert!(validate(json!({"kind":"blank","answerKey":"x ∈ ℝ"})).is_err());
+    assert!(validate(json!({"kind":"single","options":["a","b"," "]})).is_err());
+    assert!(validate(json!({"kind":"fill_blank","answer_key":"二||2"})).is_ok());
+    assert!(validate(json!({"kind":"calculation","answer_key":r"$t\in\mathbb{R}$"})).is_ok());
+    assert!(validate(json!({"kind":"single_choice","options":["a", " a "]})).is_err());
+    // Case can distinguish variables.
+    assert!(validate(json!({"kind":"multi_choice","options":["A", "a", "b"]})).is_ok());
 }
 
 pub async fn execute_llm_step(
@@ -187,6 +314,36 @@ pub async fn execute_llm_step(
     } else {
         ctx_val
     };
+    let target = {
+        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
+        resolve_role_target(&conn, state.secrets.as_ref(), role_req)?
+    };
+    let guide = ctx_val["skillId"] == crate::tasks::runner::guide::ID;
+    let schema = step.output.as_ref().and_then(|o| o.schema.as_deref());
+    let practice_targets = (schema == Some("questions_v1"))
+        .then(|| question_quality::targets(ctx_val, &step.id))
+        .flatten();
+    let caps = target.model_caps.get(&target.model).cloned()
+        .unwrap_or_else(|| providers::guess_model_caps(&target.model));
+    let local_window = crate::llm::openai_compat::ollama::review_window(&caps, &target.model);
+    let local = (practice_targets.is_some() && step.id == "generate" && caps.json
+        && crate::llm::openai_compat::ollama::endpoint(
+            target.config.kind,
+            &target.config.base_url,
+        ).is_some())
+        .then(|| question_quality::local::Plan::new(ctx_val, local_window))
+        .flatten();
+    let local_ctx;
+    let render_ctx = if let Some(plan) = &local {
+        local_ctx = {
+            let mut ctx = render_ctx.clone();
+            ctx["ctx"]["output"]["formattedContext"] = plan.context().into();
+            ctx
+        };
+        &local_ctx
+    } else {
+        render_ctx
+    };
     let template_name = render_inline_template(env, prompt_tmpl_raw, render_ctx)?;
     let rendered = render_named_template(env, &template_name, render_ctx)?;
     let out_fmt = step
@@ -195,6 +352,11 @@ pub async fn execute_llm_step(
         .map(|o| o.format.as_str())
         .unwrap_or("text");
     let mut messages: Vec<ChatMessage> = split_system_user_messages(&rendered);
+    if let Some(plan) = &local
+        && let Some(system) = messages.iter_mut().find(|msg| msg.role == ChatRole::System)
+    {
+        system.content = plan.system();
+    }
     inject_addon_guidance_into_messages(
         &mut messages,
         step.id.as_str(),
@@ -214,14 +376,26 @@ pub async fn execute_llm_step(
         ctx_val,
     );
 
-    let target = {
-        let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
-        resolve_role_target(&conn, state.secrets.as_ref(), role_req)?
+    let constrained = local.is_some();
+    let provider = match &local {
+        Some(plan) => state.llm.provider_for_schema(&target.config, target.model_caps.clone(), plan.schema()),
+        None => text_provider(state, &target, guide),
     };
-    let provider = state.llm.provider_for(&target.config, target.model_caps.clone());
     let caps = provider.capabilities(&target.model);
-    let max_prompt_tokens =
-        compute_prompt_token_budget(providers::effective_context_window(&caps, &target.model));
+    let window = if constrained {
+        local_window
+    } else {
+        providers::effective_context_window(&caps, &target.model)
+    };
+    let max_tokens = constrained.then(|| {
+        let n = ctx_val["count"].as_u64().unwrap_or(5).clamp(1, 20) as u32;
+        (256 + n * 600).min(window / 2)
+    });
+    let mut max_prompt_tokens = compute_prompt_token_budget(window);
+    if let Some(tokens) = max_tokens {
+        // Reserve space for math-heavy tokenization and a possible repair.
+        max_prompt_tokens = max_prompt_tokens.min(((window - tokens) * 3 / 5) as usize);
+    }
     if enforce_prompt_token_budget(&mut messages, max_prompt_tokens) {
         log::warn!(
             "Prompt trimmed to fit model '{}' budget ({} tokens) on step '{}'",
@@ -231,28 +405,21 @@ pub async fn execute_llm_step(
         );
     }
 
-    let schema = step.output.as_ref().and_then(|o| o.schema.as_deref());
-
     let (output_val, usage) = if out_fmt == "json" {
         let schema_owned = schema.map(ToOwned::to_owned);
-        let practice_targets = if step.id == "generate"
-            && schema == Some("questions_v1")
-            && ctx_val.get("skillId").and_then(|v| v.as_str()) == Some("ks.practice.generate")
-        {
-            ctx_val.get("adaptivePracticeTargets")
-        } else {
-            None
-        };
-        let (parsed_val, u) = complete_json_with_repair(
+        let (parsed_val, u) = crate::llm::repair::complete_json_with_repair_opts(
             provider.as_ref(),
             &target.model,
             &messages,
             caps.json,
+            Some(if constrained { 0.1 } else { 0.2 }),
+            max_tokens,
             cancel,
             move |raw| {
-                let parsed = validate_json_against_schema(schema_owned.as_deref(), raw)?;
-                if let Some(targets) = practice_targets {
-                    validate_practice_targets(&parsed, targets)?;
+                let normalized = local.as_ref().map(|plan| plan.decode(raw)).transpose()?;
+                let parsed = validate_json_against_schema(schema_owned.as_deref(), normalized.as_deref().unwrap_or(raw))?;
+                if let Some(targets) = &practice_targets {
+                    validate_generated_questions(&parsed, targets)?;
                 }
                 Ok(parsed)
             },
@@ -261,15 +428,35 @@ pub async fn execute_llm_step(
         (parsed_val, u)
     } else {
         let out_lang = ctx_val.get("out_lang").and_then(|v| v.as_str());
+        let keys = if matches!(target.config.kind, providers::ProviderKind::Local | providers::ProviderKind::Chatgpt)
+            && out_fmt == "ks-markdown"
+            && (guide || ctx_val["skillId"] == "ks.review.cram-sheet")
+        {
+            let sources = ctx_val["ctx"]["output"]["chunks"].as_array()
+                .into_iter().flatten().filter_map(|chunk| {
+                    Some((chunk["id"].as_str()?, i32::try_from(chunk["pageStart"].as_i64()?).ok()?))
+                });
+            super::document_sources::compact(
+                &mut messages, sources, out_lang.is_some_and(|lang| lang.starts_with("en")),
+            )
+        } else {
+            HashMap::new()
+        };
         let (clean_text, u) = complete_text_with_garble_guard(
             provider.as_ref(),
             &target.model,
             messages,
             out_lang,
             step.id.as_str(),
+            !guide,
             cancel,
         )
         .await?;
+        let clean_text = if out_fmt == "ks-markdown" {
+            ground_document(restore_source_keys(clean_text, &keys), ctx_val)
+        } else {
+            clean_text
+        };
         (serde_json::json!({ "text": clean_text }), u)
     };
 
@@ -336,6 +523,11 @@ pub fn execute_render_step(
             "Render step '{}' must define 'with.template' or 'prompt'",
             step.id
         )));
+    };
+    let rendered = if ctx_val["skillId"] == "ks.preview.prereq-check" {
+        ground_document(rendered, ctx_val)
+    } else {
+        rendered
     };
     Ok(serde_json::json!({ "text": rendered }))
 }
@@ -628,6 +820,40 @@ fn consolidate_kp_items(items: Vec<KnowledgePointPayloadItem>) -> KnowledgePoint
     }
 }
 
+pub(super) fn synthesis_source(map_outputs: &[serde_json::Value], guide: bool) -> String {
+    let mut entries = Vec::with_capacity(map_outputs.len());
+    for (i, item) in map_outputs.iter().enumerate() {
+        let title = item["itemTitle"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| format!("Item {}", i + 1));
+        let body = match item.get("output").unwrap_or(item) {
+            serde_json::Value::String(s) => s.trim().to_owned(),
+            serde_json::Value::Null => continue,
+            other => serde_json::to_string_pretty(other).unwrap_or_default(),
+        };
+        if body.is_empty() {
+            continue;
+        }
+        if guide {
+            // Keep a missing source number without introducing synthetic page tags.
+            let text = crate::export::preprocess::without_question_solutions(&body);
+            if let Some(heading) = text.strip_prefix("## ").or_else(|| text.strip_prefix("# "))
+                && !crate::materials::needs_chapter_title(&title, heading.lines().next().unwrap_or_default())
+            {
+                entries.push(text);
+            } else {
+                entries.push(format!("## {title}\n{text}"));
+            }
+        } else {
+            entries.push(format!("### [P{}] {title}\n{body}", i + 1));
+        }
+    }
+    entries.join("\n\n---\n\n")
+}
+
 pub async fn execute_reduce_step(
     state: &Arc<AppState>,
     input: ReduceInputs<'_>,
@@ -753,25 +979,8 @@ pub async fn execute_reduce_step(
                 ))
             })?;
 
-        let mut mapped_entries: Vec<String> = Vec::with_capacity(map_outputs.len());
-        for (i, item_out) in map_outputs.iter().enumerate() {
-            let title = item_out
-                .get("itemTitle")
-                .and_then(|v| v.as_str())
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned)
-                .unwrap_or_else(|| format!("Item {}", i + 1));
-            let body = match item_out.get("output").unwrap_or(item_out) {
-                serde_json::Value::String(s) => s.trim().to_string(),
-                serde_json::Value::Null => String::new(),
-                other => serde_json::to_string_pretty(other).unwrap_or_default(),
-            };
-            if !body.is_empty() {
-                mapped_entries.push(format!("### [P{}] {title}\n{body}", i + 1));
-            }
-        }
-        let mapped_text = mapped_entries.join("\n\n---\n\n");
+        let guide = base_ctx["skillId"] == crate::tasks::runner::guide::ID;
+        let mapped_text = synthesis_source(map_outputs, guide);
 
         let mut reduce_ctx = base_ctx.clone();
         if let Some(obj) = reduce_ctx.as_object_mut() {
@@ -819,7 +1028,7 @@ pub async fn execute_reduce_step(
             let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
             resolve_role_target(&conn, state.secrets.as_ref(), role_req)?
         };
-        let provider = state.llm.provider_for(&target.config, target.model_caps.clone());
+        let provider = text_provider(state, &target, guide);
         let caps = provider.capabilities(&target.model);
         let max_prompt_tokens =
             compute_prompt_token_budget(providers::effective_context_window(&caps, &target.model));
@@ -851,15 +1060,42 @@ pub async fn execute_reduce_step(
             .await?
         } else {
             let out_lang = reduce_ctx.get("out_lang").and_then(|v| v.as_str());
+            // An overview may only reuse citations from the grounded chapters.
+            let sources = if guide && out_fmt == "ks-markdown" {
+                let ids: Vec<_> = map_outputs.iter()
+                    .filter_map(|item| item["output"].as_str())
+                    .flat_map(extract_citation_ids)
+                    .collect();
+                crate::tasks::repo::chunks_resolve(&*state.db_read()?, &ids)?
+            } else {
+                Vec::new()
+            };
+            let pages: HashMap<_, _> = sources.iter().map(|c| (c.chunk_id.as_str(), c.page_start)).collect();
+            let keys = if matches!(target.config.kind, providers::ProviderKind::Local | providers::ProviderKind::Chatgpt) && !pages.is_empty() {
+                super::document_sources::compact(
+                    &mut messages, pages.iter().map(|(&id, &page)| (id, page)),
+                    out_lang.is_some_and(|lang| lang.starts_with("en")),
+                )
+            } else {
+                HashMap::new()
+            };
             let (clean_text, u) = complete_text_with_garble_guard(
                 provider.as_ref(),
                 &target.model,
                 messages,
                 out_lang,
                 step.id.as_str(),
+                !guide,
                 cancel,
             )
             .await?;
+            let clean_text = if guide && out_fmt == "ks-markdown"
+                && (clean_text.contains("[cite:") || clean_text.contains("[chunk:")) {
+                let clean_text = restore_source_keys(clean_text, &keys);
+                align_document_sources(&clean_text, &pages, out_lang.unwrap_or("zh-CN"))
+            } else {
+                clean_text
+            };
             (serde_json::json!({ "text": clean_text }), u)
         };
 

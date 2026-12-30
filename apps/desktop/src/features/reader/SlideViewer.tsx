@@ -1,3 +1,5 @@
+import { readerShortcut } from "@/features/studyCapture/areas";
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useEffect, useMemo, useRef, useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { BookmarkCheck, ChevronLeft, ChevronRight, StickyNote } from "lucide-react";
@@ -204,19 +206,21 @@ export function SlideViewer({
     if (sortedSlides.length === 0) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA")) return;
+      if (e.defaultPrevented || (e.target instanceof Element &&
+        e.target.closest('input, textarea, [contenteditable=true], [data-pinned-figure], [data-quick-note-window], [role=dialog]'))) return;
 
       if (e.key === "ArrowLeft" && currentIdx > 0) {
+        readerShortcut(e, materialId);
         onPageChange(sortedSlides[currentIdx - 1].page);
       } else if (e.key === "ArrowRight" && currentIdx < sortedSlides.length - 1) {
+        readerShortcut(e, materialId);
         onPageChange(sortedSlides[currentIdx + 1].page);
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [currentIdx, onPageChange, sortedSlides]);
+  }, [currentIdx, materialId, onPageChange, sortedSlides]);
 
   if (sortedSlides.length === 0) {
     return (
@@ -326,7 +330,7 @@ export function SlideViewer({
                   {t("reader.slideNumber", { page: activeSlide.page })}
                 </span>
               </div>
-              <p className="leading-relaxed text-foreground">{activeCitation.snippet}</p>
+              <p className="leading-relaxed text-foreground"><DocExcerpt text={activeCitation.snippet} /></p>
             </div>
           )}
 
@@ -340,7 +344,7 @@ export function SlideViewer({
               {t("reader.speakerNotes")}
             </div>
             <p className="whitespace-pre-wrap text-sm leading-6 text-foreground">
-              {activeSlide.notes?.trim() ? activeSlide.notes : t("reader.noSpeakerNotes")}
+              {activeSlide.notes?.trim() ? <DocExcerpt text={activeSlide.notes} /> : t("reader.noSpeakerNotes")}
             </p>
           </div>
         </div>

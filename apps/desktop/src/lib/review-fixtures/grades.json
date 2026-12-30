@@ -1,0 +1,45 @@
+{
+  "quote": {
+    "promptTokens": 50,
+    "completionTokens": 100,
+    "costCny": null,
+    "targets": [
+      {
+        "providerId": "local-mock",
+        "modelId": "model"
+      }
+    ],
+    "quoteId": "g",
+    "attemptIds": [
+      "a3",
+      "a7"
+    ]
+  },
+  "items": [
+    {
+      "attemptId": "a3",
+      "status": "done",
+      "code": null,
+      "card": {
+        "cardKey": "key-3",
+        "questionId": "q3",
+        "sessionId": "s3",
+        "attemptId": "a3",
+        "status": "graded",
+        "assisted": false,
+        "score": 0.9,
+        "source": "ai",
+        "feedback": "Both conditions present",
+        "answerJson": "\"C\"",
+        "rubric": "Explain both conditions",
+        "answerKey": "C"
+      }
+    },
+    {
+      "attemptId": "a7",
+      "status": "failed",
+      "code": "review_incomplete",
+      "card": null
+    }
+  ]
+}

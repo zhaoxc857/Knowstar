@@ -83,6 +83,9 @@ describe("Course file study", () => {
       fireEvent.click(screen.getByTestId("course-tab-" + tab));
       expect(screen.getByRole("combobox", { name: "学习范围" })).toHaveValue("b");
       if (tab === "generate") {
+        const customize = await screen.findByTestId("chapters-mode-custom");
+        expect(calls.slice(start).some(({ cmd }) => cmd === "material_get")).toBe(false);
+        fireEvent.click(customize);
         await waitFor(() => expect(calls.slice(start).filter(({ cmd }) => cmd === "material_get"))
           .toEqual([{ cmd: "material_get", args: { id: "b" } }]));
       } else {

@@ -2,6 +2,8 @@ import { WidgetType, type EditorView } from "@codemirror/view";
 import type { QueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import katex from "katex";
+import "katex/dist/katex.min.css";
+import { displayMathSource, groupedScripts, mathOptions } from "@/components/studyMath";
 import { quickNotesApi, type QuickNoteRef } from "@/lib/quickNotesIpc";
 
 export interface NoteRendering {
@@ -90,10 +92,10 @@ export class ReferenceWidget extends WidgetType {
 }
 
 export class FormulaWidget extends WidgetType {
-  constructor(readonly source: string, readonly display: boolean, readonly label: string) { super(); }
+  constructor(readonly source: string, readonly edge: 0 | 1 | 2, readonly label: string) { super(); }
 
   eq(other: FormulaWidget) {
-    return this.source === other.source && this.display === other.display && this.label === other.label;
+    return this.source === other.source && this.edge === other.edge && this.label === other.label;
   }
 
   toDOM(view: EditorView) {
@@ -103,13 +105,14 @@ export class FormulaWidget extends WidgetType {
     button.title = this.label;
     button.setAttribute("aria-label", `${this.label} ${this.source}`);
     try {
-      katex.render(this.source, button, {
-        trust: false, strict: false, throwOnError: false, maxSize: 20, displayMode: this.display,
+      const tex = this.edge ? displayMathSource(this.source) : groupedScripts(this.source);
+      katex.render(tex, button, {
+        ...mathOptions, displayMode: this.edge === 2,
       });
     } catch { button.textContent = this.source; }
     button.onclick = () => {
       // Resolve from the current DOM. Text before the formula may have changed.
-      const start = view.posAtDOM(button) + (this.display ? 2 : 1);
+      const start = view.posAtDOM(button) + this.edge;
       view.focus();
       view.dispatch({ selection: { anchor: start, head: start + this.source.length }, scrollIntoView: true });
     };

@@ -817,6 +817,25 @@ body.ks-focus-mode .ks-search-box {
   font-weight: 600;
 }
 
+.ks-quiz-draft {
+  display: block;
+  width: 100%;
+  box-sizing: border-box;
+  resize: vertical;
+  margin: 0.75rem 0;
+  padding: 0.6rem 0.8rem;
+  border-radius: 8px;
+  border: 1px solid var(--ks-border-strong);
+  background: var(--ks-bg);
+  color: var(--ks-text);
+  font: inherit;
+}
+
+.ks-quiz-draft:focus-visible {
+  outline: 2px solid var(--ks-accent);
+  outline-offset: 2px;
+}
+
 .ks-quiz-actions {
   display: flex;
   align-items: center;
@@ -1546,6 +1565,7 @@ mark.ks-search-hit.is-current {
   .ks-code-header,
   .ks-fold-btn,
   .ks-folded-pill,
+  .ks-quiz-draft,
   .ks-quiz-actions {
     display: none !important;
   }

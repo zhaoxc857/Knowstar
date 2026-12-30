@@ -30,7 +30,7 @@ use wiremock::{Mock, MockServer, ResponseTemplate};
 
 use super::{BridgePatch, fixture_str};
 
-fn openai_chat_json(content: &str) -> serde_json::Value {
+pub(super) fn openai_chat_json(content: &str) -> serde_json::Value {
     serde_json::json!({
         "id": "chatcmpl-driver-m3",
         "object": "chat.completion",
@@ -58,7 +58,22 @@ async fn mock_skill(server: &MockServer, skill_id: &str, body: &str) -> wiremock
 }
 
 async fn setup_mock_llm_for_driver(state: &Arc<AppState>) -> MockServer {
+    setup_mock_with_window(state, 64_000).await
+}
+
+pub(super) async fn setup_mock_with_window(state: &Arc<AppState>, window: u32) -> MockServer {
     let server = MockServer::start().await;
+    configure_mock(state, &server, window, "mock-main", false);
+    server
+}
+
+pub(super) fn configure_mock(
+    state: &Arc<AppState>,
+    server: &MockServer,
+    window: u32,
+    model: &str,
+    vision: bool,
+) {
     let mut conn = state.db.lock().unwrap();
     seed_builtin_skills(&conn).unwrap();
     let prov = upsert_provider(
@@ -73,17 +88,17 @@ async fn setup_mock_llm_for_driver(state: &Arc<AppState>) -> MockServer {
         },
     )
     .unwrap();
-    save_fetched_models(&mut conn, &prov.id, &["mock-main".to_string()]).unwrap();
+    save_fetched_models(&mut conn, &prov.id, &[model.to_string()]).unwrap();
     set_model_caps(
         &conn,
         &prov.id,
-        "mock-main",
+        model,
         &ModelCaps {
-            vision: false,
+            vision,
             json: true,
             tools: true,
             reasoning: false,
-            context_window: Some(64_000),
+            context_window: Some(window),
         },
     )
     .unwrap();
@@ -92,7 +107,7 @@ async fn setup_mock_llm_for_driver(state: &Arc<AppState>) -> MockServer {
         ModelRole::Main,
         ModelRef {
             provider_id: prov.id.clone(),
-            model: "mock-main".to_string(),
+            model: model.to_string(),
         },
     );
     set_settings(
@@ -109,7 +124,6 @@ async fn setup_mock_llm_for_driver(state: &Arc<AppState>) -> MockServer {
         },
     )
     .unwrap();
-    server
 }
 
 fn future_ms(days: i64) -> i64 {
@@ -200,6 +214,12 @@ pub(crate) async fn run_scenario(
     patch: &mut BridgePatch,
 ) -> Result<bool, String> {
     match scenario {
+        id if super::review_cases::handles(id) => {
+            Box::pin(super::review_cases::run(id, state, fixtures, patch))
+                .await
+                .map_err(|e| format!("{id} review: {e}"))?;
+            Ok(true)
+        }
         "T3-M3-01" => {
             let server = setup_mock_llm_for_driver(state).await;
             let pdf = fixture_str(fixtures, "calculus_pdf")?;

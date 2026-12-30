@@ -1,5 +1,5 @@
 id: ks.review.study-guide
-version: "1.1.0"
+version: "1.2.0"
 name:
   zh-CN: 复习讲义
   en-US: Review Study Guide
@@ -38,7 +38,7 @@ steps:
         with:
           scope: batch
           top_k: 40
-          include_neighbors: true
+          include_neighbors: false
       - id: draft
         use: llm
         role: main

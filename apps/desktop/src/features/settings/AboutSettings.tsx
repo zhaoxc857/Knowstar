@@ -19,7 +19,7 @@ export function AboutSettings() {
       <CardHeader className="border-b border-border pb-4">
         <BrandLogo size="lg" showWordmark subtitle={t("app.tagline")} />
       </CardHeader>
-      <CardContent className="grid gap-4 pt-5 text-sm sm:grid-cols-[200px_1fr] sm:items-center">
+      <CardContent className="grid gap-4 pt-5 text-sm @min-[640px]/workspace:grid-cols-[200px_minmax(0,1fr)] @min-[640px]/workspace:items-center">
         <span className="text-muted-foreground">{t("settings.about.version")}</span>
         <span>{info.data?.version ?? "—"}</span>
 

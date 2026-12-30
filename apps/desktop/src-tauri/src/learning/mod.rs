@@ -1,4 +1,5 @@
 pub(crate) mod adaptive;
+pub(crate) mod agent_plan;
 pub mod evidence;
 pub mod grading;
 pub mod mastery;
@@ -7,7 +8,12 @@ pub mod practice;
 pub mod preview;
 pub mod review;
 pub mod scheduler;
+pub mod sprint;
+pub mod budget;
+pub mod plan_store;
+pub mod course_mode;
 pub mod subject_matrix;
+pub mod visual;
 
 #[cfg(test)]
 mod m3b_tests;
@@ -51,3 +57,9 @@ pub use scheduler::{
 pub use subject_matrix::{
     FocusWeightItem, ResolvedSubjectMatrix, SubjectWeightMatrixInput, TypeAllocationItem,
 };
+pub mod guide;
+pub mod review_api;
+mod card_events;
+mod batch_grade;
+mod stages;
+pub mod retest;

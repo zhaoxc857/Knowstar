@@ -325,6 +325,13 @@ def _snapshot_preexisting_procs(all_procs: Optional[List[Dict[str, Any]]] = None
     return snap
 
 
+def _before_desktop_launch() -> Set[ProcessKey]:
+    running = list_all_processes()
+    if any(str(proc.get("Name", "")).lower() == "knowstar.exe" for proc in running):
+        raise RuntimeError("KnowStar is already running. No smoke-test app was launched.")
+    return _snapshot_preexisting_procs(running)
+
+
 def _is_knowstar_related(proc: Dict[str, Any]) -> bool:
     name = str(proc.get("Name", "")).lower()
     cmdline = str(proc.get("CommandLine") or "")
@@ -1199,9 +1206,7 @@ def run_desktop_smoke(
         env["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = f"--remote-debugging-port={cdp_port}"
         env["KNOWSTAR_MODELS_DIR"] = str(MODELS_DIR)
         env["KNOWSTAR_DATA_DIR"] = str(data_dir)
-        env["KNOWSTAR_DISABLE_SINGLE_INSTANCE"] = "1"
-
-        preexisting_procs = _snapshot_preexisting_procs()
+        preexisting_procs = _before_desktop_launch()
         run_start_ms = int(time.time() * 1000)
         proc = subprocess.Popen(
             [str(exe)],

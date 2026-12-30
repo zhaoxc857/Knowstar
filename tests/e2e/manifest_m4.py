@@ -154,7 +154,7 @@ M4_TESTS: List[TestEntry] = [
         "frontend",
         "frontend/m4_views.test.tsx",
         "T1-M4-02-4:",
-        "llm:delta and llm:done stream content, reasoning toggle, and usage tokens",
+        "llm:delta and llm:done stream content and reasoning without usage details",
         milestone="m4",
     ),
     TestEntry(
@@ -297,7 +297,7 @@ M4_TESTS: List[TestEntry] = [
         "frontend",
         "frontend/m4_views.test.tsx",
         "T2-M4-03-3:",
-        "Closing TutorDrawer during active stream invokes tutor_cancel cleanly on teardown",
+        "Hiding the tutor preserves the stream until app teardown invokes tutor_cancel",
         milestone="m4",
     ),
     TestEntry(

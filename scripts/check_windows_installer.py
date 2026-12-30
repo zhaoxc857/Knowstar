@@ -18,6 +18,14 @@ def check_app(folder: Path, profile: Path, version: str) -> None:
         if not (folder / name).is_file():
             raise FileNotFoundError(folder / name)
 
+    running = subprocess.run(
+        ["tasklist.exe", "/FI", "IMAGENAME eq knowstar.exe", "/FO", "CSV", "/NH"],
+        check=True,
+        capture_output=True,
+    )
+    if b'"knowstar.exe",' in running.stdout.lower():
+        raise RuntimeError("KnowStar is already running. No installer test was launched.")
+
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
@@ -25,7 +33,6 @@ def check_app(folder: Path, profile: Path, version: str) -> None:
     env = dict(
         os.environ,
         KNOWSTAR_DATA_DIR=str(data),
-        KNOWSTAR_DISABLE_SINGLE_INSTANCE="1",
         WEBVIEW2_USER_DATA_FOLDER=str(profile / "webview"),
         WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=f"--remote-debugging-port={port}",
     )
@@ -48,10 +55,12 @@ def check_app(folder: Path, profile: Path, version: str) -> None:
 
         with sync_playwright() as pw:
             browser = pw.chromium.connect_over_cdp(endpoint, timeout=15000)
-            page = next(
-                p for ctx in browser.contexts for p in ctx.pages if "tauri.localhost" in p.url
-            )
-            page.locator("button:visible").first.wait_for()
+            # CDP can report the target URL before Playwright has received
+            # the first navigation. This fresh profile has one app window.
+            context = browser.contexts[0]
+            page = context.pages[0] if context.pages else context.wait_for_event("page", timeout=15000)
+            page.wait_for_url("**://tauri.localhost/**", wait_until="domcontentloaded", timeout=15000)
+            page.get_by_test_id("home-today-tasks-card").wait_for()
             info = page.evaluate("() => window.__TAURI_INTERNALS__.invoke('app_info')")
             if info["version"] != version or Path(info["dataDir"]) != data:
                 raise RuntimeError("Unexpected installed version or workspace")

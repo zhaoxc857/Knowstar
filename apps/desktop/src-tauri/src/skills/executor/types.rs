@@ -33,6 +33,9 @@ pub struct ScopeContext {
     pub default_title: String,
     pub materials: Vec<(String, String, String, i32, i64)>, // (id, course_id, title, page_count, ord)
     pub sections: Vec<ScopeSectionItem>,
+    pub(crate) order: super::context::ScopeOrder,
+    // Only populated for outlines that differ from physical page order.
+    pub(crate) section_ranks: HashMap<String, usize>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

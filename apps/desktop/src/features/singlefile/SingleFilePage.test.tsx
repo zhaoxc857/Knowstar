@@ -1,9 +1,9 @@
-import { QueryClient } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { Route, useLocation } from "react-router";
-import type { Course, Material } from "@/lib/ipc";
+import { api, type Course, type Material } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
 import { HomePage } from "@/features/home/HomePage";
 import { SingleFilePage } from "./SingleFilePage";
@@ -12,6 +12,151 @@ describe("SingleFilePage & HomePage Quick Import", () => {
   afterEach(() => {
     clearMocks();
     vi.restoreAllMocks();
+  });
+
+  function standalone(id: string, courseId: string): Material {
+    return {
+      id, courseId, kind: "pdf", title: id, filePath: id, sha256: id, pageCount: 1,
+      parseStatus: "ready", lang: null, visionUsed: false, visionSkippedReason: null,
+      warnings: [], createdAt: 1, updatedAt: 1,
+    };
+  }
+
+  function renderReview(search: string, cached?: Material[]) {
+    const files = [standalone("first", "other"), standalone("second", "legacy")];
+    const list = vi.spyOn(api, "materialList").mockResolvedValue([
+      ...files, standalone("third", "shared"), standalone("fourth", "shared"),
+    ]);
+    vi.spyOn(api, "courseList").mockResolvedValue([{
+      id: "explicit", title: "Course", description: null, isImplicit: false,
+      materialCount: 1, createdAt: 1, updatedAt: 1,
+    }]);
+    const due = vi.spyOn(api, "reviewDueCards").mockImplementation(async (params) => [{
+      id: params?.materialId ?? "old-card", courseId: params?.courseId ?? "",
+      flashcardId: null, kpId: null, front: "Card for " + (params?.materialId ?? "legacy"),
+      back: "Answer", tags: [], state: "new", reps: 0, lapses: 0, stability: 0,
+      difficulty: 0, dueAt: 1, lastReviewAt: null, createdAt: 1, updatedAt: 1,
+    }]);
+    const cards = vi.spyOn(api, "flashcardsList").mockResolvedValue([]);
+    const guides = vi.spyOn(api, "artifactsList").mockResolvedValue([]);
+    mockIPC(() => []);
+    function Location() {
+      return <div data-testid="url">{useLocation().search}</div>;
+    }
+    const qc = new QueryClient({ defaultOptions: { queries: { staleTime: 15_000, retry: false } } });
+    if (cached) qc.setQueryData(["materials", { onlyImplicit: true }], cached);
+    renderWithProviders(
+      <QueryClientProvider client={qc}>
+        <Location />
+        <SingleFilePage />
+      </QueryClientProvider>,
+      { route: "/files?" + search, path: "/files" },
+    );
+    return { list, due, cards, guides };
+  }
+
+  it.each(["file", "tab"])("uses the unique implicit course queue only until the next %s selection", async (change) => {
+    const { list, due, cards, guides } = renderReview("tab=review&courseId=legacy");
+    expect(await screen.findByLabelText("当前操作的资料")).toHaveValue("second");
+    expect(list).toHaveBeenCalledWith({ onlyImplicit: true });
+    expect(await screen.findByTestId("review-card-old-card")).toHaveTextContent("Card for legacy");
+    expect(due.mock.calls).toEqual([[{ courseId: "legacy", planId: null, limit: 1000 }]]);
+    expect(cards.mock.calls).toEqual([[{ courseId: "legacy", materialId: "second", planId: null }]]);
+    expect(guides).toHaveBeenCalledWith(expect.objectContaining({ courseId: null, materialId: "second" }));
+
+    if (change === "file") {
+      fireEvent.change(screen.getByLabelText("当前操作的资料"), { target: { value: "first" } });
+    } else {
+      fireEvent.click(screen.getByTestId("single-file-tab-generate"));
+      expect(screen.getByTestId("url")).not.toHaveTextContent("courseId");
+      fireEvent.click(screen.getByTestId("single-file-tab-review"));
+    }
+    const materialId = change === "file" ? "first" : "second";
+    const courseId = change === "file" ? "other" : "legacy";
+    await screen.findByTestId("review-card-" + materialId);
+    expect(screen.queryByTestId("review-card-old-card")).not.toBeInTheDocument();
+    expect(screen.getByTestId("url")).not.toHaveTextContent("courseId");
+    expect(screen.getByTestId("url")).toHaveTextContent("materialId=" + materialId);
+    expect(due).toHaveBeenLastCalledWith({ courseId, materialId, planId: null, limit: 1000 });
+    expect(cards).toHaveBeenLastCalledWith({ courseId, materialId, planId: null });
+  });
+
+  it.each(["missing", "shared", "explicit", "legacy&courseId=other", "legacy&materialId="])(
+    "does not guess a review scope for courseId=%s", async (courseId) => {
+      const { due, cards } = renderReview("tab=review&courseId=" + courseId);
+      expect(await screen.findByLabelText("当前操作的资料")).toHaveValue("");
+      expect(due).not.toHaveBeenCalled();
+      expect(cards).not.toHaveBeenCalled();
+    },
+  );
+
+  it("revalidates a cached implicit membership before opening a course queue", async () => {
+    const { list, due, cards } = renderReview("tab=review&courseId=explicit", [standalone("moved", "explicit")]);
+    await screen.findByRole("option", { name: /second/ });
+    expect(list).toHaveBeenCalledWith({ onlyImplicit: true });
+    expect(due).not.toHaveBeenCalled();
+    expect(cards).not.toHaveBeenCalled();
+  });
+
+  it("keeps a specified material scoped even with a valid implicit course parameter", async () => {
+    const { due, cards } = renderReview("tab=review&courseId=legacy&materialId=first");
+    await screen.findByTestId("review-card-first");
+    expect(due.mock.calls).toEqual([[{ courseId: "other", materialId: "first", planId: null, limit: 1000 }]]);
+    expect(cards.mock.calls).toEqual([[{ courseId: "other", materialId: "first", planId: null }]]);
+  });
+
+  it("submits one atomic bundle, replays only unchanged requests and opens the created course", async () => {
+    vi.spyOn(api, "materialList").mockResolvedValue([]);
+    vi.spyOn(api, "courseList").mockResolvedValue([]);
+    vi.spyOn(api, "materialScanPaths").mockResolvedValue(["A", "B", "C"]);
+    vi.spyOn(api, "materialImport").mockImplementation(async ({ path }) => {
+      if (path === "B") throw new Error("failed");
+      return {
+        id: path, courseId: "single-" + path, kind: "pdf", title: path, filePath: path,
+        sha256: path, pageCount: 1, parseStatus: "ready", lang: null,
+        visionUsed: false, visionSkippedReason: null, warnings: [], createdAt: 1, updatedAt: 1,
+      };
+    });
+    const create = vi.spyOn(api, "courseCreate").mockRejectedValue(new Error("legacy"));
+    const move = vi.spyOn(api, "materialMoveToCourse");
+    const bundle = vi.spyOn(api, "reviewBundleCreate")
+      .mockRejectedValueOnce(new Error("lost"))
+      .mockRejectedValueOnce(new Error("retry"))
+      .mockResolvedValue({
+        id: "digital", title: "Digital", description: null, isImplicit: false,
+        materialCount: 2, createdAt: 1, updatedAt: 1,
+      });
+    function Destination() {
+      const location = useLocation();
+      return <div>{location.pathname + location.search}</div>;
+    }
+    renderWithProviders(<SingleFilePage />, {
+      route: "/files", path: "/files",
+      extraRoutes: [<Route key="result" path="/courses/:courseId" element={<Destination />} />],
+    });
+    fireEvent.change(screen.getByLabelText("文件路径"), { target: { value: "deck" } });
+    fireEvent.click(screen.getByRole("button", { name: "导入" }));
+    fireEvent.click(await screen.findByTestId("import-generate-review-doc-btn"));
+    const confirm = await screen.findByTestId("bundle-course-review-confirm");
+    fireEvent.submit(confirm.closest("form")!);
+    fireEvent.submit(confirm.closest("form")!);
+    await waitFor(() => expect(bundle).toHaveBeenCalledTimes(1));
+    expect(bundle.mock.calls[0][0]).toEqual({
+      requestId: expect.any(String), title: "A", materialIds: ["A", "C"],
+    });
+    await waitFor(() => expect(confirm).toBeEnabled());
+    fireEvent.click(confirm);
+    await waitFor(() => expect(bundle).toHaveBeenCalledTimes(2));
+    expect(bundle.mock.calls[1][0]).toEqual(bundle.mock.calls[0][0]);
+    await waitFor(() => expect(confirm).toBeEnabled());
+    const title = within(screen.getByTestId("bundle-course-review-form")).getByRole("textbox");
+    fireEvent.change(title, { target: { value: " Digital " } });
+    fireEvent.click(confirm);
+    await screen.findByText("/courses/digital?openReviewDoc=1");
+    expect(bundle.mock.calls[2][0].requestId).not.toEqual(bundle.mock.calls[0][0].requestId);
+    expect(bundle.mock.calls[2][0].title).toBe("Digital");
+    expect(create).not.toHaveBeenCalled();
+    expect(move).not.toHaveBeenCalled();
   });
 
   it("renders active Material Import on SingleFilePage and keeps HomePage focused on Study Plans", async () => {
@@ -146,11 +291,19 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     expect(screen.queryByText("c_imp_1")).not.toBeInTheDocument();
 
     // Move second file into existing course
-    const moveBtns = screen.getAllByRole("button", { name: "移入" });
-    fireEvent.click(moveBtns[1]);
+    expect(screen.queryByRole("button", { name: "移入" })).toBeNull();
+    const manage = screen.getByTestId("standalone-manage-m2");
+    fireEvent.click(manage);
+    expect(manage).toHaveAttribute("aria-expanded", "true");
+    fireEvent.keyDown(screen.getByRole("button", { name: "移入" }), { key: "Escape" });
+    expect(manage).toHaveFocus();
+    expect(manage).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(manage);
+    fireEvent.click(screen.getByRole("button", { name: "移入" }));
     await waitFor(() => expect(screen.queryByText("CheatSheet.txt")).not.toBeInTheDocument());
 
     // Promote first file to a course
+    fireEvent.click(screen.getByTestId("standalone-manage-m1"));
     fireEvent.click(screen.getByRole("button", { name: "升级为课程" }));
     await screen.findByTestId("promote-course-form");
     fireEvent.change(screen.getByLabelText("课程名称"), { target: { value: "Graph Theory" } });
@@ -208,6 +361,7 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     await screen.findByText("Notes.txt");
     invalidateSpy.mockClear();
 
+    fireEvent.click(screen.getByTestId("standalone-manage-m_sf"));
     fireEvent.click(screen.getByLabelText("删除"));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() => {
@@ -312,6 +466,7 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     renderWithProviders(<SingleFilePage />, { route: "/files", path: "/files" });
     await screen.findByText("RetryFile.txt");
 
+    fireEvent.click(screen.getByTestId("standalone-manage-m_err_clear"));
     fireEvent.click(screen.getByRole("button", { name: "移入" }));
     await screen.findByText(/找不到课程|Course not found/);
 
@@ -380,6 +535,7 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     );
 
     await screen.findByText("Second.md");
+    fireEvent.click(screen.getByTestId("standalone-manage-m_sf_2"));
     fireEvent.click(
       within(screen.getByTestId("standalone-file-m_sf_2")).getByRole("button", { name: "AI 生成" }),
     );
@@ -450,6 +606,7 @@ describe("SingleFilePage & HomePage Quick Import", () => {
     await screen.findByText("MoveCache.pdf");
 
     invalidateSpy.mockClear();
+    fireEvent.click(screen.getByTestId("standalone-manage-m_move_cache"));
     fireEvent.click(screen.getByRole("button", { name: "移入" }));
 
     const expectedKeys = [

@@ -1,3 +1,4 @@
+import { invalidateAfterMaterialOrCourseMutation } from "@/lib/learningCacheSync";
 import { useEffect, useRef, useState } from "react";
 import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChatGptSettings } from "@/features/settings/ChatGptSettings";
@@ -501,6 +502,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
 
   const handleImportFirstMaterial = () => materialImportQueue(qc).prepare(async () => {
     if (importingMaterial) return;
+    setImportingMaterial(true);
     setImportError(null);
     setImportProgress(null);
     try {
@@ -516,7 +518,6 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
       const picked = Array.isArray(selected) ? selected[0] : selected;
       if (typeof picked !== "string" || !picked.trim()) return;
 
-      setImportingMaterial(true);
       const mat = await api.materialImport(
         { path: picked.trim(), courseId: null, enableVision: false },
         (ev: ImportEvent) => {
@@ -531,8 +532,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
       );
       setImportedMaterial(mat);
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
+        invalidateAfterMaterialOrCourseMutation(qc),
       ]);
     } catch (err) {
       setImportError(errorText(err));

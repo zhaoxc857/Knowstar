@@ -4,7 +4,7 @@ use serde::Deserialize;
 use tauri::{Emitter, State};
 use tauri::ipc::Channel;
 
-use crate::error::AppResult;
+use crate::error::{AppError, AppResult};
 use crate::skills::{
     self, SaveCustomSkillInput, SkillBatchBackupResult, SkillDetail, SkillImportMdOptions,
     SkillPackageExportResult, SkillPackageImportResult, SkillView,
@@ -16,6 +16,7 @@ use crate::tasks::{
 };
 
 use super::make_task_emitter;
+use super::review::{guard_legacy_skill, guard_confirmed_action, is_chapter_skill, LegacyAction};
 
 #[tauri::command]
 pub fn skill_list(state: State<'_, Arc<AppState>>) -> AppResult<Vec<SkillView>> {
@@ -72,7 +73,26 @@ pub struct RunSkillCommandInput {
     pub base: RunSkillRequest,
     #[serde(default)]
     pub addon_skill_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub rewrite_guide_unit: Option<tasks::runner::guide::RewriteUnit>,
+    #[serde(default)]
+    pub chapter_quote_id: Option<String>,
+}
 
+impl RunSkillCommandInput {
+    fn extra(&self) -> serde_json::Map<String, serde_json::Value> {
+        let addon_ids = skills::normalize_addon_skill_ids(
+            self.addon_skill_ids.as_deref(), Some(&self.base.skill_id),
+        );
+        let mut options = serde_json::Map::new();
+        if let Some(target) = &self.rewrite_guide_unit {
+            options.insert("rewriteGuideUnit".into(), serde_json::json!(target));
+        }
+        if !addon_ids.is_empty() {
+            options.insert("addonSkillIds".into(), serde_json::json!(addon_ids));
+        }
+        options
+    }
 }
 
 #[tauri::command]
@@ -89,13 +109,22 @@ pub fn skill_estimate_cost(
     state: State<'_, Arc<AppState>>,
     req: RunSkillCommandInput,
 ) -> AppResult<CostEstimate> {
-    let conn = state.db_read()?;
-    crate::tasks::estimator::estimate_skill_cost_with_addons(
-        &conn,
-        state.secrets.as_ref(),
-        &req.base,
-        req.addon_skill_ids.as_deref(),
-    )
+    let conn = state.db_write()?;
+    let mut estimate = if let Some(target) = req.rewrite_guide_unit.clone() {
+        tasks::runner::guide::estimate_rewrite(
+            &conn, state.secrets.as_ref(), &req.base, target,
+        )?
+    } else {
+        crate::tasks::estimator::estimate_skill_cost_with_addons(
+            &conn, state.secrets.as_ref(), &req.base, req.addon_skill_ids.as_deref(),
+        )?
+    };
+    if is_chapter_skill(&conn, &req.base.skill_id)? {
+        tasks::runner::chapter_quote::issue(
+            &conn, &req.base, &serde_json::Value::Object(req.extra()), &mut estimate,
+        )?;
+    }
+    Ok(estimate)
 }
 
 #[tauri::command]
@@ -105,15 +134,15 @@ pub async fn task_start_skill(
     req: RunSkillCommandInput,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
+    if req.chapter_quote_id.is_none() {
+        let conn = state.db_read()?;
+        guard_legacy_skill(&conn, &req.base.skill_id)?;
+    }
     let state_arc = Arc::clone(state.inner());
     let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
-    let addon_ids = skills::normalize_addon_skill_ids(
-        req.addon_skill_ids.as_deref(),
-        Some(&req.base.skill_id),
-    );
-    let mut extra_map = serde_json::Map::new();
-    if !addon_ids.is_empty() {
-        extra_map.insert("addonSkillIds".to_string(), serde_json::json!(addon_ids));
+    let mut extra_map = req.extra();
+    if let Some(id) = req.chapter_quote_id {
+        extra_map.insert("chapterQuoteId".into(), id.into());
     }
     if extra_map.is_empty() {
         tasks::start_skill_task_bg(state_arc, req.base, emit).await
@@ -150,8 +179,14 @@ pub async fn task_approve_checkpoint(
     state: State<'_, Arc<AppState>>,
     task_id: String,
     step_id: String,
+    confirm_chapter: Option<bool>,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
+    let _admission = state.begin_workspace_lease()?;
+    {
+        let conn = state.db_read()?;
+        guard_confirmed_action(&conn, &task_id, LegacyAction::Checkpoint, confirm_chapter)?;
+    }
     let state = Arc::clone(state.inner());
     let emit = make_task_emitter(app, Arc::clone(&state), on_event);
     tasks::approve_skill_checkpoint_bg(state, task_id, step_id, emit).await
@@ -162,8 +197,15 @@ pub async fn task_resume(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     task_id: String,
+    confirm_chapter: Option<bool>,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
+    // Keep the workspace stable from the legacy check to runner admission.
+    let _admission = state.begin_workspace_lease()?;
+    {
+        let conn = state.db_read()?;
+        guard_confirmed_action(&conn, &task_id, LegacyAction::Resume, confirm_chapter)?;
+    }
     let state_arc = Arc::clone(state.inner());
     let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
     tasks::resume_task_bg(state_arc, task_id, emit).await
@@ -174,10 +216,22 @@ pub async fn task_retry_failed(
     app: tauri::AppHandle,
     state: State<'_, Arc<AppState>>,
     task_id: String,
+    review_step_id: Option<String>,
+    review_attempts: Option<i64>,
+    confirm_chapter: Option<bool>,
     on_event: Channel<TaskEvent>,
 ) -> AppResult<TaskView> {
+    // Keep the workspace stable from the legacy check to runner admission.
+    let _admission = state.begin_workspace_lease()?;
+    {
+        let conn = state.db_read()?;
+        guard_confirmed_action(&conn, &task_id, LegacyAction::Resume, confirm_chapter)?;
+    }
     let state_arc = Arc::clone(state.inner());
     let emit = make_task_emitter(app, Arc::clone(&state_arc), on_event);
+    if let Some((step, attempts)) = super::review::retry_permission(review_step_id, review_attempts)? {
+        return tasks::review::retry_uncertain(state_arc, task_id, step, attempts, emit).await;
+    }
     tasks::retry_failed_task_bg(state_arc, task_id, emit).await
 }
 
@@ -187,6 +241,9 @@ pub fn task_cancel(
     state: State<'_, Arc<AppState>>,
     task_id: String,
 ) -> AppResult<TaskView> {
+    if crate::tasks::repo::get_task_view(&*state.db_read()?, &task_id)?.kind == "workspace_agent" {
+        return Err(AppError::new("approval_required", "Use workspace_agent_action"));
+    }
     let app_clone = app.clone();
     let emit: TaskEmitter = Arc::new(move |ev: TaskEvent| {
         if let TaskEvent::Cancelled { task } = ev {
@@ -230,7 +287,9 @@ pub fn artifact_get(
     artifact_id: String,
 ) -> AppResult<ArtifactDetail> {
     let conn = state.db_read()?;
-    tasks::artifact_get(&conn, &artifact_id)
+    let mut artifact = tasks::artifact_get(&conn, &artifact_id)?;
+    tasks::runner::guide::attach_inspection(&conn, &mut artifact);
+    Ok(artifact)
 }
 
 #[tauri::command]

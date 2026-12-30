@@ -348,6 +348,16 @@ fn render_inline_markdown_ctx(
     warnings: &mut Vec<String>,
     allow_links: bool,
 ) -> String {
+    render_inline(line, asset_data_uris, warnings, allow_links, true)
+}
+
+fn render_inline(
+    line: &str,
+    asset_data_uris: &HashMap<String, String>,
+    warnings: &mut Vec<String>,
+    allow_links: bool,
+    allow_bracket_math: bool,
+) -> String {
     let mut out = String::with_capacity(line.len() + 32);
     let bytes = line.as_bytes();
     let mut idx = 0usize;
@@ -389,7 +399,7 @@ fn render_inline_markdown_ctx(
                 idx += 2 + rel_end + 2;
                 continue;
             }
-            if line[idx..].starts_with("\\[")
+            if allow_bracket_math && line[idx..].starts_with("\\[")
                 && let Some(rel_end) = line[idx + 2..].find("\\]")
             {
                 let inner = line[idx + 2..idx + 2 + rel_end].trim();
@@ -1048,6 +1058,9 @@ fn markdown_to_html_body_with_assets(
             && line.contains('|')
             && let Some(aligns) = parse_table_separator(lines[i + 1])
         {
+            // The generated index escapes literal brackets as \[ and \].
+            // Real formulas there already use $…$, including source \[…\].
+            let study_index = trimmed == super::preprocess::study_table_header(is_zh);
             let headers = split_pipe_table_row(line);
             if headers.len() >= 2 && aligns.len() >= 2 {
                 let col_count = headers.len().max(aligns.len());
@@ -1084,7 +1097,7 @@ fn markdown_to_html_body_with_assets(
                         };
                         out.push_str(&format!(
                             "<td{align_attr}>{}</td>",
-                            render_inline_markdown_ctx(cell, asset_data_uris, warnings, true)
+                            render_inline(cell, asset_data_uris, warnings, !study_index, !study_index)
                         ));
                     }
                     out.push_str("</tr>\n");
@@ -1335,6 +1348,7 @@ pub fn export_interactive_html(
     }
 
     Ok(ExportResult {
+        pdf_engine: None,
         output_path: output_path.to_string_lossy().into_owned(),
         format: ExportFormat::Html,
         bytes_written,
@@ -1681,6 +1695,7 @@ pub fn export_markdown_html_with_bibliography(
     let bytes_written = atomic_write_bytes(output_path, full_html.as_bytes())?;
 
     Ok(ExportResult {
+        pdf_engine: None,
         output_path: output_path.to_string_lossy().into_owned(),
         format: ExportFormat::Html,
         bytes_written,
@@ -1762,6 +1777,31 @@ mod tests {
         assert!(html.contains("Calculus"));
         assert!(!html.contains("http://"));
         assert!(!html.contains("https://"));
+    }
+
+    #[test]
+    fn offline_references_preserve_bus_widths_beside_real_math() {
+        for lang in ["en-US", "zh-CN"] {
+            let dir = tempdir().unwrap();
+            let file = dir.path().join("slides.html");
+            let chunk = ResolvedChunk {
+                chunk_id: "ck_logic".into(), material_id: "m".into(),
+                material_title: "HDL".into(), section_id: "s".into(),
+                section_title: "寄存器 [7:0]".into(), page_start: 5, page_end: 5,
+                bbox_json: None,
+                snippet: r"reg [<位宽>-1:0] a; [例] 与 \(Q_2\)；\[\frac{1}{2}\]".into(),
+            };
+            export_markdown_html(
+                "HDL", r"正文 \[A^2\] [[cite:ck_logic]]",
+                &HashMap::from([(chunk.chunk_id.clone(), chunk)]), true, lang, &file, 1, None,
+            ).unwrap();
+            let html = std::fs::read_to_string(&file).unwrap();
+            assert!(html.contains("$$A^2$$"));
+            assert!(html.contains("寄存器 [7:0]"));
+            assert!(html.contains("reg [&lt;位宽&gt;-1:0] a; [例]"));
+            assert!(html.contains("$Q_2$") && html.contains(r"$\frac{1}{2}$"));
+            assert!(!html.contains("$$7:0$$"));
+        }
     }
 
     #[test]

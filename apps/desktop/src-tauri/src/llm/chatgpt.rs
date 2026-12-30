@@ -37,24 +37,31 @@ pub struct ChatGptProvider {
     limiter: Arc<Semaphore>,
     budget_check: Option<BudgetCheck>,
     client: AppResult<Client>,
+    review: Option<super::gateway::ReviewSendGate>,
 }
 
 impl ChatGptProvider {
-    pub fn new(
+    // The gateway owns one HTTPS pool across the many single-use review providers.
+    // Authorization remains per request and never becomes a client default.
+    pub(super) fn http_client() -> AppResult<Client> {
+        crate::http_client_builder()
+            .https_only(true)
+            .redirect(reqwest::redirect::Policy::none())
+            .retry(reqwest::retry::never())
+            .connect_timeout(Duration::from_secs(30))
+            .read_timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|_| AppError::network("Cannot initialize the ChatGPT client"))
+    }
+
+    pub(super) fn new(
         provider_id: String,
         secrets: Arc<dyn SecretStore>,
         caps: HashMap<String, ModelCaps>,
         limiter: Arc<Semaphore>,
         budget_check: Option<BudgetCheck>,
+        client: AppResult<Client>,
     ) -> Self {
-        let client = crate::http_client_builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(15))
-            .read_timeout(Duration::from_secs(120))
-            .build()
-            .map_err(|_| AppError::network("Cannot initialize the ChatGPT client"));
         Self {
             provider_id,
             secrets,
@@ -62,7 +69,13 @@ impl ChatGptProvider {
             limiter,
             budget_check,
             client,
+            review: None,
         }
+    }
+
+    pub(super) fn for_review(mut self) -> Self {
+        self.review = Some(super::gateway::ReviewSendGate::default());
+        self
     }
 
     fn request(&self, body: Option<&Value>, token: &str) -> AppResult<Request> {
@@ -131,14 +144,24 @@ impl ChatGptProvider {
             {
                 check()?;
             }
-            let response = execute(request)
-                .await
-                .map_err(|_| AppError::network("ChatGPT request failed"))?;
+            if body.is_some() && let Some(gate) = &self.review {
+                gate.claim()?;
+            }
+            let response = execute(request).await.map_err(|error| {
+                if error.is_connect() {
+                    AppError::new("chatgpt_unreachable", "Could not establish a connection to ChatGPT")
+                } else {
+                    AppError::network("ChatGPT request failed")
+                }
+            })?;
             let status = response.status();
             if status.is_success() {
                 return Ok(response);
             }
-            if status == StatusCode::UNAUTHORIZED && !refreshed {
+            if status == StatusCode::UNAUTHORIZED
+                && !refreshed
+                && (self.review.is_none() || body.is_none())
+            {
                 drop(response);
                 token = get_token(Some(token)).await?;
                 refreshed = true;
@@ -196,7 +219,7 @@ impl ChatGptProvider {
         body: Value,
         cancel: CancellationToken,
         sink: Sink<'_>,
-    ) -> AppResult<ToolCompletionResponse> {
+    ) -> AppResult<events::Completion> {
         tokio::select! {
             biased;
             _ = cancel.cancelled() => Err(AppError::cancelled("Cancelled")),
@@ -396,15 +419,12 @@ fn tools_body(req: ToolCompletionRequest) -> AppResult<Value> {
     Ok(data)
 }
 
-fn as_text(response: ToolCompletionResponse) -> AppResult<CompletionResponse> {
+fn as_text(events::Completion { response, usage }: events::Completion) -> AppResult<CompletionResponse> {
     let content = response
         .content
         .filter(|v| !v.is_empty())
         .ok_or_else(|| AppError::http("ChatGPT completed without text"))?;
-    Ok(CompletionResponse {
-        content,
-        usage: Some(response.usage),
-    })
+    Ok(CompletionResponse { content, usage })
 }
 
 #[async_trait]
@@ -442,7 +462,7 @@ impl ChatProvider for ChatGptProvider {
     ) -> AppResult<Option<super::Usage>> {
         let data = text_body(&req.model, req.messages, false)?;
         let result = self.infer(data, cancel, Sink::Chat(&tx)).await?;
-        Ok(Some(result.usage))
+        Ok(result.usage)
     }
 
     async fn complete_text(
@@ -470,7 +490,9 @@ impl ChatProvider for ChatGptProvider {
         req: ToolCompletionRequest,
         cancel: CancellationToken,
     ) -> AppResult<ToolCompletionResponse> {
-        self.infer(tools_body(req)?, cancel, Sink::Quiet).await
+        self.infer(tools_body(req)?, cancel, Sink::Quiet)
+            .await
+            .map(|output| output.response)
     }
 
     async fn stream_with_tools(
@@ -479,6 +501,8 @@ impl ChatProvider for ChatGptProvider {
         cancel: CancellationToken,
         tx: mpsc::UnboundedSender<ToolStreamEvent>,
     ) -> AppResult<ToolCompletionResponse> {
-        self.infer(tools_body(req)?, cancel, Sink::Tools(&tx)).await
+        self.infer(tools_body(req)?, cancel, Sink::Tools(&tx))
+            .await
+            .map(|output| output.response)
     }
 }

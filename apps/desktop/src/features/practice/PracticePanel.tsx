@@ -255,6 +255,8 @@ function ScopedPracticePanel({
             />
           </div>
           <QuestionBank
+            materialId={materialId}
+            planId={planId}
             questions={questions}
             isLoading={questionsQuery.isLoading}
             questionsError={questionsQuery.error}

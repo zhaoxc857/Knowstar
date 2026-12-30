@@ -11,8 +11,9 @@ use tokio::sync::mpsc;
 use uuid::Uuid;
 
 use crate::db::now_millis;
+use crate::parsers::source_manifest::SourceManifest;
+use super::source_store;
 use crate::error::{AppError, AppResult};
-use crate::llm::{outline, vision_bridge};
 use crate::materials::{
     ImportEvent, Material, MaterialKind, ParseStatus, SlideImage, get_course, get_material,
     manual_title_key, row_to_material,
@@ -50,24 +51,49 @@ fn compute_sha256_blocking(path: &Path) -> AppResult<String> {
     Ok(hex)
 }
 
+async fn source_sha256(path: &Path) -> AppResult<String> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || compute_sha256_blocking(&path))
+        .await
+        .map_err(|e| AppError::unknown(format!("Hash task panicked: {e}")))?
+}
+
+fn check_source_sha(actual: &str, expected: &str) -> AppResult<()> {
+    if actual != expected {
+        return Err(AppError::new(
+            "review_source_stale",
+            "The file changed during import. Select the file again.",
+        ));
+    }
+    Ok(())
+}
+
+async fn copy_verified_source(src: &Path, dest: &Path, expected: &str) -> AppResult<()> {
+    let (src, dest, expected) = (src.to_owned(), dest.to_owned(), expected.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut input = std::fs::File::open(src)?;
+        let mut output = std::fs::File::create_new(&dest)?;
+        let copied = std::io::copy(&mut input, &mut output);
+        drop(output);
+        let result = copied
+            .map_err(AppError::from)
+            .and_then(|_| compute_sha256_blocking(&dest))
+            .and_then(|actual| check_source_sha(&actual, &expected));
+        if result.is_err() {
+            remove_import_files(Some(&dest), None);
+        }
+        result
+    })
+    .await
+    .map_err(|e| AppError::unknown(format!("Copy task panicked: {e}")))?
+}
+
 pub(crate) fn f32_slice_to_le_bytes(vec: &[f32]) -> Vec<u8> {
     let mut out = Vec::with_capacity(vec.len() * 4);
     for &val in vec {
         out.extend_from_slice(&val.to_le_bytes());
     }
     out
-}
-
-fn needs_vision_upgrade(
-    want_vision: bool,
-    vision_used: bool,
-    vision_skipped_reason: Option<&str>,
-) -> bool {
-    want_vision
-        && !vision_used
-        && vision_skipped_reason
-            .map(str::trim)
-            .is_some_and(|r| !r.is_empty())
 }
 
 fn find_active_duplicate(
@@ -814,7 +840,16 @@ fn apply_material_remap_plan_tx(
     Ok(())
 }
 
+// Bind the cache tuple to one committed, purely local root. The provenance
+// marker is private to material_cache and never copied into Material.
+fn cache_marker(meta: impl Serialize, blob: &[u8], rev: &str) -> AppResult<String> {
+    let digest = Sha256::new().chain_update(serde_json::to_vec(&meta)?)
+        .chain_update(blob).chain_update(rev).finalize();
+    Ok(format!("local-v2:{rev}:{digest:x}"))
+}
+
 struct CachedMaterialRecord {
+    source: Option<SourceManifest>,
     kind: String,
     page_count: i32,
     lang: Option<String>,
@@ -884,9 +919,23 @@ fn load_material_cache(conn: &Connection, sha256: &str) -> AppResult<Option<Cach
         return Ok(None);
     };
 
+    let Some(marker) = vision_skipped_reason.filter(|s| s.starts_with("local-v2:")) else {
+        return Ok(None);
+    };
+    let rev = marker.split(':').nth(1).unwrap_or_default();
     let sections: Vec<SectionRow> = serde_json::from_str(&sections_json)?;
     let chunks: Vec<ChunkRow> = serde_json::from_str(&chunks_json)?;
     let slides: Vec<CachedSlide> = serde_json::from_str(&slides_json)?;
+    let source = if matches!(kind.as_str(), "pdf" | "pptx" | "ppt") {
+        Some(source_store::load_root(conn, sha256, rev, &sections, &chunks)?)
+    } else {
+        None
+    };
+    let expected = cache_marker((sha256, &kind, page_count, &lang, &warnings_json,
+        &text_content, &sections_json, &chunks_json, &slides_json, &source), &embeddings_blob, rev)?;
+    if vision_used != 0 || marker != expected {
+        return Ok(None);
+    }
 
     // Ensure embedding blob matches chunk count * 1024 * 4 bytes and slide files still exist
     let expected_blob_len = chunks.len() * EMBEDDING_DIM * 4;
@@ -901,11 +950,12 @@ fn load_material_cache(conn: &Connection, sha256: &str) -> AppResult<Option<Cach
     }
 
     Ok(Some(CachedMaterialRecord {
+        source,
         kind,
         page_count,
         lang,
-        vision_used: vision_used != 0,
-        vision_skipped_reason,
+        vision_used: false,
+        vision_skipped_reason: None,
         warnings_json,
         text_content,
         sections,
@@ -1025,12 +1075,12 @@ struct SupersededFiles {
 fn remove_superseded_files(old: &SupersededFiles, new_dest_file: &Path) {
     let Some(root) = new_dest_file.parent() else { return };
     let old_file = Path::new(&old.file_path);
-    if old_file != new_dest_file && super::managed_path(root, old_file) {
+    if old_file.parent() == Some(root) && old_file != new_dest_file && super::managed_path(root, old_file) {
         let _ = std::fs::remove_file(old_file);
     }
     for slide_path in &old.slide_paths {
         let p = Path::new(slide_path);
-        if !super::managed_path(root, p) {
+        if !super::managed_slide(root, p) {
             continue;
         }
         if p.exists() {
@@ -1050,7 +1100,8 @@ fn remove_superseded_files(old: &SupersededFiles, new_dest_file: &Path) {
         && old_asset_dir.is_dir()
         && super::managed_path(root, &old_asset_dir)
     {
-        let _ = std::fs::remove_dir_all(&old_asset_dir);
+        // Older revisions may still own figures inside this directory.
+        let _ = std::fs::remove_dir(&old_asset_dir);
     }
 }
 
@@ -1396,13 +1447,16 @@ fn hydrate_from_cache(
         params![target_course_id, now],
     )?;
 
+    if let Some(source) = &cache.source {
+        source_store::publish_local(&tx, &target_material_id, req.sha256, source)?;
+    }
+    let (mat, _) = get_material(&tx, &target_material_id)?;
     tx.commit()?;
 
     if let Some(old_files) = old_files {
         remove_superseded_files(&old_files, req.dest_file_path);
     }
 
-    let (mat, _) = get_material(conn, &target_material_id)?;
     Ok(mat)
 }
 
@@ -1570,7 +1624,7 @@ async fn import_material_leased<F>(
     generation: u64,
     path: String,
     course_id: Option<String>,
-    enable_vision: Option<bool>,
+    _enable_vision: Option<bool>,
     force_existing_id: Option<String>,
     external_source_override: Option<(String, Option<String>)>,
     bypass_cache: bool,
@@ -1585,11 +1639,11 @@ where
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
-    let lock_key = if let Some(ref existing_id) = force_existing_id {
+    let (lock_key, locked_sha) = if let Some(ref existing_id) = force_existing_id {
         let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, existing_id)?;
         let scope_key = import_scope_lock_prefix(&conn, &mat.course_id)?;
-        format!("{scope_key}:existing:{}", mat.id)
+        (format!("{scope_key}:existing:{}", mat.id), None)
     } else {
         let src_path_pre = PathBuf::from(path.trim());
         if !src_path_pre.is_file() {
@@ -1609,11 +1663,8 @@ where
             "implicit".to_string()
         };
 
-        let src_for_hash = src_path_pre;
-        let pre_sha256 = tokio::task::spawn_blocking(move || compute_sha256_blocking(&src_for_hash))
-            .await
-            .map_err(|e| AppError::unknown(format!("Hash task panicked: {e}")))??;
-        format!("{scope_key}:{pre_sha256}")
+        let pre_sha256 = source_sha256(&src_path_pre).await?;
+        (format!("{scope_key}:{pre_sha256}"), Some(pre_sha256))
     };
 
     let _import_guard = acquire_import_lock(state, &lock_key).await?;
@@ -1621,9 +1672,11 @@ where
         return Err(AppError::cancelled("Workspace restore in progress"));
     }
 
+    let mut base_revision = None;
     let force_existing = if let Some(ref existing_id) = force_existing_id {
         let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, existing_id)?;
+        base_revision = source_store::current(&conn, existing_id)?;
         Some(mat)
     } else {
         None
@@ -1676,14 +1729,12 @@ where
         let _ = get_course(&conn, cid)?;
     }
 
-    let src_for_hash = src_path.clone();
-    let sha256 = tokio::task::spawn_blocking(move || compute_sha256_blocking(&src_for_hash))
-        .await
-        .map_err(|e| AppError::unknown(format!("Hash task panicked: {e}")))??;
+    let sha256 = match locked_sha {
+        Some(sha) => sha,
+        None => source_sha256(&src_path).await?,
+    };
 
-    let want_vision = enable_vision.unwrap_or(false);
     let mut upgrading_existing: Option<Material> = force_existing;
-    let mut cache_hit_for_hydration: Option<(CachedMaterialRecord, Option<Material>)> = None;
 
     // 1. Check active duplicate in target scope (skip when explicitly re-indexing an existing material)
     if upgrading_existing.is_none() {
@@ -1692,6 +1743,9 @@ where
             find_active_duplicate(&conn, requested_course_id.as_deref(), &sha256)?
         };
         if let Some(mut existing) = existing_opt {
+            // The duplicate path returns without copying. Verify the input
+            // still matches the lock before touching even the display title.
+            check_source_sha(&source_sha256(&src_path).await?, &sha256)?;
             // Re-selecting an older import supplies the original filename again.
             // The duplicate lookup already verified both the course and content hash.
             if is_slide_counter(&existing.title) && !is_slide_counter(&file_stem) {
@@ -1704,35 +1758,13 @@ where
                 )?;
                 existing = get_material(&conn, &existing.id)?.0;
             }
-            if !needs_vision_upgrade(
-                want_vision,
-                existing.vision_used,
-                existing.vision_skipped_reason.as_deref(),
-            ) {
-                emit(ImportEvent::Deduplicated {
-                    material_id: existing.id.clone(),
-                });
-                emit(ImportEvent::Ready {
-                    material: existing.clone(),
-                });
-                return Ok(existing);
-            }
-
-            let cached_opt = {
-                let conn = state.db_read()?;
-                load_material_cache(&conn, &sha256)?
-            };
-            if let Some(cached) = cached_opt
-                && !needs_vision_upgrade(
-                    want_vision,
-                    cached.vision_used,
-                    cached.vision_skipped_reason.as_deref(),
-                )
-            {
-                cache_hit_for_hydration = Some((cached, Some(existing)));
-            } else {
-                upgrading_existing = Some(existing);
-            }
+            emit(ImportEvent::Deduplicated {
+                material_id: existing.id.clone(),
+            });
+            emit(ImportEvent::Ready {
+                material: existing.clone(),
+            });
+            return Ok(existing);
         } else {
             // Repair an incomplete/failed duplicate in-place instead of leaving a broken row behind.
             let stale_opt = {
@@ -1740,95 +1772,83 @@ where
                 find_incomplete_duplicate(&conn, requested_course_id.as_deref(), &sha256)?
             };
             if let Some(stale) = stale_opt {
+                base_revision = source_store::current(&*state.db_read()?, &stale.id)?;
                 upgrading_existing = Some(stale);
             }
         }
     }
 
     // 2. Check material_cache by sha256
-    if !bypass_cache && cache_hit_for_hydration.is_none() && upgrading_existing.is_none() {
-        let cached_opt = {
-            let conn = state.db_read()?;
-            load_material_cache(&conn, &sha256)?
-        };
+    // A text-only run must not inherit cached OCR or vectors, or overwrite
+    // another course's complete cache with an incomplete embedding blob.
+    let lexical_only = state.sidecar.lexical_only();
+    let cached = if !lexical_only && !bypass_cache && upgrading_existing.is_none() {
+        let conn = state.db_read()?;
+        load_material_cache(&conn, &sha256).ok().flatten().filter(|c| c.kind == kind.as_str())
+    } else {
+        None
+    };
 
-        if let Some(cached) = cached_opt
-            && !needs_vision_upgrade(
-                want_vision,
-                cached.vision_used,
-                cached.vision_skipped_reason.as_deref(),
-            )
-        {
-            cache_hit_for_hydration = Some((cached, None));
-        }
-    }
+    // Both hydration and a fresh parse must consume exactly the bytes used
+    // for the lock and cache key. Never retry an input conflict as a cache miss.
+    let run_id = Uuid::now_v7().to_string();
+    let materials_dir = state.data_dir.join("materials");
+    let asset_dir = materials_dir.join(&run_id);
+    let slides_out_dir = asset_dir.join("slides");
+    let dest_file = materials_dir.join(format!("{run_id}.{ext}"));
+    std::fs::create_dir_all(&materials_dir)?;
+    copy_verified_source(&src_path, &dest_file, &sha256).await?;
 
-    if let Some((cached, existing_for_cache)) = cache_hit_for_hydration {
-        let staging_id = Uuid::now_v7().to_string();
-        let materials_dir = state.data_dir.join("materials");
-        let asset_dir = materials_dir.join(&staging_id);
-        let dest_file = materials_dir.join(format!("{staging_id}.{ext}"));
-        let slides_dir = asset_dir.join("slides");
-
+    if let Some(mut cached) = cached {
         let hydrate_res: AppResult<Material> = (|| {
+            if let Some(source) = &mut cached.source {
+                source_store::store_images(&state.data_dir, &run_id, source, None)?;
+            }
             let mut conn = state.db_write_in_generation(generation)?;
-            std::fs::create_dir_all(&materials_dir)?;
-            std::fs::copy(&src_path, &dest_file)?;
             hydrate_from_cache(
                 &mut conn,
                 CacheHydrationParams {
-                    material_id: &staging_id,
-                    existing_material: existing_for_cache.as_ref(),
+                    material_id: &run_id,
+                    existing_material: None,
                     requested_course_id: requested_course_id.as_deref(),
                     title: &file_stem,
                     dest_file_path: &dest_file,
                     sha256: &sha256,
                     cache: cached,
-                    slides_dir: &slides_dir,
+                    slides_dir: &slides_out_dir,
                 },
             )
         })();
 
-        let mat = match hydrate_res {
-            Ok(m) => m,
-            Err(err) => {
-                remove_import_files(Some(&dest_file), Some(&asset_dir));
-                return Err(err);
-            }
-        };
-
-        emit(ImportEvent::Deduplicated {
-            material_id: mat.id.clone(),
-        });
-        emit(ImportEvent::Ready {
-            material: mat.clone(),
-        });
-        return Ok(mat);
+        if let Ok(mat) = hydrate_res {
+            emit(ImportEvent::Deduplicated { material_id: mat.id.clone() });
+            emit(ImportEvent::Ready { material: mat.clone() });
+            return Ok(mat);
+        }
+        remove_import_files(None, Some(&asset_dir));
+        if let Err(err) = state.db_write_in_generation(generation) {
+            remove_import_files(Some(&dest_file), None);
+            return Err(err);
+        }
     }
 
-    // 3. Cache miss or Vision upgrade -> full import pipeline
-    let run_id = Uuid::now_v7().to_string();
+    // 3. A missing or inconsistent local cache requires a fresh parse.
     let target_material_id = upgrading_existing
         .as_ref()
         .map(|m| m.id.clone())
         .unwrap_or_else(|| run_id.clone());
     let is_slides_kind = matches!(kind, MaterialKind::Pptx | MaterialKind::Ppt);
-    let materials_dir = state.data_dir.join("materials");
-    let asset_dir = materials_dir.join(&run_id);
-    let slides_out_dir = asset_dir.join("slides");
-    let images_out_dir = asset_dir.join("images");
-    let dest_file = materials_dir.join(format!("{run_id}.{ext}"));
+    let managed = is_slides_kind || kind == MaterialKind::Pdf;
+    let staging = asset_dir.join(".review-staging");
 
     let init_res: AppResult<(String, Option<String>)> = (|| {
-        std::fs::create_dir_all(&materials_dir)?;
+        if managed {
+            std::fs::create_dir(&asset_dir)?;
+            std::fs::create_dir(&staging)?;
+        }
         if is_slides_kind {
             std::fs::create_dir_all(&slides_out_dir)?;
         }
-        if want_vision {
-            std::fs::create_dir_all(&images_out_dir)?;
-        }
-        std::fs::copy(&src_path, &dest_file)?;
-
         if let Some(ref existing) = upgrading_existing {
             return Ok((existing.course_id.clone(), None));
         }
@@ -1917,7 +1937,7 @@ where
         }
     });
 
-    let ocr_staging_temp = if kind == MaterialKind::Pdf {
+    let ocr_staging_temp = if kind == MaterialKind::Pdf && !lexical_only {
         tempfile::tempdir().ok()
     } else {
         None
@@ -1926,18 +1946,14 @@ where
     let parse_params = ParseParams {
         path: dest_file.to_string_lossy().into_owned(),
         kind: Some(kind.as_str().to_string()),
-        ocr: Some("auto".to_string()),
+        ocr: Some(if lexical_only { "off" } else { "auto" }.to_string()),
         render_slides: Some(is_slides_kind),
         slides_out_dir: if is_slides_kind {
             Some(slides_out_dir.to_string_lossy().into_owned())
         } else {
             None
         },
-        images_out_dir: if want_vision {
-            Some(images_out_dir.to_string_lossy().into_owned())
-        } else {
-            None
-        },
+        images_out_dir: managed.then(|| staging.to_string_lossy().into_owned()),
         ocr_staging_dir: ocr_staging_temp
             .as_ref()
             .map(|d| d.path().to_string_lossy().into_owned()),
@@ -1970,6 +1986,31 @@ where
         .map_err(|e| AppError::parse_failed(format!("Non-PDF parser worker failed: {e}")))?
     };
     let _ = prog_task.await;
+
+    let mut source = None;
+    let parse_res = parse_res.and_then(|mut parsed| {
+        if managed {
+            if kind == MaterialKind::Pdf && !staging.join("source-v1.json").try_exists()? {
+                if base_revision.is_some() {
+                    return Err(AppError::new("sidecar_version_mismatch", "Missing source manifest"));
+                }
+                parsed.doctree.warnings.push("sidecar_version_mismatch".into());
+            } else {
+                let mut manifest = crate::sidecar::read_source_manifest(&staging)?;
+                if manifest.pages.iter().filter(|p| p.reader_page.is_some()).count() != parsed.doctree.page_count as usize {
+                    return Err(AppError::parse_failed("Inconsistent source page count"));
+                }
+                source_store::store_images(&state.data_dir, &run_id, &mut manifest, Some(&staging))?;
+                source = Some(manifest);
+            }
+            std::fs::remove_dir_all(&staging)?;
+            // A text-only PDF owns no persistent assets.
+            if !is_slides_kind {
+                let _ = std::fs::remove_dir(&asset_dir);
+            }
+        }
+        Ok(parsed)
+    });
 
     let (mut doctree, pending_ocr_pages) = match parse_res {
         Ok(mut parsed) => {
@@ -2007,7 +2048,7 @@ where
         return Err(AppError::cancelled("Workspace restore in progress"));
     }
 
-    if !pending_ocr_pages.is_empty() {
+    if !lexical_only && !pending_ocr_pages.is_empty() {
         if upgrading_existing.is_none()
             && let Ok(conn) = state.db_write_in_generation(generation)
         {
@@ -2026,20 +2067,30 @@ where
         let mut ocr_unavailable_logged = false;
         for (idx, pending) in pending_ocr_pages.into_iter().enumerate() {
             let img_path = PathBuf::from(&pending.image_path);
-            match crate::ocr::recognize_import_page(state, &img_path, pending.page, want_vision)
+            let page = source.as_mut().and_then(|m| m.pages.iter_mut()
+                .find(|p| p.reader_page == Some(pending.page as i32)));
+            match crate::ocr::recognize_import_page(state, &img_path, pending.page, false)
                 .await
             {
                 Ok(ocr_out) => {
+                    if let Some(p) = page {
+                        if pending.replace_native_garbled {
+                            p.text.clear();
+                        }
+                        if !p.text.is_empty() && !ocr_out.text.is_empty() {
+                            p.text.push_str("\n\n");
+                        }
+                        p.text.push_str(&ocr_out.text);
+                    }
                     recognized_pages.push((pending, ocr_out));
                 }
-                Err(err) => {
+                Err(_) => {
+                    if let Some(p) = page {
+                        p.warnings.push("ocr_unavailable".into());
+                    }
+                    doctree.warnings.push(format!("ocr_unavailable:{}", pending.page));
                     if !ocr_unavailable_logged {
-                        log::warn!(
-                            "Host OCR skipped scanned PDF page {} ({}): {}",
-                            pending.page,
-                            img_path.display(),
-                            err.message
-                        );
+                        log::warn!("Host OCR skipped scanned PDF page {}", pending.page);
                         doctree
                             .warnings
                             .push("ocr_unavailable_skipped_scanned_pages".to_string());
@@ -2064,73 +2115,13 @@ where
     }
     drop(ocr_staging_temp);
 
-    // Vision bridge
-    let vision_outcome = vision_bridge::enrich_doctree_with_vision(
-        &state.llm,
-        &state.db,
-        state.secrets.as_ref(),
-        &mut doctree,
-        want_vision,
-        {
-            let emit_v = Arc::clone(&emit);
-            move |done, total| {
-                emit_v(ImportEvent::Progress {
-                    stage: "vision".to_string(),
-                    done,
-                    total,
-                });
-            }
-        },
-    )
-    .await;
-
-    // Immediately clean up temporary extracted figure images after Vision enrichment completes;
-    // keep `slides/` only for PPT/PPTX slide decks.
-    if images_out_dir.exists() {
-        let _ = std::fs::remove_dir_all(&images_out_dir);
-    }
-    if !is_slides_kind {
-        if slides_out_dir.exists() {
-            let _ = std::fs::remove_dir_all(&slides_out_dir);
-        }
-        let _ = std::fs::remove_dir(&asset_dir);
-    }
-
-    let mut warnings = doctree.warnings.clone();
-    for (code, message) in &vision_outcome.warnings {
-        warnings.push(message.clone());
-        emit(ImportEvent::Warning {
-            code: code.clone(),
-            message: message.clone(),
-        });
-    }
-
-    // Optional LLM-assisted outline refinement when parsed outline lacks hierarchy
-    if outline::should_auto_refine_outline(&doctree) {
-        emit(ImportEvent::Progress {
-            stage: "outline".to_string(),
-            done: 0,
-            total: 1,
-        });
-        let _ = outline::try_enrich_doctree_outline(
-            &state.llm,
-            &state.db,
-            state.secrets.as_ref(),
-            &mut doctree,
-        )
-        .await;
-        emit(ImportEvent::Progress {
-            stage: "outline".to_string(),
-            done: 1,
-            total: 1,
-        });
-    }
+    let warnings = doctree.warnings.clone();
 
     // Structural chunking
     let (sections, chunks) = chunker::chunk_doctree_default(&target_material_id, &doctree);
 
     // Embedding
-    if upgrading_existing.is_none()
+    if !lexical_only && upgrading_existing.is_none()
         && let Ok(conn) = state.db_write_in_generation(generation)
     {
         let _ = conn.execute(
@@ -2139,15 +2130,18 @@ where
         );
     }
 
-    let total_chunks = chunks.len() as u64;
-    emit(ImportEvent::Progress {
-        stage: "embedding".to_string(),
-        done: 0,
-        total: total_chunks,
-    });
+    let to_embed = if lexical_only { &[][..] } else { chunks.as_slice() };
+    let total_chunks = to_embed.len() as u64;
+    if !lexical_only {
+        emit(ImportEvent::Progress {
+            stage: "embedding".to_string(),
+            done: 0,
+            total: total_chunks,
+        });
+    }
 
-    let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(chunks.len());
-    for batch in chunks.chunks(EMBED_BATCH_SIZE) {
+    let mut all_embeddings: Vec<Vec<f32>> = Vec::with_capacity(to_embed.len());
+    for batch in to_embed.chunks(EMBED_BATCH_SIZE) {
         if lease.is_cancelled() {
             if let Ok(mut conn) = state.db_write_in_generation(generation) {
                 cleanup_failed_import(
@@ -2265,20 +2259,7 @@ where
         let now = now_millis();
         let tx = conn.transaction()?;
 
-        let active_state: Option<(Option<i64>, Option<i64>)> = tx
-            .query_row(
-                "SELECT m.deleted_at, c.deleted_at
-                 FROM material m
-                 JOIN course c ON c.id = m.course_id
-                 WHERE m.id = ?1",
-                [&target_material_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        match active_state {
-            Some((None, None)) => {}
-            _ => return Err(AppError::material_not_found(&target_material_id)),
-        }
+        source_store::verify_base(&tx, &target_material_id, &target_course_id, &base_revision)?;
 
         let old_files = if let Some(ref existing) = upgrading_existing {
             let mut old_slide_paths = Vec::new();
@@ -2332,7 +2313,7 @@ where
             )?;
         }
 
-        for (chunk, emb) in chunks.iter().zip(all_embeddings.iter()) {
+        for (index, chunk) in chunks.iter().enumerate() {
             tx.execute(
                 "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, bbox_json, token_count)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
@@ -2348,11 +2329,13 @@ where
                     chunk.token_count,
                 ],
             )?;
-            let emb_bytes = f32_slice_to_le_bytes(emb);
-            tx.execute(
-                "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES (?1, ?2, ?3)",
-                params![chunk.id, target_material_id, emb_bytes],
-            )?;
+            if !lexical_only {
+                let emb_bytes = f32_slice_to_le_bytes(&all_embeddings[index]);
+                tx.execute(
+                    "INSERT INTO chunk_vec (chunk_id, material_id, embedding) VALUES (?1, ?2, ?3)",
+                    params![chunk.id, target_material_id, emb_bytes],
+                )?;
+            }
         }
 
         if let Some((old_sections, old_chunks, remap_plan)) = precomputed_remap {
@@ -2381,8 +2364,8 @@ where
                 page_count,
                 ParseStatus::Ready.as_str(),
                 doctree.lang,
-                if vision_outcome.vision_used { 1i64 } else { 0i64 },
-                vision_outcome.vision_skipped_reason,
+                0i64,
+                None::<String>,
                 warnings_json,
                 text_content,
                 now,
@@ -2396,43 +2379,53 @@ where
             params![target_course_id, now],
         )?;
 
-        tx.execute(
-            "INSERT INTO material_cache (
-                sha256, kind, page_count, lang, vision_used, vision_skipped_reason, warnings_json,
-                text_content, sections_json, chunks_json, embeddings_blob, slides_json, created_at, updated_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
-             ON CONFLICT(sha256) DO UPDATE SET
-                kind = excluded.kind,
-                page_count = excluded.page_count,
-                lang = excluded.lang,
-                vision_used = excluded.vision_used,
-                vision_skipped_reason = excluded.vision_skipped_reason,
-                warnings_json = excluded.warnings_json,
-                text_content = excluded.text_content,
-                sections_json = excluded.sections_json,
-                chunks_json = excluded.chunks_json,
-                embeddings_blob = excluded.embeddings_blob,
-                slides_json = excluded.slides_json,
-                updated_at = excluded.updated_at",
-            params![
-                sha256,
-                kind.as_str(),
-                page_count,
-                doctree.lang,
-                if vision_outcome.vision_used { 1i64 } else { 0i64 },
-                vision_outcome.vision_skipped_reason,
-                warnings_json,
-                text_content,
-                sections_json,
-                chunks_json,
-                embeddings_blob,
-                slides_json,
-                now,
-            ],
-        )?;
+        let rev = if let Some(source) = &source {
+            source_store::publish_local(&tx, &target_material_id, &sha256, source)?
+        } else {
+            String::new()
+        };
+        if !lexical_only {
+            let marker = cache_marker((&sha256, kind.as_str(), page_count, &doctree.lang, &warnings_json,
+                &text_content, &sections_json, &chunks_json, &slides_json, &source), &embeddings_blob, &rev)?;
 
+            tx.execute(
+                "INSERT INTO material_cache (
+                    sha256, kind, page_count, lang, vision_used, vision_skipped_reason, warnings_json,
+                    text_content, sections_json, chunks_json, embeddings_blob, slides_json, created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)
+                 ON CONFLICT(sha256) DO UPDATE SET
+                    kind = excluded.kind,
+                    page_count = excluded.page_count,
+                    lang = excluded.lang,
+                    vision_used = excluded.vision_used,
+                    vision_skipped_reason = excluded.vision_skipped_reason,
+                    warnings_json = excluded.warnings_json,
+                    text_content = excluded.text_content,
+                    sections_json = excluded.sections_json,
+                    chunks_json = excluded.chunks_json,
+                    embeddings_blob = excluded.embeddings_blob,
+                    slides_json = excluded.slides_json,
+                    updated_at = excluded.updated_at",
+                params![
+                    sha256,
+                    kind.as_str(),
+                    page_count,
+                    doctree.lang,
+                    0i64,
+                    marker,
+                    warnings_json,
+                    text_content,
+                    sections_json,
+                    chunks_json,
+                    embeddings_blob,
+                    slides_json,
+                    now,
+                ],
+            )?;
+        }
+
+        let (mat, _) = get_material(&tx, &target_material_id)?;
         tx.commit()?;
-        let (mat, _) = get_material(&conn, &target_material_id)?;
         Ok((mat, old_files))
     })();
 
@@ -2484,9 +2477,37 @@ mod tests {
         DocBlock, DocSection, DocTree, EmbedResponse, SidecarClient, SidecarInfo,
     };
 
+    fn mock_manifest(root: Option<&str>, count: i32, color: u8) {
+        let Some(root) = root.map(Path::new) else {
+            return;
+        };
+        std::fs::create_dir_all(root.join("figures")).unwrap();
+        let figure = root.join("figures/test.png");
+        image::RgbImage::from_pixel(5, 5, image::Rgb([color, 2, 3]))
+            .save(figure)
+            .unwrap();
+        let pages:Vec<_>=(1..=count).map(|page|{
+            let mut row=serde_json::json!({"page":page, "readerPage":page, "text":format!("Local {page}"),
+                "hidden":false,"warnings":[],"figures":[]});
+            if page==count && count>1 {
+                row["figures"]=serde_json::json!([{"ord":0,"file":"figures/test.png","role":"embedded","mime":"image/png"}]);
+                if count==5 {
+                    row["text"]="".into();
+                }
+            }
+            row
+        }).collect();
+        std::fs::write(
+            root.join("source-v1.json"),
+            serde_json::json!({"version":1,"pages":pages}).to_string(),
+        )
+        .unwrap();
+    }
+
     struct MockSidecar {
         parse_calls: AtomicUsize,
         embed_calls: AtomicUsize,
+        lexical_only: bool,
         legacy_error: bool,
     }
 
@@ -2495,12 +2516,15 @@ mod tests {
             Self {
                 parse_calls: AtomicUsize::new(0),
                 embed_calls: AtomicUsize::new(0),
+                lexical_only: false,
                 legacy_error,
             }
         }
     }
 
     impl SidecarClient for MockSidecar {
+        fn lexical_only(&self) -> bool { self.lexical_only }
+
         fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>> {
             Box::pin(async {
                 Ok(SidecarInfo {
@@ -2516,7 +2540,12 @@ mod tests {
             _params: ParseParams,
             progress_tx: Option<mpsc::UnboundedSender<SidecarProgress>>,
         ) -> BoxFuture<'_, AppResult<DocTree>> {
-            self.parse_calls.fetch_add(1, Ordering::SeqCst);
+            if self.lexical_only {
+                assert_eq!(_params.ocr.as_deref(), Some("off"));
+            }
+            let color = self.parse_calls.fetch_add(1, Ordering::SeqCst) as u8;
+            let count=if _params.title_hint.as_deref()==Some("history") {4} else {3};
+            mock_manifest(_params.images_out_dir.as_deref(),count,color);
             let legacy = self.legacy_error;
             Box::pin(async move {
                 if legacy {
@@ -2535,12 +2564,14 @@ mod tests {
                 Ok(DocTree {
                     title: if _params.title_hint.as_deref() == Some("N4_组合逻辑电路_P2") {
                         "幻灯片 0".to_string()
+                    } else if count == 4 {
+                        "history".to_string()
                     } else {
                         "Eigenvalues Lecture".to_string()
                     },
                     kind: "pdf".to_string(),
                     lang: Some("en".to_string()),
-                    page_count: 3,
+                    page_count: count,
                     warnings: vec![],
                     sections: vec![DocSection {
                         title: "Intro".to_string(),
@@ -2620,6 +2651,345 @@ mod tests {
         material_rename(&mut state.db.lock().unwrap(), &original.id, "幻灯片 1").unwrap();
         assert_eq!(import().await.unwrap().title, "幻灯片 1");
         assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 1);
+    }
+
+    fn page_snapshot(state: &AppState, id: &str, page: i32) -> (String, String, Option<String>) {
+        state
+            .db_read()
+            .unwrap()
+            .query_row(
+                "SELECT s.revision,p.page_digest,i.rel_path FROM rs_source s
+            JOIN rs_page p USING(material_id,revision)
+            LEFT JOIN rs_page_image pi USING(material_id,revision,page)
+            LEFT JOIN rs_image i USING(material_id,image_id)
+            WHERE s.material_id=?1 AND s.is_current=1 AND p.page=?2",
+                params![id, page],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn historical_images_survive_reindex_and_partial_writes_roll_back() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("history.pdf");
+        std::fs::write(&path, b"history").unwrap();
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), mock.clone());
+        let mat = import_material(
+            &state,
+            path.to_string_lossy().into_owned(),
+            None,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let old3 = page_snapshot(&state, &mat.id, 3);
+        let old4 = page_snapshot(&state, &mat.id, 4);
+        let original = dir.path().join(old4.2.as_ref().unwrap());
+        let bytes = std::fs::read(&original).unwrap();
+        let old_paths = std::fs::read_dir(dir.path().join("materials"))
+            .unwrap()
+            .count();
+        {
+            let db = state.db.lock().unwrap();
+            db.execute("INSERT INTO material_annotation(id,material_id,page,kind,note_text,created_at,updated_at)
+                VALUES('note',?1,4,'note','keep',0,0)",[&mat.id]).unwrap();
+            db.execute("INSERT INTO artifact(id,course_id,material_id,skill_id,stage,output_type,title,content_md,out_lang,created_at,updated_at)
+                VALUES('old',?1,?2,'ks.learn.lecture-notes','learn','document','Notes','old','en-US',0,0)",params![mat.course_id,mat.id]).unwrap();
+            db.execute("INSERT INTO artifact_section SELECT 'old',id,ord FROM section WHERE material_id=?1",[&mat.id]).unwrap();
+            db.execute(
+                "INSERT INTO rs_chapter VALUES(?1,?2,'manual','manual','Saved',1,3,90)",
+                params![mat.id, old3.0],
+            )
+            .unwrap();
+            db.execute_batch("CREATE TRIGGER fail_publish BEFORE INSERT ON rs_page WHEN NEW.page=4 BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        }
+        assert!(
+            reindex_material(&state, mat.id.clone(), None, |_| {})
+                .await
+                .is_err()
+        );
+        assert_eq!(old4, page_snapshot(&state, &mat.id, 4));
+        assert_eq!(
+            old_paths,
+            std::fs::read_dir(dir.path().join("materials"))
+                .unwrap()
+                .count()
+        );
+        {
+            let db = state.db_read().unwrap();
+            assert_eq!(db.query_row("SELECT count(*) FROM material_annotation a JOIN section s USING(material_id)
+                JOIN artifact_section x ON x.section_id=s.id WHERE a.note_text='keep' AND x.artifact_id='old'",[],|r|r.get::<_,i64>(0)).unwrap(),1);
+        }
+        state
+            .db
+            .lock()
+            .unwrap()
+            .execute_batch("DROP TRIGGER fail_publish")
+            .unwrap();
+        reindex_material(&state, mat.id.clone(), None, |_| {})
+            .await
+            .unwrap();
+        let new4 = page_snapshot(&state, &mat.id, 4);
+        assert_ne!(old4.0, new4.0);
+        assert_ne!(old4.1, new4.1);
+        assert_eq!(old3.1, page_snapshot(&state, &mat.id, 3).1);
+        assert_eq!(bytes, std::fs::read(original).unwrap());
+        let db = state.db_read().unwrap();
+        let saved: i64 = db
+            .query_row(
+                "SELECT count(*) FROM rs_chapter WHERE material_id=?1 AND origin='manual'",
+                [&mat.id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(saved, 2);
+    }
+
+    #[tokio::test]
+    async fn reindex_conflict_keeps_new_revision_and_corrupt_cache_is_reparsed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("course.pdf");
+        std::fs::write(&path, b"course").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), mock.clone());
+        let mat = import_material(&state, path.clone(), None, None, |_| {})
+            .await
+            .unwrap();
+        let before = page_snapshot(&state, &mat.id, 3);
+        let other = state.clone();
+        let err = reindex_material(&state,mat.id.clone(),None,move |event| {
+            if matches!(event,ImportEvent::Progress { stage,done:0,.. } if stage=="parse") {
+                other.db.lock().unwrap().execute_batch("UPDATE rs_source SET is_current=0;
+                    INSERT INTO rs_source SELECT material_id,'edit',revision,source_sha,parser_version,page_count,1,1 FROM rs_source;
+                    INSERT INTO rs_page SELECT material_id,'edit',page,reader_page,state,local_text,NULL,page_digest,chunk_ids_json,warnings_json FROM rs_page;").unwrap();
+            }
+        }).await.unwrap_err();
+        assert_eq!(err.code, "review_source_stale");
+        assert_eq!(page_snapshot(&state, &mat.id, 3).0, "edit");
+        std::fs::write(dir.path().join(before.2.unwrap()), b"broken").unwrap();
+        let target = course_create(&state.db.lock().unwrap(), "second", None).unwrap();
+        let imported = import_material(&state, path, Some(target.id), None, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 3);
+        assert!(
+            dir.path()
+                .join(page_snapshot(&state, &imported.id, 3).2.unwrap())
+                .is_file()
+        );
+    }
+
+    #[tokio::test]
+    async fn earlier_math_layout_is_readable_but_not_a_cache_hit_for_a_new_course() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("signals.pdf");
+        std::fs::write(&path, b"signals").unwrap();
+        let path = path.to_string_lossy().into_owned();
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), mock.clone());
+        *state.db.lock().unwrap() = crate::db::open_db(&dir.path().join("cache.db")).unwrap();
+        let first = import_material(&state, path.clone(), None, None, |_| {}).await.unwrap();
+        let old = page_snapshot(&state, &first.id, 3);
+        let target = {
+            let db = state.db.lock().unwrap();
+            db.execute("UPDATE rs_source SET parser_version='physical-v1.1' WHERE material_id=?1", [&first.id]).unwrap();
+            course_create(&db, "Second", None).unwrap()
+        };
+        let next = import_material(&state, path, Some(target.id), None, |_| {}).await.unwrap();
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(page_snapshot(&state, &first.id, 3), old);
+        assert_ne!(page_snapshot(&state, &next.id, 3).0, old.0);
+        let db = state.db.lock().unwrap();
+        let current:String=db.query_row("SELECT parser_version FROM rs_source WHERE is_current=1 AND material_id=?1", [&next.id], |row|row.get(0)).unwrap();
+        assert_ne!(current, "physical-v1.1");
+    }
+
+    #[tokio::test]
+    async fn copies_only_local_pages_and_independent_images_between_courses() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("algebra.pdf");
+        std::fs::write(&path, b"algebra").unwrap();
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), mock.clone());
+        *state.db.lock().unwrap() = crate::db::open_db(&dir.path().join("db.sqlite")).unwrap();
+        let first = import_material(
+            &state,
+            path.to_string_lossy().into_owned(),
+            None,
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        let old = page_snapshot(&state, &first.id, 3);
+        let original = dir.path().join(old.2.unwrap());
+        let bytes = std::fs::read(&original).unwrap();
+        let target = {
+            let db = state.db.lock().unwrap();
+            db.execute_batch("UPDATE rs_source SET is_current=0;
+                INSERT INTO rs_source SELECT material_id,'ai-edit',revision,source_sha,parser_version,page_count,1,1 FROM rs_source;
+                INSERT INTO rs_page SELECT material_id,'ai-edit',page,reader_page,state,local_text,'ai sentinel',page_digest,chunk_ids_json,warnings_json FROM rs_page;").unwrap();
+            course_create(&db, "Second", None).unwrap()
+        };
+        let second = import_material(
+            &state,
+            path.to_string_lossy().into_owned(),
+            Some(target.id.clone()),
+            None,
+            |_| {},
+        )
+        .await
+        .unwrap();
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 1);
+        let copy = page_snapshot(&state, &second.id, 3);
+        let new_path = dir.path().join(copy.2.unwrap());
+        assert_ne!(new_path, original);
+        assert_eq!(copy.1, old.1);
+        let mut db = state.db.lock().unwrap();
+        material_delete(&mut db, &first.id).unwrap();
+        assert!(!original.exists());
+        assert_eq!(bytes, std::fs::read(&new_path).unwrap());
+        let n:i64=db.query_row("SELECT count(*) FROM rs_page WHERE material_id=?1 AND recognition_text IS NULL AND local_text LIKE 'Local %'",[&second.id],|r|r.get(0)).unwrap();
+        assert_eq!(n, 3);
+        crate::materials::course_delete(&mut db, &target.id).unwrap();
+        assert!(!new_path.exists());
+    }
+
+    #[tokio::test]
+    async fn replaced_source_while_waiting_for_hash_lock_is_rejected() {
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("notes.pdf");
+        std::fs::write(&src, b"%PDF-A").unwrap();
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), mock.clone());
+        let key = format!("implicit:{}", compute_sha256_blocking(&src).unwrap());
+        let guard = acquire_import_lock(&state, &key).await.unwrap();
+        let owner = state.clone();
+        let path = src.to_string_lossy().into_owned();
+        let importing = tokio::spawn(async move {
+            import_material(&owner, path, None, None, |_| {}).await
+        });
+        // Wait until the import has committed to A's lock, then replace it with B.
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while state.import_locks.lock().unwrap()[&key].strong_count() < 2 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        std::fs::write(&src, b"%PDF-B").unwrap();
+        drop(guard);
+        let err = importing.await.unwrap().unwrap_err();
+        assert_eq!(err.code, "review_source_stale");
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 0);
+        assert!(course_list(&state.db.lock().unwrap(), true).unwrap().is_empty());
+    }
+
+    async fn replace_during_cache_lookup(hit: bool) {
+        use rusqlite::ffi;
+        use std::ffi::{CStr, c_char, c_void};
+
+        // A real SQLite read boundary makes the hash-to-copy race deterministic.
+        thread_local! {
+            static REPLACE: std::cell::Cell<Option<PathBuf>> = const { std::cell::Cell::new(None) };
+        }
+        unsafe extern "C" fn replace(
+            _: *mut c_void,
+            action: i32,
+            table: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+            _: *const c_char,
+        ) -> i32 {
+            if action == ffi::SQLITE_READ && !table.is_null()
+                // SAFETY: SQLite supplies a NUL-terminated name for the duration of this call.
+                && unsafe { CStr::from_ptr(table) }.to_bytes() == b"material_cache"
+                && let Some(path) = REPLACE.take()
+                && std::fs::write(path, b"%PDF-B").is_err()
+            {
+                return ffi::SQLITE_DENY;
+            }
+            ffi::SQLITE_OK
+        }
+
+        let dir = tempdir().unwrap();
+        let src = dir.path().join("notes.pdf");
+        std::fs::write(&src, b"%PDF-A").unwrap();
+        let path = src.to_string_lossy().into_owned();
+        let sha = compute_sha256_blocking(&src).unwrap();
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), mock.clone());
+        let root = dir.path().join("materials");
+        std::fs::create_dir_all(&root).unwrap();
+        if hit {
+            let cid = course_create(&state.db.lock().unwrap(), "First", None).unwrap().id;
+            import_material(&state, path.clone(), Some(cid), None, |_| {}).await.unwrap();
+        }
+        let files = || std::fs::read_dir(&root).unwrap()
+            .map(|f| f.unwrap().file_name()).collect::<HashSet<_>>();
+        let before = files();
+        {
+            let db = state.db.lock().unwrap();
+            assert_eq!(load_material_cache(&db, &sha).unwrap().is_some(), hit);
+            REPLACE.set(Some(src.clone()));
+            // SAFETY: The guard prevents concurrent use. No borrowed userdata
+            // escapes, and the one-shot callback only changes this test's input.
+            let rc = unsafe {
+                ffi::sqlite3_set_authorizer(db.handle(), Some(replace), std::ptr::null_mut())
+            };
+            assert_eq!(rc, ffi::SQLITE_OK);
+        }
+        let result = import_material(&state, path, None, None, |_| {}).await;
+        assert_eq!(std::fs::read(&src).unwrap(), b"%PDF-B");
+        assert_eq!(result.unwrap_err().code, "review_source_stale");
+        assert_eq!(files(), before);
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), usize::from(hit));
+        let db = state.db.lock().unwrap();
+        for table in ["course", "material", "material_cache", "rs_source", "rs_image"] {
+            let count: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(count, i64::from(hit), "{table}");
+        }
+        assert_eq!(load_material_cache(&db, &sha).unwrap().is_some(), hit);
+    }
+
+    #[tokio::test]
+    async fn replaced_source_after_hash_rejects_cache_hit() {
+        replace_during_cache_lookup(true).await;
+    }
+
+    #[tokio::test]
+    async fn replaced_source_after_hash_rejects_cache_miss() {
+        replace_during_cache_lookup(false).await;
+    }
+
+    #[tokio::test]
+    async fn lexical_only_import_keeps_search_and_pages_without_local_models_or_cached_vectors() {
+        let dir = tempdir().unwrap();
+        let pdf = dir.path().join("algebra.pdf");
+        std::fs::write(&pdf, b"%PDF-1.4 lexical index sample").unwrap();
+        let mut client = MockSidecar::new(false);
+        client.lexical_only = true;
+        let mock = Arc::new(client);
+        let state = make_test_state(dir.path(), Arc::clone(&mock) as Arc<dyn SidecarClient>);
+        let material = import_material(&state, pdf.to_string_lossy().into_owned(),
+            None, Some(false), |_| {}).await.unwrap();
+        assert_eq!(material.parse_status, ParseStatus::Ready);
+        assert_eq!(material.page_count, 3);
+        let hits = crate::rag::search::rag_search(&state, "eigenvectors".to_string(),
+            None, Some(material.id.clone()), None, Some(3)).await.unwrap();
+        assert!(hits.iter().any(|h| h.snippet.contains("eigenvectors")));
+        assert_eq!(mock.embed_calls.load(Ordering::SeqCst), 0);
+        let db = state.db.lock().unwrap();
+        let count = |sql: &str| db.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap();
+        assert_eq!(count("SELECT count(*) FROM chunk_vec"), 0);
+        assert_eq!(count("SELECT count(*) FROM material_cache"), 0);
+        assert_eq!(count("SELECT count(*) FROM rs_page"), 3);
     }
 
     #[tokio::test]
@@ -2889,6 +3259,44 @@ mod tests {
             })
         }
 
+        fn parse_with_pending_ocr(
+            &self,
+            params: ParseParams,
+            progress: Option<mpsc::UnboundedSender<SidecarProgress>>,
+        ) -> BoxFuture<'_, AppResult<crate::sidecar::ParseResponse>> {
+            Box::pin(async move {
+                let scanned = params.title_hint.as_deref() == Some("doc_with_img");
+                let staged = params.ocr_staging_dir.clone();
+                mock_manifest(params.images_out_dir.as_deref(),if scanned {5} else {1},0);
+                let mut doctree = self.parse(params, progress).await?;
+                let mut pending_ocr_pages = Vec::new();
+                if scanned {
+                    doctree.page_count = 5;
+                    doctree.sections[0].title = "Page 1".into();
+                    for page in 2..=5 {
+                        doctree.sections.push(DocSection {
+                            title: format!("Page {page}"),
+                            level: 1,
+                            page_start: page,
+                            page_end: page,
+                            children: vec![],
+                            blocks: vec![],
+                        });
+                    }
+                    pending_ocr_pages.push(crate::ocr::PendingOcrPage {
+                        page: 5,
+                        image_path: Path::new(&staged.unwrap()).join("missing.png").to_string_lossy().into_owned(),
+                        page_width_pt: 100.0,
+                        page_height_pt: 100.0,
+                        pix_width: 100,
+                        pix_height: 100,
+                        replace_native_garbled: false,
+                    });
+                }
+                Ok(crate::sidecar::ParseResponse { doctree, pending_ocr_pages })
+            })
+        }
+
         fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
             let fail = self.fail_embed;
             Box::pin(async move {
@@ -2917,7 +3325,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reimport_with_enable_vision_true_upgrades_skipped_duplicate_and_cache() {
+    async fn local_import_never_calls_provider() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3013,9 +3421,16 @@ mod tests {
         .await
         .unwrap();
         assert!(!mat1.vision_used);
-        assert_eq!(mat1.vision_skipped_reason.as_deref(), Some("disabled"));
+        assert!(server.received_requests().await.unwrap().is_empty());
+        assert!(mat1.warnings.iter().any(|w| w == "ocr_unavailable:5"));
+        {
+            let db=state.db_read().unwrap();
+            let status:String=db.query_row("SELECT p.state FROM rs_page p JOIN rs_page_image i USING(material_id,revision,page)
+                WHERE p.material_id=?1 AND p.page=5 AND p.local_text='' AND p.warnings_json LIKE '%ocr_unavailable%'",[&mat1.id],|r|r.get(0)).unwrap();
+            assert_eq!(status,"partial");
+        }
 
-        // 2. Re-import into same scope with enable_vision = true -> upgrades in-place
+        // 2. Re-import into same scope with enable_vision = true -> reuse existing local data
         let mat1_up = import_material(
             &state,
             pdf1.to_string_lossy().into_owned(),
@@ -3026,7 +3441,16 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(mat1_up.id, mat1.id);
-        assert!(mat1_up.vision_used);
+        assert!(!mat1_up.vision_used);
+        assert_eq!(mock.parse_calls.load(Ordering::SeqCst), 1);
+        for vision in [None, Some(false), Some(true)] {
+            let reparsed = reindex_material(&state, mat1.id.clone(), vision, |_| {}).await.unwrap();
+            assert!(!reparsed.vision_used);
+            let duplicate = import_material(&state, pdf1.to_string_lossy().into_owned(), None, vision, |_| {}).await.unwrap();
+            assert_eq!(duplicate.id, mat1.id);
+            assert_eq!(duplicate.updated_at, reparsed.updated_at);
+            assert!(server.received_requests().await.unwrap().is_empty());
+        }
         assert_eq!(mat1_up.vision_skipped_reason, None);
         {
             let conn = state.db.lock().unwrap();
@@ -3049,7 +3473,7 @@ mod tests {
         }
         let hits = rag_search(
             &state,
-            "Vision diagram insights".to_string(),
+            "Base lecture text".to_string(),
             None,
             Some(mat1.id.clone()),
             None,
@@ -3058,9 +3482,9 @@ mod tests {
         .await
         .unwrap();
         assert!(!hits.is_empty());
-        assert!(hits[0].snippet.contains("Vision diagram insights"));
+        assert!(hits[0].snippet.contains("Base lecture text"));
 
-        // 3. Import pdf2 into Course B with enable_vision = false, then Course C with enable_vision = true -> cache bypass + update
+        // 3. Import pdf2 into Course B with enable_vision = false, then Course C with enable_vision = true -> reuse the local cache
         let (c_b, c_c) = {
             let conn = state.db.lock().unwrap();
             (
@@ -3089,7 +3513,8 @@ mod tests {
         .await
         .unwrap();
         assert_ne!(mat_c.id, mat_b.id);
-        assert!(mat_c.vision_used);
+        assert!(!mat_c.vision_used);
+        assert!(server.received_requests().await.unwrap().is_empty());
         assert_eq!(mat_c.vision_skipped_reason, None);
 
         // 4. 0-image PDF with enable_vision = true still deduplicates on re-import
@@ -3232,6 +3657,7 @@ mod tests {
                     dest_file_path: &dest_tmp,
                     sha256: "sha-broken",
                     cache: CachedMaterialRecord {
+                        source: None,
                         kind: "pptx".to_string(),
                         page_count: 1,
                         lang: None,
@@ -3315,7 +3741,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reindex_and_vision_upgrade_preserve_kp_chunks_sections_artifacts_and_citations() {
+    async fn local_reindexes_preserve_kp_chunks_sections_artifacts_and_citations() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3562,19 +3988,12 @@ mod tests {
             (new_sec, new_chk)
         };
 
-        // 3. Re-import with enable_vision = true (needs_vision_upgrade path)
-        let upgraded = import_material(
-            &state,
-            pdf.to_string_lossy().into_owned(),
-            None,
-            Some(true),
-            |_| {},
-        )
-        .await
-        .unwrap();
+        // Legacy flags cannot trigger paid upgrades, even on explicit reindex.
+        let upgraded = reindex_material(&state, mat.id.clone(), Some(true), |_| {}).await.unwrap();
+        assert!(server.received_requests().await.unwrap().is_empty());
         assert_eq!(upgraded.id, mat.id);
         assert_eq!(upgraded.title, "During reindex");
-        assert!(upgraded.vision_used);
+        assert!(!upgraded.vision_used);
 
         {
             let conn = state.db.lock().unwrap();
@@ -3608,7 +4027,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn hydrate_from_cache_upgrade_preserves_kp_chunks_sections_and_citations() {
+    async fn reusing_local_duplicate_preserves_kp_chunks_sections_and_citations() {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -3739,7 +4158,7 @@ mod tests {
             (sec_id, chunk_id)
         };
 
-        // Import into C2 with vision=true -> populates material_cache with vision_used=true
+        // Import into C2 with vision=true -> reuse only the local parse
         let _m2 = import_material(
             &state,
             pdf.to_string_lossy().into_owned(),
@@ -3751,7 +4170,7 @@ mod tests {
         .unwrap();
         let parse_calls_before = mock.parse_calls.load(Ordering::SeqCst);
 
-        // Re-import into C1 with vision=true -> hits hydrate_from_cache on existing m1!
+        // Re-import into C1 with vision=true -> same id, manual title, sections and citations
         {
             let mut conn = state.db.lock().unwrap();
             material_rename(&mut conn, &m1.id, "My cached copy").unwrap();
@@ -3767,7 +4186,8 @@ mod tests {
         .unwrap();
         assert_eq!(m1_up.id, m1.id);
         assert_eq!(m1_up.title, "My cached copy");
-        assert!(m1_up.vision_used);
+        assert!(!m1_up.vision_used);
+        assert!(server.received_requests().await.unwrap().is_empty());
         assert_eq!(mock.parse_calls.load(Ordering::SeqCst), parse_calls_before);
 
         let conn = state.db.lock().unwrap();
@@ -3777,8 +4197,8 @@ mod tests {
         let new_chk: String = conn
             .query_row("SELECT id FROM chunk WHERE material_id = ?1 LIMIT 1", [&m1.id], |r| r.get(0))
             .unwrap();
-        assert_ne!(new_sec, old_sec_id);
-        assert_ne!(new_chk, old_chunk_id);
+        assert_eq!(new_sec, old_sec_id);
+        assert_eq!(new_chk, old_chunk_id);
 
         let kp_chk: String = conn
             .query_row("SELECT chunk_id FROM knowledge_point_chunk WHERE kp_id = 'kp-ch'", [], |r| r.get(0))

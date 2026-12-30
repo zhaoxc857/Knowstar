@@ -293,4 +293,4 @@ pub(crate) async fn disconnect(state: &AppState, id: &str, forget: bool) -> AppR
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

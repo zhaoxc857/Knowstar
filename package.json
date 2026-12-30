@@ -5,7 +5,10 @@
   "packageManager": "pnpm@11.16.0",
   "scripts": {
     "dev": "pnpm --filter @knowstar/desktop tauri dev",
-    "build": "uv --directory sidecar run python build.py --stage-tauri && pnpm --filter @knowstar/desktop tauri build",
+    "build": "uv --directory sidecar run --frozen python build.py --reuse && pnpm --filter @knowstar/desktop tauri build --config src-tauri/tauri.full.conf.json",
+    "build:lite": "uv --directory sidecar run --frozen python build.py --reuse && pnpm --filter @knowstar/desktop tauri build --config src-tauri/tauri.release.conf.json",
+    "build:full": "uv run python scripts/fetch-export-bins.py --verify-sha256 && uv --directory sidecar run --frozen python scripts/download_models.py --only bge-m3 --models-dir models && pnpm run build --config src-tauri/tauri.models.conf.json",
+    "build:windows": "uv run python scripts/build_windows.py",
     "lint": "pnpm -r lint",
     "typecheck": "pnpm -r typecheck",
     "test": "pnpm -r test",

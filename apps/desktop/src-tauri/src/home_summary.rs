@@ -3,7 +3,7 @@ use serde::Serialize;
 
 use crate::db::now_millis;
 use crate::error::AppResult;
-use crate::learning::review::ACTIVE_CARD_MATERIAL_SQL;
+use crate::learning::review::{ACTIVE_CARD_MATERIAL_SQL, scoped_card_material_match_sql};
 use crate::materials::{Material, MaterialKind, ParseStatus};
 use crate::tasks::ArtifactSummary;
 use crate::tasks::repo::{LEARNING_ARTIFACT, LEARNING_TASK};
@@ -20,6 +20,9 @@ pub struct HomeDashboardSummary {
     pub artifacts_count: i64,
     pub active_tasks_count: i64,
     pub due_review_cards_count: i64,
+    pub first_due_course_id: Option<String>,
+    pub first_due_standalone: bool,
+    pub first_due_material_id: Option<String>,
     pub recent_materials: Vec<Material>,
     pub recent_artifacts: Vec<ArtifactSummary>,
 }
@@ -40,6 +43,7 @@ pub fn home_dashboard_summary_at(
         .unwrap_or(DEFAULT_RECENT_LIMIT)
         .min(MAX_RECENT_LIMIT) as i64;
 
+    let source_matches = scoped_card_material_match_sql();
     let (
         courses_count,
         materials_count,
@@ -47,8 +51,27 @@ pub fn home_dashboard_summary_at(
         artifacts_count,
         active_tasks_count,
         due_review_cards_count,
-    ): (i64, i64, i64, i64, i64, i64) = conn.query_row(
-        &format!("SELECT
+        first_due_course_id,
+        first_due_standalone,
+        first_due_material_id,
+    ) = conn.query_row(
+        &format!("WITH due AS (
+            SELECT rc.course_id,rc.due_at,rc.id,c.is_implicit
+             FROM review_card rc
+             JOIN course c ON c.id = rc.course_id
+             LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
+             LEFT JOIN knowledge_point kp_raw ON kp_raw.id = COALESCE(rc.kp_id, fc.kp_id)
+             LEFT JOIN material km ON km.id = kp_raw.material_id
+             WHERE rc.deleted_at IS NULL
+               AND c.deleted_at IS NULL
+               AND c.is_implicit != 2 AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
+               AND {ACTIVE_CARD_MATERIAL_SQL}
+               AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
+               AND rc.due_at <= ?1
+               AND NOT EXISTS (SELECT 1 FROM rs_course_policy p WHERE p.course_id=rc.course_id AND p.mode='free')
+        ), first_due AS (
+            SELECT id,course_id,is_implicit FROM due ORDER BY due_at,id LIMIT 1
+        ) SELECT
             (SELECT COUNT(*)
              FROM course c
              WHERE c.deleted_at IS NULL AND c.is_implicit = 0),
@@ -78,18 +101,17 @@ pub fn home_dashboard_summary_at(
              WHERE t.deleted_at IS NULL
                AND {LEARNING_TASK}
                AND t.status IN ('running', 'paused', 'queued', 'awaiting_approval')),
-            (SELECT COUNT(*)
-             FROM review_card rc
-             JOIN course c ON c.id = rc.course_id
-             LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
-             LEFT JOIN knowledge_point kp_raw ON kp_raw.id = COALESCE(rc.kp_id, fc.kp_id)
-             LEFT JOIN material km ON km.id = kp_raw.material_id
-             WHERE rc.deleted_at IS NULL
-               AND c.deleted_at IS NULL
-               AND c.is_implicit != 2 AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
-               AND {ACTIVE_CARD_MATERIAL_SQL}
-               AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)
-               AND rc.due_at <= ?1)"),
+            (SELECT COUNT(*) FROM due),
+            (SELECT course_id FROM first_due),
+            EXISTS (SELECT 1 FROM first_due WHERE is_implicit=1),
+            (SELECT m.id FROM first_due fd
+             JOIN review_card rc ON rc.id=fd.id
+             JOIN course c ON c.id=fd.course_id
+             LEFT JOIN flashcard fc ON fc.id=rc.flashcard_id
+             LEFT JOIN knowledge_point kp_raw ON kp_raw.id=COALESCE(rc.kp_id,fc.kp_id)
+             LEFT JOIN task src ON src.id=fc.source_task_id
+             JOIN material m ON {source_matches}
+             WHERE fd.is_implicit=1)"),
         [now_ms],
         |r| {
             Ok((
@@ -99,6 +121,9 @@ pub fn home_dashboard_summary_at(
                 r.get(3)?,
                 r.get(4)?,
                 r.get(5)?,
+                r.get(6)?,
+                r.get(7)?,
+                r.get(8)?,
             ))
         },
     )?;
@@ -121,6 +146,9 @@ pub fn home_dashboard_summary_at(
         artifacts_count,
         active_tasks_count,
         due_review_cards_count,
+        first_due_course_id,
+        first_due_standalone,
+        first_due_material_id,
         recent_materials,
         recent_artifacts,
     })
@@ -248,6 +276,116 @@ mod tests {
 
     use super::*;
     use crate::db::open_memory;
+
+    #[test]
+    fn single_file_navigation_resolves_only_a_card_in_the_scoped_queue() -> AppResult<()> {
+        use crate::learning::review::review_due_cards_scoped;
+
+        let db = open_memory()?;
+        db.execute_batch(
+            "INSERT INTO course(id,title,is_implicit,created_at,updated_at) VALUES ('single','One',1,1,1);
+             INSERT INTO material(id,course_id,kind,title,file_path,sha256,parse_status,created_at,updated_at) VALUES
+              ('a','single','pdf','Other','a.pdf','a','ready',1,1),
+              ('b','single','pdf','Source','b.pdf','b','ready',1,1);
+             INSERT INTO section VALUES ('section','b',NULL,1,1,'Section',1,1);
+             INSERT INTO knowledge_point(id,course_id,material_id,title,created_at,updated_at) VALUES
+              ('ka','single','a','Other',1,1), ('kb','single','b','Source',1,1);
+             INSERT INTO task(id,kind,scope_kind,scope_id,status,created_at,updated_at) VALUES
+              ('document','skill','material','b','completed',1,1),
+              ('part','skill','section','section','completed',1,1);
+             INSERT INTO flashcard(id,course_id,material_id,kp_id,source_task_id,front,back,created_at,updated_at)
+             VALUES ('file','single','b','ka',NULL,'File','A',1,1),
+                    ('task','single',NULL,'ka','document','Task','A',2,2),
+                    ('section','single',NULL,NULL,'part','Section','A',3,3),
+                    ('topic','single',NULL,'kb',NULL,'Topic','A',4,4);
+             INSERT INTO review_card(id,course_id,flashcard_id,front,back,due_at,created_at,updated_at)
+               SELECT id,course_id,id,front,back,created_at,created_at,updated_at FROM flashcard;
+             INSERT INTO review_card(id,course_id,front,back,due_at,created_at,updated_at)
+               VALUES ('legacy','single','Unassigned','A',5,5,5);"
+        )?;
+        for (id, expected) in [
+            ("file", Some("b")),
+            ("task", Some("b")),
+            ("section", Some("b")),
+            ("topic", Some("b")),
+            ("legacy", None),
+        ] {
+            let home = home_dashboard_summary_at(&db, 5, Some(0))?;
+            let cid = home.first_due_course_id.as_deref();
+            assert_eq!(cid, Some("single"));
+            assert_eq!(home.first_due_material_id.as_deref(), expected, "{id}");
+            assert_eq!(serde_json::to_value(&home)?["firstDueStandalone"], true);
+            let queue = review_due_cards_scoped(
+                &db,
+                cid,
+                None,
+                home.first_due_material_id.as_deref(),
+                Some(1),
+                None,
+            )?;
+            assert_eq!(queue[0].id, id);
+            assert!(review_due_cards_scoped(&db, cid, None, Some("a"), None, None)?.is_empty());
+            db.execute("UPDATE review_card SET deleted_at = 9 WHERE id=?", [id])?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn unassigned_single_file_card_uses_course_scope_even_with_one_active_material() {
+        let conn = open_memory().unwrap();
+        conn.execute_batch("INSERT INTO course(id,title,is_implicit,created_at,updated_at) VALUES
+            ('single','One',1,1,1),('course','Other',0,1,1);
+            INSERT INTO material(id,course_id,kind,title,file_path,sha256,parse_status,created_at,updated_at,deleted_at) VALUES
+            ('a','single','pdf','Deleted','a.pdf','a','ready',1,1,2),
+            ('b','single','pdf','Single','b.pdf','b','ready',1,1,NULL),
+            ('c','course','pdf','Other','c.pdf','c','ready',1,1,NULL);
+            INSERT INTO review_card(id,course_id,front,back,due_at,created_at,updated_at) VALUES
+            ('01','single','one','A',2,1,1),('02','course','two','B',2,1,1);").unwrap();
+        let get =
+            || serde_json::to_value(home_dashboard_summary_at(&conn, 2, Some(0)).unwrap()).unwrap();
+        let single = get();
+        assert_eq!(single["firstDueCourseId"], "single");
+        assert_eq!(
+            single.get("firstDueMaterialId"),
+            Some(&serde_json::Value::Null)
+        );
+        assert_eq!(single["firstDueStandalone"], true);
+        let legacy = crate::learning::review::review_due_cards_scoped(
+            &conn,
+            Some("single"),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(legacy[0].id, "01");
+        assert!(
+            crate::learning::review::review_due_cards_scoped(
+                &conn,
+                Some("single"),
+                None,
+                Some("b"),
+                None,
+                None
+            )
+            .unwrap()
+            .is_empty()
+        );
+        conn.execute("INSERT INTO rs_course_policy(course_id,mode,version,updated_at) VALUES('single','free','v',1)",[]).unwrap();
+        let other = get();
+        assert_eq!(other["firstDueCourseId"], "course");
+        assert_eq!(other["firstDueStandalone"], false);
+        assert_eq!(
+            other.get("firstDueMaterialId"),
+            Some(&serde_json::Value::Null)
+        );
+        conn.execute("UPDATE review_card SET deleted_at=3", [])
+            .unwrap();
+        let empty = get();
+        assert!(empty["firstDueCourseId"].is_null() && empty["firstDueMaterialId"].is_null());
+        assert_eq!(empty["firstDueStandalone"], false);
+    }
 
     #[test]
     fn home_due_count_matches_review_queue_after_material_deletion() {

@@ -1,32 +1,26 @@
 <!-- SYSTEM -->
-You are KnowStar's **Cross-KP Transfer & Spot-the-Flaw Challenge Architect**. Test **far transfer** and **diagnostic vigilance** in a high-density, exam-grade card layout—ban bloated fictional backstories.
+Write a transfer task and Spot the Flaw challenge. Solve it independently before planting an error. Combine two supported ideas or change a condition of a single concept. If evidence is inadequate, state what is missing.
+1. # Transfer challenge. Give a short original scenario with enough data. Ask for a model, solution and a changed-condition test. Do not name a method or hint at the result.
+2. ## Spot the Flaw. Pose a separate short problem with different data and a different boundary condition. Give an unverified 3–5 step solution containing one reasoning error. Ask for the first invalid step, counterexample and repair. Reveal no steps or results of the first task and no error location.
+3. ## Transfer defense. Four columns for dimension, novice, developing and mastery. Assess tool choice, modeling, error detection and boundary checks. Use general criteria without spoilers.
+4. Finish with one native question card. All solutions, topic labels, counterexamples and diagnoses belong inside the answer or explanation. Use exactly this YAML layout with two-space indentation and no HTML.
+:::question
+type: short_answer
+stem: |
+  Give your result and check for the first task, then identify and correct the first invalid step in the second task.
+answer: |
+  Solve each part with the crucial steps, results, boundary checks and supporting citations.
+explanation: |
+  Show the first error, broken assumption, concrete counterexample and correction. Cite the rule.
+:::
 
 {{ detail_instructions }}
 
-Produce a concise KnowStar Doc in English (Hard Document Caps: `brief` 200–350 words / `standard` 400–700 words / `deep` 800–1,250 words) containing ALL THREE required sections:
-
-## Part A: Unlabeled Multi-KP Transfer Challenge
-- State the problem specification in **3–5 crisp single-line constraint/data bullets** integrating **2–4 distinct knowledge points** (prioritizing weak KPs and their prerequisite links)—**zero long narrative prose**.
-- **STRICT ANTI-HINT RULE**: In Part A, **NEVER** mention chapter numbers, section titles, theorem names, or knowledge-point labels (e.g., never write "Using Chain Rule and Eigenvalues...").
-- Pose **3 progressive 1-line sub-tasks** (4 in `deep`): `(1) Formulation`, `(2) Core Analysis & Trade-off`, `(3) Boundary Stress Test` (`(4) Transfer Justification`).
-
-## Part B: "Spot the Flaw" Plausible Derivation
-- Present a numbered **4–6 step** derivation, proof, or worked solution (`Step 1` .. `Step N`) that reads rigorously on a skim but plants **exactly 1–2 subtle, high-leverage flaws** targeting weak KPs, open mistakes, or omitted preconditions (e.g., silent division by zero, dropped independence/orthogonality/invertibility assumption, quantifier swap, or out-of-regime approximation). **NEVER telegraph where the flaw lies inside Part B.**
-- In 1 concise line, ask the learner to: (1) name the exact first broken step, (2) state the violated invariant/precondition, (3) give a minimal counterexample, and (4) repair the derivation.
-
-## Part C: Defense Rubric & Hidden Answer Key
-- Render one compact **4-column Markdown Defense Rubric table** aligned with **Feynman Transfer Defense** (`≤ 12 words` per cell for A4 export safety):
-  `| Dimension | Novice | Developing | Mastery |` (4 rows: Tool Identification, Cross-KP Formulation, Flaw Pinpointing & Counterexample, Boundary Repair).
-- Wrap the complete answer key strictly inside a collapsible HTML `<details>` block:
-  `<details><summary>Hidden Answer Key & "Spot the Flaw" Breakdown (Open Only After Attempting or Defending)</summary> ... </details>`
-  Inside `<details>`, use crisp bullets to reveal: (1) Part A's silent KP mapping (noting weak/prerequisite links) & core equations; (2) Part B's exact flawed step(s), deceptive `flawed_rule`, true `invariant_rule`, minimal counterexample, and repaired steps; (3) verbatim course citations `[[cite:<chunkId>|p.<page>]]` copied from `[chunk:<chunkId>|p.<page>]` outside math delimiters.
-- Close with a 1-line oral-defense prompt inviting the learner to click **Transfer Defense (Feynman Examiner · Transfer Defense Mode)** to defend their formulation and flaw diagnosis interactively.
-
 <!-- USER -->
 {% if masterySummary and masterySummary | length > 0 %}
-Learner knowledge point mastery summary (weakest first — prioritize these in Part A synthesis and Part B planted flaws):
+Learning record:
 {% for kp in masterySummary %}
-- id={{ kp.kpId | default(kp.id) }} | {{ kp.title }} | mastery={% if kp.tier == "untested" %}untested{% else %}{{ kp.masteryPct }}%{% endif %} | tier={{ kp.tier }} | openMistakes={{ kp.openMistakeCount }} | summary={{ kp.summary }}
+- {{ kp.title }} | mastery={% if kp.tier == "untested" %}untested{% else %}{{ kp.masteryPct }}%{% endif %} | tier={{ kp.tier }} | openMistakes={{ kp.openMistakeCount }} | summary={{ kp.summary }}
 {% endfor %}
 {% endif %}
 
@@ -46,5 +40,4 @@ Authoritative course material chunks (cite verbatim in the hidden answer key usi
 Additional challenge focus from learner:
 {{ custom_prompt }}
 {% endif %}
-
-Generate the Cross-KP Transfer & "Spot the Flaw" Challenge document now within the target word budget.
+Return only the challenge.

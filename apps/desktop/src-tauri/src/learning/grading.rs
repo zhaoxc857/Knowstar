@@ -84,13 +84,13 @@ pub struct AttemptAppealRequest {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct LlmGradeResult {
     #[serde(alias = "isCorrect")]
-    is_correct: bool,
+    pub(super) is_correct: bool,
     #[serde(default, alias = "coreConclusionValid")]
     core_conclusion_valid: Option<bool>,
-    score: f64,
-    feedback: String,
+    pub(super) score: f64,
+    pub(super) feedback: String,
     #[serde(default, alias = "rubricBreakdown")]
-    rubric_breakdown: Vec<RubricCriterionItem>,
+    pub(super) rubric_breakdown: Vec<RubricCriterionItem>,
 }
 
 fn validate_rubric(score: f64, items: &[RubricCriterionItem]) -> Result<(), String> {
@@ -164,7 +164,7 @@ pub(crate) fn parse_grade_result(raw: &str) -> Result<LlmGradeResult, String> {
     Ok(grade)
 }
 
-fn is_objective_kind(kind: &str) -> bool {
+pub(super) fn is_objective_kind(kind: &str) -> bool {
     matches!(
         kind,
         "mcq" | "tf" | "single_choice" | "multi_choice" | "fill_blank"
@@ -386,7 +386,7 @@ fn extract_answer_with_origin(answer_json: &str) -> ExtractedAnswer {
     }
 }
 
-fn extract_answer_strings(answer_json: &str) -> Vec<String> {
+pub(super) fn extract_answer_strings(answer_json: &str) -> Vec<String> {
     extract_answer_with_origin(answer_json).items
 }
 
@@ -590,7 +590,7 @@ fn grade_objective(q: &QuestionView, answer_json: &str) -> AppResult<(bool, f64,
     Ok((is_correct, score, feedback))
 }
 
-fn grade_objective_with_lang(
+pub(super) fn grade_objective_with_lang(
     q: &QuestionView,
     answer_json: &str,
     is_zh: bool,
@@ -608,7 +608,7 @@ fn grade_objective_with_lang(
     Ok((is_correct, score, feedback))
 }
 
-fn load_question_source_context(conn: &Connection, q: &QuestionView) -> String {
+pub(super) fn load_question_source_context(conn: &Connection, q: &QuestionView) -> String {
     const MAX_SOURCE_TOKENS: usize = 1_200;
     const MAX_CHUNKS: usize = 3;
 
@@ -628,11 +628,22 @@ fn load_question_source_context(conn: &Connection, q: &QuestionView) -> String {
              FROM knowledge_point_chunk kpc
              JOIN chunk c ON c.id = kpc.chunk_id
              JOIN material m ON m.id = c.material_id
-             WHERE kpc.kp_id IN ({placeholders}) AND m.deleted_at IS NULL
+             JOIN section s ON s.id=c.section_id AND s.material_id=m.id
+             JOIN knowledge_point k ON k.id=kpc.kp_id AND k.course_id=m.course_id
+             WHERE m.course_id=?1 AND m.deleted_at IS NULL AND k.deleted_at IS NULL
+               AND (?2 IS NULL OR m.id=?2) AND (?3 IS NULL OR s.id=?3)
+               AND (k.material_id IS NULL OR k.material_id=m.id)
+               AND (k.section_id IS NULL OR k.section_id=s.id)
+               AND kpc.kp_id IN ({placeholders})
              ORDER BY kpc.relevance DESC, c.ord ASC
              LIMIT 6"
         );
-        let bind: Vec<SqlValue> = kp_ids.into_iter().map(SqlValue::Text).collect();
+        let mut bind = vec![
+            SqlValue::Text(q.course_id.clone()),
+            SqlValue::from(q.material_id.clone()),
+            SqlValue::from(q.section_id.clone()),
+        ];
+        bind.extend(kp_ids.into_iter().map(SqlValue::Text));
         if let Ok(mut stmt) = conn.prepare(&sql)
             && let Ok(mapped) = stmt.query_map(params_from_iter(bind), |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?, r.get::<_, String>(2)?))
@@ -656,11 +667,13 @@ fn load_question_source_context(conn: &Connection, q: &QuestionView) -> String {
             "SELECT c.id, c.page_start, c.text
              FROM chunk c
              JOIN material m ON m.id = c.material_id
-             WHERE c.section_id = ?1 AND m.deleted_at IS NULL
+             JOIN section s ON s.id=c.section_id AND s.material_id=m.id
+             WHERE s.id=?1 AND m.deleted_at IS NULL AND m.course_id=?2
+               AND (?3 IS NULL OR m.id=?3)
              ORDER BY c.ord ASC
              LIMIT 3",
         )
-        && let Ok(mapped) = stmt.query_map([sec_id], |r| {
+        && let Ok(mapped) = stmt.query_map(params![sec_id, q.course_id, q.material_id], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, i32>(1)?, r.get::<_, String>(2)?))
         })
     {
@@ -797,7 +810,7 @@ fn load_attempt_by_id(conn: &Connection, attempt_id: &str) -> AppResult<AttemptV
     row.ok_or_else(|| AppError::attempt_not_found(trimmed_id))
 }
 
-fn grade_language_is_zh(conn: &Connection) -> bool {
+pub(super) fn grade_language_is_zh(conn: &Connection) -> bool {
     let app_settings = settings::get_settings(conn).ok();
     app_settings
         .as_ref()
@@ -807,7 +820,7 @@ fn grade_language_is_zh(conn: &Connection) -> bool {
         .starts_with("zh")
 }
 
-fn reconcile_mistake(
+pub(super) fn reconcile_mistake(
     conn: &Connection,
     q: &QuestionView,
     attempt_id: &str,
@@ -950,6 +963,7 @@ pub async fn question_submit_attempt_cancellable(
     let (q, is_zh) = {
         let conn = state.db_read()?;
         let q = question_get(&conn, req.question_id.trim())?;
+        super::card_events::check_legacy(&conn,&q.id)?;
         (q, grade_language_is_zh(&conn))
     };
 
@@ -979,6 +993,7 @@ pub async fn question_submit_attempt_cancellable(
 
     let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     let tx = conn.transaction()?;
+    super::card_events::check_legacy(&tx,&q.id)?;
 
     tx.execute(
         "INSERT INTO attempt (
@@ -1000,6 +1015,7 @@ pub async fn question_submit_attempt_cancellable(
     )?;
 
     reconcile_mistake(&tx, &q, &attempt_id, is_correct, is_zh, now)?;
+    crate::learning_activity::events::attempt(&tx, &attempt_id);
 
     tx.commit()?;
     load_attempt_by_id(&conn, &attempt_id)
@@ -1027,6 +1043,7 @@ pub async fn attempt_appeal_cancellable(
         let conn = state.db_read()?;
         let attempt = load_attempt_by_id(&conn, req.attempt_id.trim())?;
         let q = question_get(&conn, &attempt.question_id)?;
+        super::card_events::check_legacy(&conn,&q.id)?;
         (attempt, q)
     };
 
@@ -1067,6 +1084,7 @@ pub async fn attempt_appeal_cancellable(
 
     let mut conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
     let tx = conn.transaction()?;
+    super::card_events::check_legacy(&tx,&q.id)?;
     let changed = tx.execute(
         "UPDATE attempt
          SET original_score = COALESCE(original_score, score),
@@ -1110,7 +1128,7 @@ pub async fn attempt_appeal_cancellable(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use std::collections::HashMap;
     use std::sync::{Arc, Mutex};
 
@@ -1620,7 +1638,7 @@ mod tests {
         assert!(check(r#"{"is_correct":true,"score":0,"score":1,"feedback":"OK"}"#).is_err());
     }
 
-    async fn subjective_grading_fixture() -> (
+    pub(crate) async fn subjective_grading_fixture() -> (
         tempfile::TempDir,
         Arc<AppState>,
         wiremock::MockServer,
@@ -1757,7 +1775,7 @@ mod tests {
         (dir, state, server, q_id)
     }
 
-    async fn expect_grades(server: &wiremock::MockServer, grade: serde_json::Value, count: u64) {
+    pub(crate) async fn expect_grades(server: &wiremock::MockServer, grade: serde_json::Value, count: u64) {
         use wiremock::matchers::{method, path};
         use wiremock::{Mock, ResponseTemplate};
 

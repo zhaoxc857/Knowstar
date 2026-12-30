@@ -1,10 +1,14 @@
+import reviewArtifact from "@/lib/review-fixtures/artifact.json";
+import { decodeReviewMeta, decodeGuideCards } from "@/lib/reviewIpc";
+import cards from "@/lib/review-fixtures/cards.json";
+import { renderWithProviders } from "@/test/testUtils";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
 import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { useErrorText } from "@/lib/errors";
-import type { ResolvedChunk } from "@/lib/ipc";
-import { DocRenderer, isAllowedDocImageSrc } from "./DocRenderer";
+import { api, type ResolvedChunk } from "@/lib/ipc";
+import { DocExcerpt, DocRenderer, isAllowedDocImageSrc } from "./DocRenderer";
 import {
   extractDocCitationIds,
   normalizeKnowStarMarkdown,
@@ -53,6 +57,254 @@ describe("DocRenderer", () => {
     await act(async () => {
       await i18n.changeLanguage("zh-CN");
     });
+  });
+
+  it("displays PowerPoint bookmark letters in outlines and saved page excerpts without rewriting the selection", () => {
+    const source = "幻灯片 41: 5.6.2 CMOS主从加粗斜体 大写 D触发器";
+    const first = render(<DocExcerpt text={source} />);
+    expect(first.container.querySelector(".katex")).toBeTruthy();
+    expect(first.container.textContent).not.toContain("加粗斜体");
+    expect(first.container.querySelector("annotation")?.textContent).toBe("\\boldsymbol{D}");
+    const saved = render(<DocExcerpt text={"第 6 页 · 幻灯片 7：主从加粗斜体 大写 J 加粗斜体 大写 K 触发器\n选择了加粗斜体 大写 X"} />);
+    expect(saved.container.querySelector("annotation")?.textContent).toBe("\\boldsymbol{JK}");
+    expect(saved.container).toHaveTextContent("选择了加粗斜体 大写 X");
+    const plain = render(<DocExcerpt text={"设置加粗斜体 大写 A 和大写 B"} />);
+    expect(plain.container).toHaveTextContent("设置加粗斜体 大写 A 和大写 B");
+    const code = render(<DocExcerpt text={"幻灯片 5: `加粗斜体 大写 H` 与加粗斜体 大写 HDL"} />);
+    expect(code.container).toHaveTextContent("加粗斜体 大写 H");
+    expect(code.container).toHaveTextContent("加粗斜体 大写 HDL");
+  });
+
+  it("retains both the prime and the vertical scripts of a primed source signal", () => {
+    const value = "本拍 Q′_3、下拍 Q'_{3}^{n+1}，以及 x_i^2。";
+    for (const ui of [<DocExcerpt text={value} />, <DocRenderer content={value} autoResolveCitations={false} />]) {
+      const { container } = render(ui);
+      expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
+      expect(container.querySelectorAll("msubsup")).toHaveLength(3);
+      expect(container.querySelectorAll("msubsup")[0].textContent).toContain("′");
+      expect(container.querySelectorAll("msubsup")[1].textContent).toContain("′");
+    }
+    const formula = render(<DocExcerpt text={"$Q'_3^{n+1}$、$Q′_{i}^{k+1}$ 和 $Q'_3$。"} />);
+    expect(formula.container.querySelector(".katex-error")).toBeNull();
+    expect(formula.container.querySelectorAll("msubsup")).toHaveLength(3);
+    expect([...formula.container.querySelectorAll("msubsup")].every(m => m.firstElementChild?.textContent?.startsWith("Q"))).toBe(true);
+    const repeated = "导数 x''_i^2、β″_i^2 和 y‴_{j}^{k+1}，代码 `x''_1^2`。";
+    for (const ui of [<DocExcerpt text={repeated} />, <DocRenderer content={repeated} autoResolveCitations={false} />]) {
+      const { container } = render(ui);
+      expect(container.querySelector(".katex-error")).toBeNull();
+      const bases = Array.from(container.querySelectorAll("msubsup"), m => m.firstElementChild?.textContent);
+      expect(bases).toEqual(["x′′", "β′′", "y′′′"]);
+      expect(container.querySelector("code")).toHaveTextContent("x''_1^2");
+    }
+    const clean = "$Q'_3$、$Q'_4$ 和 `Q'_3 Q'_4`，[原文](https://book.test/Q'_3)";
+    expect(normalizeKnowStarMarkdown(clean)).toBe(clean);
+  });
+
+  it("typesets course subscripts, powers, stacked bars and fractions in prose and snippets", () => {
+    const md = String.raw`引脚 Q_A、V_CC 与 I_{OH\max}，量 x_i^2 和 a^{n+1}，\overline{\overline{A}+B}、\frac{I_A}{I_B}、\mu。`;
+    const { container } = render(<DocRenderer content={md} autoResolveCitations={false} />);
+    expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
+    expect(container.querySelectorAll("msub")).toHaveLength(5);
+    expect(container.querySelectorAll("msub")[1].lastElementChild?.textContent).toBe("CC");
+    expect(container.querySelector("msubsup")).not.toBeNull();
+    expect(container.querySelector("msup")).not.toBeNull();
+    expect(container.querySelectorAll("mover")).toHaveLength(2);
+    expect(container.querySelector("mfrac")).not.toBeNull();
+    expect(container.querySelectorAll(".katex")).toHaveLength(8);
+    const snippet = render(<DocExcerpt text="N_{OH}、x² 和 xₙ，10<sup>−3</sup> s，H<sub>2</sub>O" />);
+    expect(snippet.container.querySelector("msub")).not.toBeNull();
+    expect(snippet.container.querySelector("msup")).not.toBeNull();
+    expect(snippet.container.querySelector("sup")).toHaveTextContent("−3");
+    expect(snippet.container.querySelector("sub")).toHaveTextContent("2");
+  });
+
+  it("formats literal OCR line breaks and underlines without attributes or raw HTML execution", () => {
+    const text = "AC<br>BD<br/>CE<br />DF，<u>下降沿</u>，Q<sub>12</sub>，<u onclick='x'>原文</u>";
+    for (const ui of [<DocExcerpt text={text} />, <DocRenderer content={text} autoResolveCitations={false} />]) {
+      const { container } = render(ui);
+      expect(container.querySelectorAll("br")).toHaveLength(3);
+      expect(container.querySelectorAll("u")).toHaveLength(1);
+      expect(container.querySelector("u")).toHaveTextContent("下降沿");
+      expect(container.querySelector("sub")).toHaveTextContent("12");
+      expect(container.querySelector("[onclick]")).toBeNull();
+    }
+    const preview = render(<DocExcerpt text="AE<br>DF" />);
+    expect(preview.container.querySelector("br")).not.toBeNull();
+    const code = render(<DocRenderer content={"`a<br>b`"} autoResolveCitations={false} />);
+    expect(code.container.querySelector("code")).toHaveTextContent("a<br>b");
+    expect(code.container.querySelector("br")).toBeNull();
+  });
+
+  it("keeps digit groups colored without tinting the radix subscript or operators", () => {
+    const text = String.raw`$(\color{red}{5}\color{blue}{3})_{10}=53$`;
+    for (const ui of [<DocExcerpt text={text} />, <DocRenderer content={text} autoResolveCitations={false} />]) {
+      const { container } = render(ui);
+      expect(container.querySelector(".katex-error")).toBeNull();
+      const colors = [...container.querySelectorAll("mstyle[mathcolor]")];
+      expect(colors.map((c) => [c.getAttribute("mathcolor"), c.textContent])).toEqual([["red", "5"], ["blue", "3"]]);
+      expect(container.querySelector("msub mn")?.textContent).toBe("10");
+    }
+  });
+
+  it("shows quotient and remainder columns from LaTeX arrays in both notes and excerpts", () => {
+    const text = String.raw`$$
+\begin{array}{r|r@{\quad}r}
+2&155&\\ \cline{2-2}
+2&77&1\\ \cline{2-2}
+2&38&1\\ \cline{2-2}
+\end{array}
+$$`;
+    for (const ui of [<DocExcerpt text={text} />, <DocRenderer content={text} autoResolveCitations={false} />]) {
+      const { container } = render(ui);
+      expect(container.querySelector(".katex-error")).toBeNull();
+      const values = [...container.querySelectorAll("mtable mtr")].map((tr) =>
+        [...tr.querySelectorAll("mtd")].map((td) => td.textContent),
+      );
+      expect(values).toEqual([["2", "155", ""], ["2", "77", "1"], ["2", "38", "1"]]);
+    }
+    const literal = render(<DocRenderer content={"~~~latex\n" + text + "\n~~~"} autoResolveCitations={false} />);
+    expect(literal.container.querySelector("pre")?.textContent).toContain(String.raw`\cline{2-2}`);
+    expect(literal.container.querySelector("pre")?.textContent).toContain(String.raw`@{\quad}`);
+  });
+
+  it("groups min and max labels in bare electrical ratings and keeps the clock direction bar", () => {
+    const sample = String.raw`I_OHmax＝−0.5 mA，I_OLmax＝4 mA，I_ILmax，I_IHmin，U/\overline{D}=1，Q₁。`;
+    const { container } = render(<DocExcerpt text={sample} />);
+    expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
+    const scripts = [...container.querySelectorAll("msub")].map((m) => m.lastElementChild?.textContent);
+    expect(scripts).toEqual(["OHmax", "OLmax", "ILmax", "IHmin", "1"]);
+    expect(container.querySelector("mover")).toHaveTextContent("D");
+    expect(container.querySelectorAll(".katex")).toHaveLength(6);
+    const reserved = render(<DocExcerpt text="file_I_OHmax.txt X_INTmaximum Q_ABCmax.pdf name/I_OHmax" />);
+    expect(reserved.container.querySelector(".katex")).toBeNull();
+  });
+
+  it("keeps adjoining overbars, grouped logic products, port labels and unsigned ratios intact", () => {
+    const source = String.raw`F=A\overline{B}+\overline{A}B，\overline{\overline{D}}Q^{n}，P_{3}P_{4}，CLK_{A}，FF_{i}，cp_{1}，170m^{2}，1I_{DM}，nI_{ILmax}，\lvert\frac{I_{OHmax}}{I_{IHmax}}\rvert=\frac{400μA}{20μA}=20，13V_{REF}/15，\frac{R}{2}d，\overline{ST(I_{0}+I_{1})}，A\overline{B}\overline{C}`;
+    for (const ui of [<DocExcerpt text={source} />, <DocRenderer content={source} autoResolveCitations={false} />]) {
+      const { container } = render(ui);
+      expect(container.querySelectorAll("mfrac")).toHaveLength(3);
+      expect(container.querySelectorAll("mover")).toHaveLength(7);
+      expect(container.querySelectorAll("msup")).toHaveLength(2);
+      expect(container.querySelectorAll("msub")).toHaveLength(12);
+      expect(container.querySelector(".katex-error")).toBeNull();
+      const annotations = [...container.querySelectorAll("annotation")].map((n) => n.textContent);
+      expect(annotations).toContain(String.raw`\overline{\overline{D}}Q^{n}`);
+      expect(annotations).toContain(String.raw`P_{3}P_{4}`);
+      container.querySelectorAll(".katex").forEach((node) => node.remove());
+      expect(container.textContent).not.toMatch(/\\[a-z]+|[_^]\{/i);
+    }
+  });
+
+  it("does not interpret composite file names, identifiers or partial groups as formulas", () => {
+    const text = String.raw`doc_{id} file/CLK_{A}.png ABC_{i}.svg user_id ADC_CLK_A x_axis mean_value name@Q_{A} \overline{B`;
+    const { container } = render(<DocExcerpt text={text} />);
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container).toHaveTextContent(text);
+  });
+
+  it("keeps engineering notation out of links, filenames, HDL, citations and already formatted formulas", () => {
+    const md = [
+      "report_v2 A_B.pdf /dir/Q_D.txt https://study.test/Q_A x_axis snake_case A ^ B A^B 4'b1001",
+      "[course](https://study.test/x_i) [[cite:ck_1|p.4]] `Q_A`",
+      "```verilog", "assign Q_A = a_i ^ b_i;", "```",
+      "端口 $Q_{A}$ 预算 $50 美元。",
+    ].join("\n");
+    const { container } = render(<DocRenderer content={md} citations={CHUNK_MAP} />);
+    expect(container.querySelectorAll(".katex")).toHaveLength(1);
+    expect(container.querySelector("pre code")).toHaveTextContent("assign Q_A = a_i ^ b_i;");
+    expect(screen.getByTestId("citation-link-trigger")).toBeInTheDocument();
+    expect(container).toHaveTextContent("report_v2 A_B.pdf /dir/Q_D.txt");
+  });
+
+  it("preserves absolute values in math table cells and gives a standalone equation display spacing", () => {
+    const md = [
+      "| 公式 | 说明 | 引用 |", "| --- | --- | --- |",
+      String.raw`| $N_{OH}=\left|\frac{I_{OH}}{I_{IH}}\right|$ | $|x|$ | [[cite:ck_1|p.4]] |`, "",
+      String.raw`$$N_{OL}=\left|\frac{16}{3\times1.6}\right|$$`,
+    ].join("\n");
+    const { container } = render(<DocRenderer content={md} citations={CHUNK_MAP} />);
+    expect(container.querySelectorAll("tbody td")).toHaveLength(3);
+    expect(container.querySelectorAll("tbody td .katex")).toHaveLength(2);
+    expect(container.querySelectorAll(".katex-error")).toHaveLength(0);
+    expect(container.querySelectorAll(".katex-display mfrac")).toHaveLength(1);
+    expect(screen.getByTestId("citation-link-trigger")).toBeInTheDocument();
+    expect(normalizeKnowStarMarkdown(normalizeKnowStarMarkdown(md))).toBe(normalizeKnowStarMarkdown(md));
+  });
+
+  it("keeps both raw and escaped source labels inside their table cell", () => {
+    const md = [
+      "| 原理 | 来源 | 条件 |",
+      "| --- | --- | --- |",
+      "| 向量 | [[cite:ck_1|p.4]] | 非零 |",
+      "| 矩阵 | [[cite:ck_1\\|p.4]] | 方阵 |",
+    ].join("\n");
+    const { container } = render(<DocRenderer content={md} citations={CHUNK_MAP} />);
+    expect(extractDocCitationIds(md)).toEqual(["ck_1"]);
+    expect(container.querySelector("tbody")).toHaveTextContent("非零");
+    expect(container.querySelector("tbody")).toHaveTextContent("方阵");
+    expect(screen.getAllByTestId("citation-link-trigger")).toHaveLength(2);
+    expect(normalizeKnowStarMarkdown(normalizeKnowStarMarkdown(md))).toBe(normalizeKnowStarMarkdown(md));
+  });
+
+  it("keeps source navigation inside an initially hidden self-check answer", () => {
+    const md = [
+      ":::question",
+      "type: short_answer",
+      "stem: |",
+      "  特征向量可以是零向量吗？",
+      "answer: |",
+      "  必须非零。",
+      "explanation: |",
+      "  检查定义 [[cite:ck_1|p.4]]",
+      ":::",
+    ].join("\n");
+    const navigate = vi.fn();
+    render(<DocRenderer content={md} citations={CHUNK_MAP} onNavigateCitation={navigate} />);
+    expect(screen.queryByText("必须非零。")).toBeNull();
+    fireEvent.click(screen.getByRole("button"));
+    const source = screen.getByTestId("citation-link-trigger");
+    expect(source).not.toHaveAttribute("data-citation-missing");
+    fireEvent.click(source);
+    expect(navigate).toHaveBeenCalledWith(CHUNK_MAP.ck_1);
+  });
+
+  it("lets learners compare a local attempt without revealing or transferring answers between checks", () => {
+    const md = [
+      ":::question",
+      "type: short_answer",
+      "difficulty: basic",
+      "stem: |",
+      "  写出一个反例。",
+      "answer: |",
+      "  取单位矩阵。",
+      "explanation: |",
+      "  两个特征值相等。",
+      "",
+      "  $$",
+      "  P=I",
+      "  $$",
+      ":::",
+    ].join("\n");
+    const { rerender } = render(<DocRenderer content={md} />);
+    const card = screen.getByTestId("question-preview-card");
+    expect(card).toHaveTextContent("简答题");
+    expect(card).toHaveTextContent("作答仅本次可见，不保存或评分");
+    expect(card).not.toHaveTextContent(/basic|short_answer/);
+    const box = screen.getByRole("textbox", { name: "我的作答" });
+    fireEvent.change(box, { target: { value: "I" } });
+    const reveal = screen.getByRole("button", { name: "显示答案与解析" });
+    expect(reveal).toHaveAttribute("aria-expanded", "false");
+    expect(card).not.toHaveTextContent("取单位矩阵");
+    fireEvent.click(reveal);
+    expect(reveal).toHaveAttribute("aria-expanded", "true");
+    expect(box).toHaveValue("I");
+    const panel = screen.getByTestId("question-answer-panel");
+    expect(reveal).toHaveAttribute("aria-controls", panel.id);
+    expect(panel.querySelector(".katex-display")).not.toBeNull();
+    rerender(<DocRenderer content={md.replace("一个反例", "另一个反例")} />);
+    expect(screen.queryByTestId("question-answer-panel")).toBeNull();
+    expect(screen.getByRole("textbox")).toHaveValue("");
   });
 
   it("renders GFM tables/tasklists/strikethrough and KaTeX inline/block math", () => {
@@ -243,7 +495,10 @@ describe("DocRenderer", () => {
     // Toggle answer on first card
     const toggleBtns = screen.getAllByRole("button", { name: "显示答案与解析" });
     fireEvent.click(toggleBtns[0]);
-    expect(screen.getByTestId("question-answer-panel")).toHaveTextContent("tr(I_2) = 1 + 1 = 2.");
+    const panel = screen.getByTestId("question-answer-panel");
+    expect(panel.querySelector("msub")?.textContent).toBe("I2");
+    expect(panel.querySelector("annotation")?.textContent).toBe("I_2");
+    expect(panel).toHaveTextContent(/tr\(I.+\) = 1 \+ 1 = 2\./);
 
     // Malformed card renders graceful fallback
     const fallback = screen.getByTestId("question-preview-fallback");
@@ -866,4 +1121,146 @@ describe("DocRenderer", () => {
     expect(screen.getAllByTestId("citation-link-trigger")).toHaveLength(3);
     expect(container.querySelector("pre code")).toHaveTextContent("P $$ text");
   });
+});
+
+it("keeps distant review pages out of layout while preserving headings, question order, page math and print", async () => {
+  const observe = vi.fn();
+  let receive: IntersectionObserverCallback | undefined;
+  class Observer {
+    constructor(callback: IntersectionObserverCallback) { receive = callback; }
+    observe = observe;
+    disconnect = vi.fn();
+    unobserve = vi.fn();
+  }
+  vi.stubGlobal("IntersectionObserver", Observer);
+  const review = { artifactId: "large", meta: decodeReviewMeta(reviewArtifact), navigatePage: vi.fn() };
+  const guide = vi.spyOn(api, "reviewGuideState").mockResolvedValue([]);
+  const pageLookup = vi.spyOn(api, "reviewSourceList").mockResolvedValue([]);
+  const item = ':::question\n{"type":"mcq","cardKey":"a","stem":"$Q_0^2$","options":["A","B"]}\n:::';
+  try {
+    const text = Array.from({ length: 120 }, (_, n) => [
+      n === 88 ? "## 例题 $x_i^2$" : "",
+      "请核对该页的连接和时序条件。".repeat(50) + " $V_0^n$",
+      ':::review-source\n{"keys":["alpha-8"]}\n:::',
+      n === 88 ? item : "",
+    ].filter(Boolean).join("\n\n")).join("\n\n");
+    const { container } = renderWithProviders(<DocRenderer content={text} review={review} interactiveTasks />);
+    const pages = container.querySelectorAll<HTMLElement>("[data-study-page]");
+    expect(pages).toHaveLength(120);
+    expect(container.querySelector(".ks-prose > h2 msubsup")).not.toBeNull();
+    expect(container.querySelector(".ks-prose > [data-study-question] msubsup")).not.toBeNull();
+    expect(pages[119].querySelector("msubsup")).toBeNull();
+    expect(observe).toHaveBeenCalledWith(pages[119]);
+    const rect = pages[119].getBoundingClientRect();
+    receive!([{
+      target: pages[119], isIntersecting: true, intersectionRatio: 1, time: 0,
+      boundingClientRect: rect, intersectionRect: rect, rootBounds: null,
+    }], {} as IntersectionObserver);
+    expect(pages[119].querySelector("msubsup")).not.toBeNull();
+    expect(pages[118].querySelector("msubsup")).toBeNull();
+    window.dispatchEvent(new Event("beforeprint"));
+    expect(container.querySelectorAll("[data-study-page] msubsup")).toHaveLength(120);
+    expect(container.querySelectorAll("[data-ks-formula]:empty")).toHaveLength(0);
+    expect(container.querySelectorAll("[data-testid='review-original']")).toHaveLength(120);
+    await waitFor(() => expect(guide).toHaveBeenCalledOnce());
+  } finally {
+    pageLookup.mockRestore();
+    guide.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("binds only unique top-level question containers and ignores model answers, foreign IDs and unmapped cards", async () => {
+  const review = {
+    artifactId: "guide",
+    meta: decodeReviewMeta(reviewArtifact),
+    navigatePage: vi.fn(),
+  };
+  const raw = {
+    type: "short_answer",
+    difficulty: "basic",
+    options: [],
+    cardKey: "key-3",
+    stem: "Problem",
+  };
+  const block = (extra: Record<string, string>) =>
+    ":::question\n" + JSON.stringify({ ...raw, ...extra }) + "\n:::";
+  const keys = ["key-3", "wrong", "duplicate", "quoted", "example", "hidden"];
+  const read = vi
+    .spyOn(api, "reviewGuideState")
+    .mockResolvedValue(
+      decodeGuideCards(
+        keys.map((cardKey) => ({ ...cards.cards[0], cardKey, questionId: "allowed-" + cardKey })),
+      ),
+    );
+  const send = vi
+    .spyOn(api, "reviewAttemptEvent")
+    .mockRejectedValue({ code: "review_request_conflict" });
+  try {
+    const content = [
+      block({}),
+      block({
+        cardKey: "wrong",
+        questionId: "untrusted",
+        answer: "Hidden answer",
+        explanation: "Hidden text",
+      }),
+      block({ cardKey: "unmapped", stem: "Old preview" }),
+      block({ cardKey: "malformed", stem: "", answer: "Hidden raw answer" }),
+      block({ cardKey: "duplicate" }),
+      block({ cardKey: "duplicate" }),
+      "> " + block({ cardKey: "quoted" }).replaceAll("\n", "\n> "),
+      "~~~ks-question\n" + JSON.stringify({ ...raw, cardKey: "example" }) + "\n~~~",
+    ].join("\n\n");
+    renderWithProviders(<DocRenderer content={content} review={review} />);
+    fireEvent.click(await screen.findByTestId("guide-read-1"));
+    expect(screen.getAllByTestId(/^guide-read-/)).toHaveLength(1);
+    expect(send).toHaveBeenCalledWith(
+      expect.objectContaining({
+        artifactId: "guide",
+        cardKey: "key-3",
+        questionId: "allowed-key-3",
+      }),
+    );
+    expect(screen.queryByText(i18n.t("doc.question.showAnswer"))).toBeNull();
+    expect(screen.getByText("Old preview")).toBeVisible();
+    expect(
+      screen.queryByText(/Hidden answer|Hidden text|Hidden raw answer|allowed-hidden/),
+    ).toBeNull();
+    await screen.findByRole("alert");
+  } finally {
+    read.mockRestore();
+    send.mockRestore();
+  }
+});
+
+it("keeps review instructions inert in unsupported hosts and code, nested answers, or malformed containers", () => {
+  const raw = ':::review-source\n{"keys":["alpha-8"]}\n:::';
+  const review = {
+    artifactId: "doc",
+    meta: decodeReviewMeta(reviewArtifact),
+    navigatePage: vi.fn(),
+  };
+  const { rerender } = render(<DocRenderer content={raw} />);
+  expect(screen.queryByTestId("review-source")).toBeNull();
+  for (const text of [
+    "```ks-review-source\n" + raw + "\n```",
+    "    " + raw.replaceAll("\n", "\n    "),
+    "> " + raw.replaceAll("\n", "\n> "),
+    ":::question\n" + JSON.stringify({ stem: "q", answer: raw }) + "\n:::",
+    ":::question\n\n" + raw + "\n\n:::",
+    ":::answer\n\n" + raw + "\n\n:::",
+    ...[
+      "[]",
+      '{"keys":[]}',
+      '{"keys":[42]}',
+      '{"keys":["alpha-8","unknown"]}',
+      '{"keys":["alpha-8"],"url":"file://x"}',
+    ].map((body) => ":::review-source\n" + body + "\n:::"),
+  ]) {
+    rerender(<DocRenderer content={text} review={review} />);
+    expect(screen.queryByTestId("review-source")).toBeNull();
+  }
+  rerender(<DocRenderer content={raw} depth={1} review={review} />);
+  expect(screen.queryByTestId("review-source")).toBeNull();
 });

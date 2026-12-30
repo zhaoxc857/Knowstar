@@ -1,24 +1,27 @@
-# Prerequisite Readiness Report
-
+# Prerequisite readiness
 {% if analyze.output.summary %}
-> [!IMPORTANT]
-> {{ analyze.output.summary | replace("\r", " ") | replace("\n", " ") | trim }}
-{% endif %}
-
-{% set items = analyze.output.prerequisites or analyze.output.items or analyze.output.gaps or [] %}
+{{ analyze.output.summary | replace("\r", " ") | replace("\n", " ") | trim }}
+{% endif -%}
+{% set items = analyze.output.prerequisites or analyze.output.items or analyze.output.gaps or [] -%}
 {% if items | length == 0 %}
-No prerequisite gaps detected for this scope. You are ready to begin studying.
+There is too little evidence to assess prerequisites. Start with the opening example.
 {% else %}
-## Prerequisite Readiness & Remediation Table
-
-| # | Prerequisite Concept | Status | Dependency Risk & Remediation (with Source) |
-|---:|---|---|---|
+| Prerequisite | Status | Use and next step |
+|---|---|---|
 {% for item in items -%}
-{% set raw_topic = (item.topic or item.kpTitle or item.title or "Prerequisite Concept") | replace("\r", " ") | replace("\n", " ") | replace("|", "\\|") | trim -%}
+{% set topic = (item.topic or item.kpTitle or item.title or "—") | replace("\r", " ") | replace("\n", " ") | replace("|", "\\|") | trim -%}
 {% set st = (item.status or "untested") | trim -%}
-{% if st == "mastered" %}{% set st_label = "✅ Mastered" %}{% elif st == "needs_review" %}{% set st_label = "⚠️ Needs Review" %}{% else %}{% set st_label = "❔ Untested" %}{% endif -%}
-{% set raw_reason = (item.reason or "Review the foundational definition before proceeding.") | replace("\r", " ") | replace("\n", " ") | replace("|", "\\|") | trim -%}
+{% set why = (item.reason or "—") | replace("\r", " ") | replace("\n", " ") | replace("|", "\\|") | trim -%}
 {% set cid = (item.chunk_id or "") | replace("\r", "") | replace("\n", "") | replace("|", "") | trim -%}
-| {{ loop.index }} | {{ raw_topic }} | {{ st_label }} | {{ raw_reason }}{% if cid %} [[cite:{{ cid }}]]{% endif %} |
-{% endfor %}
+| {{ topic }} | {% if st == "mastered" %}Mastered{% elif st == "needs_review" %}Review{% else %}Untested{% endif %} | {{ why }}{% if cid %} [[cite:{{ cid }}]]{% endif %} |
+{% endfor -%}
+{% for item in items if item.check and item.answer %}
+:::question
+type: short_answer
+stem: |
+  {{ item.check | replace("\r", " ") | replace("\n", " ") | trim }}
+answer: |
+  {{ item.answer | replace("\r", " ") | replace("\n", " ") | trim }}
+:::
+{% endfor -%}
 {% endif %}

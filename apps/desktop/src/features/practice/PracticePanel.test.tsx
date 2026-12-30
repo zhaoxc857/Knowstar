@@ -5,6 +5,31 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
+import {api} from "@/lib/ipc";
+import type {GuideCardState} from "@/lib/reviewIpc";
+
+// Keep historical appeal and keyboard fixtures, with a separate managed attempt
+// from the new confirmation path. No legacy submission command is installed.
+function mockGradedEvents(handler:(cmd:string,args:unknown)=>unknown) {
+  let current:GuideCardState|null=null;
+  let latest:AttemptView|null=null;
+  vi.spyOn(api,"reviewGuideState").mockImplementation(async ({questionIds})=>
+    current && current.questionId===questionIds?.[0]?[current]:[]);
+  vi.spyOn(api,"reviewAttemptEvent").mockImplementation(async req=>{
+    const att = await handler("fixture_score",req) as AttemptView;
+    latest = {...att,id:"managed-"+att.id};
+    current = {questionId:req.questionId,cardKey:req.questionId,sessionId:req.sessionId,
+      attemptId:latest.id,status:"graded",score:att.score,source:att.gradingMode==="objective"?"objective":"ai",
+      feedback:att.feedback,assisted:false,answerJson:req.answerJson ?? null,answerKey:null,rubric:null};
+    return current;
+  });
+  mockIPC((cmd,args)=>{
+    const data=handler(cmd,args);
+    if(cmd==="attempts_list" && latest?.questionId===(args as {questionId:string}).questionId && Array.isArray(data))
+      return [latest,...data];
+    return data;
+  });
+}
 import type {
   AttemptView,
   ExamImportResult,
@@ -23,6 +48,7 @@ import {
 } from "@/lib/learningShortcuts";
 import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 import { PracticePanel } from "./PracticePanel";
+import { PracticeSource } from "./PracticeSource";
 import { QuizRunner, stripRedundantOptionPrefix } from "./QuizRunner";
 
 const MATERIAL: Material = {
@@ -126,6 +152,138 @@ function makeTask(id: string): TaskView {
 }
 
 describe("PracticePanel", () => {
+  it("offers retests in the bank toolbar without opening filters and keeps the other filters intact", async () => {
+    const title = "Eigenvalues of linear transformations with repeated roots";
+    const questions = vi.spyOn(api, "questionsList").mockResolvedValue([]);
+    const quote = vi.spyOn(api, "reviewRetestQuote").mockResolvedValue({
+      quoteId: "local", promptTokens: 0, completionTokens: 0, costCny: 0,
+      available: 1, missing: 2, targets: [],
+    });
+    const claim = vi.spyOn(api, "reviewRetestApply");
+    mockIPC((cmd) => cmd === "knowledge_points_list" ? [{ ...KPS[0], title }] : []);
+    renderWithProviders(
+      <PracticePanel scopeKind="material" scopeId="mat-1" materialId="mat-1" courseId="c1"
+        materials={[MATERIAL]} />,
+    );
+    const bank = within(screen.getByTestId("practice-question-bank"));
+    const topic = await bank.findByRole("combobox", { name: i18n.t("practice.review.selectTopic") });
+    const toggle = bank.getByTestId("practice-filters-toggle");
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    expect(topic).toBeVisible();
+    expect(bank.queryByTestId("retest-local")).toBeNull();
+    fireEvent.change(topic, { target: { value: "kp-1" } });
+    expect(topic).toHaveAttribute("title", title);
+    expect(bank.getByTestId("retest-local")).toBeVisible();
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    fireEvent.change(bank.getByLabelText(i18n.t("practice.bank.filterDifficulty")), { target: { value: "challenge" } });
+    fireEvent.change(bank.getByLabelText(i18n.t("practice.bank.filterSource")), { target: { value: "exam_import" } });
+    fireEvent.click(toggle);
+    expect(topic).toBeVisible();
+    expect(quote).not.toHaveBeenCalled();
+    fireEvent.click(bank.getByTestId("retest-local"));
+    await bank.findByTestId("retest-claim");
+    expect(quote).toHaveBeenCalledWith({
+      courseId: "c1", materialId: "mat-1", kpId: "kp-1", difficulty: "challenge", count: 3, existingOnly: true,
+    });
+    expect(claim).not.toHaveBeenCalled();
+    fireEvent.change(topic, { target: { value: "" } });
+    expect(bank.queryByTestId("retest-local")).toBeNull();
+    await waitFor(() => expect(questions).toHaveBeenLastCalledWith(expect.objectContaining({
+      kpId: null, source: "exam_import", difficulty: "challenge", materialId: "mat-1",
+    })));
+  });
+
+  it("keeps ordinary practice available without an empty retest selector", async () => {
+    mockIPC((cmd) => cmd === "questions_list" ? [Q_OBJ] : []);
+    renderWithProviders(<PracticePanel scopeKind="course" scopeId="c1" courseId="c1" materials={[MATERIAL]} />);
+    await screen.findByTestId("question-card-q-obj");
+    expect(screen.queryByLabelText(i18n.t("practice.review.selectTopic"))).toBeNull();
+    expect(screen.queryByTestId("retest-local")).toBeNull();
+    expect(screen.getByTestId("practice-start-quiz-btn")).toBeEnabled();
+  });
+
+  it("reopens unfinished groups from the active workspace without a prior browser receipt", async () => {
+    vi.spyOn(api, "reviewStages").mockResolvedValue([{
+      kpId: "kp-1", stage: "unseen", source: null, attemptId: null, evidenceIds: [], dueAt: null,
+      needsPractice: false, ruleVersion: "v1", retestBatchIds: ["restored"],
+    }]);
+    const start = vi.spyOn(api, "reviewRetestStart").mockResolvedValue({ questionIds: [Q_OBJ.id] });
+    vi.spyOn(api, "reviewGuideState").mockResolvedValue([]);
+    mockIPC((command) => {
+      if (command === "knowledge_points_list") return KPS;
+      if (command === "question_get") return Q_OBJ;
+      return [];
+    });
+    renderWithProviders(
+      <PracticePanel scopeKind="material" scopeId="mat-1" materialId="mat-1" courseId="c1"
+        initialKpId="kp-1" materials={[MATERIAL]} />,
+    );
+    const resume = await screen.findByTestId("retest-start");
+    expect(screen.getByLabelText(i18n.t("practice.review.selectTopic"))).toHaveValue("kp-1");
+    expect(screen.getByTestId("practice-filters-toggle")).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(resume);
+    expect(await screen.findByTestId("quiz-question-q-obj")).toBeVisible();
+    expect(start).toHaveBeenCalledWith({ batchId: "restored" });
+  });
+
+  it("limits both retest quotes to the indicated per-batch count", async () => {
+    const quote = vi.spyOn(api, "reviewRetestQuote");
+    mockIPC((cmd) => cmd === "knowledge_points_list" ? KPS : []);
+    renderWithProviders(
+      <PracticePanel scopeKind="material" scopeId="mat-1" materialId="mat-1" courseId="c1"
+        initialKpId="kp-1" materials={[MATERIAL]} />,
+    );
+    const paid = await screen.findByTestId("retest-quote");
+    const local = screen.getByTestId("retest-local");
+    const count = within(paid.closest("fieldset")!).getByRole("spinbutton");
+    fireEvent.change(count, { target: { value: "21" } });
+    expect(paid).toBeDisabled();
+    expect(local).toBeDisabled();
+    expect(count).toHaveAttribute("max", "20");
+    expect(quote).not.toHaveBeenCalled();
+    fireEvent.change(count, { target: { value: "20" } });
+    expect(paid).toBeEnabled();
+    expect(local).toBeEnabled();
+  });
+
+  it("requires a new local quote and explicit start before opening a retest outside the visible bank", async () => {
+    const quote = vi.spyOn(api, "reviewRetestQuote").mockImplementation(async ({existingOnly}) => ({
+      quoteId: existingOnly ? "local" : "paid",
+      promptTokens: existingOnly ? 0 : 100, completionTokens: existingOnly ? 0 : 200,
+      costCny: existingOnly ? 0 : null, available: 1, missing: 2,
+      targets: existingOnly ? [] : [{ providerId: "p", modelId: "m" }],
+    }));
+    const claim = vi.spyOn(api, "reviewRetestApply").mockResolvedValue({
+      batchId: "batch", ready: 1, missing: 2, code: null,
+    });
+    const start = vi.spyOn(api, "reviewRetestStart").mockResolvedValue({ questionIds: [Q_OBJ.id] });
+    vi.spyOn(api, "reviewGuideState").mockResolvedValue([]);
+    mockIPC((cmd) => {
+      if (cmd === "knowledge_points_list") return KPS;
+      if (cmd === "questions_list" || cmd === "attempts_list") return [];
+      if (cmd === "question_get") return Q_OBJ;
+    });
+    renderWithProviders(
+      <PracticePanel scopeKind="material" scopeId="mat-1" materialId="mat-1" courseId="c1"
+        initialKpId="kp-1" materials={[MATERIAL]} />,
+    );
+    fireEvent.click(await screen.findByTestId("retest-quote"));
+    expect(await screen.findByText("p / m")).toBeVisible();
+    fireEvent.click(screen.getByTestId("retest-local"));
+    await waitFor(() => expect(screen.queryByText("p / m")).toBeNull());
+    expect(quote).toHaveBeenLastCalledWith({
+      courseId: "c1", materialId: "mat-1", kpId: "kp-1", count: 3, existingOnly: true,
+    });
+    expect(claim).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByTestId("retest-claim"));
+    await screen.findByTestId("retest-start");
+    expect(claim).toHaveBeenCalledWith({ quoteId: "local" });
+    expect(start).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("retest-start"));
+    expect(await screen.findByTestId("quiz-question-q-obj")).toBeVisible();
+    expect(start).toHaveBeenCalledWith({ batchId: "batch" });
+  });
   afterEach(async () => {
     clearMocks();
     useTaskDrawerStore.setState({ isOpen: false, selectedTaskId: null });
@@ -133,6 +291,271 @@ describe("PracticePanel", () => {
     await act(async () => {
       await i18n.changeLanguage("zh-CN");
     });
+  });
+
+
+  it("opens a formula excerpt only after recording help and submits in that session", async () => {
+    vi.spyOn(api, "reviewGuideState").mockResolvedValue([]);
+    const resolve = vi.spyOn(api, "chunksResolve").mockResolvedValue([{
+      chunkId: "ck-1", materialId: "mat-1", materialTitle: "本课", sectionId: "sec-1",
+      sectionTitle: "本节", pageStart: 1, pageEnd: 1, bboxJson: null, snippet: "输入 $D_i^2$",
+    }]);
+    vi.spyOn(api, "reviewSourceList").mockResolvedValue([{
+      materialId: "mat-1", title: "本课", revision: "r1", pageCount: 1, chapters: [],
+      pages: [{ page: 1, readerPage: 1, state: "partial", warnings: [], imageIds: [] }],
+    }]);
+    let release!: () => void;
+    const waitForLog = new Promise<void>((ready) => { release = ready; });
+    const event = vi.spyOn(api, "reviewAttemptEvent").mockImplementation(async (req) => {
+      if (req.kind === "hint") await waitForLog;
+      return {
+        cardKey: Q_OBJ.id, questionId: Q_OBJ.id, sessionId: req.sessionId,
+        attemptId: req.kind === "hint" ? null : "a",
+        status: req.kind === "hint" ? "started" : "graded", assisted: true,
+        score: req.kind === "hint" ? null : 1, source: req.kind === "hint" ? null : "objective",
+        feedback: null, answerJson: req.answerJson ?? null, rubric: null, answerKey: null,
+      };
+    });
+    mockIPC((cmd) => cmd === "question_get" ? Q_OBJ : []);
+    renderWithProviders(<QuizRunner questionIds={[Q_OBJ.id]} kpById={new Map([["kp-1", KPS[0]]])} onBackToBank={() => {}} />);
+    const quiz = await screen.findByTestId("quiz-question-q-obj");
+    const control = await within(quiz).findByTestId("quiz-source-hint");
+    await waitFor(() => expect(control).toBeEnabled());
+    fireEvent.click(within(quiz).getAllByRole("radio")[0]);
+    expect(control).toHaveTextContent("计为提示");
+    expect(resolve).not.toHaveBeenCalled();
+    fireEvent.click(control);
+    await waitFor(() => expect(event).toHaveBeenCalledTimes(1));
+    expect(event.mock.calls[0][0].kind).toBe("hint");
+    expect(screen.queryByTestId("quiz-source-page")).toBeNull();
+    release();
+    const panel = await screen.findByTestId("quiz-source-page");
+    expect(panel.querySelector("msubsup")).not.toBeNull();
+    expect(control).toHaveTextContent("已用提示");
+    fireEvent.click(control);
+    fireEvent.click(control);
+    expect(await screen.findByTestId("quiz-source-page")).toBeVisible();
+    expect(event).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("quiz-submit-btn"));
+    await screen.findByTestId("quiz-source-toggle");
+    expect(screen.queryByTestId("quiz-source-hint")).toBeNull();
+    expect(event.mock.calls[1][0]).toMatchObject({
+      kind: "submit", sessionId: event.mock.calls[0][0].sessionId,
+    });
+  });
+
+  it("does not count unavailable pages as hints or expose hints on verification variants", async () => {
+    vi.spyOn(api, "reviewGuideState").mockResolvedValue([]);
+    vi.spyOn(api, "chunksResolve").mockResolvedValue([]);
+    vi.spyOn(api, "reviewSourceList").mockResolvedValue([]);
+    const event = vi.spyOn(api, "reviewAttemptEvent");
+    mockIPC((cmd, data) => cmd === "question_get" ?
+      (data as { questionId: string }).questionId === Q_OBJ.id ? Q_OBJ :
+        { ...Q_OBJ, id: "verify", source: "variant" } : []);
+    const props = { kpById: new Map([["kp-1", KPS[0]]]), onBackToBank: () => {} };
+    const view = renderWithProviders(<QuizRunner {...props} questionIds={[Q_OBJ.id]} />);
+    const open = await screen.findByTestId("quiz-source-hint");
+    await waitFor(() => expect(open).toBeEnabled());
+    fireEvent.click(open);
+    expect(await screen.findByText(/引用来源不可用/)).toBeVisible();
+    expect(event).not.toHaveBeenCalled();
+    view.unmount();
+    renderWithProviders(<QuizRunner {...props} questionIds={["verify"]} />);
+    await screen.findByTestId("quiz-question-verify");
+    expect(screen.queryByTestId("quiz-source-hint")).toBeNull();
+  });
+
+  it("resolves the linked page only after grading and explicit expansion", async () => {
+    const lookup = vi.spyOn(api, "chunksResolve").mockResolvedValue([{
+      chunkId: "ck-1", materialId: "mat-1", materialTitle: "本课", sectionId: "sec-1",
+      sectionTitle: "本节", pageStart: 1, pageEnd: 1, bboxJson: null, snippet: "原文 $x_i^2$",
+    }]);
+    const sources = vi.spyOn(api, "reviewSourceList").mockResolvedValue([{
+      materialId: "mat-1", title: "本课", revision: "r1", pageCount: 1, chapters: [],
+      pages: [{ page: 1, readerPage: 1, state: "ready", warnings: [], imageIds: [] }],
+    }]);
+    vi.spyOn(api, "reviewGuideState").mockResolvedValue([]);
+    vi.spyOn(api, "reviewAttemptEvent").mockImplementation(async req => ({
+      cardKey: Q_OBJ.id, questionId: Q_OBJ.id, sessionId: req.sessionId, attemptId: "a",
+      status: "graded", assisted: false, score: 1, source: "objective", feedback: "正确",
+      answerJson: req.answerJson ?? null, rubric: null, answerKey: "A",
+    }));
+    mockIPC((cmd) => cmd === "question_get" ? Q_OBJ : []);
+    renderWithProviders(<QuizRunner questionIds={[Q_OBJ.id]} kpById={new Map([["kp-1", KPS[0]]])} onBackToBank={() => {}} />);
+    const quiz = await screen.findByTestId("quiz-question-q-obj");
+    expect(screen.queryByTestId("quiz-source-toggle")).toBeNull();
+    fireEvent.click(within(quiz).getAllByRole("radio")[0]);
+    fireEvent.click(screen.getByTestId("quiz-submit-btn"));
+    const reveal = await screen.findByTestId("quiz-source-toggle");
+    expect(lookup).not.toHaveBeenCalled();
+    expect(sources).not.toHaveBeenCalled();
+    fireEvent.click(reveal);
+    const panel = await screen.findByTestId("quiz-source-page");
+    expect(lookup).toHaveBeenCalledWith(["ck-1"]);
+    expect(sources).toHaveBeenCalledWith({ materialIds: ["mat-1"] });
+    expect(panel).toHaveTextContent("第 1 页");
+    expect(panel.querySelector("msubsup")).not.toBeNull();
+    fireEvent.click(reveal);
+    expect(screen.queryByTestId("quiz-source-page")).toBeNull();
+  });
+
+  it("keeps the page hidden after a rejected hint and discards late lookups on navigation", async () => {
+    const request = vi.fn().mockRejectedValue(new Error("offline"));
+    const hit = { chunkId: "ck-1", materialId: "mat-1", materialTitle: "本课", sectionId: "sec-1",
+      sectionTitle: "本节", pageStart: 1, pageEnd: 1, bboxJson: null, snippet: "不应显示" };
+    let finish!: (items: typeof hit[]) => void;
+    const next = new Promise<typeof hit[]>((resolve) => { finish = resolve; });
+    const lookup = vi.spyOn(api, "chunksResolve").mockResolvedValueOnce([hit]).mockReturnValueOnce(next);
+    vi.spyOn(api, "reviewSourceList").mockResolvedValue([{
+      materialId: "mat-1", title: "本课", revision: "r1", pageCount: 1, chapters: [],
+      pages: [{ page: 1, readerPage: 1, state: "ready", warnings: [], imageIds: [] }],
+    }]);
+    const view = renderWithProviders(<PracticeSource question={Q_OBJ}
+      hint={{ assisted: false, pending: false, request }} kpById={new Map([["kp-1", KPS[0]]])} />);
+    const show = screen.getByTestId("quiz-source-hint");
+    fireEvent.click(show);
+    await waitFor(() => expect(request).toHaveBeenCalledTimes(1));
+    expect(show).toHaveAttribute("aria-expanded", "false");
+    expect(screen.queryByTestId("quiz-source-page")).toBeNull();
+    fireEvent.click(show);
+    await waitFor(() => expect(lookup).toHaveBeenCalledTimes(2));
+    view.unmount();
+    await act(async () => { finish([hit]); await next; });
+    expect(request).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects stale links, hidden pages and chunks outside the graded question", async () => {
+    const hit = { chunkId: "ck-1", materialId: "mat-1", materialTitle: "本课", sectionId: "sec-1",
+      sectionTitle: "本节", pageStart: 1, pageEnd: 1, bboxJson: null, snippet: "不应显示" };
+    const resolve = vi.spyOn(api, "chunksResolve").mockResolvedValue([
+      hit, { ...hit, pageStart: 2, pageEnd: 2 },
+      { ...hit, pageStart: 3, pageEnd: 3, sectionId: "other" },
+      { ...hit, pageStart: 3, pageEnd: 3, materialId: "other" },
+      { ...hit, pageStart: 3, pageEnd: 3, chunkId: "other" },
+    ]);
+    vi.spyOn(api, "reviewSourceList").mockResolvedValue([{
+      materialId: "mat-1", title: "本课", revision: "r1", pdfPreview: true, pageCount: 3, chapters: [],
+      pages: [
+        { page: 1, readerPage: null, state: "hidden", warnings: [], imageIds: [] },
+        { page: 2, readerPage: 1, state: "ready", warnings: [], imageIds: [] },
+        { page: 3, readerPage: 3, state: "ready", warnings: [], imageIds: [] },
+      ],
+    }]);
+    const map = new Map([
+      ["kp-1", KPS[0]], ["kp-2", { ...KPS[0], id: "kp-2", courseId: "foreign", chunkIds: ["external"] }],
+    ]);
+    const { container } = renderWithProviders(<PracticeSource
+      question={{ ...Q_OBJ, kpIds: ["kp-1", "kp-2"] }} kpById={map} />);
+    fireEvent.click(screen.getByTestId("quiz-source-toggle"));
+    expect(await screen.findByText(/引用来源不可用/)).toBeVisible();
+    expect(resolve).toHaveBeenCalledWith(["ck-1"]);
+    expect(screen.queryByText(/不应显示/)).toBeNull();
+    expect(container.querySelector("canvas")).toBeNull();
+  });
+
+  it.each(["fill_blank", "short_answer"] as const)("previews %s math on input, keeps an explicit opt-out and freezes the exact response", async kind => {
+    const question = { ...Q_SUBJ, kind };
+    const text = String.raw`$x_i^2$ 和 $\overline{Q_0}$，$\frac{1}{2^n}$`;
+    vi.spyOn(api, "reviewGuideState").mockResolvedValue([]);
+    const send = vi.spyOn(api, "reviewAttemptEvent").mockImplementation(async req => ({
+      cardKey: question.id, questionId: question.id, sessionId: req.sessionId, attemptId: "a",
+      status: kind === "fill_blank" ? "graded" : "submitted", assisted: false, score: null,
+      source: null, feedback: null, answerJson: req.answerJson ?? null, rubric: "标准", answerKey: "答案",
+    }));
+    mockIPC((cmd) => cmd === "question_get" ? question : []);
+    renderWithProviders(<QuizRunner questionIds={[question.id]} kpById={new Map()} onBackToBank={() => {}} />);
+    const input = await screen.findByPlaceholderText(/请输入你的答案/);
+    fireEvent.change(input, { target: { value: "无公式" } });
+    expect(screen.queryByTestId("quiz-draft-preview")).toBeNull();
+    fireEvent.change(input, { target: { value: text } });
+    const preview = screen.getByTestId("quiz-draft-preview");
+    expect(preview.querySelector("msubsup")).not.toBeNull();
+    expect(preview.querySelector("mfrac")).not.toBeNull();
+    expect(preview.querySelector("mover")).not.toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /切换公式预览/ }));
+    expect(screen.queryByTestId("quiz-draft-preview")).toBeNull();
+    expect(input).toHaveValue(text);
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("quiz-submit-btn"));
+    const result = await screen.findByTestId(kind === "fill_blank" ? "quiz-latest-result" : "quiz-self-grade");
+    expect(input).not.toBeInTheDocument();
+    expect(result).toHaveTextContent("原作答");
+    expect(result.querySelectorAll("msubsup")).toHaveLength(1);
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({ kind: "submit", answerJson: JSON.stringify({ text }) }));
+    if (kind === "short_answer") {
+      expect(result).toHaveTextContent("评分依据");
+      expect(result).toHaveTextContent("参考答案");
+    }
+  });
+
+  it("typesets scripts in the topic and the frozen first answer without changing submitted text", async () => {
+    const answer = String.raw`$x_i^2$，10^{-3}，\overline{Q_0}`;
+    const topic = { ...KPS[0], title: "特征值 $λ_{12}$" };
+    vi.spyOn(api, "reviewGuideState").mockResolvedValue([{
+      cardKey: Q_SUBJ.id, questionId: Q_SUBJ.id, sessionId: "s", attemptId: "a",
+      status: "submitted", assisted: false, score: null, source: null, feedback: null,
+      answerJson: JSON.stringify({ text: answer }), rubric: "point", answerKey: "key",
+    }]);
+    mockIPC((cmd) => cmd === "question_get" ? Q_SUBJ : []);
+    renderWithProviders(<QuizRunner questionIds={[Q_SUBJ.id]} kpById={new Map([[topic.id, topic]])} onBackToBank={() => {}} />);
+    const frozen = await screen.findByTestId("quiz-self-grade");
+    expect(frozen.querySelector("msubsup")).not.toBeNull();
+    expect(frozen.querySelector("msup")).not.toBeNull();
+    expect(frozen.querySelector("mover msub")).not.toBeNull();
+    expect(screen.getByTestId("quiz-question-q-subj").querySelector("msub")).not.toBeNull();
+    expect(frozen.querySelector(".katex-error")).toBeNull();
+  });
+
+  it("warns on a recovered grade and sends nothing before a fresh confirmation", async () => {
+    const card = {
+      cardKey: Q_SUBJ.id, questionId: Q_SUBJ.id, sessionId: "s", attemptId: "a",
+      status: "submitted" as const, assisted: false, score: null, source: null, feedback: null,
+      answerJson: JSON.stringify({ text: "proof" }), rubric: "point", answerKey: "key",
+    };
+    const graded = { ...card, status: "graded" as const, source: "ai" as const, score: 1 };
+    let finished = false;
+    vi.spyOn(api, "reviewGuideState").mockImplementation(async () =>
+      finished ? [graded] : [{ ...card, gradeUncertain: true as const }]);
+    const quote = vi.spyOn(api, "reviewGradeQuote").mockResolvedValue({
+      quoteId: "fresh", attemptIds: ["a"], promptTokens: 10, completionTokens: 20,
+      costCny: null, targets: [{ providerId: "p", modelId: "m" }],
+    });
+    const apply = vi.spyOn(api, "reviewGradeApply").mockImplementation(async () => {
+      finished = true;
+      return [{ attemptId: "a", status: "done", code: null, card: graded }];
+    });
+    mockIPC((cmd) => cmd === "question_get" ? Q_SUBJ : []);
+    renderWithProviders(<QuizRunner questionIds={[Q_SUBJ.id]} kpById={new Map()} onBackToBank={() => {}} />);
+    const warning = await screen.findByTestId("grade-uncertain-a");
+    expect(warning).toHaveTextContent(/可能已经收费/);
+    expect(screen.queryByTestId("grade-retry-a")).toBeNull();
+    expect(quote).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("grade-a"));
+    fireEvent.click(screen.getByTestId("grade-quote"));
+    const confirm = await screen.findByTestId("grade-confirm");
+    expect(warning).toBeVisible();
+    expect(apply).not.toHaveBeenCalled();
+    fireEvent.click(confirm);
+    await waitFor(() => expect(screen.queryByTestId("grade-uncertain-a")).toBeNull());
+    expect(apply).toHaveBeenCalledTimes(1);
+  });
+
+  it("freezes a submitted subjective answer before local self grading and never calls legacy paid grading",async()=>{
+    const legacy=vi.spyOn(api,"questionSubmitAttempt");
+    const card={cardKey:Q_SUBJ.id,questionId:Q_SUBJ.id,sessionId:"s",attemptId:"a",status:"submitted" as const,
+      assisted:false,score:null,source:null,feedback:null,answerJson:JSON.stringify({text:"proof"}),rubric:"point",answerKey:"key"};
+    vi.spyOn(api,"reviewGuideState").mockResolvedValue([]);
+    const send=vi.spyOn(api,"reviewAttemptEvent").mockImplementationOnce(async req=>({...card,sessionId:req.sessionId})).mockImplementationOnce(async req=>({...card,sessionId:req.sessionId,status:"graded",score:1,source:"self"}));
+    mockIPC((cmd)=>cmd==="question_get"?Q_SUBJ:cmd==="attempts_list"?[]:undefined);
+    renderWithProviders(<QuizRunner questionIds={[Q_SUBJ.id]} kpById={new Map()} onBackToBank={()=>{}}/>);
+    fireEvent.change(await screen.findByPlaceholderText(/请输入你的答案/),{target:{value:"proof"}});
+    fireEvent.click(screen.getByTestId("quiz-submit-btn"));
+    expect(await screen.findByTestId("quiz-self-grade")).toHaveTextContent("point");
+    expect(send).toHaveBeenCalledWith(expect.objectContaining({kind:"submit",answerJson:card.answerJson}));
+    fireEvent.change(screen.getByTestId("quiz-self-score"),{target:{value:"1"}});
+    fireEvent.click(screen.getByTestId("quiz-self-submit"));
+    await waitFor(()=>expect(send).toHaveBeenCalledWith(expect.objectContaining({kind:"selfGrade",score:1,sessionId:send.mock.calls[0][0].sessionId})));
+    expect(legacy).not.toHaveBeenCalled();
   });
 
   const cold = {
@@ -218,7 +641,7 @@ describe("PracticePanel", () => {
     let graded = false;
     const qc = createTestQueryClient();
     qc.setDefaultOptions({ queries: { staleTime: Infinity, retry: false } });
-    mockIPC((cmd) => {
+    mockGradedEvents((cmd) => {
       if (cmd === "knowledge_points_list") return KPS;
       if (cmd === "questions_list") return [Q_OBJ];
       if (cmd === "knowledge_graph_get") {
@@ -229,7 +652,7 @@ describe("PracticePanel", () => {
       }
       if (cmd === "question_get") return Q_OBJ;
       if (cmd === "attempts_list") return [];
-      if (cmd === "question_submit_attempt") {
+      if (cmd === "fixture_score") {
         graded = true;
         return {
           id: "attempt", questionId: Q_OBJ.id, isCorrect: true, score: 1, maxScore: 1,
@@ -392,12 +815,12 @@ describe("PracticePanel", () => {
     );
   });
 
-  it("submits subjective answer with rubric breakdown and appeals grading preserving audit fields", async () => {
+  it("shows the latest rubric breakdown and preserves audit fields when appealing a historical answer", async () => {
     const attemptsByQ: Record<string, AttemptView[]> = {
       "q-subj": [],
     };
 
-    mockIPC((cmd, args) => {
+    mockGradedEvents((cmd, args) => {
       if (cmd === "knowledge_points_list") return KPS;
       if (cmd === "questions_list") return [Q_SUBJ];
       if (cmd === "question_get") return Q_SUBJ;
@@ -405,7 +828,7 @@ describe("PracticePanel", () => {
         const { questionId } = args as { questionId: string };
         return attemptsByQ[questionId] ?? [];
       }
-      if (cmd === "question_submit_attempt") {
+      if (cmd === "fixture_score") {
         const { questionId, answerJson } = args as { questionId: string; answerJson: string };
         const att: AttemptView = {
           id: "att-1",
@@ -461,7 +884,7 @@ describe("PracticePanel", () => {
       return undefined;
     });
 
-    renderWithProviders(
+    const managed = renderWithProviders(
       <PracticePanel
         scopeKind="course"
         scopeId="c1"
@@ -483,7 +906,15 @@ describe("PracticePanel", () => {
     expect(result).toHaveTextContent("Conjugate inner product");
     expect(result).toHaveTextContent("Missing Hermitian step.");
 
-    // Appeal grading
+    // Even older records of a managed question cannot use the legacy paid path.
+    expect(screen.queryByTestId("attempt-appeal-btn-att-1")).not.toBeInTheDocument();
+    expect(screen.getByTestId("legacy-disabled-att-1")).toBeInTheDocument();
+    managed.unmount();
+    // A restored legacy database has attempts, but no managed sessions.
+    vi.mocked(api.reviewGuideState).mockResolvedValue([]);
+    renderWithProviders(
+      <QuizRunner questionIds={[Q_SUBJ.id]} kpById={new Map()} onBackToBank={() => {}} />,
+    );
     fireEvent.click(await screen.findByTestId("attempt-appeal-btn-att-1"));
     const appealBox = screen.getByPlaceholderText(/说明你的等价推导过程/);
     fireEvent.change(appealBox, { target: { value: "Real symmetric matrix satisfies A^T = A." } });
@@ -733,12 +1164,12 @@ describe("PracticePanel", () => {
     };
     const submittedAnswers: string[] = [];
 
-    mockIPC((cmd, args) => {
+    mockGradedEvents((cmd, args) => {
       if (cmd === "knowledge_points_list") return KPS;
       if (cmd === "questions_list") return [tfQuestion];
       if (cmd === "question_get") return tfQuestion;
       if (cmd === "attempts_list") return [];
-      if (cmd === "question_submit_attempt") {
+      if (cmd === "fixture_score") {
         const { answerJson } = args as { answerJson: string };
         submittedAnswers.push(answerJson);
         return {
@@ -835,7 +1266,7 @@ describe("PracticePanel", () => {
     let resolveSubmit!: (att: AttemptView) => void;
     let resolveAppeal!: (att: AttemptView) => void;
 
-    mockIPC((cmd, args) => {
+    mockGradedEvents((cmd, args) => {
       if (cmd === "question_get") {
         const { questionId } = args as { questionId: string };
         return all.find((q) => q.id === questionId) ?? null;
@@ -844,7 +1275,7 @@ describe("PracticePanel", () => {
         const { questionId } = args as { questionId: string };
         return attemptsByQ[questionId] ?? [];
       }
-      if (cmd === "question_submit_attempt") {
+      if (cmd === "fixture_score") {
         return new Promise<AttemptView>((res) => {
           resolveSubmit = res;
         });
@@ -1058,13 +1489,13 @@ describe("PracticePanel", () => {
     const allQuestions = [qSingle, qMulti, qTf];
     const submissions: Array<{ questionId: string; parsed: unknown }> = [];
 
-    mockIPC((cmd, args) => {
+    mockGradedEvents((cmd, args) => {
       if (cmd === "question_get") {
         const { questionId } = args as { questionId: string };
         return allQuestions.find((q) => q.id === questionId) ?? null;
       }
       if (cmd === "attempts_list") return [];
-      if (cmd === "question_submit_attempt") {
+      if (cmd === "fixture_score") {
         const { questionId, answerJson } = args as { questionId: string; answerJson: string };
         submissions.push({ questionId, parsed: JSON.parse(answerJson) });
         return {
@@ -1191,7 +1622,7 @@ describe("PracticePanel", () => {
     const submittedPayloads: Array<{ questionId: string; answerJson: string }> = [];
     const appealedPayloads: Array<{ attemptId: string; reason: string }> = [];
 
-    mockIPC((cmd, args) => {
+    mockGradedEvents((cmd, args) => {
       if (cmd === "question_get") {
         const { questionId } = args as { questionId: string };
         return allQuestions.find((q) => q.id === questionId) ?? null;
@@ -1200,7 +1631,7 @@ describe("PracticePanel", () => {
         const { questionId } = args as { questionId: string };
         return attemptsByQ[questionId] ?? [];
       }
-      if (cmd === "question_submit_attempt") {
+      if (cmd === "fixture_score") {
         const payload = args as { questionId: string; answerJson: string };
         submittedPayloads.push(payload);
         const att: AttemptView = {
@@ -1358,6 +1789,20 @@ describe("PracticePanel", () => {
     expect(JSON.parse(submittedPayloads[1].answerJson)).toEqual({
       text: "Spectral theorem proof",
     });
+
+    // Restore the same history as a legacy-only question for keyboard coverage.
+    vi.mocked(api.reviewGuideState).mockResolvedValue([]);
+    qc.clear();
+    rerender(
+      <div>
+        <QuizRunner
+          key="legacy"
+          questionIds={["q-kb-subj"]}
+          kpById={new Map()}
+          onBackToBank={() => {}}
+        />
+      </div>,
+    );
 
     // Open appeal box -> pressing Enter or Ctrl+Enter inside appeal Textarea must NOT submit a 3rd quiz attempt!
     fireEvent.click(await screen.findByTestId("attempt-appeal-btn-att-2"));

@@ -33,7 +33,7 @@ describe("M0 Baseline Frontend E2E", () => {
     await screen.findByTestId("nav-learning-sublinks");
     expect(screen.getByRole("link", { name: "课程" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "学习计划" })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: "Skills" })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: "技能" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "AI 助手" })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: "设置" })).toBeInTheDocument();
 
@@ -99,7 +99,8 @@ describe("M0 Baseline Frontend E2E", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
 
     expect(await screen.findByText("Mock response ready.")).toBeInTheDocument();
-    expect(await screen.findByText(/5 prompt \/ 4 completion tokens/)).toBeInTheDocument();
+    expect(await screen.findByTestId("tutor-send-btn")).toBeInTheDocument();
+    expect(screen.queryByText(/completion tokens/i)).not.toBeInTheDocument();
     expect(mockInvoke).toHaveBeenCalledWith(
       "tutor_session_create",
       expect.objectContaining({ input: expect.objectContaining({ scopeType: "global" }) }),

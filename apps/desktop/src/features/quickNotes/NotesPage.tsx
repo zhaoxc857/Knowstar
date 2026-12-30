@@ -3,7 +3,11 @@ import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-quer
 import { useTranslation } from "react-i18next";
 import { useNavigate, useSearchParams } from "react-router";
 import { useStore } from "zustand";
-import { ArrowLeft, BookOpen, Download, NotebookPen, Search, Trash2 } from "lucide-react";
+import { ArrowLeft, BookOpen, Download, NotebookPen, Search, Sparkles, Trash2 } from "lucide-react";
+import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import { EmptyState, PageHeader } from "@/components/common";
+import { Button } from "@/components/ui/button";
+import { Input, Select } from "@/components/ui/form";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
 import { useErrorText } from "@/lib/errors";
@@ -120,6 +124,10 @@ function Detail({ id, onMoved }: { id: string; onMoved: (deleted: boolean) => vo
         if (await session.flush()) navigate("/reader/" + encodeURIComponent(id));
       }}><BookOpen />{t("quickNotes.source")}</button>}
       {!note.deletedAt && <>
+        {note.sourceStatus === "available" && <button className={action} disabled={busy}
+          onClick={() => useTutorDrawerStore.getState().openTutor({
+            scopeType: "material", scopeId: id, materialId: id, label: note.materialTitleSnapshot,
+          })}><Sparkles />{t("tutor.askAction")}</button>}
         <button className={action} disabled={busy} onClick={() => void run("export")}><Download />{t("quickNotes.export")}</button>
         <button className={cn(action, "hover:text-destructive")} disabled={busy} aria-label={t("common.delete")}
           title={t("common.delete")} onClick={() => setConfirm(true)}><Trash2 /></button>
@@ -160,32 +168,36 @@ export function NotesPage() {
   });
   const notes = list.data?.pages.flat() ?? [];
   const select = (id?: string) => setParams(id ? { material: id } : {}, { replace: true });
-  const filter = "h-8 min-w-0 rounded-lg border border-foreground/15 bg-background px-2 text-xs hover:border-foreground/30 focus-within:border-foreground/40";
   return <div className="flex h-full min-h-96 flex-col gap-4 @container">
     <LearningSpaceTabs activeTab="notes" />
-    <div className="flex flex-wrap items-center gap-2">
-      {selected && <button type="button" className={action} onClick={() => select()}
-        title={t("quickNotes.backToNotes")} aria-label={t("quickNotes.backToNotes")}><ArrowLeft /></button>}
-      <h1 className="mr-auto text-xl font-semibold">{t("learningSpace.tabs.notes")}</h1>
-      <label className={cn(filter, "flex min-w-36 flex-1 items-center gap-2 @lg:max-w-xs")}>
-        <Search className="size-4 text-muted-foreground" />
-        <input type="search" className="min-w-0 flex-1 bg-transparent text-sm outline-none" maxLength={200}
-          aria-label={t("quickNotes.search")} placeholder={t("quickNotes.search")} value={search}
-          onChange={e => setSearch(e.target.value)} />
-      </label>
-      <select className={cn(filter, "max-w-32")} value={courseId} aria-label={t("quickNotes.courses")}
-        onChange={e => { setCourse(e.target.value); setMaterial(""); }}>
-        <option value="">{t("quickNotes.courses")}</option>
-        {courses.data?.filter(c => !c.isImplicit).map(c => <option key={c.id} value={c.id}>{c.title}</option>)}
-      </select>
-      <select className={cn(filter, "max-w-40")} value={materialId} aria-label={t("quickNotes.materials")}
-        onChange={e => setMaterial(e.target.value)}>
-        <option value="">{t("quickNotes.materials")}</option>
-        {materials.data?.filter(m => !courseId || m.courseId === courseId).map(m => <option key={m.id} value={m.id}>{m.title}</option>)}
-      </select>
-      <button aria-pressed={deleted} className={cn(action, deleted && "bg-primary/10 text-primary-text")}
-        onClick={() => { select(); setDeleted(!deleted); }}><Trash2 />{t("quickNotes.trash")}</button>
-    </div>
+    <PageHeader
+      title={t("learningSpace.tabs.notes")}
+      leading={selected && (
+        <Button type="button" size="icon" variant="outline" className="size-8 shrink-0" onClick={() => select()}
+          title={t("quickNotes.backToNotes")} aria-label={t("quickNotes.backToNotes")}><ArrowLeft /></Button>
+      )}
+      actions={
+        <div className="flex min-w-0 flex-1 basis-[28rem] flex-wrap items-center justify-end gap-2">
+          <div className="relative min-w-36 flex-1 @lg:max-w-xs">
+            <Search aria-hidden className="pointer-events-none absolute top-1/2 left-3 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" />
+            <Input type="search" className="h-8 pl-9" maxLength={200} aria-label={t("quickNotes.search")}
+              placeholder={t("quickNotes.search")} value={search} onChange={e => setSearch(e.target.value)} />
+          </div>
+          <Select className="h-8 min-w-0 max-w-32" value={courseId} aria-label={t("quickNotes.courses")}
+            onChange={e => { setCourse(e.target.value); setMaterial(""); }}>
+            <option value="">{t("quickNotes.courses")}</option>
+            {courses.data?.filter(c => !c.isImplicit).map(c => <option key={c.id} value={c.id}>{c.title}</option>)}
+          </Select>
+          <Select className="h-8 min-w-0 max-w-40" value={materialId} aria-label={t("quickNotes.materials")}
+            onChange={e => setMaterial(e.target.value)}>
+            <option value="">{t("quickNotes.materials")}</option>
+            {materials.data?.filter(m => !courseId || m.courseId === courseId).map(m => <option key={m.id} value={m.id}>{m.title}</option>)}
+          </Select>
+          <Button type="button" size="sm" aria-pressed={deleted} variant={deleted ? "subtle" : "outline"}
+            onClick={() => { select(); setDeleted(!deleted); }}><Trash2 />{t("quickNotes.trash")}</Button>
+        </div>
+      }
+    />
     <div className={cn("grid min-h-0 flex-1 grid-rows-1 gap-3", selected &&
       "grid-rows-[minmax(6rem,30%)_1fr] @xl:grid-cols-[minmax(12rem,32%)_1fr] @xl:grid-rows-1")}>
       <div className={cn("min-h-0 overflow-y-auto", selected ? "space-y-1 pr-1" :
@@ -193,11 +205,13 @@ export function NotesPage() {
         {notes.map(n => <NoteItem key={n.id} note={n} selected={selected} onOpen={() => select(n.materialId)} />)}
         {list.isError ? <button onClick={() => void list.refetch()} className={cn(action, "col-span-full justify-self-center")}>
           {t("quickNotes.loadError")} {t("quickNotes.retry")}
-        </button> : !notes.length && <div className={cn("col-span-full p-2 text-sm text-muted-foreground",
-          !selected && "flex flex-col items-center gap-2 pt-20")}>
-          {!selected && !list.isPending && <NotebookPen className="mb-1 size-6" />}
-          <p>{t(list.isPending ? "common.loading" : "quickNotes.noResults")}</p>
-          {!selected && !list.isPending && !deleted && !query && !materialId && !courseId && <p>{t("quickNotes.empty")}</p>}
+        </button> : !notes.length && <div className="col-span-full">
+          {selected || list.isPending ? (
+            <p className="p-2 text-sm text-muted-foreground">{t(list.isPending ? "common.loading" : "quickNotes.noResults")}</p>
+          ) : (
+            <EmptyState icon={NotebookPen} title={t("quickNotes.noResults")}
+              description={!deleted && !query && !materialId && !courseId ? t("quickNotes.empty") : ""} />
+          )}
         </div>}
         {list.hasNextPage && <button className={cn(action, "col-span-full justify-self-center")} disabled={list.isFetchingNextPage}
           onClick={() => void list.fetchNextPage()}>{t("quickNotes.more")}</button>}

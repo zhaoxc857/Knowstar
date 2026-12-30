@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import http.server
 import importlib.util
+import json
 import socketserver
 import threading
 from pathlib import Path
@@ -15,6 +16,15 @@ _SPEC = importlib.util.spec_from_file_location("download_models_script", _SCRIPT
 assert _SPEC is not None and _SPEC.loader is not None
 md = importlib.util.module_from_spec(_SPEC)
 _SPEC.loader.exec_module(md)
+
+
+def test_full_installer_includes_only_the_required_model_files() -> None:
+    tauri = _SCRIPT_PATH.parents[2] / "apps" / "desktop" / "src-tauri"
+    overlay = json.loads((tauri / "tauri.models.conf.json").read_text(encoding="utf-8"))
+    assert overlay["bundle"]["resources"] == {
+        f"../../../sidecar/models/bge-m3/{name}": f"sidecar/models/bge-m3/{name}"
+        for _, name in md.BGE_M3_FILES
+    }
 
 
 class _RangeFixtureHandler(http.server.BaseHTTPRequestHandler):

@@ -7,6 +7,8 @@ import { PlanDetailPage } from "@/features/plans/PlanDetailPage";
 import { SingleFilePage } from "@/features/singlefile/SingleFilePage";
 import { api, type Course, type Material, type MistakeView, type QuestionView, type StudyPlan } from "@/lib/ipc";
 import { renderWithProviders } from "@/test/testUtils";
+import { decodePlanState } from "@/lib/reviewIpc";
+import plan from "@/lib/review-fixtures/plan.json";
 
 const COURSE: Course = {
   id: "c1",
@@ -97,6 +99,99 @@ describe("M3-B IPC wrappers & workspace tabs", () => {
     vi.restoreAllMocks();
   });
 
+  it("uses the selected subject only in both plan areas and keeps a missing budget explicit", async () => {
+    const courseIds = ["digital", "english"];
+    const materials = courseIds.map((courseId) => ({ ...MATERIALS[0], courseId, id: courseId }));
+    const term = { ...PLAN, id: "term", materialIds: courseIds };
+    mockIPC((cmd) => {
+      if (cmd === "course_list") return courseIds.map((id) => ({ ...COURSE, id, title: id }));
+      if (cmd === "material_list") return materials;
+      if (cmd === "plan_list") return [term];
+      if (cmd === "preview_prereq_check")
+        return { overallStatus: "no_kp_data", items: [], targetKpCount: 0, masteredCount: 0 };
+      return [];
+    });
+    const state = decodePlanState({
+      ...plan,
+      draft: { ...plan.draft, days: [] },
+      dayAllocations: [],
+    });
+    const read = vi.spyOn(api, "reviewPlanState").mockResolvedValue(state);
+    const change = vi.spyOn(api, "reviewCourseMode").mockResolvedValue(state);
+    const generate = vi.spyOn(api, "planGenerateSchedule");
+    renderWithProviders(<PlanDetailPage />, {
+      route: "/plans/term?tab=schedule",
+      path: "/plans/:planId",
+    });
+    fireEvent.click(await screen.findByTestId("mode-open"));
+    const select = await screen.findByTestId("mode-course");
+    fireEvent.change(select, { target: { value: "english" } });
+    await waitFor(() =>
+      expect(read).toHaveBeenLastCalledWith({ courseIds: ["english"], planIds: [] }),
+    );
+    const field = await screen.findByTestId("mode-select");
+    fireEvent.change(field, { target: { value: "goal" } });
+    expect(screen.getByTestId("mode-budget")).toHaveAttribute("href", "/plans/term?tab=schedule");
+    expect(screen.getByTestId("mode-apply")).toBeDisabled();
+    fireEvent.click(screen.getByTestId("mode-budget"));
+    expect(await screen.findByTestId("budget-open")).toHaveAttribute("aria-expanded", "true");
+    fireEvent.click(screen.getByTestId("budget-open"));
+    fireEvent.change(field, { target: { value: "free" } });
+    fireEvent.click(screen.getByTestId("mode-apply"));
+    await screen.findByTestId("mode-error");
+    expect(screen.queryByTestId("mode-saved")).toBeNull();
+    expect(change).toHaveBeenCalledWith({
+      courseId: "english",
+      planId: "term",
+      mode: "free",
+      goal: null,
+      cursor: null,
+      version: plan.version,
+      days: [],
+    });
+    fireEvent.click(screen.getByTestId("plan-tab-preview"));
+    fireEvent.click(await screen.findByTestId("mode-open"));
+    expect(await screen.findByTestId("mode-course")).toHaveValue("digital");
+    await waitFor(() =>
+      expect(read).toHaveBeenLastCalledWith({ courseIds: ["digital"], planIds: [] }),
+    );
+    expect(generate).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "uses the whole course only when a plan has no explicit material scope (explicit=%s)",
+    async (explicit) => {
+      const term = {
+        ...PLAN,
+        id: "term",
+        courseId: "digital",
+        materialIds: explicit ? ["missing"] : [],
+      };
+      const file = { ...MATERIALS[0], courseId: "digital" };
+      mockIPC((cmd) => {
+        if (cmd === "material_list") return [file];
+        if (cmd === "plan_list") return [term];
+        return [];
+      });
+      vi.spyOn(api, "reviewPlanState").mockResolvedValue(decodePlanState(plan));
+      const read = vi.spyOn(api, "reviewSourceList").mockResolvedValue([]);
+      renderWithProviders(<PlanDetailPage />, {
+        route: "/plans/term?tab=schedule",
+        path: "/plans/:planId",
+      });
+      fireEvent.click(await screen.findByTestId("mode-open"));
+      fireEvent.change(await screen.findByTestId("mode-select"), { target: { value: "classroom" } });
+      await screen.findByText(/请先准备好本课资料/);
+      if (explicit) {
+        expect(screen.queryByTestId("mode-material")).toBeNull();
+        expect(read).not.toHaveBeenCalled();
+      } else {
+        expect(screen.getByTestId("mode-material")).toHaveValue(file.id);
+        expect(read).toHaveBeenCalledWith({ materialIds: [file.id] });
+      }
+    },
+  );
+
   it("invokes all 10 M3-B contract IPC commands cleanly", async () => {
     const cmds: string[] = [];
     mockIPC((cmd) => {
@@ -161,6 +256,7 @@ describe("M3-B IPC wrappers & workspace tabs", () => {
       extraRoutes: [<Route key="r" path="/courses" element={<div>Courses</div>} />],
     });
     await screen.findByTestId("mistake-card-mis1");
+    expect(screen.getByTestId("course-tab-more")).toHaveValue("mistakes");
     fireEvent.click(screen.getByTestId("mistake-practice-variant-vq_jump"));
     await screen.findByTestId("practice-panel");
     await waitFor(() =>
@@ -177,10 +273,14 @@ describe("M3-B IPC wrappers & workspace tabs", () => {
       extraRoutes: [<Route key="p" path="/plans" element={<div>Plans</div>} />],
     });
     await screen.findByTestId("plan-schedule-panel");
-    fireEvent.click(screen.getByTestId("plan-tab-mistakes"));
+    const tools = screen.getByTestId("plan-tab-more");
+    expect(tools).toHaveValue("schedule");
+    fireEvent.change(tools, { target: { value: "mistakes" } });
     await screen.findByTestId("mistakes-panel");
+    expect(tools).toHaveValue("mistakes");
     fireEvent.click(screen.getByTestId("plan-tab-review"));
     await screen.findByTestId("review-panel");
+    expect(tools).toHaveValue("");
     planView.unmount();
 
     renderWithProviders(<SingleFilePage />, {
@@ -188,7 +288,9 @@ describe("M3-B IPC wrappers & workspace tabs", () => {
       path: "/files",
     });
     await screen.findByTestId("review-panel");
-    fireEvent.click(screen.getByTestId("single-file-tab-mistakes"));
+    const fileTools = screen.getByTestId("single-file-tab-more");
+    expect(fileTools.querySelector('option[value="schedule"]')).toBeNull();
+    fireEvent.change(fileTools, { target: { value: "mistakes" } });
     await screen.findByTestId("mistakes-panel");
   });
 

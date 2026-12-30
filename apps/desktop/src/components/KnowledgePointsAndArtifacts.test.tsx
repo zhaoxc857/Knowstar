@@ -78,7 +78,7 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
       pageStart: 9,
       pageEnd: 9,
       bboxJson: null,
-      snippet: "det(A - lambda I) = 0",
+      snippet: "det(A - lambda I) = 0, $x_i^2$",
     };
 
     mockIPC((cmd, args) => {
@@ -110,7 +110,12 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
     // Load source chunks and click to navigate
     const card2 = screen.getByTestId("kp-card-kp_2");
     fireEvent.click(card2.querySelector("button")!);
-    const sourceBtn = await screen.findByText("Eigenvalues.pdf · Eigenvalue Definition · 第 9 页");
+    const sourceBtn = await screen.findByRole("button", {
+      name: /^Eigenvalues\.pdf · Eigenvalue Definition · 第 9 页/,
+    });
+    expect(sourceBtn).toHaveTextContent("det(A - lambda I) = 0");
+    expect(sourceBtn.querySelector("msubsup")).not.toBeNull();
+    expect(sourceBtn.querySelector(".katex-error")).toBeNull();
     fireEvent.click(sourceBtn);
 
     const spy = await screen.findByTestId("kp-reader-spy");
@@ -162,6 +167,10 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
         list = list.filter((a) => a.id !== artifactId);
         return undefined;
       }
+      if (cmd === "skill_list") return [{
+        id: "ks.learn.lecture-notes", name: { "zh-CN": "章节讲义" },
+        source: "builtin", stage: "learn", scope: ["material"],
+      }];
       if (cmd === "artifact_get") return detail;
       return undefined;
     });
@@ -172,6 +181,8 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
     });
 
     await screen.findByText("Chapter 1 Lecture Notes");
+    expect(await screen.findByText("章节讲义")).toHaveAttribute("title", "ks.learn.lecture-notes");
+    expect(screen.getByText("简体中文")).toBeInTheDocument();
     fireEvent.click(screen.getByLabelText("删除"));
     fireEvent.click(await screen.findByTestId("confirm-modal-confirm"));
     await waitFor(() =>
@@ -185,6 +196,8 @@ describe("KnowledgePointsPanel, ArtifactsPanel & ArtifactDetailPage", () => {
     });
 
     await screen.findByTestId("artifact-detail-page");
+    expect(await screen.findByText("章节讲义")).toHaveAttribute("title", "ks.learn.lecture-notes");
+    expect(screen.getByText("简体中文")).toBeInTheDocument();
     expect(screen.getByTestId("doc-renderer")).toHaveTextContent("Key theorem");
     expect(screen.getByTestId("citation-link-trigger")).toHaveTextContent("[p.5]");
     expect(screen.getByTestId("doc-callout-note")).toHaveTextContent("Remember this.");

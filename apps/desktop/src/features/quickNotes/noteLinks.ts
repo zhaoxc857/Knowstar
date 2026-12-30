@@ -4,6 +4,14 @@
 const linkPattern = /!?\[([^\]\n〔〕]{1,100})\]\(ks-note-ref:[\da-f-]{1,64}\)/gi;
 const labelPattern = /〔[^〔〕\n]{1,100}·\d+〕/g;
 
+export function activeReferenceIds(markdown: string) {
+  const visible = new Set<string>();
+  for (const [link] of markdown.matchAll(linkPattern)) {
+    visible.add(link.slice(link.lastIndexOf(":") + 1, -1));
+  }
+  return visible;
+}
+
 // Literal text from a PDF or tutor can itself contain a label. Markdown
 // decodes the middle dot in preview without treating it as an editor alias.
 export function escapeNoteLabels(text: string) {

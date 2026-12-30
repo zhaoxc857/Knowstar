@@ -1,0 +1,2 @@
+Give up to three steps within the time budget. With no records, start with a diagnostic. One line per step with minutes, a concrete task and a measurable success criterion. Check the total and label any assumed budget.
+Let the learner attempt before checking. Provide a way to check or a source location without revealing the answers. No repetition, assumed weaknesses or claims of scheduling or changing mastery.

@@ -1,3 +1,4 @@
+import { readerShortcut } from "@/features/studyCapture/areas";
 import {
   memo,
   useCallback,
@@ -337,7 +338,7 @@ const PdfPageView = memo(function PdfPageView({
           textEl.style.setProperty("--total-scale-factor", String(scale));
           const [textContent, pdfjs] = await Promise.all([
             pdfPage.getTextContent(),
-            import("pdfjs-dist/legacy/build/pdf.mjs"),
+            import("@/lib/pdfRuntime"),
           ]);
           if (cancelled) return;
           const TextLayerCtor = pdfjs.TextLayer;
@@ -803,15 +804,17 @@ export function PdfViewer({
         return;
       }
       if (e.key === "ArrowLeft" && safePage > 1) {
+        readerShortcut(e, materialId);
         onPageChange(safePage - 1);
       } else if (e.key === "ArrowRight" && safePage < effectiveTotal) {
+        readerShortcut(e, materialId);
         onPageChange(safePage + 1);
       }
     };
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [effectiveTotal, findOpen, onPageChange, safePage]);
+  }, [effectiveTotal, findOpen, materialId, onPageChange, safePage]);
 
   const activeBaseSize = pageBaseSizes[safePage] ?? defaultBaseSize;
 

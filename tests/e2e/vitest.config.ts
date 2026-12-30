@@ -1,5 +1,5 @@
 /// <reference types="vitest/config" />
-import { createE2EVitestConfig } from "./frontend/vitest.shared";
+import { createE2EVitestConfig } from "./frontend/vitest.shared.ts";
 
 const exclude = process.env.KS_E2E_BRIDGE_JSON
   ? []

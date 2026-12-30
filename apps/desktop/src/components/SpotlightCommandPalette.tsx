@@ -1,4 +1,6 @@
 import {
+  lazy,
+  Suspense,
   type ComponentType,
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
@@ -32,6 +34,7 @@ import {
   SunMoon,
   X,
 } from "lucide-react";
+import { localizedSkillText } from "@/features/skills/useSkillCatalog";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { reconcileIncompatiblePresetPatch, useAppearance } from "@/app/useAppearance";
@@ -56,6 +59,8 @@ import {
 } from "@/stores/uiStyleStore";
 
 export const QUICK_CLIP_PREFILL_EVENT = "knowstar:quick-clip-prefill";
+
+const DocExcerpt = lazy(() => import("./DocExcerpt").then(({ DocExcerpt }) => ({ default: DocExcerpt })));
 
 const HTTP_URL_PATTERN = /^https?:\/\/\S+/i;
 const DEEP_SEARCH_DEBOUNCE_MS = 180;
@@ -118,10 +123,6 @@ const ROUTE_ENTRIES = [
     keywords: "settings appearance wallpaper models theme",
   },
 ] as const;
-
-function localizedSkillText(map: Record<string, string>, lang: string, fallback: string): string {
-  return map[lang] ?? map["zh-CN"] ?? map["en-US"] ?? Object.values(map)[0] ?? fallback;
-}
 
 export interface SpotlightCommandPaletteProps {
   isOpen?: boolean;
@@ -819,7 +820,7 @@ export function SpotlightCommandPalette({
                           <span className="min-w-0 flex-1">
                             <span className="block truncate font-medium">{item.label}</span>
                             <span className="mt-0.5 line-clamp-2 block text-[11px] font-normal text-muted-foreground">
-                              {item.snippet}
+                              <Suspense fallback={item.snippet}><DocExcerpt text={item.snippet} /></Suspense>
                             </span>
                           </span>
                         ) : (

@@ -629,7 +629,7 @@ async fn t1_m2_13_4_docx_export_preserves_preprocessed_github_callouts() {
 }
 
 #[tokio::test]
-async fn t1_m2_13_5_docx_export_citation_labels_and_references_table() {
+async fn t1_m2_13_5_docx_export_citation_labels_link_to_their_source() {
     let (dir, state) = setup_m2d_state();
     let (course_id, chk_id) = seed_course_and_chunk(&state, 42, "Spectral theorem");
     let aid = seed_artifact(
@@ -660,6 +660,8 @@ async fn t1_m2_13_5_docx_export_citation_labels_and_references_table() {
         .read_to_string(&mut xml)
         .unwrap();
     assert!(xml.contains("[p.42]"));
+    assert!(xml.contains("w:anchor=\"ks_ref1\""));
+    assert!(xml.contains("w:name=\"ks_ref1\""));
     assert!(xml.contains("References"));
 }
 
@@ -934,7 +936,14 @@ async fn t1_m2_14_4_pdf_export_cjk_and_noto_fonts_configured() {
 
     let bytes = std::fs::read(&pdf_path).unwrap();
     assert!(bytes.starts_with(b"%PDF-"));
-    assert!(bytes.windows(5).any(|w| w == b"/Font"));
+    // xdvipdfmx can compress the font dictionary inside an object stream.
+    // Its embedded CJK CFF font program still declares its subtype directly.
+    let cjk_font = b"/CIDFontType0C";
+    assert!(
+        bytes.windows(5).any(|w| w == b"/Font")
+            || bytes.windows(cjk_font.len()).any(|w| w == cjk_font),
+        "missing PDF font resources or embedded CID font program"
+    );
 }
 
 #[tokio::test]
@@ -996,10 +1005,12 @@ async fn t2_m2_14_1_pdf_export_cjk_mixed_with_latex_math_boundary() {
 }
 
 #[tokio::test]
-async fn t2_m2_14_2_pdf_export_missing_typst_yields_export_tool_missing() {
+async fn t2_m2_14_2_pdf_export_missing_typst_preserves_output_when_fallback_is_required() {
     let (dir, state) = setup_m2d_state();
     let (course_id, _) = seed_course_and_chunk(&state, 1, "Missing typst");
-    let aid = seed_artifact(&state, &course_id, "PDF", "# PDF\n");
+    // The restricted XeLaTeX writer rejects unsupported math. Without the
+    // fallback compiler this must fail without touching a previous export.
+    let aid = seed_artifact(&state, &course_id, "PDF", r"$\unknownmathcommand{x}$");
 
     {
         let conn = state.db.lock().unwrap();
@@ -1020,6 +1031,7 @@ async fn t2_m2_14_2_pdf_export_missing_typst_yields_export_tool_missing() {
     }
 
     let pdf_path = dir.path().join("no_typst.pdf");
+    std::fs::write(&pdf_path, b"previous export").unwrap();
     let err = export_artifact(
         &state,
         ExportArtifactRequest {
@@ -1033,6 +1045,48 @@ async fn t2_m2_14_2_pdf_export_missing_typst_yields_export_tool_missing() {
     .await
     .unwrap_err();
     assert_eq!(err.code, "export_tool_missing");
+    assert_eq!(std::fs::read(pdf_path).unwrap(), b"previous export");
+}
+
+#[tokio::test]
+async fn pdf_export_uses_xelatex_without_typst_when_available() {
+    let (dir, state) = setup_m2d_state();
+    let (course_id, _) = seed_course_and_chunk(&state, 1, "Lite export");
+    let aid = seed_artifact(&state, &course_id, "Notes", r"时序 $Q_{3}^{n+1}=D_3$");
+    set_settings(
+        &state.db.lock().unwrap(),
+        &AppSettings {
+            typst_path: Some(
+                dir.path()
+                    .join("absent-typst")
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            ..AppSettings::default()
+        },
+    )
+    .unwrap();
+    let tools = export_check_tools(&state).await.unwrap();
+    assert!(tools.pandoc_available && !tools.typst_available);
+    let path = dir.path().join("notes.pdf");
+    let result = export_artifact(
+        &state,
+        ExportArtifactRequest {
+            format: ExportFormat::Pdf,
+            artifact_ids: vec![aid],
+            output_path: path.to_string_lossy().into_owned(),
+            include_citations: false,
+            title: None,
+        },
+    )
+    .await;
+    if tools.xelatex_available {
+        assert_eq!(result.unwrap().pdf_engine, Some("xelatex"));
+        assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-"));
+    } else {
+        assert_eq!(result.unwrap_err().code, "export_tool_missing");
+        assert!(!path.exists());
+    }
 }
 
 #[tokio::test]
@@ -1280,6 +1334,7 @@ async fn t1_m2_15_1_export_check_tools_command_and_struct_registered() {
     }
 
     let res = ExportResult {
+        pdf_engine: None,
         output_path: "out.md".to_string(),
         format: ExportFormat::Markdown,
         bytes_written: 42,
@@ -1288,6 +1343,14 @@ async fn t1_m2_15_1_export_check_tools_command_and_struct_registered() {
         warnings: vec![],
     };
     let res_val = serde_json::to_value(&res).unwrap();
+    assert!(res_val.get("pdfEngine").is_none());
+    let pdf = ExportResult {
+        format: ExportFormat::Pdf,
+        output_path: "out.pdf".to_string(),
+        pdf_engine: Some("xelatex"),
+        ..res
+    };
+    assert_eq!(serde_json::to_value(&pdf).unwrap()["pdfEngine"], "xelatex");
     for key in [
         "outputPath",
         "format",

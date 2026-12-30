@@ -24,6 +24,59 @@ use crate::skills::loader::SkillStepDef;
 use crate::skills::template::split_system_user_messages;
 use crate::state::AppState;
 
+#[test]
+fn review_synthesis_receives_titles_and_tasks_without_internal_ids_or_answer_keys() {
+    let units = vec![
+        serde_json::json!({"itemTitle":"Original title", "output":"## Chapter 3\nFact [[cite:src3|p.3]]\n:::question\nstem: Calculate\nanswer: SECRET\n:::"}),
+        serde_json::json!({"itemTitle":"Chapter 5", "output":"Second fact"}),
+    ];
+    let text = super::steps::synthesis_source(&units, true);
+    assert!(text.contains("## Chapter 3\nFact [[cite:src3|p.3]]\nCalculate"));
+    assert!(text.contains("## Chapter 5\nSecond fact"));
+    for forbidden in ["SECRET", "[P1]", "[P2]", "Original title"] {
+        assert!(!text.contains(forbidden), "{text}");
+    }
+    let custom = super::steps::synthesis_source(&units, false);
+    assert!(custom.starts_with("### [P1] Original title\n## Chapter 3"));
+    assert!(custom.contains("answer: SECRET"));
+}
+
+#[test]
+fn guide_overview_keeps_source_numbers_when_headings_are_topical() {
+    let units = vec![
+        serde_json::json!({"itemTitle":"第二章 — 电路", "output":"## 组合逻辑\n内容"}),
+        serde_json::json!({"itemTitle":"第十章 — 时序", "output":"# 第十章 计数器\n内容"}),
+        serde_json::json!({"itemTitle":"Chapter 12 — Vectors", "output":"## Chapter 3\nReview"}),
+    ];
+    let text = super::steps::synthesis_source(&units, true);
+    assert!(text.contains("第二章 — 电路"), "{text}");
+    assert!(text.contains("组合逻辑"), "{text}");
+    assert_eq!(text.matches("第十章").count(), 1, "{text}");
+    assert!(text.contains("Chapter 12 — Vectors"), "{text}");
+    assert!(!text.contains("[P1]"));
+}
+
+#[test]
+fn lecture_cannot_ground_a_citation_on_formatted_text_alone() {
+    let ctx = serde_json::json!({
+        "skillId": "ks.learn.lecture-notes", "out_lang": "en-US",
+        "ctx": {"output": {"formattedContext": "[chunk:fake|p.7] Text", "chunks": []}}
+    });
+    let text = super::steps::ground_document("Claim [[cite:fake|p.7]]".into(), &ctx);
+    assert_eq!(text, "Claim (unverified source)");
+}
+
+#[test]
+fn lecture_metadata_renders_without_html_and_preserves_examples() {
+    let ctx = serde_json::json!({"skillId":"ks.learn.lecture-notes"});
+    let example = "~~~html\n<small>literal</small>\n~~~";
+    let raw = format!("# Chapter 10\n\n<small>Volume 2 · p.3</small>\n\n{example}");
+    let clean = super::steps::ground_document(raw.clone(), &ctx);
+    assert_eq!(clean, format!("# Chapter 10\n\n*Volume 2 · p.3*\n\n{example}"));
+    assert_eq!(super::steps::ground_document(clean.clone(), &ctx), clean);
+    assert_eq!(super::steps::ground_document(raw.clone(), &serde_json::json!({})), raw);
+}
+
 fn make_chunk(id: &str, mid: &str, m_ord: i64, sid: &str, ord: i64, text: &str) -> RetrievedChunk {
     RetrievedChunk {
         id: id.to_string(),
@@ -40,6 +93,178 @@ fn make_chunk(id: &str, mid: &str, m_ord: i64, sid: &str, ord: i64, text: &str) 
 }
 
 #[test]
+fn chapter_order_aligns_course_picker_batches_and_retrieval_without_changing_plan_order() {
+    use crate::materials::{StudyPlanInput, material_list, plan_upsert};
+    let mut conn = open_memory().unwrap();
+    let course = course_create(&conn, "Review order", None).unwrap();
+    let titles = [
+        "第十章",
+        "补充材料 (1)",
+        "第六章",
+        "N3_逻辑门电路_P10",
+        "第２章",
+        "N3_逻辑门电路_P2 (1)",
+        "第一章",
+        "附录",
+        "概率论 第四章（下）",
+        "第四章（上）",
+    ];
+    for (i, title) in titles.iter().enumerate() {
+        conn.execute(
+            "INSERT INTO material (id, course_id, kind, title, file_path, sha256, page_count, parse_status, created_at, updated_at)
+             VALUES (?1, ?2, 'pdf', ?3, ?1, ?1, 6, 'ready', ?4, ?4)",
+            params![format!("m{i}"), course.id, title, i as i64],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO section (id, material_id, ord, level, title, page_start, page_end)
+             VALUES (?1, ?2, 0, 1, 'Topic', 1, 6)",
+            params![format!("s{i}"), format!("m{i}")],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunk (id, material_id, section_id, ord, text, page_start, page_end, token_count)
+             VALUES (?1, ?2, ?3, 0, 'Example', 1, 1, 4)",
+            params![format!("c{i}"), format!("m{i}"), format!("s{i}")],
+        ).unwrap();
+    }
+    let expected = ["m6", "m4", "m5", "m3", "m9", "m8", "m2", "m0", "m1", "m7"];
+    let scope = resolve_scope_context(&conn, "course", &course.id, None).unwrap();
+    assert_eq!(
+        scope
+            .materials
+            .iter()
+            .map(|m| m.0.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let picker = material_list(&conn, Some(&course.id), false).unwrap();
+    assert_eq!(
+        picker.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
+        expected
+    );
+    assert_eq!(material_list(&conn, None, false).unwrap()[0].id, "m9");
+    let chunks = retrieve_chunks_sync(&conn, &scope, None, 0, false).unwrap();
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|c| c.material_id.as_str())
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    let ids = ["s0".into(), "s6".into(), "s4".into(), "s6".into()];
+    let custom = resolve_scope_context(&conn, "course", &course.id, Some(&ids)).unwrap();
+    let batches = plan_section_batches(&custom.sections, 9000);
+    assert_eq!(
+        batches
+            .iter()
+            .map(|s| s.material_id.as_str())
+            .collect::<Vec<_>>(),
+        ["m6", "m4", "m0"]
+    );
+    let plan = plan_upsert(
+        &mut conn,
+        StudyPlanInput {
+            id: None,
+            title: "Review backwards".into(),
+            goal: None,
+            deadline: None,
+            course_id: Some(course.id.clone()),
+            material_ids: vec!["m0".into(), "m6".into()],
+        },
+    )
+    .unwrap();
+    let planned = resolve_scope_context(&conn, "plan", &plan.id, None).unwrap();
+    assert_eq!(planned.sections[0].material_id, "m0");
+}
+
+#[test]
+fn chapter_order_in_one_book_moves_complete_subtrees_and_keeps_original_pages() {
+    let conn = open_memory().unwrap();
+    let course = course_create(&conn, "One book", None).unwrap();
+    conn.execute(
+        "INSERT INTO material (id,course_id,kind,title,file_path,sha256,page_count,parse_status,created_at,updated_at)
+         VALUES ('book', ?1,'pdf','Book','book','book',20,'ready',1,1)", [&course.id],
+    ).unwrap();
+    conn.execute_batch(
+        "INSERT INTO section (id,material_id,parent_id,ord,level,title,page_start,page_end) VALUES
+            ('intro','book',NULL,0,1,'前言',1,1),
+            ('ten','book',NULL,1,1,'第十章',2,9),
+            ('ten-sub','book','ten',2,2,'Example',2,9),
+            ('two','book',NULL,3,1,'第二章',10,18),
+            ('two-sub','book','two',4,2,'Example',12,13),
+            ('end','book',NULL,5,1,'附录',19,20);
+         INSERT INTO chunk (id,material_id,section_id,ord,text,page_start,page_end,token_count) VALUES
+            ('c1','book','ten-sub',1,'Later topic',2,2,10),
+            ('c2','book','two-sub',2,'Earlier topic',12,12,10);",
+    ).unwrap();
+    let all = resolve_scope_context(&conn, "material", "book", None).unwrap();
+    assert_eq!(
+        all.sections
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>(),
+        ["intro", "two", "ten", "end"]
+    );
+    let ids = ["ten".into(), "two".into(), "two-sub".into()];
+    let scope = resolve_scope_context(&conn, "material", "book", Some(&ids)).unwrap();
+    let batches = plan_section_batches(&scope.sections, 9000);
+    assert_eq!(batches[0].section_ids, ["two", "ten"]);
+    assert_eq!((batches[0].page_start, batches[0].page_end), (2, 18));
+    let chunks = retrieve_chunks_sync(&conn, &scope, Some(&batches[0]), 40, false).unwrap();
+    assert_eq!(
+        chunks
+            .iter()
+            .map(|c| (c.id.as_str(), c.page_start))
+            .collect::<Vec<_>>(),
+        [("c2", 12), ("c1", 2)]
+    );
+    let capped = retrieve_chunks_sync(&conn, &scope, None, 1, false).unwrap();
+    assert_eq!(
+        capped[0].id, "c2",
+        "selection must honor chapter order before truncation"
+    );
+    let first = retrieve_chunks_sync(&conn, &scope, Some(&scope.sections[0]), 40, true).unwrap();
+    assert_eq!(
+        first.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+        ["c2"]
+    );
+    let detail = crate::materials::material_get(&conn, "book").unwrap();
+    assert_eq!(
+        detail.sections[1].id, "ten",
+        "the reader keeps the physical outline"
+    );
+    assert_eq!(
+        serde_json::to_value(detail).unwrap()["generationOrder"],
+        serde_json::json!([0, 3, 4, 1, 2, 5])
+    );
+}
+
+#[test]
+fn chapter_order_breaks_outline_ties_by_page_and_keeps_parent_coverage() {
+    let conn = open_memory().unwrap();
+    let course = course_create(&conn, "Tied outline", None).unwrap();
+    conn.execute(
+        "INSERT INTO material (id,course_id,kind,title,file_path,sha256,page_count,parse_status,created_at,updated_at)
+         VALUES ('book', ?1,'pdf','Book','book','book',20,'ready',1,1)", [&course.id],
+    ).unwrap();
+    conn.execute_batch(
+        "INSERT INTO section (id,material_id,parent_id,ord,level,title,page_start,page_end) VALUES
+            ('a','book',NULL,0,1,'Methods',10,20),
+            ('z','book',NULL,0,1,'Introduction',1,9),
+            ('child','book','z',0,2,'Example',2,4);",
+    )
+    .unwrap();
+    let selected = ["child".into(), "a".into(), "z".into()];
+    let scope = resolve_scope_context(&conn, "material", "book", Some(&selected)).unwrap();
+    let batches = plan_section_batches(&scope.sections, 9000);
+    assert_eq!(batches[0].section_ids, ["z", "a"]);
+    assert_eq!((batches[0].page_start, batches[0].page_end), (1, 20));
+    let detail = crate::materials::material_get(&conn, "book").unwrap();
+    assert_eq!(detail.sections[0].id, "z");
+}
+
+#[test]
 fn select_balanced_chunks_distributes_across_materials_and_sections() {
     let mut all = Vec::new();
     for i in 0..30 {
@@ -51,7 +276,7 @@ fn select_balanced_chunks_distributes_across_materials_and_sections() {
         all.push(make_chunk(&format!("c2_{i}"), "m2", 1, sec, i, "m2 text"));
     }
 
-    let picked = select_balanced_chunks(all, 12);
+    let picked = select_balanced_chunks(all, &HashMap::new(), 12);
     assert_eq!(picked.len(), 12);
     assert_eq!(picked.iter().filter(|c| c.material_id == "m1").count(), 6);
     assert_eq!(picked.iter().filter(|c| c.material_id == "m2").count(), 6);
@@ -1015,6 +1240,8 @@ fn persist_mistake_classification_preserves_open_status_without_premature_closur
         default_title: "Calculus".to_string(),
         materials: Vec::new(),
         sections: Vec::new(),
+        order: Default::default(),
+        section_ranks: Default::default(),
     };
     let payload = serde_json::json!({
         "classifications": [
@@ -1421,6 +1648,7 @@ async fn complete_text_with_garble_guard_retries_once_and_accumulates_usage() {
         vec![ChatMessage::system("sys"), ChatMessage::user("user")],
         Some("zh-CN"),
         "draft",
+        true,
         &cancel,
     )
     .await

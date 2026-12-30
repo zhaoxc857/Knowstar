@@ -1,7 +1,6 @@
 import { useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { PageHeader } from "@/components/common";
-import { cn } from "@/lib/utils";
 import { GeneralSettings } from "./GeneralSettings";
 import { AppearanceSettings } from "./AppearanceSettings";
 import { ModelSettings } from "./ModelSettings";
@@ -19,20 +18,15 @@ export function SettingsPage() {
     : "general";
 
   return (
-    <>
+    <div className="min-w-0 space-y-4">
       <PageHeader title={t("settings.title")} />
-      <div className="ks-glass-surface mb-6 inline-flex max-w-full gap-1 overflow-x-auto rounded-2xl border p-1">
+      <div className="ks-segments">
         {TABS.map((key) => (
           <button
             key={key}
             type="button"
+            aria-pressed={tab === key}
             onClick={() => setParams({ tab: key })}
-            className={cn(
-              "shrink-0 whitespace-nowrap rounded-xl px-4 py-1.5 text-sm transition-all",
-              tab === key
-                ? "ks-glass-pill border font-medium text-foreground"
-                : "border border-transparent text-muted-foreground hover:text-foreground",
-            )}
           >
             {t(`settings.tabs.${key}`)}
           </button>
@@ -43,6 +37,6 @@ export function SettingsPage() {
       {tab === "models" && <ModelSettings />}
       {tab === "backupSync" && <BackupSyncSettings />}
       {tab === "about" && <AboutSettings />}
-    </>
+    </div>
   );
 }

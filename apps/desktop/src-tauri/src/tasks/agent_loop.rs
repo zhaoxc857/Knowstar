@@ -113,6 +113,11 @@ pub struct AgentLoopOutcome {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    // Internal accounting metadata. Older agent checkpoints keep their wire shape.
+    #[serde(skip)]
+    pub usage_estimated: bool,
+    #[serde(skip)]
+    pub estimated_input_tokens: u64,
     pub cost_cny: f64,
     pub tool_trace: Vec<AgentToolTraceEntry>,
 }
@@ -540,6 +545,7 @@ fn emit_live_event(on_event: &Option<AgentLiveEmitter>, ev: AgentLoopLiveEvent) 
 #[allow(clippy::too_many_arguments)]
 async fn stream_agent_turn(
     state: &Arc<AppState>,
+    single_dispatch: bool,
     provider: &dyn ChatProvider,
     fallback: Option<(&dyn ChatProvider, &str)>,
     mut req: ToolCompletionRequest,
@@ -547,7 +553,7 @@ async fn stream_agent_turn(
     cancel: &CancellationToken,
     turn: u32,
     on_event: &Option<AgentLiveEmitter>,
-) -> AppResult<(ToolCompletionResponse, bool)> {
+) -> AppResult<(ToolCompletionResponse, bool, bool, u64)> {
     let mut window =
         providers::effective_context_window(&provider.capabilities(&req.model), &req.model);
     if let Some((fb, model)) = fallback {
@@ -555,6 +561,14 @@ async fn stream_agent_turn(
             &fb.capabilities(model),
             model,
         ));
+    }
+    if single_dispatch {
+        emit_live_event(on_event, AgentLoopLiveEvent::TurnStarted { turn });
+        let (mut response, estimated) = state.llm
+            .single_tool_turn(provider, req, window, remaining, cancel.clone()).await?;
+        let inferred = response.usage.prompt_tokens == 0 || response.usage.completion_tokens == 0;
+        crate::llm::estimate_tool_response_usage(&mut response, estimated);
+        return Ok((response, false, inferred, estimated as u64));
     }
     let estimated = crate::llm::fit_tool_request(&mut req, window, remaining)?;
     emit_live_event(on_event, AgentLoopLiveEvent::TurnStarted { turn });
@@ -581,8 +595,10 @@ async fn stream_agent_turn(
         fwd
     );
     let (mut response, used_fallback) = res?;
+    let estimated_usage =
+        response.usage.prompt_tokens == 0 || response.usage.completion_tokens == 0;
     crate::llm::estimate_tool_response_usage(&mut response, estimated);
-    Ok((response, used_fallback))
+    Ok((response, used_fallback, estimated_usage, estimated as u64))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -715,6 +731,7 @@ pub async fn run_agent_loop_with_events(
 
     let budgets = effective_budgets(manifest.budgets, req.budgets_override);
     let requested_role = req.role_override.unwrap_or(manifest.default_role);
+    let workspace = manifest.id == "workspace-agent";
 
     let (target, fallback_target) = {
         let conn = state.db_read()?;
@@ -722,7 +739,14 @@ pub async fn run_agent_loop_with_events(
         if !providers::budget_exempt(&target.config) {
             providers::check_monthly_budget(&conn)?;
         }
-        let fallback_target = providers::resolve_role_fallback_target(
+        if workspace && (target.role != requested_role
+            || req.prompt_context["target"] != crate::workspace_agent::model_key(
+                &conn, &target.config, &target.model
+            )?)
+        {
+            return Err(AppError::new("provider_unavailable", "Model changed"));
+        }
+        let fallback_target = if workspace { None } else { providers::resolve_role_fallback_target(
             &conn,
             state.secrets.as_ref(),
             requested_role,
@@ -730,11 +754,11 @@ pub async fn run_agent_loop_with_events(
             &target.model,
         )
         .ok()
-        .flatten();
+        .flatten() };
         (target, fallback_target)
     };
     let memory_query = extract_memory_query_from_context(&req.prompt_context);
-    let scoped_memories_block = recall_relevant_memories(
+    let scoped_memories_block = if workspace { String::new() } else { recall_relevant_memories(
         state,
         &req.scope_kind,
         &req.scope_id,
@@ -742,7 +766,7 @@ pub async fn run_agent_loop_with_events(
         SCOPED_MEMORY_PROMPT_MAX_CHARS,
     )
     .await
-    .unwrap_or_default();
+    .unwrap_or_default() };
 
     let provider = state
         .llm
@@ -775,6 +799,8 @@ pub async fn run_agent_loop_with_events(
     let mut prompt_tokens: u64 = 0;
     let mut completion_tokens: u64 = 0;
     let mut cost_cny: f64 = 0.0;
+    let mut usage_estimated = false;
+    let mut estimated_input_tokens = 0u64;
     let mut tool_trace: Vec<AgentToolTraceEntry> = Vec::new();
     let mut final_text = String::new();
     let mut last_assistant_text = String::new();
@@ -807,8 +833,9 @@ pub async fn run_agent_loop_with_events(
             (Some(fb_p), Some(fb_t)) => Some((fb_p.as_ref(), fb_t.model.as_str())),
             _ => None,
         };
-        let (resp, used_fallback) = match stream_agent_turn(
+        let (resp, used_fallback, inferred, estimated_input) = match stream_agent_turn(
             state,
+            workspace,
             provider.as_ref(),
             fallback_ref,
             ToolCompletionRequest {
@@ -838,6 +865,8 @@ pub async fn run_agent_loop_with_events(
         };
 
         turns_used = turn;
+        usage_estimated |= inferred;
+        estimated_input_tokens = estimated_input_tokens.saturating_add(estimated_input);
         let turn_usage = Usage {
             prompt_tokens: resp.usage.prompt_tokens,
             completion_tokens: resp.usage.completion_tokens,
@@ -1174,6 +1203,12 @@ pub async fn run_agent_loop_with_events(
             stop_reason = "max_total_tokens".to_string();
             break;
         }
+        // Workspace proposals are an approval boundary, never a reason for
+        // another synthesis request (even with several tool calls in a turn).
+        if workspace {
+            stop_reason = "proposal".to_string();
+            break;
+        }
         if hit_tool_budget {
             stop_reason = "max_tool_calls".to_string();
             if cancel.is_cancelled() {
@@ -1188,8 +1223,9 @@ pub async fn run_agent_loop_with_events(
                     (Some(fb_p), Some(fb_t)) => Some((fb_p.as_ref(), fb_t.model.as_str())),
                     _ => None,
                 };
-                let (synth_resp, synth_used_fallback) = match stream_agent_turn(
+                let (synth_resp, synth_used_fallback, inferred, estimated_input) = match stream_agent_turn(
                     state,
+                    false,
                     provider.as_ref(),
                     fallback_ref,
                     ToolCompletionRequest {
@@ -1218,6 +1254,8 @@ pub async fn run_agent_loop_with_events(
                     Err(error) => return Err(error),
                 };
                 turns_used = turns_used.saturating_add(1);
+                usage_estimated |= inferred;
+                estimated_input_tokens = estimated_input_tokens.saturating_add(estimated_input);
                 let synth_usage = Usage {
                     prompt_tokens: synth_resp.usage.prompt_tokens,
                     completion_tokens: synth_resp.usage.completion_tokens,
@@ -1299,6 +1337,8 @@ pub async fn run_agent_loop_with_events(
         prompt_tokens,
         completion_tokens,
         total_tokens,
+        usage_estimated,
+        estimated_input_tokens,
         cost_cny,
         tool_trace,
     })
@@ -1470,7 +1510,7 @@ pub async fn execute_agent_loop_step(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::collections::HashMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -1506,7 +1546,7 @@ mod tests {
         }
     }
 
-    fn setup_state_with_llm(llm_uri: &str) -> (Arc<AppState>, tempfile::TempDir, String) {
+    pub(crate) fn setup_state_with_llm(llm_uri: &str) -> (Arc<AppState>, tempfile::TempDir, String) {
         let dir = tempdir().unwrap();
         let conn = open_memory().unwrap();
         let http = crate::http_client();
@@ -2391,6 +2431,8 @@ mod tests {
             default_title: "Calculus 101".to_string(),
             materials: Vec::new(),
             sections: Vec::new(),
+            order: Default::default(),
+            section_ranks: Default::default(),
         };
         let env = minijinja::Environment::new();
         let (val, pt, ct, _cost) = execute_agent_loop_step(

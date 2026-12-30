@@ -9,6 +9,7 @@ fn provider() -> ChatGptProvider {
         HashMap::new(),
         Arc::new(Semaphore::new(1)),
         None,
+        ChatGptProvider::http_client(),
     )
 }
 
@@ -150,6 +151,26 @@ fn tool_rounds_include_namespace_and_link_results_by_call_id() {
 }
 
 #[tokio::test]
+async fn text_preserves_missing_usage_without_fabricating_counts() {
+    for (usage, expected) in [
+        (Value::Null, None),
+        (json!({"input_tokens": 8}), None),
+        (json!({"input_tokens": 0, "output_tokens": 0}), Some((0, 0))),
+        (json!({"input_tokens": 8, "output_tokens": 1}), Some((8, 1))),
+    ] {
+        let response = stream(&[json!({"type":"response.completed",
+            "response":{"status":"completed","usage":usage,
+                "output":[{"type":"message","content":[{"type":"output_text","text":"ok"}]}]}})]);
+        let text = as_text(events::read(response, Sink::Quiet).await.unwrap()).unwrap();
+        assert_eq!(text.content, "ok");
+        assert_eq!(
+            text.usage.map(|u| (u.prompt_tokens, u.completion_tokens)),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn completed_text_stream_is_not_repeated_and_reports_usage() {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let response = stream(&[
@@ -203,7 +224,10 @@ async fn calls_are_assembled_once_before_dispatch() {
         json!({"type":"response.output_item.done","output_index":2,"item":item}),
         json!({"type":"response.completed","response":{"status":"completed","output":[item]}}),
     ]);
-    let result = events::read(response, Sink::Tools(&tx)).await.unwrap();
+    let result = events::read(response, Sink::Tools(&tx))
+        .await
+        .unwrap()
+        .response;
     assert_eq!(result.tool_calls.len(), 1);
     assert_eq!(result.tool_calls[0].id, "call_99");
     assert_eq!(result.tool_calls[0].name, "write_note");
@@ -277,7 +301,10 @@ async fn reordered_tool_calls_preserve_final_output_order_without_argument_cross
         json!({"type":"response.output_item.done","output_index":1,"item":call_b}),
         json!({"type":"response.completed","response":{"status":"completed","output":[call_b, call_a]}}),
     ]);
-    let result = events::read(response, Sink::Tools(&tx)).await.unwrap();
+    let result = events::read(response, Sink::Tools(&tx))
+        .await
+        .unwrap()
+        .response;
     assert_eq!(result.tool_calls.len(), 2);
     assert_eq!(result.tool_calls[0].id, "call_b");
     assert_eq!(result.tool_calls[0].name, "second_streamed");
@@ -336,7 +363,10 @@ async fn distinct_call_ids_with_identical_arguments_are_both_preserved() {
         json!({"type":"response.function_call_arguments.delta","output_index":2,"delta":"{\"q\":\"same\"}"}),
         json!({"type":"response.completed","response":{"status":"completed","output":[call_1, call_2]}}),
     ]);
-    let result = events::read(response, Sink::Tools(&tx)).await.unwrap();
+    let result = events::read(response, Sink::Tools(&tx))
+        .await
+        .unwrap()
+        .response;
     assert_eq!(result.tool_calls.len(), 2);
     assert_eq!(result.tool_calls[0].id, "call_1");
     assert_eq!(result.tool_calls[0].arguments_json, "{\"q\":\"same\"}");
@@ -376,7 +406,10 @@ async fn empty_function_call_arguments_normalize_to_empty_json_object() {
         json!({"type":"response.output_item.added","output_index":1,"item":call_ws}),
         json!({"type":"response.completed","response":{"status":"completed","output":[call_empty, call_ws]}}),
     ]);
-    let result = events::read(response, Sink::Tools(&tx)).await.unwrap();
+    let result = events::read(response, Sink::Tools(&tx))
+        .await
+        .unwrap()
+        .response;
     assert_eq!(result.tool_calls.len(), 2);
     assert_eq!(result.tool_calls[0].arguments_json, "{}");
     assert_eq!(result.tool_calls[1].arguments_json, "{}");
@@ -414,7 +447,8 @@ async fn completed_stream_item_needs_no_terminal_output_or_repeated_arguments() 
         Sink::Tools(&tx),
     )
     .await
-    .unwrap();
+    .unwrap()
+    .response;
     assert_eq!(result.tool_calls.len(), 1);
     assert_eq!(result.tool_calls[0].arguments_json, "{\"q\":1}");
     assert!(matches!(
@@ -773,4 +807,46 @@ async fn cancelling_queued_generation_never_reads_credentials_or_starts_http() {
         .await
         .unwrap_err();
     assert_eq!(err.code, "cancelled");
+}
+
+#[tokio::test]
+async fn setup_failure_is_not_an_interrupted_response_and_does_not_replay() {
+    use std::future::ready;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let posts = AtomicUsize::new(0);
+    let provider = provider().for_review();
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let result = provider.exchange(
+        Some(&body("m", vec![])),
+        |_| ready(Ok("synthetic".into())),
+        |_| {
+            posts.fetch_add(1, Ordering::SeqCst);
+            client.get("http://127.0.0.1:0").send()
+        },
+    ).await.unwrap_err();
+    assert_eq!(result.code, "chatgpt_unreachable");
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
+    assert!(!result.message.contains("127.0.0.1"));
+}
+
+#[tokio::test]
+async fn review_401_never_replays_a_generation() {
+    use std::future::ready;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let posts = AtomicUsize::new(0);
+    let p = provider().for_review();
+    let error = p.exchange(
+        Some(&body("m", vec![])),
+        |old| {
+            assert!(old.is_none());
+            ready(Ok("synthetic".into()))
+        },
+        |_| {
+            posts.fetch_add(1, Ordering::SeqCst);
+            ready(Ok(tauri::http::Response::builder().status(401).body("{}").unwrap().into()))
+        },
+    ).await.unwrap_err();
+    assert_eq!(error.code, "chatgpt_reconnect");
+    assert_eq!(posts.load(Ordering::SeqCst), 1);
 }

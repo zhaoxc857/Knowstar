@@ -202,7 +202,7 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
       </CardHeader>
       <CardContent>
         <form
-          className="grid gap-4 sm:grid-cols-[140px_1fr] sm:items-center"
+          className="grid gap-4 @min-[640px]/workspace:grid-cols-[140px_minmax(0,1fr)] @min-[640px]/workspace:items-center"
           onSubmit={(e) => {
             e.preventDefault();
             save.mutate(form);
@@ -289,7 +289,7 @@ function ProviderForm({ initial, onDone }: { initial?: ProviderView; onDone: () 
             </p>
           </div>
 
-          <div className="flex items-center gap-2 sm:col-start-2">
+          <div className="flex items-center gap-2 @min-[640px]/workspace:col-start-2">
             <Button type="submit" disabled={save.isPending}>
               {save.isPending ? t("common.loading") : t("common.save")}
             </Button>
@@ -756,7 +756,7 @@ function BudgetGuardSection() {
       <p className="mb-3 mt-1 text-sm text-muted-foreground">{t("settings.models.budget.desc")}</p>
       <Card>
         <CardContent className="flex flex-col gap-4 pt-5">
-          <div className="grid gap-3 sm:grid-cols-[200px_1fr] sm:items-center">
+          <div className="grid gap-3 @min-[640px]/workspace:grid-cols-[200px_minmax(0,1fr)] @min-[640px]/workspace:items-center">
             <Label htmlFor="monthly-budget-cny">{t("settings.models.budget.limitLabel")}</Label>
             <div className="flex flex-wrap items-center gap-2">
               <Input
@@ -863,7 +863,7 @@ function AccelerationStatusSection() {
         {t("settings.models.acceleration.desc")}
       </p>
       <Card>
-        <CardContent className="grid gap-3 pt-5 text-sm sm:grid-cols-[220px_1fr] sm:items-center">
+        <CardContent className="grid gap-3 pt-5 text-sm @min-[640px]/workspace:grid-cols-[220px_minmax(0,1fr)] @min-[640px]/workspace:items-center">
           <span className="text-muted-foreground">
             {t("settings.models.acceleration.providerLabel")}
           </span>

@@ -1,4 +1,6 @@
 import { Sparkles } from "lucide-react";
+import { DocExcerpt } from "@/components/DocExcerpt";
+import { useState, type ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import type { SectionNode } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -8,9 +10,8 @@ interface OutlineSidebarProps {
   currentPage: number;
   activeSectionId?: string | null;
   onSelectSection: (section: SectionNode) => void;
-  onGenerateOutline?: () => void;
+  renderConfirmation?: (close: () => void) => ReactNode;
   generatingOutline?: boolean;
-  canGenerateOutline?: boolean;
   outlineError?: string | null;
 }
 
@@ -41,12 +42,13 @@ export function OutlineSidebar({
   currentPage,
   activeSectionId,
   onSelectSection,
-  onGenerateOutline,
+  renderConfirmation,
   generatingOutline = false,
-  canGenerateOutline = false,
   outlineError = null,
 }: OutlineSidebarProps) {
   const { t } = useTranslation();
+  const [confirming, setConfirming] = useState(false);
+  const showConfirmation = confirming && !!renderConfirmation && !generatingOutline;
   const resolvedActiveId =
     (activeSectionId && sections.some((s) => s.id === activeSectionId)
       ? activeSectionId
@@ -61,12 +63,13 @@ export function OutlineSidebar({
         <span className="text-[13px] font-medium text-muted-foreground">
           {t("reader.outline")}
         </span>
-        {onGenerateOutline && canGenerateOutline && (
+        {renderConfirmation && (
           <button
             type="button"
             data-testid="ai-outline-button"
             disabled={generatingOutline}
-            onClick={onGenerateOutline}
+            aria-expanded={showConfirmation}
+            onClick={() => setConfirming(!confirming)}
             title={t("reader.aiOutlineTitle")}
             className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/6 hover:text-foreground disabled:opacity-50"
           >
@@ -76,7 +79,12 @@ export function OutlineSidebar({
         )}
       </div>
 
-      {outlineError && (
+      {showConfirmation && (
+        <div className="mx-2 mb-2 max-h-[75%] shrink-0 overflow-y-auto">
+          {renderConfirmation(() => setConfirming(false))}
+        </div>
+      )}
+      {!showConfirmation && outlineError && (
         <div
           role="alert"
           className="mx-2 mt-2 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1.5 text-[11px] text-destructive"
@@ -109,7 +117,7 @@ export function OutlineSidebar({
                       : "text-muted-foreground hover:bg-accent/50 hover:text-foreground",
                 )}
               >
-                <span className="truncate">{section.title}</span>
+                <span className="min-w-0 leading-relaxed [overflow-wrap:anywhere]"><DocExcerpt text={section.title} /></span>
                 <span className="shrink-0 text-[11px] opacity-70">
                   {section.pageStart === section.pageEnd || section.pageEnd <= 0
                     ? t("doc.citation.page", { page: section.pageStart })

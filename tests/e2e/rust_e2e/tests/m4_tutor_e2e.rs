@@ -965,7 +965,7 @@ async fn t2_m4_02_2_stream_cancel_and_http_error_cleanup() {
     };
 
     // 1. Delayed SSE cancelled before delta -> Done { cancelled: true }, empty assistant deleted
-    Mock::given(method("POST"))
+    let delayed = Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(
             ResponseTemplate::new(200)
@@ -974,7 +974,8 @@ async fn t2_m4_02_2_stream_cancel_and_http_error_cleanup() {
                 .set_body_string("data: {\"choices\":[{\"delta\":{\"content\":\"late\"}}]}\n\ndata: [DONE]\n\n"),
         )
         .up_to_n_times(1)
-        .mount(&server)
+        .expect(1)
+        .mount_as_scoped(&server)
         .await;
 
     let (emitter_cancel, events_cancel, notify_cancel) = collect_emitter();
@@ -989,7 +990,11 @@ async fn t2_m4_02_2_stream_cancel_and_http_error_cleanup() {
     )
     .await
     .unwrap();
-    tokio::time::sleep(Duration::from_millis(40)).await;
+    // Under load, a timer can fire before the HTTP request even starts.
+    // Then the delayed mock consumes the next turn intended to return 500.
+    tokio::time::timeout(Duration::from_secs(5), delayed.wait_until_satisfied())
+        .await
+        .expect("the delayed SSE request must reach the server before cancellation");
     tutor_cancel(&state, &ack_cancel.stream_id).unwrap();
     tokio::time::timeout(Duration::from_secs(5), notify_cancel.notified())
         .await

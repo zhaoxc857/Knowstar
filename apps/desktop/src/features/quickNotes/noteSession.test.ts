@@ -30,6 +30,19 @@ describe("quick note sessions", () => {
     vi.restoreAllMocks();
   });
 
+  it("reuses an edit occurrence across autosaves but renews it after five minutes without edits", async () => {
+    const session = new NoteSession("m");
+    await session.load("Title");
+    for (const bodyMarkdown of ["One", "Two", "Three"]) {
+      session.edit({ bodyMarkdown });
+      await vi.advanceTimersByTimeAsync(bodyMarkdown === "Two" ? 300_000 : 510);
+    }
+    const ids = vi.mocked(quickNotesApi.save).mock.calls.map(([input]) => input.editId);
+    expect(ids[0]).toEqual(expect.any(String));
+    expect(ids[1]).toEqual(ids[0]);
+    expect(ids[2]).not.toEqual(ids[0]);
+  });
+
   it("does not create empty notes, debounces per material and flushes sustained typing", async () => {
     const a = new NoteSession("a"), b = new NoteSession("b");
     await Promise.all([a.load("A"), b.load("B")]);
@@ -47,6 +60,21 @@ describe("quick note sessions", () => {
     }
     expect(quickNotesApi.save).toHaveBeenCalledTimes(2);
     expect(quickNotesApi.save).toHaveBeenLastCalledWith(expect.objectContaining({ materialId: "b", bodyMarkdown: "乙7" }));
+  });
+
+  it("refreshes a clean note after an Agent write and never replaces typing during a refresh", async () => {
+    const session = new NoteSession("m");
+    await session.load("Notes");
+    const savedNote = saved({ materialId: "m", expectedRevision: 0, title: "Notes", bodyMarkdown: "New version" });
+    vi.mocked(quickNotesApi.get).mockResolvedValue(savedNote);
+    await session.refreshAfterAgent();
+    expect(session.state.getState()).toMatchObject({ status: "saved", bodyMarkdown: "New version" });
+    const refresh = session.refreshAfterAgent();
+    session.edit({ bodyMarkdown: "Typing" });
+    await refresh;
+    expect(session.state.getState()).toMatchObject({ status: "dirty", bodyMarkdown: "Typing" });
+    await session.refreshAfterAgent();
+    expect(session.state.getState().bodyMarkdown).toBe("Typing");
   });
 
   it("serializes writes without overwriting newer text or losing a new reference", async () => {

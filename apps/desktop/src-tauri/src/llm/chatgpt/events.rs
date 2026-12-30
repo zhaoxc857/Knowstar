@@ -8,6 +8,14 @@ use reqwest::{Response, StatusCode};
 use serde_json::Value;
 use tokio::sync::mpsc;
 
+// The tool interface requires counters, but text callers must be able to
+// distinguish an explicit zero from a response without a usage report.
+#[derive(Debug)]
+pub(super) struct Completion {
+    pub response: ToolCompletionResponse,
+    pub usage: Option<Usage>,
+}
+
 pub(super) enum Sink<'a> {
     Quiet,
     Chat(&'a mpsc::UnboundedSender<ChatEvent>),
@@ -191,7 +199,7 @@ impl Output {
         Ok(Some(call_id))
     }
 
-    fn complete(&mut self, response: &Value, sink: &Sink<'_>) -> AppResult<ToolCompletionResponse> {
+    fn complete(&mut self, response: &Value, sink: &Sink<'_>) -> AppResult<Completion> {
         let mut final_text = String::new();
         let mut final_order: Vec<String> = Vec::new();
         if let Some(items) = response["output"].as_array() {
@@ -270,9 +278,11 @@ impl Output {
                 "ChatGPT completed without text or tool calls",
             ));
         }
-        let usage = response["usage"].as_object().map(|_| Usage {
-            prompt_tokens: response["usage"]["input_tokens"].as_u64().unwrap_or(0),
-            completion_tokens: response["usage"]["output_tokens"].as_u64().unwrap_or(0),
+        let usage = response["usage"].as_object().and_then(|u| {
+            Some(Usage {
+                prompt_tokens: u.get("input_tokens")?.as_u64()?,
+                completion_tokens: u.get("output_tokens")?.as_u64()?,
+            })
         });
         let result = ToolCompletionResponse {
             content: (!self.text.is_empty()).then(|| std::mem::take(&mut self.text)),
@@ -288,8 +298,11 @@ impl Output {
             tool_calls: calls,
             usage: usage.clone().unwrap_or_default(),
         };
-        sink.done(&result, usage);
-        Ok(result)
+        sink.done(&result, usage.clone());
+        Ok(Completion {
+            response: result,
+            usage,
+        })
     }
 
     fn event(
@@ -298,7 +311,7 @@ impl Output {
         sink: &Sink<'_>,
         status: StatusCode,
         id: Option<&str>,
-    ) -> AppResult<Option<ToolCompletionResponse>> {
+    ) -> AppResult<Option<Completion>> {
         if event.data.trim() == "[DONE]" {
             return Err(interrupted());
         }
@@ -374,10 +387,7 @@ fn interrupted() -> AppError {
     AppError::network("ChatGPT stream ended before response.completed")
 }
 
-pub(super) async fn read(
-    mut response: Response,
-    sink: Sink<'_>,
-) -> AppResult<ToolCompletionResponse> {
+pub(super) async fn read(mut response: Response, sink: Sink<'_>) -> AppResult<Completion> {
     let id = request_id(&response);
     let mut parser = SseParser::new();
     let mut output = Output::default();

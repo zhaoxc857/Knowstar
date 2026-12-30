@@ -12,7 +12,7 @@ use crate::providers;
 use crate::settings::{self, ModelRole};
 use crate::skills::executor::resolve_role_target;
 use crate::state::AppState;
-use crate::tutor::citations::{align_citation_pages, finalize_citations, semantic};
+use crate::tutor::citations::{align_citation_pages, finalize_citations_by_page, restore_source_keys, semantic};
 use crate::tutor::context::{
     BuildTutorContextParams, build_tutor_context_for_turn, load_page_summary,
 };
@@ -27,12 +27,33 @@ use crate::tutor::smart_skill::{
 };
 use crate::tutor::types::{
     LlmDeltaPayload, LlmDonePayload, LlmErrorPayload, TutorEmitter, TutorSendAck, TutorSendInput,
-    TutorStreamEvent,
+    TutorProgress, TutorStreamEvent,
 };
 
-struct StreamCleanupGuard {
+pub(super) struct StreamCleanupGuard {
     streams: Arc<Mutex<HashMap<String, CancellationToken>>>,
     stream_id: String,
+}
+
+impl StreamCleanupGuard {
+    pub(super) fn register(
+        state: &AppState,
+        stream_id: String,
+        token: CancellationToken,
+    ) -> AppResult<Self> {
+        let mut streams = state
+            .streams
+            .lock()
+            .map_err(|_| AppError::unknown("Streams lock poisoned"))?;
+        if streams.contains_key(&stream_id) {
+            return Err(AppError::invalid_input("Request is already in progress"));
+        }
+        streams.insert(stream_id.clone(), token);
+        Ok(Self {
+            streams: Arc::clone(&state.streams),
+            stream_id,
+        })
+    }
 }
 
 impl Drop for StreamCleanupGuard {
@@ -47,7 +68,9 @@ impl Drop for StreamCleanupGuard {
 struct TurnSources<'a> {
     ids: &'a [String],
     user_id: &'a str,
+    material_id: Option<&'a str>,
     target_page: Option<i32>,
+    reader_pages: &'a HashMap<String, i32>,
     out_lang: &'a str,
 }
 
@@ -69,7 +92,7 @@ fn mark_interrupted(conn: &rusqlite::Connection, user_id: &str, reason: &str) {
 fn finalize_tutor_stream_turn(
     state: &AppState,
     generation: u64,
-    emitter: &TutorEmitter,
+    finish: impl FnOnce(TutorStreamEvent),
     stream_id: String,
     session_id: String,
     assistant_msg_id: String,
@@ -100,16 +123,16 @@ fn finalize_tutor_stream_turn(
         if delete_if_empty && normalized.trim().is_empty() {
             let _ = delete_message(&conn, &assistant_msg_id);
         } else {
-            let (body, resolved, cjson) = finalize_citations(
+            let (body, resolved, cjson) = finalize_citations_by_page(
                 &conn,
                 &normalized,
                 sources.ids,
-                sources.target_page,
+                |id| sources.target_page.or_else(|| sources.reader_pages.get(id).copied()),
                 sources.out_lang,
             );
             normalized = body;
             resolved_citations = resolved;
-            let _ = update_assistant_message(
+            let saved = update_assistant_message(
                 &conn,
                 &assistant_msg_id,
                 &normalized,
@@ -117,6 +140,14 @@ fn finalize_tutor_stream_turn(
                 token_in,
                 token_out,
             );
+            if saved.is_ok() && !delete_if_empty {
+                crate::learning_activity::events::tutor(
+                    &conn,
+                    sources.user_id,
+                    &assistant_msg_id,
+                    sources.material_id,
+                );
+            }
             let _ = persist_auto_selected_skills(
                 &conn,
                 &assistant_msg_id,
@@ -140,7 +171,7 @@ fn finalize_tutor_stream_turn(
 
     match outcome {
         TutorTurnOutcome::Done { cancelled } => {
-            emitter(TutorStreamEvent::Done(LlmDonePayload {
+            finish(TutorStreamEvent::Done(LlmDonePayload {
                 stream_id,
                 session_id,
                 message_id: assistant_msg_id,
@@ -152,7 +183,7 @@ fn finalize_tutor_stream_turn(
             }));
         }
         TutorTurnOutcome::Error { code, message } => {
-            emitter(TutorStreamEvent::Error(LlmErrorPayload {
+            finish(TutorStreamEvent::Error(LlmErrorPayload {
                 stream_id,
                 session_id,
                 message_id: assistant_msg_id,
@@ -169,11 +200,12 @@ pub fn tutor_cancel(state: &AppState, stream_id: &str) -> AppResult<()> {
         return Err(AppError::invalid_input("streamId cannot be empty"));
     }
     let token = {
-        let mut streams = state
+        let streams = state
             .streams
             .lock()
             .map_err(|_| AppError::unknown("Streams lock poisoned"))?;
-        streams.remove(trimmed)
+        // Keep the ID reserved until the owner has finished unwinding.
+        streams.get(trimmed).cloned()
     };
     if let Some(cancel) = token {
         cancel.cancel();
@@ -203,15 +235,28 @@ pub async fn tutor_send_with_emitter(
     let focus_kp_id = normalize_opt(input.kp_id.as_deref());
     let focus_mistake_id = normalize_opt(input.mistake_id.as_deref());
     let focus_artifact_id = normalize_opt(input.artifact_id.as_deref());
-    let clean_snippet = normalize_opt(input.context_snippet.as_deref());
     let top_k = input.top_k.unwrap_or(6).clamp(1, 20);
 
     let user_msg_id = Uuid::now_v7().to_string();
     let assistant_msg_id = Uuid::now_v7().to_string();
     let stream_id = Uuid::now_v7().to_string();
 
-    let smart_skill_enabled = input.smart_skill_mode.unwrap_or(false);
-    let manual_skill_ids =
+    // Page summaries have a dedicated prompt and must stay bound to that page.
+    let study = if target_page.is_none() {
+        super::study_commands::parse(trimmed_content)
+    } else {
+        None
+    };
+    let withhold_answer = study.is_some_and(|(skill, _)| skill.withholds_answer());
+    let clean_snippet = if withhold_answer {
+        input.context_snippet.as_deref()
+            .map(crate::export::preprocess::without_question_solutions)
+            .and_then(|text| normalize_opt(Some(&text)))
+    } else {
+        normalize_opt(input.context_snippet.as_deref())
+    };
+    let smart_skill_enabled = study.is_none() && input.smart_skill_mode.unwrap_or(false);
+    let mut manual_skill_ids =
         crate::skills::normalize_addon_skill_ids(input.addon_skill_ids.as_deref(), None);
 
     // Synchronous validation, provider resolution, and message persistence before spawning
@@ -250,7 +295,8 @@ pub async fn tutor_send_with_emitter(
         )?;
         let manual_addon_guidance = if !manual_skill_ids.is_empty() {
             let resolved =
-                crate::skills::resolve_addon_skill_guidance(&conn, None, &manual_skill_ids)?;
+                crate::skills::loader::resolve_tutor_guidance(&conn, &session.scope_type, &manual_skill_ids)?;
+            manual_skill_ids = resolved.skill_ids;
             if resolved.guidance.is_empty() {
                 None
             } else {
@@ -398,13 +444,7 @@ pub async fn tutor_send_with_emitter(
     };
 
     let cancel = CancellationToken::new();
-    {
-        let mut streams = state
-            .streams
-            .lock()
-            .map_err(|_| AppError::unknown("Streams lock poisoned"))?;
-        streams.insert(stream_id.clone(), cancel.clone());
-    }
+    let registration = StreamCleanupGuard::register(&state, stream_id.clone(), cancel.clone())?;
 
     let ack = TutorSendAck {
         stream_id: stream_id.clone(),
@@ -412,21 +452,44 @@ pub async fn tutor_send_with_emitter(
         assistant_message_id: assistant_msg_id.clone(),
     };
 
-    let user_query = trimmed_content.to_string();
+    let (user_query, manual_addon_guidance) = if let Some((skill, topic)) = study {
+        let query = match (topic, out_lang.as_str()) {
+            ("", "zh-CN") => "请使用当前学习内容。若主题不明确，请先询问范围。",
+            ("", _) => "Use the current study context. Ask for the topic if it is unclear.",
+            _ => topic,
+        };
+        let guidance = skill.guidance(&out_lang, manual_addon_guidance.as_deref());
+        (query.to_owned(), Some(guidance))
+    } else {
+        (trimmed_content.to_owned(), manual_addon_guidance)
+    };
     tokio::spawn(async move {
         let _lease = lease;
-        let _turn = turn;
-        let _guard = StreamCleanupGuard {
-            streams: Arc::clone(&state.streams),
-            stream_id: stream_id.clone(),
+        // The consumer may submit its next question synchronously on Done.
+        // Finish persistence before releasing the turn, then publish exactly once.
+        let finish = |event| {
+            drop(turn);
+            emitter(event);
         };
+        let _guard = registration;
 
         _lease
             .scope(async {
                 let mut auto_selected_skill_ids: Vec<String> = Vec::new();
                 let mut effective_addon_guidance = manual_addon_guidance;
+                let progress = |step| {
+                    emitter(TutorStreamEvent::Delta(LlmDeltaPayload {
+                        stream_id: stream_id.clone(),
+                        session_id: session.id.clone(),
+                        message_id: assistant_msg_id.clone(),
+                        delta: String::new(),
+                        reasoning_delta: None,
+                        progress: Some(step),
+                    }));
+                };
 
                 if smart_skill_enabled {
+                    progress(TutorProgress::SelectingSkills);
                     let selected_res = tokio::select! {
                         biased;
                         _ = cancel.cancelled() => {
@@ -435,7 +498,7 @@ pub async fn tutor_send_with_emitter(
                                 let _ = delete_message(&conn, &assistant_msg_id);
                                 let _ = touch_session_updated(&conn, &session.id, &now_iso());
                             }
-                            emitter(TutorStreamEvent::Done(LlmDonePayload {
+                            finish(TutorStreamEvent::Done(LlmDonePayload {
                                 stream_id: stream_id.clone(),
                                 session_id: session.id.clone(),
                                 message_id: assistant_msg_id.clone(),
@@ -449,6 +512,7 @@ pub async fn tutor_send_with_emitter(
                         }
                         res = select_smart_skills(SmartSkillSelectRequest {
                             state: &state,
+                            session_scope: &session.scope_type,
                             manual_skill_ids: &manual_skill_ids,
                             user_query: &user_query,
                             context_snippet: clean_snippet.as_deref(),
@@ -467,6 +531,7 @@ pub async fn tutor_send_with_emitter(
                                 let (applied_auto, resolved_guidance) =
                                     resolve_merged_addon_guidance(
                                         &conn,
+                                        &session.scope_type,
                                         &manual_skill_ids,
                                         &selected,
                                     );
@@ -483,7 +548,7 @@ pub async fn tutor_send_with_emitter(
                                 let _ = delete_message(&conn, &assistant_msg_id);
                                 let _ = touch_session_updated(&conn, &session.id, &now_iso());
                             }
-                            emitter(TutorStreamEvent::Done(LlmDonePayload {
+                            finish(TutorStreamEvent::Done(LlmDonePayload {
                                 stream_id: stream_id.clone(),
                                 session_id: session.id.clone(),
                                 message_id: assistant_msg_id.clone(),
@@ -501,6 +566,7 @@ pub async fn tutor_send_with_emitter(
                     }
                 }
 
+                progress(TutorProgress::GatheringContext);
                 let exclude_ids = [user_msg_id.as_str(), assistant_msg_id.as_str()];
                 let assembled = tokio::select! {
                     biased;
@@ -510,7 +576,7 @@ pub async fn tutor_send_with_emitter(
                             let _ = delete_message(&conn, &assistant_msg_id);
                             let _ = touch_session_updated(&conn, &session.id, &now_iso());
                         }
-                        emitter(TutorStreamEvent::Done(LlmDonePayload {
+                        finish(TutorStreamEvent::Done(LlmDonePayload {
                             stream_id: stream_id.clone(),
                             session_id: session.id.clone(),
                             message_id: assistant_msg_id.clone(),
@@ -539,6 +605,9 @@ pub async fn tutor_send_with_emitter(
                         },
                         effective_addon_guidance.as_deref(),
                         page_summary,
+                        input.reader_page,
+                        withhold_answer,
+                        provider.kind() == providers::ProviderKind::Local,
                     ) => res,
                 };
 
@@ -550,7 +619,7 @@ pub async fn tutor_send_with_emitter(
                             let _ = delete_message(&conn, &assistant_msg_id);
                             let _ = touch_session_updated(&conn, &session.id, &now_iso());
                         }
-                        emitter(TutorStreamEvent::Error(LlmErrorPayload {
+                        finish(TutorStreamEvent::Error(LlmErrorPayload {
                             stream_id: stream_id.clone(),
                             session_id: session.id.clone(),
                             message_id: assistant_msg_id.clone(),
@@ -561,10 +630,16 @@ pub async fn tutor_send_with_emitter(
                     }
                 };
 
+                progress(TutorProgress::Generating {
+                    source_count: prompt.retrieved_chunk_ids.len(),
+                    context_trimmed: prompt.context_trimmed,
+                });
                 let sources = TurnSources {
                     ids: &prompt.retrieved_chunk_ids,
                     user_id: &user_msg_id,
+                    material_id: focus_material_id.as_deref(),
                     target_page,
+                    reader_pages: &prompt.reader_pages,
                     out_lang: &out_lang,
                 };
                 let (tx, mut rx) = mpsc::unbounded_channel();
@@ -573,6 +648,9 @@ pub async fn tutor_send_with_emitter(
                 let sess_fwd = session.id.clone();
                 let mid_fwd = assistant_msg_id.clone();
 
+                // A provider's draft can contain the solution even when its final text
+                // asks just one question. Filter before both early and batched deltas.
+                let hide_reasoning = withhold_answer || prompt.has_mistake_context;
                 let forward_handle = tokio::spawn(async move {
                     const FRAME_INTERVAL: std::time::Duration = std::time::Duration::from_millis(16);
                     const FLUSH_BYTES_THRESHOLD: usize = 256;
@@ -605,6 +683,7 @@ pub async fn tutor_send_with_emitter(
                                 message_id: mid.to_string(),
                                 delta,
                                 reasoning_delta,
+                                progress: None,
                             }));
                         }
                         *deadline = None;
@@ -643,6 +722,7 @@ pub async fn tutor_send_with_emitter(
                                                 message_id: mid_fwd.clone(),
                                                 delta: content,
                                                 reasoning_delta: None,
+                                                progress: None,
                                             }));
                                         } else {
                                             pending_delta.push_str(&content);
@@ -662,7 +742,7 @@ pub async fn tutor_send_with_emitter(
                                         }
                                     }
                                     Some(ChatEvent::Reasoning { content }) => {
-                                        if content.is_empty() {
+                                        if hide_reasoning || content.is_empty() {
                                             continue;
                                         }
                                         if !emitted_first {
@@ -673,6 +753,7 @@ pub async fn tutor_send_with_emitter(
                                                 message_id: mid_fwd.clone(),
                                                 delta: String::new(),
                                                 reasoning_delta: Some(content),
+                                                progress: None,
                                             }));
                                         } else {
                                             pending_reasoning.push_str(&content);
@@ -750,6 +831,7 @@ pub async fn tutor_send_with_emitter(
 
                 let (acc_content, forward_usage, forward_err) =
                     forward_handle.await.unwrap_or_else(|_| (String::new(), None, None));
+                let acc_content = restore_source_keys(acc_content, &prompt.citation_keys);
                 let was_cancelled = cancel.is_cancelled();
 
                 if was_cancelled {
@@ -757,7 +839,7 @@ pub async fn tutor_send_with_emitter(
                     finalize_tutor_stream_turn(
                         &state,
                         generation,
-                        &emitter,
+                        finish,
                         stream_id,
                         session.id,
                         assistant_msg_id,
@@ -776,11 +858,19 @@ pub async fn tutor_send_with_emitter(
                 match stream_res {
                     Ok(ret_usage) => {
                         let mut usage = ret_usage.or(forward_usage);
+                        // A full context may leave only reasoning tokens. Keep usage,
+                        // mark the question retryable and discard the empty placeholder.
+                        let forward_err = forward_err.or_else(|| {
+                            acc_content.trim().is_empty().then(|| (
+                                "tutor_empty_response".to_string(),
+                                "The model returned no answer. Retry or shorten the context.".to_string(),
+                            ))
+                        });
                         if let Some((code, msg)) = forward_err {
                             finalize_tutor_stream_turn(
                                 &state,
                                 generation,
-                                &emitter,
+                                finish,
                                 stream_id,
                                 session.id,
                                 assistant_msg_id,
@@ -798,6 +888,7 @@ pub async fn tutor_send_with_emitter(
 
                         let mut content = acc_content;
                         if verify_sources && content.contains("[cite:") && !sources.ids.is_empty() {
+                            progress(TutorProgress::CheckingCitations);
                             let text = normalize_knowstar_markdown(&content);
                             let batch = state
                                 .db_read()
@@ -831,7 +922,7 @@ pub async fn tutor_send_with_emitter(
                         finalize_tutor_stream_turn(
                             &state,
                             generation,
-                            &emitter,
+                            finish,
                             stream_id,
                             session.id,
                             assistant_msg_id,
@@ -851,7 +942,7 @@ pub async fn tutor_send_with_emitter(
                         finalize_tutor_stream_turn(
                             &state,
                             generation,
-                            &emitter,
+                            finish,
                             stream_id,
                             session.id,
                             assistant_msg_id,

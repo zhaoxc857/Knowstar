@@ -1,0 +1,17 @@
+id: workspace-agent
+version: "1.0.0"
+domain: learning
+mode: background
+name:
+  zh-CN: 学习工作区助手
+  en-US: Learning workspace assistant
+description:
+  zh-CN: 根据已授权的学习上下文提出一项变更，等待用户审阅。
+  en-US: Draft one change from the selected study context for user review.
+default_role: main
+allowed_tools:
+  - workspace_propose
+budgets:
+  max_turns: 1
+  max_tool_calls: 1
+  max_total_tokens: 32768

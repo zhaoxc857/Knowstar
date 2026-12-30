@@ -1,0 +1,48 @@
+{
+  "quoteId": "q1",
+  "digest": "quote-1",
+  "maxRetestCount": 0,
+  "lines": [
+    {
+      "kind": "analysis",
+      "promptTokens": 1000,
+      "completionTokens": 500,
+      "costCny": null,
+      "reusedUnits": 0
+    },
+    {
+      "kind": "compose",
+      "promptTokens": 1000,
+      "completionTokens": 500,
+      "costCny": 0.1,
+      "reusedUnits": 0
+    },
+    {
+      "kind": "overview",
+      "promptTokens": 1000,
+      "completionTokens": 500,
+      "costCny": 0.1,
+      "reusedUnits": 0
+    }
+  ],
+  "warnings": [
+    "price_unknown"
+  ],
+  "targets": [
+    {
+      "kind": "analysis",
+      "providerId": "synthetic",
+      "modelId": "fixture"
+    },
+    {
+      "kind": "compose",
+      "providerId": "synthetic",
+      "modelId": "fixture"
+    },
+    {
+      "kind": "overview",
+      "providerId": "synthetic",
+      "modelId": "fixture"
+    }
+  ]
+}

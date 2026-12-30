@@ -1,9 +1,10 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { listen } from "@tauri-apps/api/event";
 import {
   AlertTriangle,
   CheckCircle2,
+  Circle,
   Clock,
   ExternalLink,
   ListChecks,
@@ -15,9 +16,11 @@ import {
   XCircle,
 } from "lucide-react";
 import { useNavigate } from "react-router";
+import { useSkillNames } from "@/features/skills/useSkillCatalog";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { formatCny } from "@/lib/cost";
 import { useErrorText } from "@/lib/errors";
 import {
   api,
@@ -33,8 +36,13 @@ import {
 } from "@/lib/learningCacheSync";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
+import { useUiStyleStore } from "@/stores/uiStyleStore";
 import { useStore } from "zustand";
 import { importFileName, materialImportQueue } from "@/lib/materialImportQueue";
+import { GuideUnits } from "@/features/artifacts/GuideUnits";
+import { useGuideCopy } from "@/features/artifacts/guideCopy";
+import { workspaceAgent, type AgentAction } from "@/lib/workspaceAgentIpc";
+import { AgentUsage } from "@/features/workspaceAgent/AgentUsage";
 
 function upsertTaskInList(list: TaskView[] | undefined, next: TaskView): TaskView[] {
   const prev = list ?? [];
@@ -53,6 +61,14 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
   // Always refresh usage and balance meters on any completed task
   invalidate("usageSummary");
   invalidate("providerBalance");
+
+  if (task.kind === "review_v1") {
+    for (const key of [
+      "artifacts", "artifact", "tasks", "homeDashboardSummary",
+      "questions", "knowledgePoints", "knowledgeGraph", "reviewGuideState", "reviewRetest",
+    ]) invalidate(key);
+    return;
+  }
 
   const skillId = task.skillId?.trim() ?? "";
 
@@ -75,32 +91,62 @@ function invalidateOutputsForTask(qc: QueryClient, task: TaskView) {
   void invalidateHomeDashboard(qc);
 }
 
-/**
- * Streams a `Channel<TaskEvent>` event into React Query caches (`["tasks"]`, `["task", id]`).
- */
-export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
-  if (ev.type === "started") {
-    qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, ev.task));
-    qc.setQueryData<TaskDetailView>(["task", ev.task.id], (old) =>
-      old ? { ...old, task: ev.task } : old,
-    );
-    void invalidateHomeDashboard(qc);
-    return;
-  }
+// Polling can populate ["tasks"] before the first completion event. Track
+// notifications separately, with bounded storage scoped to this workspace.
+const reviewNotifications = new WeakMap<QueryClient, {
+  generation: number;
+  seen: Map<string, string>;
+}>();
 
-  if (ev.type === "completed" || ev.type === "failed" || ev.type === "cancelled") {
-    qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, ev.task));
-    qc.setQueryData<TaskDetailView>(["task", ev.task.id], (old) =>
-      old ? { ...old, task: ev.task } : old,
-    );
-    void qc.invalidateQueries({ queryKey: ["task", ev.task.id] });
-    if (ev.type === "completed") {
-      invalidateOutputsForTask(qc, ev.task);
-    } else {
-      void invalidateHomeDashboard(qc);
+// Channel and global notifications can arrive in either order. Merge a
+// snapshot once and never let late progress reopen a completed review.
+export function applyTaskUpdateToCache(qc: QueryClient, task: TaskView): void {
+  if (task.kind === "workspace_agent") {
+    const old = qc.getQueryData<TaskView[]>(["tasks"])?.find(t => t.id === task.id);
+    if (materialImportQueue(qc).workspace.getState().restoring || (old && old.updatedAt >= task.updatedAt)) return;
+    void qc.invalidateQueries({ queryKey: ["workspaceAgentRun", task.id] });
+    void qc.invalidateQueries({ queryKey: ["workspaceAgentRuns"] });
+  }
+  const review = task.kind === "review_v1";
+  if (review || task.skillId === "ks.review.study-guide") {
+    void qc.invalidateQueries({queryKey:["workspaceAgentGuides"]});
+  }
+  if (review) {
+    const old = qc.getQueryData<TaskView[]>(["tasks"])?.find((t) => t.id === task.id);
+    if (old && (old.updatedAt > task.updatedAt ||
+        (old.status === "completed" && task.status !== "completed"))) return;
+    const { generation, restoring } = materialImportQueue(qc).workspace.getState();
+    if (restoring) return;
+    let history = reviewNotifications.get(qc);
+    if (history?.generation !== generation) {
+      history = { generation, seen: new Map() };
+      reviewNotifications.set(qc, history);
     }
+    const { seen } = history;
+    const signature = JSON.stringify([task.status, task.updatedAt, task.completedSteps, task.artifactId, task.errorCode]);
+    if (seen.get(task.id) === signature) return;
+    seen.set(task.id, signature);
+    if (seen.size > 128) seen.delete(seen.keys().next().value!);
+  }
+  qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, task));
+  qc.setQueryData<TaskDetailView>(["task", task.id], (old) => old ? { ...old, task } : old);
+  void qc.invalidateQueries({ queryKey: ["task", task.id] });
+  if (task.status === "completed" || (review && task.artifactId)) {
+    invalidateOutputsForTask(qc, task);
+  } else {
+    void invalidateHomeDashboard(qc);
+  }
+}
+
+/** Streams a Channel<TaskEvent> into the task list and detail caches. */
+export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
+  if ("task" in ev) {
+    applyTaskUpdateToCache(qc, ev.task);
     return;
   }
+  const task = qc.getQueryData<TaskView[]>(["tasks"])?.find((t) => t.id === ev.taskId);
+  if (task?.kind === "review_v1" &&
+      (task.status !== "running" || ("completedSteps" in ev && ev.completedSteps < task.completedSteps))) return;
 
   if (ev.type === "step_started" || ev.type === "step_completed") {
     const pct =
@@ -125,6 +171,7 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
       const stepStatus: TaskStepStatus = ev.type === "step_started" ? "running" : "completed";
       const nowMs = Date.now();
       return {
+        ...old,
         task: {
           ...old.task,
           status: "running",
@@ -166,9 +213,23 @@ export function applyTaskEventToCache(qc: QueryClient, ev: TaskEvent): void {
   }
 }
 
+export function bindWorkspace(qc: QueryClient) {
+  const workspace = materialImportQueue(qc).workspace;
+  const generation = workspace.getState().generation;
+  return () => {
+    const current = workspace.getState();
+    return !current.restoring && current.generation === generation;
+  };
+}
+
 export async function cancelTaskAndRefresh(qc: QueryClient, taskId: string): Promise<void> {
+  const current = bindWorkspace(qc);
+  if (!current()) return;
   const updated = await api.taskCancel(taskId);
-  if (updated) {
+  if (!current()) return;
+  if (updated?.kind === "review_v1") {
+    applyTaskUpdateToCache(qc, updated);
+  } else if (updated) {
     qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, updated));
   }
   await Promise.all([
@@ -180,6 +241,7 @@ export async function cancelTaskAndRefresh(qc: QueryClient, taskId: string): Pro
 
 function useTaskEventsListener(): void {
   const qc = useQueryClient();
+  const workspace = useStore(materialImportQueue(qc).workspace);
 
   useEffect(() => {
     if (
@@ -190,22 +252,13 @@ function useTaskEventsListener(): void {
       return;
     }
 
+    if (workspace.restoring) return;
+    const current = bindWorkspace(qc);
     let unlisten: (() => void) | null = null;
     let disposed = false;
 
     listen<TaskView>("task://updated", (event) => {
-      const task = event.payload;
-      if (!task) return;
-      qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, task));
-      qc.setQueryData<TaskDetailView>(["task", task.id], (old) =>
-        old ? { ...old, task } : old,
-      );
-      void qc.invalidateQueries({ queryKey: ["task", task.id] });
-      if (task.status === "completed") {
-        invalidateOutputsForTask(qc, task);
-      } else {
-        void invalidateHomeDashboard(qc);
-      }
+      if (event.payload && !disposed && current()) applyTaskUpdateToCache(qc, event.payload);
     })
       .then((fn) => {
         if (disposed) {
@@ -228,37 +281,37 @@ function useTaskEventsListener(): void {
         }
       }
     };
-  }, [qc]);
+  }, [qc, workspace]);
 }
 
-function statusBadgeClass(status: TaskStatus | TaskStepStatus): string {
+function statusColor(status: TaskStatus | TaskStepStatus): string {
   switch (status) {
     case "running":
-      return "border-blue-500/40 bg-blue-500/10 text-blue-700 dark:text-blue-300";
+      return "text-primary";
     case "paused":
     case "awaiting_approval":
-      return "border-amber-500/40 bg-amber-500/10 text-amber-800 dark:text-amber-300";
+      return "text-amber-800 dark:text-amber-300";
     case "completed":
-      return "border-emerald-500/40 bg-emerald-500/10 text-emerald-700 dark:text-emerald-300";
+      return "text-emerald-700 dark:text-emerald-400";
     case "failed":
-      return "border-destructive/40 bg-destructive/10 text-destructive";
-    case "cancelled":
-    case "skipped":
-      return "bg-muted text-muted-foreground";
+      return "text-destructive";
     default:
-      return "bg-muted text-foreground";
+      return "text-muted-foreground";
   }
 }
 
 function StatusIcon({ status }: { status: TaskStatus | TaskStepStatus }) {
-  if (status === "running") return <Loader2 className="size-3.5 animate-spin text-blue-500" />;
-  if (status === "completed") return <CheckCircle2 className="size-3.5 text-emerald-500" />;
-  if (status === "failed") return <XCircle className="size-3.5 text-destructive" />;
-  if (status === "paused" || status === "awaiting_approval") {
-    return <AlertTriangle className="size-3.5 text-amber-500" />;
-  }
-  return <Clock className="size-3.5 text-muted-foreground" />;
+  const Icon = {
+    running: Loader2, completed: CheckCircle2, failed: XCircle, queued: Clock,
+    paused: AlertTriangle, awaiting_approval: AlertTriangle, pending: Circle,
+    skipped: Circle, cancelled: XCircle,
+  }[status];
+  return <Icon aria-hidden className={cn("size-4 shrink-0", statusColor(status),
+    status === "running" && "motion-safe:animate-spin")} />;
 }
+
+const progressClass = "block h-1.5 w-full overflow-hidden rounded-full bg-muted accent-primary " +
+  "[&::-webkit-progress-bar]:bg-muted [&::-webkit-progress-value]:rounded-full [&::-webkit-progress-value]:bg-primary";
 
 function formatCheckpoint(raw: string) {
   try {
@@ -288,31 +341,32 @@ function ImportTaskList({ standalone }: { standalone: boolean }) {
   return (
     <section
       data-testid="import-task-list"
-      className={cn("ks-scroll-stable overflow-y-auto border-b px-5 py-3", !standalone && "max-h-[34vh]")}
+      className={cn("ks-scroll-stable min-h-0 overflow-y-auto overscroll-contain py-4 pl-5 pr-3 sm:pl-6 sm:pr-4",
+        !standalone && "max-h-[30vh] shrink-0 border-t border-border bg-muted/35")}
     >
       <h3 className="text-sm font-semibold">{t("import.queueTitle")}</h3>
-      <ul className="divide-y">
+      <ul className="mt-3 divide-y divide-border">
         {ordered.map((batch) => {
           const finished = batch.state === "completed";
           const failed = batch.failures.length;
           const stage = batch.progress;
           const course = courses.data?.find((item) => item.id === batch.courseId);
-          const Icon = finished ? (failed ? AlertTriangle : CheckCircle2) : batch.state === "queued" ? Clock : Loader2;
           return (
-            <li key={batch.id} className="space-y-2 py-2 text-xs">
-              <div className="flex min-w-0 items-center gap-2">
-                <Icon className={cn("size-4 shrink-0", batch.state === "running" && "animate-spin",
-                  failed ? "text-destructive" : "text-primary")} />
-                <span className="min-w-0 flex-1 truncate font-medium" title={batch.fileName}>
-                  {course && <span className="text-muted-foreground">{course.title} · </span>}
-                  {batch.fileName}
+            <li key={batch.id} className="space-y-2 py-3 text-xs first:pt-0 last:pb-0">
+              <div className="flex min-w-0 items-start gap-2.5">
+                <span className="mt-0.5">
+                  <StatusIcon status={finished && failed ? "failed" : batch.state} />
                 </span>
-                <span className="shrink-0 tabular-nums text-muted-foreground">
-                  {finished ? t("import.queueResult", { success: batch.total - failed, failed }) :
-                    t("tasks.status." + batch.state) + " " + batch.current + "/" + batch.total}
-                </span>
+                <div className="min-w-0 flex-1 space-y-1">
+                  <p className="truncate text-sm font-medium" title={batch.fileName}>{batch.fileName}</p>
+                  <div className="flex flex-wrap items-baseline gap-x-2 gap-y-1 tabular-nums text-muted-foreground">
+                    {course && <span className="truncate" title={course.title}>{course.title}</span>}
+                    <span>{finished ? t("import.queueResult", { success: batch.total - failed, failed }) :
+                      t("tasks.status." + batch.state) + " " + batch.current + "/" + batch.total}</span>
+                  </div>
+                </div>
                 {finished && (
-                  <Button type="button" size="icon" variant="ghost" className="size-6"
+                  <Button type="button" size="icon" variant="ghost" className="-mr-1 size-8 shrink-0 text-muted-foreground"
                     aria-label={t("import.dismiss")} title={t("import.dismiss")} onClick={() => queue.dismiss(batch.id)}>
                     <X />
                   </Button>
@@ -324,7 +378,7 @@ function ImportTaskList({ standalone }: { standalone: boolean }) {
                     stage: t("import.stages." + stage.stage, { defaultValue: stage.stage }),
                     done: stage.done, total: stage.total,
                   })}</div>}
-                  <progress className="block h-1.5 w-full accent-primary" aria-label={batch.fileName}
+                  <progress className={progressClass} aria-label={batch.fileName}
                     max={batch.total} value={Math.max(0, batch.current - 1) +
                       (stage && stage.total > 0 ? Math.min(1, stage.done / stage.total) : 0)} />
                 </div>
@@ -351,14 +405,175 @@ function ImportTaskList({ standalone }: { standalone: boolean }) {
   );
 }
 
+function TaskSteps({ compact, children }: { compact: boolean; children: ReactNode }) {
+  const { t } = useTranslation();
+  const wrapper = "space-y-4 border-t border-border pt-5";
+  const heading = "text-sm font-semibold";
+  if (compact) {
+    return (
+      <details className={wrapper}>
+        <summary className={cn(heading, "cursor-pointer")}>{t("tasks.stepsTitle")}</summary>
+        {children}
+      </details>
+    );
+  }
+  return (
+    <div className={wrapper}>
+      <h4 className={heading}>{t("tasks.stepsTitle")}</h4>
+      {children}
+    </div>
+  );
+}
+
+function TaskList({ tasks, activeId, onSelect }: {
+  tasks: TaskView[];
+  activeId: string | null;
+  onSelect: (id: string) => void;
+}) {
+  const { t } = useTranslation();
+  const active = useRef<HTMLButtonElement>(null);
+  useEffect(() => {
+    active.current?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+  }, [activeId]);
+  return (
+    <div className="ks-scroll-stable max-h-[24vh] shrink-0 space-y-1 overflow-y-auto overscroll-contain border-b border-border bg-muted/35 p-2 md:max-h-none md:w-56 md:border-r md:border-b-0">
+      {tasks.map((task) => {
+        const selected = task.id === activeId;
+        return (
+          <button
+            key={task.id}
+            ref={selected ? active : null}
+            type="button"
+            title={task.title}
+            aria-current={selected ? "true" : undefined}
+            data-testid={`task-item-${task.id}`}
+            onClick={() => onSelect(task.id)}
+            className={cn(
+              "block w-full rounded-xl px-3 py-2.5 text-left transition-colors focus-visible:ring-2 focus-visible:ring-ring",
+              selected ? "bg-primary/10" : "hover:bg-foreground/5",
+            )}
+          >
+            <span className="line-clamp-2 text-sm font-medium [overflow-wrap:anywhere]">{task.title}</span>
+            <span className="mt-1.5 flex flex-wrap items-center justify-between gap-x-2 gap-y-1 text-xs text-muted-foreground">
+              <span className={cn("flex items-center gap-1.5", statusColor(task.status))}>
+                <StatusIcon status={task.status} />
+                {t(`tasks.status.${task.status}`)}
+              </span>
+              <span className="tabular-nums">
+                {task.completedSteps}/{task.totalSteps} ({Math.round(task.progressPct)}%)
+              </span>
+            </span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+function TaskProgress({ task, skillName, children }: { task: TaskView; skillName?: string; children?: ReactNode }) {
+  const { t } = useTranslation();
+  const pct = Math.min(100, Math.max(0, Math.round(task.progressPct)));
+  return (
+    <div className="space-y-3">
+      <div className="flex items-start justify-between gap-3">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5">
+            <h3 className="line-clamp-3 text-lg font-semibold leading-7" title={task.title}>{task.title}</h3>
+            <Badge className={cn("gap-1.5 border-none bg-muted py-1 px-2.5", statusColor(task.status),
+              task.status === "running" && "bg-primary/8")}>
+              <span aria-hidden className="size-1.5 rounded-full bg-current" />
+              {t(`tasks.status.${task.status}`)}
+            </Badge>
+          </div>
+          {skillName && !task.title.includes(skillName.trim()) && (
+            <p className="mt-1 text-xs text-muted-foreground" title={task.skillId ?? undefined}>{skillName}</p>
+          )}
+        </div>
+        <span className="shrink-0 text-xl font-semibold leading-7 tabular-nums whitespace-nowrap">{pct}%</span>
+      </div>
+      <progress className={progressClass} aria-label={task.title} max={100} value={pct}>
+        {task.completedSteps}/{task.totalSteps} ({pct}%)
+      </progress>
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-sm tabular-nums text-muted-foreground">
+          {t("tasks.stepProgress", { done: task.completedSteps, total: task.totalSteps })}
+        </span>
+        {children}
+      </div>
+    </div>
+  );
+}
+
+function TaskUsage({ task }: { task: TaskView }) {
+  const { t, i18n } = useTranslation();
+  if (task.kind !== "review_v1") {
+    return task.actualCostCny > 0 ? (
+      <p className="text-xs tabular-nums text-muted-foreground">
+        {t("tasks.costCny", { cost: formatCny(task.actualCostCny) })}
+      </p>
+    ) : null;
+  }
+  const unreported = task.actualPromptTokens === 0 && task.actualCompletionTokens === 0;
+  return (
+    <div className="space-y-1 rounded-xl bg-muted/60 px-4 py-3 text-xs leading-relaxed tabular-nums text-muted-foreground">
+      <div className="flex flex-wrap gap-x-3 font-medium text-foreground">
+        <span>
+          {unreported ? t("tasks.reviewUnknown") : t("tasks.reviewTokens", {
+            prompt: task.actualPromptTokens.toLocaleString(i18n.language),
+            completion: task.actualCompletionTokens.toLocaleString(i18n.language),
+          })}
+        </span>
+        {task.actualCostCny > 0 && (
+          <span>{t("tasks.reviewCost", { cost: "¥" + task.actualCostCny.toFixed(4) })}</span>
+        )}
+      </div>
+      <p>{t("tasks.reviewUsageNote")}</p>
+    </div>
+  );
+}
+
+function ConfirmReviewRetry({ title, disabled, onConfirm }: {
+  title: string;
+  disabled: boolean;
+  onConfirm: () => void;
+}) {
+  const { t } = useTranslation();
+  const [checking, setChecking] = useState(false);
+  if (!checking) return (
+    <Button type="button" size="sm" variant="outline" disabled={disabled} onClick={() => setChecking(true)}>
+      {t("tasks.actions.checkRetry")}
+    </Button>
+  );
+  return (
+    <section className="w-full space-y-2 rounded-lg border border-border p-3 text-sm" aria-live="polite">
+      <p>{t("tasks.actions.reviewRetryWarning", { title })}</p>
+      <div className="flex flex-wrap gap-2">
+        <Button type="button" size="sm" variant="outline" onClick={() => setChecking(false)}>
+          {t("tasks.actions.deferRetry")}
+        </Button>
+        <Button type="button" size="sm" disabled={disabled} onClick={() => {
+          setChecking(false);
+          onConfirm();
+        }}>
+          {t("tasks.actions.confirmRetry")}
+        </Button>
+      </div>
+    </section>
+  );
+}
+
 export function TaskDrawer() {
   const { t } = useTranslation();
+  const floating = useUiStyleStore().chromeLayout === "floating";
+  const drawer = useRef<HTMLElement>(null);
+  const guideCopy = useGuideCopy();
   const errorText = useErrorText();
   const navigate = useNavigate();
   const qc = useQueryClient();
 
   const { isOpen, selectedTaskId, closeDrawer, selectTask } = useTaskDrawerStore();
   const imports = materialImportQueue(qc);
+  const workspace = useStore(imports.workspace);
   const importCount = useStore(imports.batches, (items) => items.length);
   const [actionError, setActionError] = useState<string | null>(null);
   const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
@@ -369,32 +584,75 @@ export function TaskDrawer() {
   const tasksQuery = useQuery({
     queryKey: ["tasks"],
     queryFn: async () => (await api.taskList()) ?? [],
+    refetchInterval: (q) => isOpen && q.state.data?.some(
+      (t) => t.kind === "review_v1" && t.status === "running",
+    ) ? 5000 : false,
   });
 
-  const tasks = tasksQuery.data ?? [];
-  const activeTaskId =
-    selectedTaskId && tasks.some((item) => item.id === selectedTaskId)
-      ? selectedTaskId
-      : tasks[0]?.id ?? null;
+  const [filter, setFilter] = useState("all");
+  const allTasks = tasksQuery.data ?? [];
+  const tasks = allTasks.filter(task => {
+    if (filter === "active") return ["queued", "running", "paused"].includes(task.status);
+    if (filter === "history") return ["completed", "cancelled"].includes(task.status);
+    return filter === "all" || filter === task.status;
+  });
+  const activeTask = tasks.find((item) => item.id === selectedTaskId) ?? tasks[0];
+  const activeTaskId = activeTask?.id ?? null;
 
   const detailQuery = useQuery({
     queryKey: ["task", activeTaskId],
     queryFn: () => api.taskGet(activeTaskId!),
     enabled: Boolean(isOpen && activeTaskId),
+    refetchInterval: (q) => {
+      const task = q.state.data?.task;
+      return isOpen && task?.kind === "review_v1" && task.status === "running" ? 5000 : false;
+    },
   });
 
   useEffect(() => {
     if (!isOpen) return;
+    const trigger = document.activeElement;
+    const panel = drawer.current;
+    panel?.focus();
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") closeDrawer();
+      if (e.key !== "Tab" || !panel) return;
+      const controls = Array.from(panel.querySelectorAll<HTMLElement>(
+        "button:enabled, a[href], summary, [tabindex='0']",
+      )).filter((control) => control.getClientRects().length);
+      const first = controls[0];
+      const last = controls.at(-1);
+      if (!panel.contains(document.activeElement) || document.activeElement === panel ||
+          document.activeElement === (e.shiftKey ? first : last)) {
+        e.preventDefault();
+        (e.shiftKey ? last : first)?.focus();
+      }
     };
     window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      if (trigger instanceof HTMLElement) trigger.focus({ preventScroll: true });
+    };
   }, [closeDrawer, isOpen]);
 
   const selectedDetail = detailQuery.data ?? null;
-  const selectedTask =
-    selectedDetail?.task ?? tasks.find((item) => item.id === activeTaskId) ?? null;
+  // A detail request can return an older snapshot after a live progress event.
+  const detailTask = selectedDetail?.task;
+  const hasNewerProgress = activeTask?.status === "running" && detailTask?.status === "running" &&
+    activeTask.updatedAt >= detailTask.updatedAt && activeTask.progressPct > detailTask.progressPct;
+  const selectedTask = hasNewerProgress ? activeTask : detailTask ?? activeTask;
+  const isAgent = selectedTask?.kind === "workspace_agent";
+  const agentQuery = useQuery({
+    queryKey: ["workspaceAgentRun", activeTaskId],
+    queryFn: () => workspaceAgent.get(activeTaskId!),
+    enabled: Boolean(isOpen && isAgent && activeTaskId),
+  });
+  const agent = isAgent && agentQuery.data?.taskId === selectedTask?.id ? agentQuery.data : undefined;
+  const [confirmAgent, setConfirmAgent] = useState<string | null>(null);
+  const skillNames = useSkillNames(isOpen && !!selectedTask?.skillId);
+  const isGuide = selectedTask?.kind === "skill" && selectedTask.skillId === "ks.review.study-guide";
+  const isChapterTask = isGuide || (selectedTask?.kind === "skill" && selectedTask.skillId === "ks.review.cram-sheet");
+  const chapterConsent = isChapterTask ? { confirmChapter: true as const } : undefined;
 
   const hasRunningStep = Boolean(
     isOpen &&
@@ -415,15 +673,36 @@ export function TaskDrawer() {
     ? selectedDetail?.steps.find((step) =>
         step.stepKind === "checkpoint" && step.status === "paused" && step.checkpointPayloadJson)
     : null;
+  const hasTaskList = tasks.length > 1;
+  const total = tasks.length + (filter === "all" ? importCount : 0);
+  const needsConfirmation = selectedTask?.kind === "review_v1" &&
+    ["review_quote_stale", "review_source_stale"].includes(selectedTask.errorCode ?? "");
+  const canContinueCancelled = selectedTask?.kind === "review_v1" &&
+    selectedTask.status === "cancelled" && selectedTask.errorCode === "cancelled" &&
+    selectedDetail?.steps.every((step) => ["completed", "paused", "pending"].includes(step.status));
+  const interrupted = selectedTask?.kind === "review_v1" &&
+    selectedTask.errorCode === "review_quote_stale" &&
+    ["paused", "failed", "cancelled"].includes(selectedTask.status)
+    ? selectedDetail?.steps.filter((step) =>
+        step.errorCode === "review_usage_uncertain" && step.attempts > 0 &&
+        (step.status === "paused" || step.status === "failed") &&
+        ["analysis", "overview", "compose"].includes(step.stepKind))
+    : undefined;
+  const retryStep = interrupted?.length === 1 ? interrupted[0] : null;
   const handleResume = async (taskId: string, stepId?: string) => {
+    const current = bindWorkspace(qc);
+    if (!current()) return;
     setBusyTaskId(taskId);
     setActionError(null);
     try {
-      const onEvent = (ev: TaskEvent) => applyTaskEventToCache(qc, ev);
+      const onEvent = (ev: TaskEvent) => { if (current()) applyTaskEventToCache(qc, ev); };
       const updated = stepId
-        ? await api.taskApproveCheckpoint(taskId, stepId, onEvent)
-        : await api.taskResume(taskId, onEvent);
-      if (updated) {
+        ? await api.taskApproveCheckpoint(taskId, stepId, onEvent, chapterConsent)
+        : await api.taskResume(taskId, onEvent, chapterConsent);
+      if (!current()) return;
+      if (updated?.kind === "review_v1") {
+        applyTaskUpdateToCache(qc, updated);
+      } else if (updated) {
         qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, updated));
       }
       await Promise.all([
@@ -432,20 +711,26 @@ export function TaskDrawer() {
         invalidateHomeDashboard(qc),
       ]);
     } catch (err) {
-      setActionError(errorText(err));
+      if (current()) setActionError(errorText(err));
     } finally {
       setBusyTaskId(null);
     }
   };
 
-  const handleRetryFailed = async (taskId: string) => {
+  const handleRetryFailed = async (taskId: string, step?: { id: string; attempts: number }) => {
+    if (step && imports.workspace.getState().generation !== workspace.generation) return;
+    const current = bindWorkspace(qc);
+    if (!current()) return;
     setBusyTaskId(taskId);
     setActionError(null);
     try {
-      const updated = await api.taskRetryFailed(taskId, (ev) =>
-        applyTaskEventToCache(qc, ev),
-      );
-      if (updated) {
+      const updated = await api.taskRetryFailed(taskId, (ev) => {
+        if (current()) applyTaskEventToCache(qc, ev);
+      }, step ? { reviewStepId: step.id, reviewAttempts: step.attempts } : chapterConsent);
+      if (!current()) return;
+      if (updated?.kind === "review_v1") {
+        applyTaskUpdateToCache(qc, updated);
+      } else if (updated) {
         qc.setQueryData<TaskView[]>(["tasks"], (old) => upsertTaskInList(old, updated));
       }
       await Promise.all([
@@ -454,19 +739,24 @@ export function TaskDrawer() {
         invalidateHomeDashboard(qc),
       ]);
     } catch (err) {
-      setActionError(errorText(err));
+      if (current()) {
+        setActionError(errorText(err));
+        if (step) void qc.invalidateQueries({ queryKey: ["task", taskId] });
+      }
     } finally {
       setBusyTaskId(null);
     }
   };
 
   const handleCancel = async (taskId: string) => {
+    const current = bindWorkspace(qc);
+    if (!current()) return;
     setBusyTaskId(taskId);
     setActionError(null);
     try {
       await cancelTaskAndRefresh(qc, taskId);
     } catch (err) {
-      setActionError(errorText(err));
+      if (current()) setActionError(errorText(err));
     } finally {
       setBusyTaskId(null);
     }
@@ -477,160 +767,143 @@ export function TaskDrawer() {
     navigate(`/artifacts/${artifactId}`);
   };
 
+  async function manageAgent(taskId: string, action: AgentAction["action"]) {
+    const current = bindWorkspace(qc);
+    if (!current() || busyTaskId) return;
+    setBusyTaskId(taskId);
+    setActionError(null);
+    try {
+      const run = await workspaceAgent.action({taskId, action});
+      if (!current()) return;
+      qc.setQueryData(["workspaceAgentRun", taskId], run);
+      await Promise.all([["tasks"], ["task",taskId], ["workspaceAgentRuns"]].map(queryKey => qc.invalidateQueries({queryKey})));
+    } catch (e) {
+      if (current()) setActionError(errorText(e));
+    } finally {
+      setBusyTaskId(null);
+    }
+  }
+
+  const cancelButton = selectedTask && !["completed", "cancelled"].includes(selectedTask.status) && (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      disabled={busyTaskId === selectedTask.id}
+      onClick={() => void (isAgent ? manageAgent(selectedTask.id, "cancel") : handleCancel(selectedTask.id))}
+    >
+      <Square />
+      {t("tasks.actions.cancel")}
+    </Button>
+  );
+
   return (
     <div
-      className="ks-glass-backdrop fixed inset-0 z-50 flex justify-end overflow-hidden"
+      className={cn(
+        "fixed inset-0 z-50 flex justify-end overflow-hidden bg-slate-950/20 dark:bg-black/45",
+        floating && "sm:p-2.5",
+      )}
       data-testid="task-drawer-backdrop"
       onClick={(e) => {
         if (e.target === e.currentTarget) closeDrawer();
       }}
     >
       <aside
+        ref={drawer}
         role="dialog"
+        tabIndex={-1}
         aria-modal="true"
         aria-label={t("tasks.drawerTitle")}
         data-testid="task-drawer"
-        className="ks-glass-dense flex h-full w-full max-w-2xl min-w-0 flex-col overflow-hidden border-l"
+        className={cn(
+          "flex h-full w-full min-w-0 flex-col overflow-hidden border-l border-border bg-background shadow-(--ks-glass-dense-shadow) outline-none",
+          hasTaskList ? "max-w-[46rem]" : "max-w-[33rem]",
+          floating && "sm:h-auto sm:max-h-full sm:self-start sm:rounded-2xl sm:border",
+        )}
       >
-        <header className="flex items-center justify-between border-b border-border/60 bg-transparent px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <ListChecks className="size-5 text-primary" />
-            <h2 className="text-base font-semibold">{t("tasks.drawerTitle")}</h2>
-            <Badge className="bg-muted">{tasks.length + importCount}</Badge>
-          </div>
+        <header className="flex shrink-0 items-center gap-2.5 border-b border-border py-3 pl-5 pr-3 sm:pl-6 sm:pr-4">
+          <ListChecks aria-hidden className="size-5 text-primary" />
+          <h2 className="text-base font-semibold">{t("tasks.drawerTitle")}</h2>
+          {total > 0 && (
+            <span className="text-xs tabular-nums text-muted-foreground">{t("tasks.total", { count: total })}</span>
+          )}
           <Button
             type="button"
             variant="ghost"
             size="icon"
+            className="ml-auto text-muted-foreground"
             aria-label={t("common.close")}
             onClick={closeDrawer}
           >
-            <X className="size-4" />
+            <X />
           </Button>
         </header>
 
-        {importCount > 0 && <ImportTaskList standalone={tasks.length === 0} />}
+        {(allTasks.some(task => task.kind === "workspace_agent") || filter !== "all") && (
+          <div className="flex shrink-0 flex-wrap gap-1 border-b border-border px-4 py-2">
+            {["all", "active", "awaiting_approval", "history", "failed"].map(key => (
+              <Button key={key} type="button" size="sm" variant={key === filter ? "secondary" : "ghost"}
+                aria-pressed={key === filter} onClick={() => setFilter(key)}>
+                {t(`workspaceControl.${key}`)}
+              </Button>
+            ))}
+          </div>
+        )}
 
         {actionError && (
           <div
             role="alert"
-            className="mx-5 mt-3 rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
+            className="mx-5 mt-3 max-h-[20vh] overflow-auto rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive [overflow-wrap:anywhere]"
           >
             {actionError}
           </div>
         )}
 
-        <div className={cn("flex min-h-0 flex-1 flex-col md:flex-row", importCount > 0 && tasks.length === 0 && "hidden")}>
-          <div className="ks-scroll-stable max-h-64 overflow-y-auto border-b border-border p-3 md:max-h-none md:w-64 md:shrink-0 md:border-r md:border-b-0">
+        {!total && (
+          <div className="flex min-h-[min(14rem,60vh)] flex-1 flex-col items-center justify-center gap-3 text-sm text-muted-foreground">
             {tasksQuery.isLoading ? (
-              <div className="py-8 text-center text-xs text-muted-foreground">
-                {t("common.loading")}
-              </div>
-            ) : tasks.length === 0 && !importCount ? (
-              <div
-                data-testid="tasks-empty"
-                className="py-8 text-center text-xs text-muted-foreground"
-              >
-                {t("tasks.empty")}
-              </div>
+              <Loader2 aria-label={t("common.loading")} className="size-5 motion-safe:animate-spin" />
             ) : (
-              <div className="space-y-2">
-                {tasks.map((task) => {
-                  const isSelected = task.id === activeTaskId;
-                  return (
-                    <button
-                      key={task.id}
-                      type="button"
-                      data-testid={`task-item-${task.id}`}
-                      onClick={() => selectTask(task.id)}
-                      className={cn(
-                        "w-full rounded-lg border p-2.5 text-left transition-colors",
-                        isSelected
-                          ? "ks-glass-pill border-primary bg-primary/10"
-                          : "ks-glass-surface hover:bg-accent/50",
-                      )}
-                    >
-                      <div className="flex items-start justify-between gap-1.5">
-                        <span className="line-clamp-2 text-xs font-medium text-foreground">
-                          {task.title}
-                        </span>
-                        <StatusIcon status={task.status} />
-                      </div>
-                      <div className="mt-1.5 flex items-center justify-between text-[11px] text-muted-foreground">
-                        <Badge className={cn("text-[10px]", statusBadgeClass(task.status))}>
-                          {t(`tasks.status.${task.status}`)}
-                        </Badge>
-                        <span>
-                          {task.completedSteps}/{task.totalSteps} ({Math.round(task.progressPct)}%)
-                        </span>
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+              <>
+                <ListChecks aria-hidden className="size-8 opacity-60" />
+                <p data-testid="tasks-empty">{t("tasks.empty")}</p>
+              </>
             )}
           </div>
+        )}
 
-          <div className="ks-scroll-stable min-h-0 min-w-0 flex-1 overflow-y-auto p-5">
-            {!selectedTask ? (
-              <div className="py-12 text-center text-xs text-muted-foreground">
-                {t("tasks.selectPrompt")}
-              </div>
-            ) : (
-              <div className="space-y-4">
-                <div className="space-y-2">
-                  <div className="flex flex-wrap items-start justify-between gap-2">
-                    <div>
-                      <h3 className="text-base font-semibold">{selectedTask.title}</h3>
-                      {selectedTask.skillId && (
-                        <div className="text-xs text-muted-foreground">
-                          {selectedTask.skillId}
-                        </div>
-                      )}
-                    </div>
-                    <Badge className={statusBadgeClass(selectedTask.status)}>
-                      {t(`tasks.status.${selectedTask.status}`)}
-                    </Badge>
+        {selectedTask && (
+          <div className="flex min-h-0 flex-1 flex-col md:flex-row">
+            {hasTaskList && <TaskList tasks={tasks} activeId={activeTaskId} onSelect={selectTask} />}
+            <div
+              key={selectedTask.id}
+              data-testid={hasTaskList ? undefined : `task-item-${selectedTask.id}`}
+              className="ks-scroll-stable min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-5 pl-5 pr-3 [overflow-wrap:anywhere] sm:py-6 sm:pl-6 sm:pr-4"
+            >
+              <div className="space-y-5">
+                <TaskProgress
+                  task={selectedTask}
+                  skillName={selectedTask.skillId ? skillNames.get(selectedTask.skillId) ?? selectedTask.skillId : undefined}
+                >
+                  {selectedTask.status === "running" && cancelButton}
+                </TaskProgress>
+                {isAgent && agent && (
+                  <div className="space-y-2 rounded-xl border border-border p-3 text-xs">
+                    {agent.model ? <AgentUsage run={agent}/> : <p>{t("workspaceControl.local")}</p>}
+                    {agent.receiptId && <p className="select-text">{t("workspaceControl.receipt")} · {agent.receiptId}</p>}
+                    {agent.errorCode && <p role="alert">{agent.errorCode === "rate_limited"
+                      ? t("workspaceUsage.quota") : errorText({code:agent.errorCode, message:""})}</p>}
+                    <Button type="button" size="sm" onClick={() => {
+                      closeDrawer();
+                      navigate("/playground?" + new URLSearchParams({sessionId: agent.sessionId,agentTask: agent.taskId}));
+                    }}>
+                      <ExternalLink />{t(agent.phase === "awaiting_approval" ? "workspaceControl.inspect" : "workspaceControl.session")}
+                    </Button>
                   </div>
+                )}
+                {isAgent && agentQuery.error && <p role="alert">{errorText(agentQuery.error)}</p>}
 
-                  <div className="space-y-1">
-                    <div className="flex justify-between text-xs text-muted-foreground">
-                      <span>
-                        {t("tasks.stepProgress", {
-                          done: selectedTask.completedSteps,
-                          total: selectedTask.totalSteps,
-                        })}
-                      </span>
-                      <span>{Math.round(selectedTask.progressPct)}%</span>
-                    </div>
-                    <div className="h-2 w-full overflow-hidden rounded-full bg-muted">
-                      <div
-                        className="h-full bg-primary transition-all"
-                        style={{
-                          width: `${Math.min(100, Math.max(0, selectedTask.progressPct))}%`,
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="flex flex-wrap gap-3 text-xs text-muted-foreground">
-                    <span>
-                      {t("tasks.tokensUsage", {
-                        prompt: selectedTask.actualPromptTokens,
-                        completion: selectedTask.actualCompletionTokens,
-                      })}
-                    </span>
-                    {selectedTask.actualCostCny > 0 && (
-                      <span>
-                        {t("tasks.costCny", {
-                          cost: selectedTask.actualCostCny.toFixed(4),
-                        })}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                {(selectedTask.status === "paused" ||
+                {!needsConfirmation && (selectedTask.status === "paused" ||
                   selectedTask.errorCode === "task_interrupted") && (
                   <div
                     data-testid="task-interrupted-notice"
@@ -641,14 +914,18 @@ export function TaskDrawer() {
                   </div>
                 )}
 
-                {selectedTask.errorMessage && selectedTask.errorCode !== "task_interrupted" && (
+                {(selectedTask.errorMessage || (selectedTask.kind === "review_v1" && selectedTask.errorCode)) && selectedTask.errorCode !== "task_interrupted" && (
                   <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-3 text-xs text-destructive">
-                    {selectedTask.errorMessage}
+                    {selectedTask.kind === "review_v1"
+                      ? interrupted?.length
+                        ? t(retryStep?.reviewReplyRejected ? "errors.review_reply_rejected" : "errors.review_usage_uncertain")
+                        : errorText({ code: selectedTask.errorCode ?? "review_unavailable", message: "" })
+                      : selectedTask.errorMessage}
                   </div>
                 )}
 
                 {checkpoint && (
-                  <section className="space-y-2 rounded-xl border bg-muted/40 p-3">
+                  <section className="space-y-2 rounded-xl border border-border bg-muted/40 p-3">
                     <h4 className="text-sm font-semibold">{checkpoint.title}</h4>
                     <p className="ks-hint">{t("tasks.checkpointHint")}</p>
                     <pre className="max-h-52 select-text overflow-auto whitespace-pre-wrap text-xs leading-relaxed [overflow-wrap:anywhere]">
@@ -657,26 +934,46 @@ export function TaskDrawer() {
                   </section>
                 )}
 
-                <div className="flex flex-wrap gap-2">
-                  {(selectedTask.status === "running" ||
-                    selectedTask.status === "queued" ||
-                    selectedTask.status === "paused" ||
-                    selectedTask.status === "awaiting_approval" ||
-                    selectedTask.status === "failed") && (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="outline"
-                      disabled={busyTaskId === selectedTask.id}
-                      onClick={() => void handleCancel(selectedTask.id)}
-                    >
-                      <Square className="size-3.5" />
-                      {t("tasks.actions.cancel")}
+                {isGuide && selectedDetail && Boolean(selectedDetail.guideUnits?.length) && (
+                  <GuideUnits key={selectedTask.id} detail={selectedDetail} />
+                )}
+                {isChapterTask && ["paused", "queued", "failed", "awaiting_approval"].includes(selectedTask.status) && (
+                  <p className="text-xs leading-relaxed text-muted-foreground">{guideCopy.costHint}</p>
+                )}
+                <div className="flex flex-wrap gap-2 empty:hidden">
+                  {selectedTask.status !== "running" && cancelButton}
+                  {isAgent && ["queued","running","paused","failed"].includes(selectedTask.status) && (
+                    ["failed", "paused"].includes(selectedTask.status) && confirmAgent === selectedTask.id ? (
+                      <div className="space-y-2 text-xs" role="group" aria-label={t("common.confirm")}>
+                        <p>{t("workspaceAgent.retryCost")}</p>
+                        <Button type="button" size="sm" disabled={busyTaskId !== null}
+                          onClick={() => {
+                            setConfirmAgent(null);
+                            void manageAgent(selectedTask.id, selectedTask.status === "failed" ? "retry" : "resume");
+                          }}>{t("common.confirm")}</Button>
+                        <Button type="button" size="sm" variant="outline" onClick={() => setConfirmAgent(null)}>
+                          {t("common.cancel")}
+                        </Button>
+                      </div>
+                    ) : <Button type="button" size="sm" variant="outline" disabled={busyTaskId !== null}
+                      onClick={() => ["failed","paused"].includes(selectedTask.status)
+                        ? setConfirmAgent(selectedTask.id) : void manageAgent(selectedTask.id, "pause")}>
+                      {t(selectedTask.status === "failed" ? "tasks.actions.retryFailed" : selectedTask.status === "paused" ? "tasks.actions.resume" : "workspaceControl.pause")}
                     </Button>
                   )}
 
-                  {(selectedTask.status === "paused" ||
-                    selectedTask.status === "queued") && (
+                  {retryStep && !workspace.restoring && (
+                    <ConfirmReviewRetry
+                      key={JSON.stringify([workspace.generation, selectedTask.id, retryStep.id, retryStep.attempts])}
+                      title={retryStep.title}
+                      disabled={busyTaskId !== null}
+                      onConfirm={() => void handleRetryFailed(selectedTask.id, retryStep)}
+                    />
+                  )}
+
+                  {!isAgent && !needsConfirmation && (selectedTask.status === "paused" ||
+                    selectedTask.status === "queued" ||
+                    canContinueCancelled) && (
                     <Button
                       type="button"
                       size="sm"
@@ -684,11 +981,11 @@ export function TaskDrawer() {
                       onClick={() => void handleResume(selectedTask.id)}
                     >
                       <Play className="size-3.5" />
-                      {t("tasks.actions.resume")}
+                      {isChapterTask ? guideCopy.retry : t("tasks.actions.resume")}
                     </Button>
                   )}
 
-                  {selectedTask.status === "failed" && (
+                  {!isAgent && !needsConfirmation && selectedTask.status === "failed" && (
                     <Button
                       type="button"
                       size="sm"
@@ -696,7 +993,7 @@ export function TaskDrawer() {
                       onClick={() => void handleRetryFailed(selectedTask.id)}
                     >
                       <RotateCcw className="size-3.5" />
-                      {t("tasks.actions.retryFailed")}
+                      {isChapterTask ? guideCopy.retry : t("tasks.actions.retryFailed")}
                     </Button>
                   )}
 
@@ -712,7 +1009,7 @@ export function TaskDrawer() {
                     </Button>
                   )}
 
-                  {selectedTask.status === "completed" && selectedTask.artifactId && (
+                  {(selectedTask.status === "completed" || selectedTask.kind === "review_v1") && selectedTask.artifactId && (
                     <Button
                       type="button"
                       size="sm"
@@ -724,74 +1021,65 @@ export function TaskDrawer() {
                   )}
                 </div>
 
-                <div className="space-y-2 border-t border-border pt-4">
-                  <h4 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-                    {t("tasks.stepsTitle")}
-                  </h4>
+                <TaskSteps key={`steps:${selectedTask.id}`} compact={isGuide}>
                   {detailQuery.isLoading ? (
                     <div className="text-xs text-muted-foreground">{t("common.loading")}</div>
                   ) : !selectedDetail || selectedDetail.steps.length === 0 ? (
                     <div className="text-xs text-muted-foreground">{t("tasks.noSteps")}</div>
                   ) : (
-                    <div className="space-y-2">
+                    <ol>
                       {selectedDetail.steps.map((step) => {
                         const elapsedSec =
                           step.status === "running" && step.updatedAt > 0
                             ? Math.max(0, Math.floor((nowTick - step.updatedAt) / 1000))
                             : null;
-                        const hasStepTokens = step.promptTokens > 0 || step.completionTokens > 0;
                         return (
-                          <div
+                          <li
                             key={step.id}
                             data-testid={`task-step-${step.id}`}
-                            className="ks-glass-surface rounded-xl border p-2.5 text-xs"
+                            className="relative flex items-start gap-3 pb-5 last:pb-0 not-last:after:absolute not-last:after:top-[1.375rem] not-last:after:bottom-0.5 not-last:after:left-[7.5px] not-last:after:w-px not-last:after:bg-border"
                           >
-                            <div className="flex items-start justify-between gap-2">
-                              <div className="flex min-w-0 items-start gap-2">
-                                <span className="mt-0.5 shrink-0">
-                                  <StatusIcon status={step.status} />
+                            <span className="mt-0.5 shrink-0">
+                              <StatusIcon status={step.status} />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="flex items-start justify-between gap-2">
+                                <span className={cn("text-sm leading-5",
+                                  step.status === "running" && "font-semibold",
+                                  step.status === "pending" && "text-muted-foreground")}>
+                                  {step.ord + 1}. {isAgent ? t(`workspaceControl.${step.stepKey}`) : step.title}
                                 </span>
-                                <span className="break-words font-medium leading-snug">
-                                  {step.ord + 1}. {step.title}
-                                </span>
-                              </div>
-                              <div className="flex shrink-0 items-center gap-1.5">
-                                <Badge className="bg-muted text-[10px]">{step.stepKind}</Badge>
-                                <Badge className={cn("text-[10px]", statusBadgeClass(step.status))}>
+                                <span className={cn("shrink-0 text-xs leading-5", statusColor(step.status))}>
                                   {t(`tasks.stepStatus.${step.status}`)}
-                                </Badge>
+                                </span>
                               </div>
+                              {elapsedSec !== null && (
+                                <div className="mt-1 text-xs tabular-nums text-muted-foreground">
+                                  {t("tasks.stepElapsed", { seconds: elapsedSec })}
+                                </div>
+                              )}
+                              {!(interrupted?.length && step.errorCode === "review_usage_uncertain") &&
+                                (step.errorMessage || (selectedTask.kind === "review_v1" && step.errorCode)) && (
+                                <div className="mt-1 text-xs text-destructive">
+                                  {selectedTask.kind === "review_v1"
+                                    ? errorText({ code: step.errorCode ?? "review_incomplete", message: "" })
+                                    : step.errorMessage}
+                                </div>
+                              )}
                             </div>
-                            {(elapsedSec !== null || hasStepTokens) && (
-                              <div className="mt-1.5 flex flex-wrap items-center gap-3 pl-5 text-[11px] text-muted-foreground">
-                                {elapsedSec !== null && (
-                                  <span>{t("tasks.stepElapsed", { seconds: elapsedSec })}</span>
-                                )}
-                                {hasStepTokens && (
-                                  <span>
-                                    {t("tasks.stepTokens", {
-                                      prompt: step.promptTokens,
-                                      completion: step.completionTokens,
-                                    })}
-                                  </span>
-                                )}
-                              </div>
-                            )}
-                            {step.errorMessage && (
-                              <div className="mt-1.5 text-[11px] text-destructive">
-                                {step.errorMessage}
-                              </div>
-                            )}
-                          </div>
+                          </li>
                         );
                       })}
-                    </div>
+                    </ol>
                   )}
-                </div>
+                </TaskSteps>
+                {!isAgent && <TaskUsage task={selectedTask} />}
               </div>
-            )}
+            </div>
           </div>
-        </div>
+        )}
+
+        {filter === "all" && importCount > 0 && <ImportTaskList standalone={!tasks.length} />}
       </aside>
     </div>
   );

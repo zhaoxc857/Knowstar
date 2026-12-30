@@ -85,7 +85,17 @@ def _handle_embed(
     return handle_embed(params, emit_progress)
 
 
+def _handle_review_page(
+    params: dict[str, Any],
+    _emit_progress: ProgressFn | None = None,
+) -> dict[str, Any]:
+    from ks_sidecar.parsers import handle_review_page
+
+    return handle_review_page(params)
+
+
 METHODS: dict[str, RpcHandler] = {
+    "render_review_page": _handle_review_page,
     "ping": _handle_ping,
     "shutdown": _handle_shutdown,
     "parse": _handle_parse,

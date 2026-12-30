@@ -1,19 +1,25 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useStudyArea } from "@/features/studyCapture/areas";
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useStore } from "zustand";
-import { tutorDraft } from "./tutorDrafts";
+import { useConversationScroll } from "./useConversationScroll";
+import { dropTutorDraft, tutorDraft } from "./tutorDrafts";
 import { ChatGptUsage } from "@/components/ChatGptUsage";
-import { ArrowUpRight, CheckCircle2, ExternalLink, NotebookPen, Quote, Sparkles, X } from "lucide-react";
+import { ArrowUpRight, CheckCircle2, ExternalLink, LoaderCircle, NotebookPen, Quote, Sparkles, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
-import { DocRenderer } from "@/components/DocRenderer";
+import { DocExcerpt, DocRenderer } from "@/components/DocRenderer";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { TutorModelPicker } from "./TutorModelPicker";
 import { TutorComposer, type TutorSkills } from "./TutorComposer";
+import type { LearningAgentId } from "@/lib/agentIpc";
+import { studyPrefix } from "./tutorCommands";
+import { useSkillNames } from "@/features/skills/useSkillCatalog";
+import { enqueueFollowUp, TutorFollowUps, type FollowUps } from "./TutorFollowUps";
 import { useErrorText } from "@/lib/errors";
 import { cn } from "@/lib/utils";
-import { api, type ArtifactDetail, type ModelRef, type ResolvedChunk, type TutorMessage, type Usage } from "@/lib/ipc";
+import { api, type ArtifactDetail, type ModelRef, type ResolvedChunk, type TutorMessage } from "@/lib/ipc";
 import { invalidateAfterArtifactMutation } from "@/lib/learningCacheSync";
 import { CitationList } from "./CitationList";
 import { normalizeTutorCitations, parseCitationsJson, toCitationMap } from "./citationNormalize";
@@ -29,6 +35,8 @@ export interface DisplayTutorTurn {
   targetPage?: number | null;
   finishReason?: TutorMessage["finishReason"];
   reasoning?: string | null;
+  progress?: PendingTutorTurn["progress"];
+  contextTrimmed?: boolean;
   citations: ResolvedChunk[];
   autoSelectedSkillIds?: string[];
   error?: string | null;
@@ -58,25 +66,29 @@ export interface QuickPromptItem {
 
 export interface TutorChatPaneProps {
   sessionId: string | null;
+  draftCourseId?: string | null;
+  draftMaterialId?: string | null;
   messages: TutorMessage[];
   pendingTurn: PendingTutorTurn | null;
   isStreaming: boolean;
-  lastUsage: Usage | null;
   hasModel: boolean;
   modelLabel?: string | null;
   modelProviderId?: string;
   modelPinned?: boolean;
   onModelChange?: (ref: ModelRef | null) => void;
+  onCoach?: (id: LearningAgentId) => void;
   placeholder?: string;
   emptyTitle?: string;
   emptyDesc?: string;
   quickPrompts?: QuickPromptItem[];
   smartSkillMode?: boolean;
   onSmartSkillModeChange?: (enabled: boolean) => void;
+  newDraftKey?: string;
   draftPrompt?: string;
-  onDraftPromptConsumed?: () => void;
+  onDraftPromptConsumed?: (keepDraft?: boolean) => void;
   onBeforeNavigateArtifact?: () => void;
   onSend: (text: string, targetPage?: number, resend?: TutorResendContext) => Promise<boolean | void>;
+  followUps?: FollowUps;
   streamError?: string | null;
   onReset?: () => void;
   onCancel: () => void | Promise<void>;
@@ -132,6 +144,8 @@ function mergeDisplayTurns(
         content,
         contextSnippet: m.contextSnippet,
         reasoning: activePending.reasoning || null,
+        progress: activePending.progress,
+        contextTrimmed: activePending.contextTrimmed,
         citations,
         autoSelectedSkillIds,
         error: activePending.error,
@@ -180,6 +194,8 @@ function mergeDisplayTurns(
       role: "assistant",
       content: activePending.assistantContent,
       reasoning: activePending.reasoning || null,
+      progress: activePending.progress,
+      contextTrimmed: activePending.contextTrimmed,
       citations: activePending.citations,
       autoSelectedSkillIds: activePending.autoSelectedSkillIds,
       error: activePending.error,
@@ -192,6 +208,7 @@ function mergeDisplayTurns(
 
 const TutorTurnRow = memo(function TutorTurnRow({
   turn,
+  skillNames,
   sessionId,
   question,
   request,
@@ -206,6 +223,7 @@ const TutorTurnRow = memo(function TutorTurnRow({
   onNavigateCitation,
 }: {
   turn: DisplayTutorTurn;
+  skillNames: ReadonlyMap<string, string>;
   sessionId: string | null;
   question?: DisplayTutorTurn;
   request: RequestAction;
@@ -233,26 +251,48 @@ const TutorTurnRow = memo(function TutorTurnRow({
         "ml-auto w-fit max-w-[88%] rounded-[18px] bg-foreground/[0.065] px-4 py-2.5 dark:bg-foreground/[0.085]")}>
         {turn.role === "user" && turn.contextSnippet && (
           <div className="mb-2 border-l-2 border-foreground/25 pl-2.5 text-xs leading-relaxed text-muted-foreground">
-            <span className="line-clamp-2" title={turn.contextSnippet}>{turn.contextSnippet}</span>
+            <div className="ks-prose-inline line-clamp-3 max-h-20" title={turn.contextSnippet}>
+              <DocExcerpt text={turn.contextSnippet} />
+            </div>
           </div>
         )}
         {turn.role === "assistant" && autoSkills.length > 0 && (
           <div
             data-testid="auto-selected-skills-badge"
+            title={autoSkills.join(", ")}
             className="mb-1.5 inline-flex items-center gap-1 text-xs font-medium text-muted-foreground"
           >
             <Sparkles className="size-3 shrink-0" />
             <span>
               {t("tutor.autoSelectedSkills", {
-                skills: autoSkills.join(", "),
+                skills: autoSkills.map(id => skillNames.get(id) ?? id).join(", "),
               })}
             </span>
+          </div>
+        )}
+        {turn.isStreaming && (
+          <div className="mb-1.5 flex items-start gap-1.5 text-xs leading-5 text-muted-foreground"
+            role="status" aria-atomic="true" data-testid="tutor-progress">
+            <LoaderCircle aria-hidden className="mt-1 size-3 shrink-0 motion-safe:animate-spin" />
+            <span>
+              {t("tutor.progress." + (turn.progress?.phase ?? (turn.content ? "generating" : "preparing")))}
+              {turn.progress?.phase === "generating" && <>
+                {" · "}{turn.progress.sourceCount
+                  ? t("tutor.progress.sources", { count: turn.progress.sourceCount })
+                  : t("tutor.progress.noSources")}
+                {turn.progress.contextTrimmed && <>{" · "}{t("tutor.progress.trimmed")}</>}
+              </>}
+            </span>
+          </div>
+        )}
+        {turn.contextTrimmed && (!turn.isStreaming || turn.progress?.phase !== "generating") && (
+          <div className="mb-1.5 text-xs leading-5 text-muted-foreground" title={t("tutor.progress.trimmedHint")}>
+            {t("tutor.progress.trimmed")}
           </div>
         )}
         {turn.reasoning && (
           <details
             className="mb-3 text-[13px] leading-relaxed text-muted-foreground"
-            open={!turn.content}
           >
             <summary className="cursor-pointer">{t("playground.reasoning")}</summary>
             <div className="mt-2 whitespace-pre-wrap border-l-2 border-foreground/15 pl-3">{turn.reasoning}</div>
@@ -262,7 +302,9 @@ const TutorTurnRow = memo(function TutorTurnRow({
           <TutorQuestionEditor turn={turn} request={request} disabled={busy || !canSend} cancel={() => onEdit(null)} />
         ) : turn.role === "user" ? (
           <>
-            <div className="whitespace-pre-wrap text-[15px] leading-relaxed">{turn.content}</div>
+            <div className="whitespace-pre-wrap text-[15px] leading-relaxed [overflow-wrap:anywhere]">
+              <DocExcerpt text={turn.content} />
+            </div>
             {turn.finishReason && (
               <span className="text-xs text-muted-foreground">{t(`tutor.actions.${turn.finishReason}`)}</span>
             )}
@@ -274,8 +316,8 @@ const TutorTurnRow = memo(function TutorTurnRow({
               data-conversation-id={sessionId}
               data-citations={JSON.stringify(turn.citations)}
             >
-              {(normalizedContent || !turn.error) && <DocRenderer
-                content={normalizedContent || "…"}
+              {normalizedContent && <DocRenderer
+                content={normalizedContent}
                 citations={citationMap}
                 autoResolveCitations={!turn.isStreaming}
                 onNavigateCitation={onNavigateCitation}
@@ -322,25 +364,29 @@ const TutorTurnRow = memo(function TutorTurnRow({
 
 export function TutorChatPane({
   sessionId,
+  draftCourseId,
+  draftMaterialId,
   messages,
   pendingTurn,
   isStreaming,
-  lastUsage,
   hasModel,
   modelLabel,
   modelProviderId,
   modelPinned,
   onModelChange,
+  onCoach,
   placeholder,
   emptyTitle,
   emptyDesc,
   quickPrompts,
   smartSkillMode,
   onSmartSkillModeChange,
+  newDraftKey,
   draftPrompt,
   onDraftPromptConsumed,
   onBeforeNavigateArtifact,
   onSend,
+  followUps,
   onReset,
   streamError,
   onCancel,
@@ -367,8 +413,9 @@ export function TutorChatPane({
   });
   const plan = providers.find((p) => p.id === modelProviderId && p.kind === "chatgpt");
   const qc = useQueryClient();
-  const draft = useMemo(() => tutorDraft(qc, sessionId), [qc, sessionId]);
-  const { input, recalled } = useStore(draft);
+  const draftKey = sessionId ?? newDraftKey ?? null;
+  const draft = useMemo(() => tutorDraft(qc, draftKey), [qc, draftKey]);
+  const { input, suggestion, recalled, queueSending } = useStore(draft);
   const activeDraft = useRef(draft);
   const stopping = !!pendingTurn?.stopping && pendingTurn.sessionId === sessionId;
   const [editing, setEditing] = useState<string | null>(null);
@@ -383,14 +430,13 @@ export function TutorChatPane({
   }
   const [savedNoteArtifact, setSavedNoteArtifact] = useState<ArtifactDetail | null>(null);
   const [saveNoteError, setSaveNoteError] = useState<string | null>(null);
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const bottomAnchorRef = useRef<HTMLDivElement | null>(null);
-  const shouldAutoScrollRef = useRef(true);
+  const { viewport, syncScroll, jumpToLatest, handleScroll, jumpButton } = useConversationScroll();
 
   const turns = useMemo(
     () => mergeDisplayTurns(messages, pendingTurn, sessionId),
     [messages, pendingTurn, sessionId],
   );
+  const skillNames = useSkillNames(turns.some(turn => !!turn.autoSelectedSkillIds?.length));
 
   // The first send promotes a draft to a real session. All other switches
   // invalidate work that may still finish in the previous conversation.
@@ -399,19 +445,22 @@ export function TutorChatPane({
     if (activeSession.current === sessionId) return;
     const promoted = !activeSession.current && sessionId === pendingSessionId;
     activeSession.current = sessionId;
-    if (promoted) draft.setState(activeDraft.current.getState());
+    if (promoted) {
+      draft.setState(activeDraft.current.getState());
+      if (newDraftKey) dropTutorDraft(qc, newDraftKey);
+    }
     activeDraft.current = draft;
     if (promoted) return;
     revision.current += 1;
     sendLock.current = false;
-    shouldAutoScrollRef.current = true;
+    jumpToLatest();
     setSubmitting(false);
     setEditing(null);
     setConfirmation(null);
     setActionError(null);
     setSavedNoteArtifact(null);
     setSaveNoteError(null);
-  }, [sessionId, pendingSessionId, draft]);
+  }, [sessionId, pendingSessionId, draft, jumpToLatest, qc, newDraftKey]);
 
   useEffect(() => () => { revision.current += 1; }, []);
 
@@ -421,12 +470,21 @@ export function TutorChatPane({
     if (editing && !turns.some(turn => turn.id === editing)) setEditing(null);
   }, [editing, turns]);
 
-  useEffect(() => {
-    if (draftPrompt && draftPrompt.trim()) {
-      draft.setState({ input: draftPrompt, recalled: null });
-      onDraftPromptConsumed?.();
-    }
+  // A new selection can replace an untouched template. Protect every learner edit
+  // and any response copied from a self-check, even before its first keystroke.
+  const hasConflict = !!draftPrompt?.trim() && !!input.trim()
+    && (input !== draftPrompt && input !== suggestion || !!recalled);
+  const acceptPrompt = useCallback(() => {
+    if (!draftPrompt) return;
+    draft.setState({
+      input: draftPrompt, recalled: null,
+      suggestion: draftPrompt.startsWith("/check ") ? undefined : draftPrompt,
+    });
+    onDraftPromptConsumed?.();
   }, [draft, draftPrompt, onDraftPromptConsumed]);
+  useEffect(() => {
+    if (draftPrompt?.trim() && !hasConflict) acceptPrompt();
+  }, [acceptPrompt, draftPrompt, hasConflict]);
 
   const saveNoteMutation = useMutation({
     mutationFn: (messageIds?: string[]) =>
@@ -447,19 +505,16 @@ export function TutorChatPane({
     },
   });
 
-  useEffect(() => {
-    if (turns.length === 0 || !shouldAutoScrollRef.current) return;
-    bottomAnchorRef.current?.scrollIntoView?.({ block: "end" });
-  }, [turns]);
+  useLayoutEffect(syncScroll, [turns, syncScroll]);
 
   useEffect(() => {
-    const el = scrollContainerRef.current;
+    const el = viewport.current;
     if (!el || typeof ResizeObserver === "undefined") return;
     const pane = el.parentElement;
     const input = pane?.querySelector<HTMLElement>(".ks-tutor-input");
     const boundary = pane?.closest("[data-quick-note-rail]") ?? pane;
     const observer = new ResizeObserver(() => {
-      if (shouldAutoScrollRef.current) el.scrollTop = el.scrollHeight;
+      syncScroll();
       // The new-chat composer can be centered, and a docked note can move
       // the drawer composer up. Its actual headroom is smaller than 100vh.
       if (boundary && input) {
@@ -471,27 +526,32 @@ export function TutorChatPane({
     if (input) observer.observe(input);
     if (boundary) observer.observe(boundary);
     return () => observer.disconnect();
-  }, []);
-
-  function handleScroll() {
-    const el = scrollContainerRef.current;
-    if (!el) return;
-    const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    shouldAutoScrollRef.current = distance < 64;
-  }
+  }, [viewport, syncScroll]);
 
   async function submitText(raw: string, targetPage?: number, original?: DisplayTutorTurn | null) {
     const trimmed = raw.trim();
-    if (!trimmed || isStreaming || !hasModel || sendLock.current || editing || confirmation) return;
+    if (!trimmed || !hasModel || editing || confirmation) return;
+    // A recalled page-summary action becomes a study question once the
+    // learner explicitly chooses a different command.
+    const page = studyPrefix(trimmed) ? undefined : original?.targetPage ?? targetPage;
+    if (isStreaming) {
+      if (!sessionId || !followUps || !pendingTurn?.run || pendingTurn.sessionId !== sessionId || pendingTurn.done) return;
+      if (sendLock.current && trimmed === pendingTurn.userContent) return;
+      const snapshot = followUps.buildInput(sessionId, trimmed, page,
+        original ? { contextSnippet: original.contextSnippet ?? null } : undefined);
+      enqueueFollowUp(draft, snapshot, pendingTurn.run);
+      return;
+    }
+    if (sendLock.current || queueSending) return;
     const start = revision.current;
     setActionError(null);
-    shouldAutoScrollRef.current = true;
+    jumpToLatest();
     sendLock.current = true;
     setSubmitting(true);
     try {
       const accepted = original
-        ? await onSend(trimmed, original.targetPage ?? undefined, { contextSnippet: original.contextSnippet ?? null })
-        : await onSend(trimmed, targetPage);
+        ? await onSend(trimmed, page, { contextSnippet: original.contextSnippet ?? null })
+        : await onSend(trimmed, page);
       // A delayed send must not clear newer edits or an unrelated quick-prompt draft.
       if (accepted !== false) {
         const sentDraft = !sessionId && revision.current === start ? activeDraft.current : draft;
@@ -540,7 +600,8 @@ export function TutorChatPane({
         });
       } else {
         if (!hasModel) return;
-        const accepted = await onSend(text, question.targetPage ?? undefined, {
+        const page = kind === "resend" && studyPrefix(text) ? undefined : question.targetPage ?? undefined;
+        const accepted = await onSend(text, page, {
           contextSnippet: question.contextSnippet ?? null,
           ...(local ? {} : { replaceFromMessageId: question.id, expectedLastMessageId }),
         });
@@ -551,7 +612,7 @@ export function TutorChatPane({
       }
       if (revision.current === start) {
         setEditing(null);
-        shouldAutoScrollRef.current = true;
+        jumpToLatest();
       }
     } catch (err) {
       void qc.invalidateQueries({ queryKey: ["tutorSession", sessionId] });
@@ -575,14 +636,18 @@ export function TutorChatPane({
     if (affectsHistory || replacesDraft) setConfirmation(action);
     else void runAction(action);
   };
+  const study = turns.length === 0 ? studyPrefix(input)?.skill : undefined;
   const messageError = actionError ?? (streamError !== pendingTurn?.error ? streamError : null);
 
+  const studyArea = useStudyArea(isStreaming || stopping || submitting || saveNoteMutation.isPending || pickerOpen
+    ? null : { kind: "tutor", entityId: sessionId,
+      courseId: sessionId ? null : draftCourseId, materialId: sessionId ? null : draftMaterialId });
   return (
-    <div data-empty={turns.length === 0} className={cn("ks-chat flex min-h-0 min-w-0 flex-1 flex-col", className)}>
+    <div data-study-area={studyArea} data-empty={turns.length === 0} className={cn("ks-chat flex min-h-0 min-w-0 flex-1 flex-col", className)}>
       {headerExtra}
 
       <div
-        ref={scrollContainerRef}
+        ref={viewport}
         data-quick-note-tutor-messages
         onScroll={handleScroll}
         className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 pb-2 pt-5"
@@ -609,11 +674,13 @@ export function TutorChatPane({
             <div className="ks-chat-welcome flex min-h-full flex-col items-center justify-center gap-4 px-2 text-center">
               <div className="ks-chat-intro max-w-xs space-y-2">
                 <h3 className="ks-prompt-title text-xl">
-                  {emptyTitle ?? t("tutor.emptyTitle")}
+                  {study ? t("tutor.study." + study.id + ".title") : emptyTitle ?? t("tutor.emptyTitle")}
                 </h3>
-                <p className="ks-hint text-balance">{emptyDesc ?? t("tutor.emptyDesc")}</p>
+                <p className="ks-hint text-balance">
+                  {study ? t("tutor.study." + study.id + ".hint") : emptyDesc ?? t("tutor.emptyDesc")}
+                </p>
               </div>
-              {quickPrompts && quickPrompts.length > 0 && (
+              {!study && quickPrompts && quickPrompts.length > 0 && (
                 <div className="flex max-w-lg flex-wrap justify-center gap-1">
                   {quickPrompts.map((qp) => (
                     <button
@@ -637,6 +704,7 @@ export function TutorChatPane({
                 key={turn.id}
                 sessionId={sessionId}
                 turn={turn}
+                skillNames={skillNames}
                 question={turn.role === "assistant"
                   ? (turns[index - 1]?.role === "user" ? turns[index - 1] : undefined)
                   : (turns[index + 1]?.role !== "assistant" ? turn : undefined)}
@@ -658,14 +726,18 @@ export function TutorChatPane({
                 onNavigateCitation={onNavigateCitation}
               />
             ))}
-            <div ref={bottomAnchorRef} className="-mt-3" />
           </div>
         )}
       </div>
 
-      {turns.length > 0 && <div data-quick-note-tutor-gap className="shrink-0" />}
+      {turns.length > 0 && <div data-quick-note-tutor-gap className="relative shrink-0">{jumpButton}</div>}
       <div data-quick-note-tutor-composer className="mx-auto w-full max-w-[51rem] shrink-0 px-3.5 pb-3.5 pt-2">
         {messageError && <div role="alert" className="mb-2 text-xs text-destructive">{messageError}</div>}
+        {followUps && sessionId && (
+          <TutorFollowUps key={sessionId} draft={draft} sessionId={sessionId} pending={pendingTurn}
+            streaming={isStreaming} blocked={submitting || stopping || !!editing || !!confirmation || !hasModel}
+            send={followUps.send} />
+        )}
         {recalled && (
           <div className="mb-2 flex items-center gap-1 rounded-md bg-muted/60 px-2 py-1 text-xs text-muted-foreground">
             <Quote className="size-3 shrink-0" />
@@ -730,18 +802,25 @@ export function TutorChatPane({
         )}
         <TutorComposer
           field={textareaRef}
+          history={recalled ? undefined : messages}
           input={input}
-          onInput={value => draft.setState({ input: value, ...(!value && { recalled: null }) })}
+          onInput={value => draft.setState({ input: value, suggestion: undefined, ...(!value && { recalled: null }) })}
           placeholder={placeholder ?? t("tutor.placeholder")}
           skills={skills}
           smart={smartSkillMode}
           onSmartChange={onSmartSkillModeChange}
           onModelCommand={onOpenModelPicker}
+          onCoach={onCoach}
           hasModel={hasModel}
           streaming={isStreaming}
+          canQueue={!!followUps && !!sessionId && pendingTurn?.sessionId === sessionId && !!pendingTurn.run
+            && !pendingTurn.done && !(submitting && pendingTurn.userContent === input.trim())}
           submitting={submitting || !!editing}
           onSend={() => void submitText(input, undefined, recalled)}
-          onCancel={() => void onCancel()}
+          onCancel={() => {
+            draft.setState({ queueAfter: null });
+            void onCancel();
+          }}
           modelPicker={onModelChange ? (
             <TutorModelPicker
               providers={providers}
@@ -773,18 +852,24 @@ export function TutorChatPane({
             </Button>
           )}
         />
-        {(plan || lastUsage) && <div className="mt-2 flex min-h-4 flex-wrap items-center justify-between gap-x-2 gap-y-1 px-1.5 text-[11px] text-muted-foreground">
-          {plan && <ChatGptUsage provider={plan} />}
-          {lastUsage && (
-            <span>
-              {t("playground.usage", {
-                prompt: lastUsage.promptTokens,
-                completion: lastUsage.completionTokens,
-              })}
-            </span>
-          )}
-        </div>}
+        {plan && (
+          <div className="mt-2 px-1.5 text-[11px] text-muted-foreground">
+            <ChatGptUsage provider={plan} />
+          </div>
+        )}
       </div>
+      {hasConflict && draftPrompt && !confirmation && (
+        <ConfirmModal
+          isOpen
+          variant="default"
+          title={t("tutor.actions.incomingQuestion")}
+          description={t("tutor.actions.confirmDraft")}
+          confirmLabel={t("tutor.actions.replaceDraft")}
+          cancelLabel={t("tutor.actions.keepDraft")}
+          onCancel={() => onDraftPromptConsumed?.(true)}
+          onConfirm={acceptPrompt}
+        />
+      )}
       {confirmation && (
         <ConfirmModal
           isOpen

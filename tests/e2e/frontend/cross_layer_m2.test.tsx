@@ -403,7 +403,9 @@ describe("Cross-Layer M2 Rust -> Frontend E2E", () => {
     );
     render(wrapQuery(<DocRenderer content={docArt.contentMd} citations={docArt.citations} />));
     await waitFor(() => expect(mockMermaidRender).toHaveBeenCalled());
-    expect(screen.getByText(/p\.99/)).toBeInTheDocument();
+    expect(screen.getByText(/Missing cite \(unverified source\)/)).toBeInTheDocument();
+    expect(screen.queryByText(/p\.99/)).not.toBeInTheDocument();
+    expect(docArt.contentMd).not.toContain("nonexistent-chunk");
   });
 
   it("T4-M2-05: Selective chapters & soft-delete lifecycle preserves active artifact citations", async () => {

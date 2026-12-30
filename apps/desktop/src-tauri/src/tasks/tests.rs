@@ -1,3 +1,7 @@
+mod guide;
+
+mod review_v1;
+
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -809,11 +813,17 @@ async fn task_crash_recovery_and_resume_skips_completed_chapters_with_zero_extra
                         _ => ("skipped", None),
                     }
                 } else if idx == 8 && sub_id == "ctx" {
+                    // A completed retrieval persists both the prompt and the source
+                    // records used to verify the next draft's page references.
+                    let chunks = crate::skills::executor::retrieve_chunks_sync(
+                        &tx, &scope, Some(sec), 2, false,
+                    ).unwrap();
                     (
                         "completed",
                         Some(serde_json::json!({
                             "formattedContext": "[chunk:ck_09_1|p.81] Chapter 9 core concept part 1 covering theorem 9.1 on page 81.\n\n[chunk:ck_09_2|p.86] Chapter 9 core concept part 2 covering theorem 9.2 on page 86.",
-                            "chunks": []
+                            "chunks": chunks,
+                            "sectionIds": ["ch_09"]
                         }).to_string()),
                     )
                 } else if idx == 8 && sub_id == "draft" {
@@ -3926,9 +3936,9 @@ async fn review_study_guide_multi_courseware_map_reduce_with_addons_and_empty_gu
             captured_ref.lock().unwrap().push(msgs.clone());
 
             let reply = if msgs.contains("全局复习总览") || msgs.contains("Executive Review Overview") {
-                "# Algorithms — Comprehensive Review Guide\n\n```mermaid\nflowchart TD\nA[\"Sorting\"] --> B[\"Dynamic Programming\"]\n```\n\n- Master index [[cite:chk_mat_slide_1|p.3]] & [[cite:chk_mat_slide_2|p.3]]"
+                "# Algorithms — Comprehensive Review Guide\n\n```mermaid\nflowchart TD\nA[\"Sorting\"] --> B[\"Dynamic Programming\"]\n```\n\n- Master index [[cite:chk_mat_slide_1|p.777]] & [[cite:chk_mat_slide_2|p.3]] [[cite:invented|p.14]]"
             } else if msgs.contains("Lecture 1 Sorting") {
-                "## Lecture 1 Sorting\n\nMerge sort complexity $O(n \\log n)$ [[cite:chk_mat_slide_1|p.3]]."
+                "## Lecture 1 Sorting\n\nMerge sort complexity $O(n \\log n)$ [[cite:chk_mat_slide_1|p.440]]. [[cite:chk_mat_slide_2|p.2]]\n\n`[[cite:example|p.8]]`"
             } else {
                 "## Lecture 2 Dynamic Programming\n\nOptimal substructure [[cite:chk_mat_slide_2|p.3]]."
             };
@@ -4026,6 +4036,10 @@ async fn review_study_guide_multi_courseware_map_reduce_with_addons_and_empty_gu
     assert!(art.content_md.contains("Lecture 2 Dynamic Programming"));
     assert!(art.citations.contains_key("chk_mat_slide_1"));
     assert!(art.citations.contains_key("chk_mat_slide_2"));
+    assert_eq!(art.content_md.matches("[[cite:chk_mat_slide_1|p.3]]").count(), 2);
+    assert_eq!(art.content_md.matches("(unverified source)").count(), 2);
+    assert!(art.content_md.contains("`[[cite:example|p.8]]`"));
+    assert_eq!(crate::tasks::repo::extract_citation_chunk_ids(&art.content_md).len(), 2);
 
     // Verify add-on skill guidance was injected into LLM prompts
     let prompts = captured_prompts.lock().unwrap();

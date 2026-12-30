@@ -1,6 +1,5 @@
 import { StrictMode } from "react";
 import { isTauri } from "@tauri-apps/api/core";
-import { QuickNoteExitGuard } from "@/features/quickNotes/QuickNoteExitGuard";
 import { createRoot } from "react-dom/client";
 import "./index.css";
 import { detectLang, initI18n } from "@/i18n";
@@ -9,21 +8,23 @@ import { initPomodoroAppearance, isPomodoroWindow } from "@/features/pomodoro/po
 async function start() {
   const root = createRoot(document.getElementById("root")!);
   if (isPomodoroWindow()) {
-    const [{ PomodoroMini }] = await Promise.all([
+    const [{ PomodoroMini }, { StudyRecorder }] = await Promise.all([
       import("@/features/pomodoro/PomodoroMini"),
+      import("@/features/studyCapture/StudyRecorder"),
       initPomodoroAppearance(),
     ]);
-    root.render(<StrictMode><PomodoroMini /></StrictMode>);
+    root.render(<StrictMode><StudyRecorder /><PomodoroMini /></StrictMode>);
     return;
   }
 
-  const [{ router }, { QueryClient, QueryClientProvider }, { RouterProvider }, { PomodoroOverlay }] =
+  const [{ router }, { QueryClient, QueryClientProvider }, { RouterProvider }, { PomodoroOverlay }, { QuickNoteExitGuard }, { StudyRecorder }] =
     await Promise.all([
       import("@/app/router"),
       import("@tanstack/react-query"),
       import("react-router"),
       import("@/features/pomodoro/PomodoroOverlay"),
-      import("katex/dist/katex.min.css"),
+      import("@/features/quickNotes/QuickNoteExitGuard"),
+      import("@/features/studyCapture/StudyRecorder"),
       initI18n(detectLang()),
     ]);
   const queryClient = new QueryClient({
@@ -41,6 +42,7 @@ async function start() {
       <QueryClientProvider client={queryClient}>
         <RouterProvider router={router} />
         {isTauri() && <QuickNoteExitGuard />}
+        <StudyRecorder />
         <PomodoroOverlay />
       </QueryClientProvider>
     </StrictMode>,

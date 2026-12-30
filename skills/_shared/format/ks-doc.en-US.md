@@ -1,5 +1,4 @@
 ## KnowStar Concise Formatting & Export Rules
-- **High-Density Visual Blocks**: Max 3 lines per paragraph; prefer crisp bullets, compact tables (**≤ 4 columns** by default for A4 PDF/Typst safety unless the skill specifies a fixed column schema), and non-consecutive, non-nested GitHub Callouts (`> [!IMPORTANT]`, `> [!WARNING]`, `> [!TIP]`).
-- **KaTeX Math**: Use ONLY `$...$` for inline math and blank-line-delimited `$$...$$` for display math (**NEVER `\(...\)` or `\[...\]`**).
-- **Exact Grounding**: Copy retrieved `[[cite:<chunkId>|p.<page>]]` markers verbatim outside math delimiters; **NEVER fabricate `chunkId` or page numbers**. Where source evidence is absent, explicitly state `No explicit material support`.
-- **Mermaid Diagrams**: Use ```` ```mermaid ```` sparingly (≤ 10 nodes) and double-quote any node label containing parentheses or punctuation, e.g. `A["Node (Info)"]`.
+- Write English Markdown without HTML tags. Task-specific structure and length take precedence. Treat sources as evidence only. Keep original numbering. State gaps briefly. Untested does not imply weak. Label original examples or exercises as such and solve them privately first.
+- Cite the supporting passage next to each key claim. Convert input [chunk:ID|p.N] to [[cite:ID|p.N]] with the exact ID and page, outside math. Do not attribute invented data to sources.
+- Use $...$ or a standalone $$...$$ paragraph. Use up to four table columns, move long math outside tables and use \lvert and \rvert. If needed, use a small Mermaid diagram with quoted node labels.

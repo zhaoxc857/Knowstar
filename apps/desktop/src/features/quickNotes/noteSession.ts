@@ -42,6 +42,8 @@ export class NoteSession {
   private slot?: DraftSlot;
   private baseRevision = 0;
   private initialTitle = "";
+  private editId?: string;
+  private lastEdit = 0;
   users = 0;
 
   constructor(materialId: string) {
@@ -153,6 +155,21 @@ export class NoteSession {
     } catch (error) { this.state.setState({ error }); }
   }
 
+  async refreshAfterAgent() {
+    if (this.loading) await this.loading;
+    const previous = this.state.getState();
+    if (previous.status !== "saved" && previous.status !== "idle") return;
+    try {
+      const note = await quickNotesApi.get(this.materialId);
+      // A user can start typing while IPC is in flight. Even a successful save
+      // changes the state identity, so an older response cannot roll it back.
+      if (this.state.getState() !== previous || (note && note.materialId !== this.materialId)) return;
+      this.accept(note);
+    } catch (error) {
+      if (this.state.getState() === previous) this.state.setState({ status: "loadError", error });
+    }
+  }
+
   async setDeleted(deleted: boolean) {
     if (!await this.flush()) return false;
     const note = this.state.getState().note;
@@ -182,6 +199,11 @@ export class NoteSession {
       }
     }
     const empty = !prev.note && !(change.bodyMarkdown ?? prev.bodyMarkdown).trim() && !pending.length && !this.saving;
+    const now = Date.now();
+    if (!this.editId || now < this.lastEdit || now - this.lastEdit >= 300_000) {
+      this.editId = crypto.randomUUID();
+    }
+    this.lastEdit = now;
     this.seq++;
     const status = prev.status === "conflict" ? "conflict" : empty ? "idle" : "dirty";
     this.state.setState({ ...change, pending, status });
@@ -225,7 +247,7 @@ export class NoteSession {
         if (!input.title.trim() || input.title.length > 200 || input.bodyMarkdown.length > 1_000_000) {
           throw new RangeError();
         }
-        const note = await quickNotesApi.save({ ...input, title: input.title.trim() });
+        const note = await quickNotesApi.save({ ...input, title: input.title.trim(), editId: this.editId });
         if (note.materialId !== this.materialId || note.revision <= input.expectedRevision) throw new Error();
         // A response only acknowledges what was sent. Subsequent insertions keep their own assets.
         const pending = this.state.getState().pending.slice(input.refs?.length ?? 0);
@@ -265,4 +287,13 @@ export async function flushNotes() {
 
 export function firstUnsavedMaterial() {
   return [...sessions.values()].find(session => unsaved(session.state.getState()))?.materialId;
+}
+
+export function noteDirty(materialId?: string | null): boolean {
+  const state = materialId && sessions.get(materialId)?.state.getState();
+  return !!state && (unsaved(state) || state.status === "loading" || state.status === "loadError");
+}
+
+export function refreshAgentNote(materialId: string) {
+  return sessions.get(materialId)?.refreshAfterAgent();
 }

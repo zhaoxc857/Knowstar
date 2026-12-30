@@ -6,6 +6,7 @@ import { MemoryRouter } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { MistakesPanel } from "@/features/mistakes/MistakesPanel";
+import { api } from "@/lib/ipc";
 import type { Material, MistakeView, TaskView } from "@/lib/ipc";
 import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 
@@ -74,6 +75,48 @@ function makeTask(id = "task_m3b"): TaskView {
 }
 
 describe("MistakesPanel", () => {
+  it("renders formulas in the knowledge point of a mistake", async () => {
+    const item = { ...BASE_MISTAKE, kpTitle: "门限 $U_{OH}^{min}$" };
+    mockIPC((cmd) => cmd === "mistakes_list" ? [item] : []);
+    renderWithProviders(
+      <MistakesPanel scopeKind="material" scopeId="m1" materialId="m1" courseId="c1" materials={MATERIALS} />,
+    );
+    const entry = await screen.findByTestId("mistake-card-mis1");
+    expect(entry.querySelector("msubsup")).not.toBeNull();
+    expect(entry.querySelector(".katex-error")).toBeNull();
+  });
+
+  it("loads unfinished retests once for the course, with no request per mistake", async () => {
+    const stages = vi.spyOn(api, "reviewStages").mockResolvedValue([{
+      kpId: "kp1", stage: "unseen", source: null, attemptId: null, evidenceIds: [], dueAt: null,
+      needsPractice: false, ruleVersion: "v1", retestBatchIds: ["restored"],
+    }]);
+    mockIPC((command) => command === "mistakes_list"
+      ? [BASE_MISTAKE, { ...BASE_MISTAKE, id: "mis2", kpId: "kp2" }] : []);
+    renderWithProviders(
+      <MistakesPanel scopeKind="material" scopeId="m1" materialId="m1" courseId="c1" materials={MATERIALS} />,
+    );
+    expect(await screen.findByTestId("retest-start")).toBeVisible();
+    expect(stages).toHaveBeenCalledTimes(1);
+    expect(stages).toHaveBeenCalledWith({ courseId: "c1", materialId: "m1", kpIds: ["kp1", "kp2"] });
+  });
+
+  it("scopes retests to the mistake and disallows an empty local claim", async () => {
+    const quote = vi.spyOn(api, "reviewRetestQuote").mockResolvedValue({
+      quoteId: "local", available: 0, missing: 3, costCny: 0,
+      promptTokens: 0, completionTokens: 0, targets: [],
+    });
+    mockIPC((cmd) => cmd === "mistakes_list" ? [BASE_MISTAKE] : []);
+    renderWithProviders(
+      <MistakesPanel scopeKind="material" scopeId="m1" materialId="m1" courseId="c1" materials={MATERIALS} />,
+    );
+    fireEvent.click(await screen.findByTestId("retest-local"));
+    await screen.findByTestId("retest-availability");
+    expect(quote).toHaveBeenCalledWith({
+      count: 3, courseId: "c1", materialId: "m1", kpId: "kp1", existingOnly: true,
+    });
+    expect(screen.queryByTestId("retest-claim")).toBeNull();
+  });
   afterEach(async () => {
     cleanup();
     clearMocks();
@@ -106,6 +149,7 @@ describe("MistakesPanel", () => {
     expect(calls.get("mistakes_list")).toMatchObject({ courseId: "c1", materialId: "m1" });
     expect(calls.get("knowledge_points_list")).toMatchObject({ materialId: "m1" });
 
+    fireEvent.click(screen.getByTestId("mistake-photo-toggle"));
     fireEvent.click(screen.getByTestId("mistake-photo-browse-btn"));
     await waitFor(() => expect(screen.getByTestId("mistake-photo-submit-btn")).toBeEnabled());
     fireEvent.click(screen.getByTestId("mistake-photo-submit-btn"));
@@ -233,12 +277,20 @@ describe("MistakesPanel", () => {
 
     await screen.findByTestId("mistake-card-mis1");
 
+    fireEvent.click(screen.getByTestId("mistake-photo-toggle"));
     fireEvent.click(screen.getByTestId("mistake-photo-browse-btn"));
     await waitFor(() =>
       expect((screen.getByTestId("mistake-photo-path-input") as HTMLInputElement).value).toBe(
         "C:\\tmp\\photo_mistake.png",
       ),
     );
+    const photoButton = screen.getByTestId("mistake-photo-toggle");
+    const pathInput = screen.getByTestId("mistake-photo-path-input");
+    expect(pathInput).toBeVisible();
+    fireEvent.click(photoButton);
+    expect(pathInput).not.toBeVisible();
+    fireEvent.click(photoButton);
+    expect(pathInput).toHaveValue("C:\\tmp\\photo_mistake.png");
     fireEvent.click(screen.getByTestId("mistake-photo-submit-btn"));
     await screen.findByTestId("mistake-card-mis_photo");
 
@@ -761,6 +813,7 @@ describe("MistakesPanel", () => {
     await screen.findByTestId("mistake-card-mis2");
 
     // 1. open() error in handleBrowsePhoto is caught cleanly
+    fireEvent.click(screen.getByTestId("mistake-photo-toggle"));
     fireEvent.click(screen.getByTestId("mistake-photo-browse-btn"));
     expect(await screen.findByRole("alert")).toHaveTextContent("Dialog cancelled abruptly");
 
@@ -860,6 +913,7 @@ describe("MistakesPanel", () => {
     });
 
     // 2. Photo OCR creation also invalidates usageSummary, providerBalance, and questions
+    fireEvent.click(screen.getByTestId("mistake-photo-toggle"));
     invalidateSpy.mockClear();
     fireEvent.change(screen.getByTestId("mistake-photo-path-input"), {
       target: { value: "C:\\tmp\\sync_check.png" },

@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -404,10 +405,53 @@ impl Transport for MeteredTransport {
     }
 }
 
+/// One instance belongs to one confirmed subrequest. Provider-specific fallbacks
+/// (JSON mode, endpoint aliases, etc.) also go through this gate.
+#[derive(Default)]
+pub(super) struct ReviewSendGate(AtomicBool);
+
+impl ReviewSendGate {
+    pub(super) fn claim(&self) -> AppResult<()> {
+        if self.0.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return Err(AppError::new(
+                "review_confirmation_required",
+                "Review request already attempted",
+            ));
+        }
+        Ok(())
+    }
+}
+
+struct ReviewTransport {
+    inner: AppResult<Arc<dyn Transport>>,
+    gate: ReviewSendGate,
+}
+
+#[async_trait::async_trait]
+impl Transport for ReviewTransport {
+    async fn send(&self, req: TransportRequest) -> AppResult<TransportResponse> {
+        if req.method == super::transport::TransportMethod::Post {
+            self.gate.claim()?;
+        }
+        self.inner.as_ref().map_err(Clone::clone)?.send(req).await
+    }
+
+    async fn send_stream(
+        &self,
+        req: TransportRequest,
+        cancel: CancellationToken,
+    ) -> AppResult<ByteStream> {
+        self.gate.claim()?;
+        self.inner.as_ref().map_err(Clone::clone)?.send_stream(req, cancel).await
+    }
+}
+
 pub struct LlmGateway {
     transport: Arc<dyn Transport>,
+    review_transport: AppResult<Arc<dyn Transport>>,
     budget_check: Option<BudgetCheck>,
     chatgpt_store: Arc<dyn crate::secrets::SecretStore>,
+    chatgpt_http: std::sync::OnceLock<AppResult<reqwest::Client>>,
     retry: RetryConfig,
     default_concurrency: usize,
     limiters: Mutex<HashMap<String, Arc<Semaphore>>>,
@@ -419,8 +463,17 @@ impl LlmGateway {
     pub fn new(http: reqwest::Client) -> Self {
         Self {
             transport: Arc::new(DirectHttpTransport::new(http)),
+            // Never forward a confirmed POST to a redirect or replay at the HTTP layer.
+            review_transport: crate::http_client_builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .retry(reqwest::retry::never())
+                .connect_timeout(Duration::from_secs(15))
+                .build()
+                .map(|client| Arc::new(DirectHttpTransport::new(client)) as Arc<dyn Transport>)
+                .map_err(|_| AppError::network("Cannot initialize the review client")),
             budget_check: None,
             chatgpt_store: Arc::new(crate::secrets::MemoryStore::new()),
+            chatgpt_http: std::sync::OnceLock::new(),
             retry: RetryConfig::default(),
             default_concurrency: 5,
             limiters: Mutex::new(HashMap::new()),
@@ -435,9 +488,11 @@ impl LlmGateway {
         default_concurrency: usize,
     ) -> Self {
         Self {
+            review_transport: Ok(Arc::clone(&transport)),
             transport,
             budget_check: None,
             chatgpt_store: Arc::new(crate::secrets::MemoryStore::new()),
+            chatgpt_http: std::sync::OnceLock::new(),
             retry,
             default_concurrency: default_concurrency.max(1),
             limiters: Mutex::new(HashMap::new()),
@@ -540,23 +595,83 @@ impl LlmGateway {
         cfg: &ProviderConfig,
         model_caps: HashMap<String, ModelCaps>,
     ) -> Arc<dyn ChatProvider> {
+        self.provider_with_retry(cfg, model_caps, self.retry.clone())
+    }
+
+    pub(crate) fn provider_with_retry(
+        &self,
+        cfg: &ProviderConfig,
+        model_caps: HashMap<String, ModelCaps>,
+        retry: RetryConfig,
+    ) -> Arc<dyn ChatProvider> {
+        self.build_provider(cfg, model_caps, retry, false, None)
+    }
+
+    pub(crate) fn provider_for_schema(
+        &self,
+        cfg: &ProviderConfig,
+        model_caps: HashMap<String, ModelCaps>,
+        schema: serde_json::Value,
+    ) -> Arc<dyn ChatProvider> {
+        self.build_provider(cfg, model_caps, self.retry.clone(), false, Some(schema))
+    }
+
+    /// Construct only after the caller validates the frozen model, consent and receipt.
+    /// Never share this provider between separate authorized subrequests.
+    pub fn provider_for_review(
+        &self,
+        cfg: &ProviderConfig,
+        model_caps: HashMap<String, ModelCaps>,
+    ) -> Arc<dyn ChatProvider> {
+        self.provider_for_review_schema(cfg, model_caps, None)
+    }
+
+    pub(crate) fn provider_for_review_schema(
+        &self,
+        cfg: &ProviderConfig,
+        model_caps: HashMap<String, ModelCaps>,
+        schema: Option<serde_json::Value>,
+    ) -> Arc<dyn ChatProvider> {
+        self.build_provider(cfg, model_caps, RetryConfig::no_retry(), true, schema)
+    }
+
+    fn build_provider(
+        &self,
+        cfg: &ProviderConfig,
+        model_caps: HashMap<String, ModelCaps>,
+        retry: RetryConfig,
+        review: bool,
+        schema: Option<serde_json::Value>,
+    ) -> Arc<dyn ChatProvider> {
         let limiter = self.limiter_for(&cfg.id);
-        let transport: Arc<dyn Transport> = match &self.budget_check {
-            Some(check) if !crate::providers::budget_exempt(cfg) => Arc::new(MeteredTransport {
-                inner: Arc::clone(&self.transport),
-                check: Arc::clone(check),
-            }),
-            _ => Arc::clone(&self.transport),
+        let mut transport: Arc<dyn Transport> = if review {
+            Arc::new(ReviewTransport {
+                inner: self.review_transport.clone(),
+                gate: ReviewSendGate::default(),
+            })
+        } else {
+            Arc::clone(&self.transport)
         };
-        let retry = self.retry.clone();
+        if let Some(check) = &self.budget_check
+            && !crate::providers::budget_exempt(cfg)
+        {
+            transport = Arc::new(MeteredTransport {
+                inner: transport,
+                check: Arc::clone(check),
+            });
+        }
         match cfg.kind {
-            ProviderKind::Chatgpt => Arc::new(crate::llm::chatgpt::ChatGptProvider::new(
-                cfg.id.clone(),
-                Arc::clone(&self.chatgpt_store),
-                model_caps,
-                limiter,
-                self.budget_check.clone(),
-            )),
+            ProviderKind::Chatgpt => {
+                let provider = crate::llm::chatgpt::ChatGptProvider::new(
+                    cfg.id.clone(),
+                    Arc::clone(&self.chatgpt_store),
+                    model_caps,
+                    limiter,
+                    self.budget_check.clone(),
+                    self.chatgpt_http.get_or_init(super::chatgpt::ChatGptProvider::http_client).clone(),
+                );
+                Arc::new(if review { provider.for_review() } else { provider })
+            }
             ProviderKind::Deepseek | ProviderKind::OpenaiCompatible | ProviderKind::Local => {
                 Arc::new(OpenAICompatibleProvider::new(
                     cfg.id.clone(),
@@ -567,7 +682,7 @@ impl LlmGateway {
                     transport,
                     limiter,
                     retry,
-                ))
+                ).with_review_validation(review).with_response_schema(schema))
             }
             ProviderKind::Anthropic => Arc::new(AnthropicProvider::new(
                 cfg.id.clone(),
@@ -577,7 +692,7 @@ impl LlmGateway {
                 transport,
                 limiter,
                 retry,
-            )),
+            ).with_review_validation(review)),
             ProviderKind::Gemini => Arc::new(GeminiProvider::new(
                 cfg.id.clone(),
                 cfg.base_url.clone(),
@@ -586,7 +701,7 @@ impl LlmGateway {
                 transport,
                 limiter,
                 retry,
-            )),
+            ).with_review_validation(review)),
         }
     }
 
@@ -723,6 +838,65 @@ impl LlmGateway {
         let resp = complete_with_tools_json_fallback(provider, &req, caps.json, &cancel).await?;
         emit_tool_completion_as_stream_events(&resp, &tx);
         Ok(resp)
+    }
+
+    /// One approved generation, without a second generation for tool fallback
+    /// or JSON repair. Fit the actual JSON protocol before sending it.
+    pub(crate) async fn single_tool_turn(
+        &self,
+        provider: &dyn ChatProvider,
+        mut req: ToolCompletionRequest,
+        window: u32,
+        remaining: u64,
+        cancel: CancellationToken,
+    ) -> AppResult<(ToolCompletionResponse, usize)> {
+        if cancel.is_cancelled() {
+            return Err(AppError::cancelled("Cancelled"));
+        }
+        let caps = provider.capabilities(&req.model);
+        let result = if caps.tools || req.tools.is_empty() {
+            let used = crate::llm::fit_tool_request(&mut req, window, remaining)?;
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            let (stream, ()) = tokio::join!(
+                provider.stream_with_tools(req, cancel, tx),
+                async { while rx.recv().await.is_some() {} }
+            );
+            stream.map(|response| (response, used))
+        } else {
+            let mut plain = ToolCompletionRequest {
+                model: req.model.clone(),
+                messages: build_json_action_fallback_messages(&req)
+                    .into_iter()
+                    .map(ToolChatMessage::from)
+                    .collect(),
+                tools: Vec::new(),
+                tool_choice: ToolChoice::None,
+                temperature: req.temperature,
+                max_tokens: req.max_tokens,
+            };
+            let used = crate::llm::fit_tool_request(&mut plain, window, remaining)?;
+            let text_req = TextCompletionRequest {
+                model: plain.model,
+                messages: convert_tool_messages_to_plain(&plain.messages),
+                json_mode: caps.json,
+                temperature: plain.temperature,
+                max_tokens: plain.max_tokens,
+            };
+            provider.complete_text(text_req, cancel).await.and_then(|resp| {
+                let names: Vec<_> = req.tools.iter().map(|t| t.name.as_str()).collect();
+                let candidate = crate::llm::repair::extract_json_str(&resp.content);
+                // Preserve usage on malformed proposals. No tool and no final
+                // question means the caller will reject the proposal.
+                let action = parse_json_action_payload(candidate, &names, &req.tool_choice)
+                    .unwrap_or_else(|_| ParsedJsonAction::Final(String::new()));
+                action_response(action, resp.usage.unwrap_or_default()).map(|r| (r, used))
+            })
+        };
+        match &result {
+            Ok(_) => self.record_provider_success(provider.id()),
+            Err(error) => self.record_provider_failure(provider.id(), error),
+        }
+        result
     }
 
     /// Executes `complete_text` with per-provider circuit breaking and automatic failover to
@@ -1259,6 +1433,13 @@ async fn complete_with_tools_json_fallback(
     )
     .await?;
 
+    action_response(action, usage)
+}
+
+fn action_response(
+    action: ParsedJsonAction,
+    usage: crate::llm::Usage,
+) -> AppResult<ToolCompletionResponse> {
     match action {
         ParsedJsonAction::ToolCalls(tool_calls) => Ok(ToolCompletionResponse {
             content: None,
@@ -1335,6 +1516,130 @@ mod tests {
             base_url: uri.to_string(),
             api_key: "sk-test".to_string(),
         }
+    }
+
+    fn review_request() -> TextCompletionRequest {
+        TextCompletionRequest {
+            model: "gpt-4o".into(),
+            messages: vec![ChatMessage::user("fixture")],
+            json_mode: true,
+            temperature: None,
+            max_tokens: Some(40),
+        }
+    }
+
+    #[tokio::test]
+    async fn review_rejects_explicit_truncation_even_for_valid_json_but_keeps_usage() {
+        use serde_json::json;
+        for (kind, reason, complete) in [
+            (ProviderKind::OpenaiCompatible, "length", false),
+            (ProviderKind::Deepseek, "content_filter", false),
+            (ProviderKind::Anthropic, "max_tokens", false),
+            (ProviderKind::Gemini, "MAX_TOKENS", false),
+            (ProviderKind::OpenaiCompatible, "stop", true),
+            (ProviderKind::Anthropic, "end_turn", true),
+            (ProviderKind::Gemini, "STOP", true),
+        ] {
+            let server = MockServer::start().await;
+            let body = match kind {
+                ProviderKind::Gemini => json!({
+                    "candidates":[{"finishReason":reason,"content":{"parts":[{"text":"{}"}]}}],
+                    "usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":7}
+                }),
+                ProviderKind::Anthropic => json!({
+                    "stop_reason":reason,"content":[{"type":"text","text":"{}"}],
+                    "usage":{"input_tokens":10,"output_tokens":7}
+                }),
+                _ => json!({
+                    "choices":[{"finish_reason":reason,"message":{"content":"{}"}}],
+                    "usage":{"prompt_tokens":10,"completion_tokens":7}
+                }),
+            };
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(200).set_body_json(body))
+                .mount(&server).await;
+            let mut cfg = cfg_for("review", &server.uri());
+            cfg.kind = kind;
+            let gw = fast_gateway();
+            let p = gw.provider_for_review(&cfg, HashMap::new());
+            let result = p.complete_text(review_request(), CancellationToken::new()).await.unwrap();
+            assert_eq!(result.usage.unwrap().completion_tokens, 7);
+            assert_eq!(result.content, if complete { "{}" } else { "" }, "{kind:?} {reason}");
+            assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn review_never_replays_a_post_or_follows_redirects() {
+        for status in [400, 404, 422, 429, 500, 503, 307, 200] {
+            let server = MockServer::start().await;
+            Mock::given(method("POST"))
+                .respond_with(ResponseTemplate::new(status)
+                    .insert_header("Location", "/redirect")
+                    .set_body_string("broken json"))
+                .mount(&server).await;
+            let mut cfg = cfg_for("review", &server.uri());
+            if status == 404 {
+                cfg.kind = ProviderKind::Local;
+            }
+            let gw = LlmGateway::new(crate::http_client());
+            let p = gw.provider_for_review(&cfg, HashMap::new());
+            let first = p.complete_text(review_request(), CancellationToken::new()).await;
+            assert!(first.is_err(), "status {status}");
+            let mut changed = review_request();
+            changed.model = "another-model".into();
+            assert!(p.complete_text(changed, CancellationToken::new()).await.is_err());
+            assert_eq!(server.received_requests().await.unwrap().len(), 1, "status {status}");
+        }
+    }
+
+    #[tokio::test]
+    async fn review_budget_and_cancel_stop_before_send_and_bad_output_retains_usage() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+                "choices":[{"message":{"content":"invalid JSON"}}],
+                "usage":{"prompt_tokens":50,"completion_tokens":7}
+            })))
+            .mount(&server).await;
+        let cfg = cfg_for("review", &server.uri());
+        let blocked = fast_gateway().with_budget_check(|| Err(AppError::new("budget_exceeded", "stop")));
+        let p = blocked.provider_for_review(&cfg, HashMap::new());
+        let err = p.complete_text(review_request(), CancellationToken::new()).await.unwrap_err();
+        assert_eq!(err.code, "budget_exceeded");
+        let gw = fast_gateway();
+        let p = gw.provider_for_review(&cfg, HashMap::new());
+        let stop = CancellationToken::new();
+        stop.cancel();
+        assert_eq!(p.complete_text(review_request(), stop).await.unwrap_err().code, "cancelled");
+        assert!(server.received_requests().await.unwrap().is_empty());
+
+        let p = gw.provider_for_review(&cfg, HashMap::new());
+        let (a, b) = tokio::join!(
+            p.complete_text(review_request(), CancellationToken::new()),
+            p.complete_text(review_request(), CancellationToken::new()),
+        );
+        assert_ne!(a.is_ok(), b.is_ok());
+        let res = a.or(b).unwrap();
+        assert!(serde_json::from_str::<serde_json::Value>(&res.content).is_err());
+        assert_eq!(res.usage.unwrap().completion_tokens, 7);
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn review_stream_failure_cannot_be_replayed_as_non_streaming() {
+        let server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .respond_with(ResponseTemplate::new(503))
+            .mount(&server).await;
+        let p = fast_gateway().provider_for_review(&cfg_for("review", &server.uri()), HashMap::new());
+        let req = review_request();
+        let _ = p.chat_stream(super::super::ChatStreamRequest {
+            model: req.model, messages: req.messages, temperature: None, max_tokens: Some(8),
+        }, CancellationToken::new(), mpsc::unbounded_channel().0).await;
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
+        assert!(p.complete_text(review_request(), CancellationToken::new()).await.is_err());
+        assert_eq!(server.received_requests().await.unwrap().len(), 1);
     }
 
     #[tokio::test]

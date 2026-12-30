@@ -6,6 +6,7 @@ import { unified } from "unified";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import remarkParse from "remark-parse";
+import type { QuestionKind } from "@/lib/ipc";
 
 export type CalloutKind = "note" | "tip" | "important" | "warning" | "caution";
 
@@ -291,6 +292,7 @@ function walkQuestionDirectives(
             type: "code",
             lang: "ks-question",
             value: stripQuestionFences(raw, blockquoteDepth),
+            data: { guideCandidate: node.type === "root" && /^:::question\r?\n[^\r\n]+\r?\n:::$/.test(raw) },
           });
           i += 1;
           continue;
@@ -350,6 +352,139 @@ function walkQuestionDirectives(
 export function remarkQuestionDirectives() {
   return (tree: MdastNode, file?: VFileLike) => {
     walkQuestionDirectives(tree, getVFileText(file));
+  };
+}
+
+export interface GuideEntry {
+  key: string;
+  kind: QuestionKind;
+  number: number;
+}
+
+const guideKinds: ReadonlySet<QuestionKind> = new Set([
+  "mcq",
+  "tf",
+  "single_choice",
+  "multi_choice",
+  "fill_blank",
+  "short_answer",
+  "calculation",
+  "proof",
+]);
+
+function guideEntry(raw: string, number: number): GuideEntry | undefined {
+  try {
+    const value = JSON.parse(raw);
+    if (
+      value &&
+      Object.keys(value).every((k) =>
+        ["cardKey", "type", "difficulty", "stem", "options"].includes(k),
+      ) &&
+      typeof value.cardKey === "string" &&
+      value.cardKey.trim() &&
+      typeof value.stem === "string" &&
+      value.stem.trim() &&
+      guideKinds.has(value.type) &&
+      Array.isArray(value.options) &&
+      value.options.every((o: unknown) => typeof o === "string" && o.trim())
+    ) {
+      return { key: value.cardKey, kind: value.type, number };
+    }
+  } catch {
+    // Old YAML and malformed JSON stay static previews.
+  }
+}
+
+// A page in a large review is a layout boundary. Keep headings and questions
+// as direct children so outline destinations, focus and question order are
+// available before the first scroll. Only validated root blocks end a page.
+function groupReviewPages(children: MdastNode[]): MdastNode[] {
+  const result: MdastNode[] = [];
+  let page: MdastNode[] = [];
+  for (const node of children) {
+    if (node.type === "heading" || node.type === "guideQuestion" ||
+        (node.type === "code" && node.lang === "ks-question")) {
+      result.push(...page, node);
+      page = [];
+    } else {
+      page.push(node);
+      if (node.type === "reviewSource") {
+        result.push({
+          type: "studyPage",
+          children: page,
+          data: { hName: "div", hProperties: { "data-study-page": "" } },
+        });
+        page = [];
+      }
+    }
+  }
+  return result.concat(page);
+}
+
+// Only a standalone root paragraph in a verified publication may create a source.
+// In particular, a fenced block's language or text in a question is never a marker.
+export function remarkReviewSources() {
+  return (tree: MdastNode, file?: VFileLike) => {
+    const document = getVFileText(file);
+    if (!document || !tree.children) return;
+    let depth = 0;
+    const entries: GuideEntry[] = [];
+    for (const child of tree.children) {
+      if (!depth && child.data?.guideCandidate && child.value) {
+        const entry = guideEntry(child.value, entries.length + 1);
+        if (entry) {
+          entries.push(entry);
+          child.data = {
+            hName: "section",
+            hProperties: { "data-guide-number": entry.number, "data-guide-raw": child.value },
+          };
+          child.type = "guideQuestion";
+          child.children = [];
+          delete child.value;
+        }
+      }
+      if (child.type !== "paragraph") continue;
+      const start = child.position?.start?.offset;
+      const end = child.position?.end?.offset;
+      if (start === undefined || end === undefined) continue;
+      const lines = document.slice(start, end).split(/\r?\n/);
+      if (!depth && lines[0] === ":::review-source" && lines.at(-1) === ":::") {
+        try {
+          const value = JSON.parse(lines.slice(1, -1).join("\n"));
+          if (
+            value && Object.keys(value).length === 1 &&
+            Array.isArray(value.keys) && value.keys.length &&
+            value.keys.every((key: unknown) => typeof key === "string" && key.trim())
+          ) {
+            child.type = "reviewSource";
+            child.children = [];
+            child.data = {
+              hName: "section",
+              hProperties: { "data-review-keys": JSON.stringify(value.keys) },
+            };
+            continue;
+          }
+        } catch {
+          // An invalid directive stays plain Markdown.
+        }
+      }
+      for (const line of lines) {
+        if (/^:::\S/.test(line.trim())) depth++;
+        else if (line.trim() === ":::" && depth) depth--;
+      }
+    }
+    if (document.length >= 80_000 && tree.children.some(node => node.type === "reviewSource")) {
+      tree.children = groupReviewPages(tree.children);
+    }
+    // One non-DOM wrapper shares one authorized read and the actual question
+    // order with all cards. Fenced examples and nested containers never register.
+    if (entries.length) {
+      tree.children = [{
+        type: "guide",
+        data: { hName: "section", hProperties: { "data-guide-order": JSON.stringify(entries) } },
+        children: tree.children,
+      }];
+    }
   };
 }
 
@@ -830,11 +965,21 @@ function formatDisplayMathContinuationLine(
   return trimmed.length > 0 ? `${contPrefix}${trimmed}` : contPrefix.trimEnd();
 }
 
-function normalizeInlineMathLine(line: string): string {
+// A prime is punctuation to Markdown. In Q′_3 ... Q'_4, two underscores
+// would otherwise turn everything between the variables into emphasis.
+const PRIMED_INDEX = /['′″‴]_/;
+function protectPrimedIndices(text: string): string {
+  if (!PRIMED_INDEX.test(text)) return text;
+  return text.replace(/(?<!\\)(\${1,2})(?!\$)[^$\r\n]+?\1(?!\$)|(?<![\w\\@/.:])([A-Za-zα-ωΑ-Ω](?:['′]{1,3}|[″‴]))_(?=[A-Za-zα-ωΑ-Ω0-9{])/g,
+    (part, _delimiter, signal: string | undefined) => signal ? signal + "\\_" : part);
+}
+
+function normalizeInlineMathLine(line: string, inTable = false): string {
   if (
     !line.includes("\\(") &&
     !line.includes("\\[") &&
     !line.includes("[[cite:") &&
+    !PRIMED_INDEX.test(line) &&
     !line.includes("$")
   ) {
     return line;
@@ -843,13 +988,24 @@ function normalizeInlineMathLine(line: string): string {
     .map((seg) => {
       if (seg.isCode) return seg.text;
       let s = rescueStandaloneMathCitations(seg.text);
+      // GFM splits cells before the citation plugin runs. Protect the pipe
+      // while leaving already escaped labels and literal code alone.
+      if (inTable) {
+        s = s.replace(/(\[\[cite:[^\\|\]\r\n]+)\|/g, "$1\\|");
+      }
       // Convert inline `\[ ... \]` on a single line into `$$...$$`
       s = s.replace(/\\\[([^\r\n]+?)\\\]/g, (_m, inner: string) => `$$${inner.trim()}$$`);
       // Convert inline `\( ... \)` into `$...$`
       s = s.replace(/\\\(([^\r\n]+?)\\\)/g, (_m, inner: string) => `$${inner.trim()}$`);
       s = escapeObviousCurrencyDollars(s);
       s = repairAsymmetricInlineMathDollars(s);
-      return s;
+      // GFM tokenizes pipes before remark-math receives a table cell.
+      if (inTable) {
+        s = s.replace(/(?<!\\)(\${1,2})(?!\$)([^$\r\n]+?)\1(?!\$)/g,
+          (_m, delimiter: string, formula: string) =>
+            delimiter + formula.replace(/(?<!\\)\|/g, "\\vert ") + delimiter);
+      }
+      return protectPrimedIndices(s);
     })
     .join("");
 }
@@ -913,6 +1069,7 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
     !normalized.includes("\\]") &&
     !normalized.includes("[[cite:") &&
     !normalized.includes("```") &&
+    !PRIMED_INDEX.test(normalized) &&
     !normalized.includes("$")
   ) {
     return normalized;
@@ -922,14 +1079,39 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
   const out: string[] = [];
   let i = 0;
   let prevBlank = true;
+  let inTable = false;
 
   while (i < lines.length) {
     const line = lines[i];
     const trimmedStart = line.trimStart();
+    inTable = line.includes("|") && (
+      inTable || isGfmTableDelimiterLine((lines[i + 1] ?? "").replace(/^(?:\s*>\s*)+/, ""))
+    );
+
+    // A saved source snapshot quotes escaped Markdown. Its \[label\]\(link\)
+    // is literal text, even though both pairs look like TeX delimiters.
+    if (/^> \[.+\]\(ks-note-ref:[^)]+\)$/.test(line) && lines[i + 1] === ">" && lines[i + 2]?.startsWith("> ")) {
+      out.push(line, lines[i + 1]);
+      i += 2;
+      while (lines[i]?.startsWith("> ")) out.push(lines[i++]);
+      prevBlank = false;
+      inTable = false;
+      continue;
+    }
+
+    // The public card payload is JSON. Normalize math only inside its decoded
+    // stem/options so a selected option still matches the persisted string.
+    if (line === ":::question" && lines[i + 2] === ":::" && /"cardKey"\s*:/.test(lines[i + 1])) {
+      out.push(line, lines[i + 1], lines[i + 2]);
+      i += 3;
+      prevBlank = false;
+      continue;
+    }
 
     // 1. Fenced code block (``` or ~~~)
     const fence = parseFenceOpen(trimmedStart);
     if (fence) {
+      inTable = false;
       const bodyLines: string[] = [];
       let j = i + 1;
       let closed = false;
@@ -989,7 +1171,11 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
         const inner = afterOpen.slice(0, firstRun.index);
         const trailing = afterOpen.slice(firstRun.index + 2);
         if (trailing.trim().length === 0) {
-          out.push(`${openPrefix}$$${inner}$$`);
+          if (openPrefix === contPrefix && inner.trim().length > 0) {
+            out.push(openPrefix + "$$", contPrefix + inner.trim(), contPrefix + "$$");
+          } else {
+            out.push(`${openPrefix}$$${inner}$$`);
+          }
         } else if (inner.trim().length > 0) {
           out.push(`${openPrefix}$$`);
           out.push(`${contPrefix}${inner.trim()}`);
@@ -1138,7 +1324,7 @@ export function normalizeKnowStarMarkdown(markdown: string): string {
       }
     }
 
-    out.push(normalizeInlineMathLine(line));
+    out.push(normalizeInlineMathLine(line, inTable));
     prevBlank = line.trim().length === 0;
     i += 1;
   }

@@ -1,3 +1,4 @@
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -181,12 +182,12 @@ export function SearchPanel({
                   {!materialId && (
                     <div className="truncate text-xs font-medium text-primary">{hit.materialTitle}</div>
                   )}
-                  <div className="truncate text-xs font-semibold">{hit.sectionTitle}</div>
+                  <div className="text-xs font-semibold leading-relaxed [overflow-wrap:anywhere]"><DocExcerpt text={hit.sectionTitle} /></div>
                 </div>
                 <Badge className="shrink-0 bg-muted text-[11px]">{pageLabel}</Badge>
               </div>
               <p className="mt-1.5 line-clamp-3 text-xs leading-5 text-muted-foreground">
-                {hit.snippet}
+                <DocExcerpt text={hit.snippet} />
               </p>
             </button>
           );

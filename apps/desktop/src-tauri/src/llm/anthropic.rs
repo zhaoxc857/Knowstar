@@ -570,6 +570,7 @@ pub struct AnthropicProvider {
     transport: Arc<dyn Transport>,
     limiter: Arc<Semaphore>,
     retry: RetryConfig,
+    review: bool,
 }
 
 impl AnthropicProvider {
@@ -590,7 +591,13 @@ impl AnthropicProvider {
             transport,
             limiter,
             retry,
+            review: false,
         }
+    }
+
+    pub(super) fn with_review_validation(mut self, enabled: bool) -> Self {
+        self.review = enabled;
+        self
     }
 
     fn fallback_models(&self) -> Vec<ModelInfo> {
@@ -1109,6 +1116,9 @@ impl ChatProvider for AnthropicProvider {
             .filter_map(|b| b.text)
             .collect::<Vec<_>>()
             .join("");
+        if self.review && parsed.stop_reason.as_deref().is_some_and(|s| s != "end_turn") {
+            content.clear();
+        }
         if req.json_mode && !content.trim().is_empty() {
             let extracted = crate::llm::repair::extract_json_str(&content);
             if serde_json::from_str::<serde_json::Value>(extracted).is_ok() {
@@ -1166,10 +1176,11 @@ impl ChatProvider for AnthropicProvider {
         let parsed: AnthropicMessageResponse = serde_json::from_slice(&resp.body).map_err(|e| {
             AppError::http(format!("Invalid Anthropic multimodal response: {e}"))
         })?;
+        let complete = !self.review || parsed.stop_reason.as_deref().is_none_or(|s| s == "end_turn");
         let content = parsed
             .content
             .into_iter()
-            .filter(|b| b.kind == "text")
+            .filter(|b| complete && b.kind == "text")
             .filter_map(|b| b.text)
             .collect::<Vec<_>>()
             .join("");

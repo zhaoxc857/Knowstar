@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { AlertCircle, CheckCircle2, ExternalLink, HelpCircle, RefreshCw, Sparkles } from "lucide-react";
 import { useNavigate } from "react-router";
@@ -215,7 +216,7 @@ export function PrereqReadinessCard({
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-2">
                         <Icon className="size-4 shrink-0 text-muted-foreground" />
-                        <span className="font-medium text-sm">{item.kpTitle}</span>
+                        <span className="font-medium text-sm"><DocExcerpt text={item.kpTitle} /></span>
                         <Badge className={statusBadgeClass(item.status)}>
                           {t(`preview.prereq.itemStatus.${item.status}`)}
                         </Badge>

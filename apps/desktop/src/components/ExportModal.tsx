@@ -39,6 +39,16 @@ import {
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 
+const warningMessages = new Map([
+  ["xelatex_fallback", "export.toolsStatus.xelatexFallback"],
+  ["typst_math_degraded", "export.issues.formulaSource"],
+  ["asset_skipped", "export.issues.imageSkipped"],
+  ["mermaid_kept_as_source", "export.issues.diagramSource"],
+  ["citeproc_fallback", "export.issues.bibliography"],
+  ["external_refs_stripped", "export.issues.externalLinks"],
+  ["missing_citations_omitted", "export.issues.citationSkipped"],
+]);
+
 export interface ExportDialogTestIds {
   backdrop?: string;
   modal?: string;
@@ -221,6 +231,12 @@ function ExportDialogInner({
   const [includeCitations, setIncludeCitations] = useState(true);
   const [outputPath, setOutputPath] = useState("");
   const [exportResult, setExportResult] = useState<ExportResult | null>(null);
+  // A static exercise card is the expected print layout, not a conversion error.
+  const hasQuestionCards = exportResult?.warnings?.includes("question_rendered_as_card");
+  const issues = (exportResult?.warnings ?? []).filter(
+    (code) => code !== "question_rendered_as_card" &&
+      !(code === "missing_citations_omitted" && (exportResult?.missingCitations ?? 0) > 0),
+  );
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [obsidianVaultDraft, setObsidianVaultDraft] = useState<string | null>(null);
   const [obsidianSubfolder, setObsidianSubfolder] = useState("");
@@ -373,19 +389,20 @@ function ExportDialogInner({
 
 
   const tools = toolsQuery.data;
+  const pdfEngineAvailable = Boolean(tools?.xelatexAvailable || tools?.typstAvailable);
   const toolsMissingForSelectedFormat = Boolean(
     tools &&
       ((format === "docx" && !tools.pandocAvailable) ||
-        (format === "pdf" && (!tools.pandocAvailable || !tools.typstAvailable))),
+        (format === "pdf" && (!tools.pandocAvailable || !pdfEngineAvailable))),
   );
   const cjkFontWarning = Boolean(
     format === "pdf" &&
       tools?.pandocAvailable &&
-      tools?.typstAvailable &&
+      pdfEngineAvailable &&
       !tools.fontsAvailable,
   );
   const anyToolMissing = Boolean(
-    tools && (!tools.pandocAvailable || !tools.typstAvailable),
+    tools && (!tools.pandocAvailable || !pdfEngineAvailable),
   );
   const missingToolsForFormat: ExportToolName[] =
     format === "docx"
@@ -395,7 +412,7 @@ function ExportDialogInner({
       : format === "pdf"
         ? [
             ...(tools && !tools.pandocAvailable ? (["pandoc"] as const) : []),
-            ...(tools && !tools.typstAvailable ? (["typst"] as const) : []),
+            ...(tools && !pdfEngineAvailable ? (["typst"] as const) : []),
           ]
         : [];
 
@@ -669,16 +686,18 @@ function ExportDialogInner({
                 </span>
                 <span
                   className="inline-flex items-center gap-1"
-                  title={tools.typstPath ?? undefined}
+                  title={(tools.xelatexAvailable ? tools.xelatexPath : tools.typstPath) ?? undefined}
                 >
-                  {tools.typstAvailable ? (
+                  {pdfEngineAvailable ? (
                     <CheckCircle2 className="size-3.5 text-emerald-600 dark:text-emerald-400" />
                   ) : (
                     <XCircle className="size-3.5 text-destructive" />
                   )}
-                  {tools.typstAvailable
-                    ? t("export.toolsStatus.typstReady")
-                    : t("export.toolsStatus.typstMissing")}
+                  {tools.xelatexAvailable
+                    ? t("export.toolsStatus.xelatexReady")
+                    : tools.typstAvailable
+                      ? t("export.toolsStatus.typstReady")
+                      : t("export.toolsStatus.typstMissing")}
                 </span>
                 <span className="inline-flex items-center gap-1">
                   {tools.fontsAvailable ? (
@@ -1013,13 +1032,18 @@ function ExportDialogInner({
                 </span>
                 <span className="text-muted-foreground">
                   ({formatBytes(exportResult.bytesWritten)})
+                  {exportResult.pdfEngine && (
+                    <span data-testid="export-pdf-engine">
+                      {" · "}{exportResult.pdfEngine === "xelatex" ? "XeLaTeX" : "Typst"}
+                    </span>
+                  )}
                 </span>
               </div>
               <code className="ks-glass-surface block break-all rounded border px-2 py-1 text-[11px] text-foreground">
                 {exportResult.outputPath}
               </code>
-              {(exportResult.missingCitations > 0 ||
-                (exportResult.warnings?.length ?? 0) > 0) && (
+              {hasQuestionCards && <p>{t("export.questionCards")}</p>}
+              {(exportResult.missingCitations > 0 || issues.length > 0) && (
                 <div
                   data-testid="export-result-warnings"
                   className="space-y-1 rounded-md border border-amber-500/40 bg-amber-500/10 p-2.5 text-amber-800 dark:text-amber-200"
@@ -1036,9 +1060,10 @@ function ExportDialogInner({
                         })}
                       </li>
                     )}
-                    {(exportResult.warnings ?? []).map((warning, idx) => (
-                      <li key={idx}>{warning}</li>
-                    ))}
+                    {issues.map((warning, idx) => {
+                      const message = warningMessages.get(warning);
+                      return <li key={idx}>{message ? t(message) : warning}</li>;
+                    })}
                   </ul>
                 </div>
               )}

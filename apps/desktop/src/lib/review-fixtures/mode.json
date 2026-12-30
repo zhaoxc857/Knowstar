@@ -1,0 +1,68 @@
+{
+  "free": {
+    "courseId": "digital",
+    "planId": null,
+    "mode": "free",
+    "cursor": null,
+    "version": "snapshot-1",
+    "goal": null,
+    "days": []
+  },
+  "chapter": {
+    "courseId": "digital",
+    "planId": "term",
+    "mode": "classroom",
+    "cursor": {
+      "materialId": "digital-logic",
+      "revision": "r-1",
+      "chapterId": "kmap",
+      "page": null
+    },
+    "version": "snapshot-1",
+    "goal": null,
+    "days": []
+  },
+  "page": {
+    "courseId": "digital",
+    "planId": "term",
+    "mode": "classroom",
+    "cursor": {
+      "materialId": "digital-logic",
+      "revision": "r-1",
+      "chapterId": null,
+      "page": 8
+    },
+    "version": "snapshot-1",
+    "goal": null,
+    "days": []
+  },
+  "goal": {
+    "courseId": "digital",
+    "planId": "term",
+    "mode": "goal",
+    "cursor": null,
+    "version": "snapshot-1",
+    "goal": {
+      "courseId": "digital",
+      "planId": "term",
+      "goal": "highScore",
+      "examDay": "2031-01-04",
+      "focusKpIds": [
+        "logic"
+      ]
+    },
+    "days": [
+      {
+        "day": "2031-01-02",
+        "totalMinutes": 360,
+        "allocations": [
+          {
+            "courseId": "digital",
+            "lockedMinutes": null,
+            "requestedMinutes": 150
+          }
+        ]
+      }
+    ]
+  }
+}

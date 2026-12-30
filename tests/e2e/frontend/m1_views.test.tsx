@@ -335,6 +335,7 @@ describe("M1 Frontend Views, Reader & Localization E2E", () => {
     await renderApp("/files");
 
     expect(await screen.findByTestId("standalone-file-m-imp")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("standalone-manage-m-imp"));
     fireEvent.click(screen.getByRole("button", { name: "Promote to course" }));
 
     const form = await screen.findByTestId("promote-course-form");
@@ -373,6 +374,7 @@ describe("M1 Frontend Views, Reader & Localization E2E", () => {
     await renderApp("/files");
 
     expect(await screen.findByTestId("standalone-file-m-imp")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("standalone-manage-m-imp"));
     const select = screen.getByLabelText("Move to course");
     fireEvent.change(select, { target: { value: "c-exp-2" } });
     fireEvent.click(screen.getByRole("button", { name: "Move" }));
@@ -476,7 +478,9 @@ describe("M1 Frontend Views, Reader & Localization E2E", () => {
 
     const card = await screen.findByTestId("course-card-c1");
     expect(within(card).getByText("Algorithms")).toBeInTheDocument();
-    fireEvent.click(within(card).getByLabelText("Delete"));
+    expect(within(card).queryByRole("button", { name: "Delete" })).not.toBeInTheDocument();
+    fireEvent.click(within(card).getByRole("button", { name: /More actions/ }));
+    fireEvent.click(within(card).getByRole("button", { name: "Delete" }));
 
     expect(window.confirm).not.toHaveBeenCalled();
     await screen.findByTestId("confirm-modal");
@@ -505,6 +509,7 @@ describe("M1 Frontend Views, Reader & Localization E2E", () => {
     await renderApp("/files");
 
     expect(await screen.findByText("Quick.pdf")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("standalone-manage-m-imp"));
     expect(screen.getByRole("button", { name: "Promote to course" })).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Move" })).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Move to course")).not.toBeInTheDocument();

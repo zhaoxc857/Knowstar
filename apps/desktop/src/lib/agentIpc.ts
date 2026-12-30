@@ -30,6 +30,7 @@ export type AgentLoopLiveEvent =
     };
 
 export interface AgentStreamPayload {
+  requestId?: string;
   sessionId?: string | null;
   taskId?: string | null;
   stepId?: string | null;
@@ -313,6 +314,7 @@ export interface AgentSessionSnapshot {
 }
 
 export interface AgentSessionStartInput {
+  requestId?: string;
   agentId: LearningAgentId;
   sessionId?: string | null;
   scopeKind?: string | null;
@@ -333,6 +335,7 @@ export interface AgentSessionStartInput {
 }
 
 export interface AgentSessionSendInput {
+  requestId?: string;
   sessionId: string;
   content: string;
   requestReveal?: boolean;

@@ -1,18 +1,19 @@
 {
   "name": "@knowstar/desktop",
   "private": true,
-  "version": "0.8.1",
+  "version": "0.9.0",
   "license": "AGPL-3.0-only",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc --noEmit && vite build",
+    "build": "tsc --noEmit --incremental --tsBuildInfoFile node_modules/.cache/desktop.tsbuildinfo && node scripts/build.mjs",
     "build:mermaid": "node ../../scripts/build-slim-mermaid.mjs",
     "preview": "vite preview",
     "tauri": "tauri",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "test:bundle": "node --test tests/bundle.test.mjs tests/rebuild.test.mjs"
   },
   "dependencies": {
     "@codemirror/commands": "^6.11.2",

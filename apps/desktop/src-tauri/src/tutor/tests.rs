@@ -35,6 +35,8 @@ use crate::tutor::types::{
     CreateTutorSessionInput, TutorEmitter, TutorSendInput, TutorStreamEvent,
 };
 
+mod live;
+
 const EMBEDDING_DIM: usize = 1024;
 
 struct MockTutorSidecar {
@@ -711,6 +713,70 @@ fn citations_are_bound_to_the_sources_of_this_turn_and_live_materials() {
 }
 
 #[tokio::test]
+async fn local_page_answer_restores_short_source_ids_before_semantic_review() {
+    use wiremock::matchers::body_partial_json;
+    let tmp = tempdir().unwrap();
+    let mut conn = open_db(&tmp.path().join("local-label.db")).unwrap();
+    let fx = seed_fixtures(&mut conn);
+    let chunk = "01a2c1a7-b927-7584-ac05-0c307e318b9b";
+    conn.execute(
+        "INSERT INTO chunk (id, section_id, material_id, ord, text, page_start, page_end, token_count)
+         VALUES (?1, 'sec_la_1', ?2, 9, 'An identity matrix is square.', 9, 9, 12)",
+        rusqlite::params![chunk, fx.mat1_id],
+    ).unwrap();
+    let session = tutor_session_create(&conn, CreateTutorSessionInput {
+        scope_type: Some("material".into()),
+        scope_id: Some(fx.mat1_id.clone()),
+        ..Default::default()
+    }).unwrap();
+    let state = build_state(conn, tmp.path(), false);
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+    state.db.lock().unwrap().execute("UPDATE provider SET kind='local' WHERE name='MockMain'", []).unwrap();
+    let sse = concat!(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Identity matrices are square [[cite:s1|p.9]].\\nMissing [[cite:s2|p.9]].\\nWrong [[cite:s1|p.8]].\\nLiteral \u{60}[[cite:s1|p.9]]\u{60}\"}}]}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST")).and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream":true})))
+        .respond_with(ResponseTemplate::new(200).insert_header("content-type","text/event-stream").set_body_string(sse))
+        .expect(1).mount(&server).await;
+    let checked = r#"{"checks":[{"id":1,"verdict":"supported","used":[1]}]}"#;
+    Mock::given(method("POST")).and(path("/chat/completions"))
+        .and(body_partial_json(serde_json::json!({"stream":false})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "choices":[{"message":{"role":"assistant","content":checked},"finish_reason":"stop"}],
+            "usage":{"prompt_tokens":40,"completion_tokens":9}
+        }))).mount(&server).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    tutor_send_with_emitter(Arc::clone(&state), TutorSendInput {
+        session_id: session.id.clone(),
+        content: "Explain this matrix".into(),
+        target_page: Some(9),
+        material_id: Some(fx.mat1_id),
+        ..Default::default()
+    }, Arc::new(move |event| {
+        if let TutorStreamEvent::Done(done) = event {
+            let _ = tx.send(done);
+        }
+    })).await.unwrap();
+    let done = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap().unwrap();
+    let requests = server.received_requests().await.unwrap();
+    let first = String::from_utf8_lossy(&requests[0].body);
+    assert!(first.contains("[chunk:s1|p.9]"));
+    assert!(!first.contains(chunk));
+    assert_eq!(requests.len(), 2);
+    assert!(String::from_utf8_lossy(&requests[1].body).contains("An identity matrix"));
+    assert_eq!(done.citations.len(), 1);
+    assert_eq!(done.citations[0].chunk_id, chunk);
+    assert_eq!(done.content.matches(chunk).count(), 1);
+    assert_eq!(done.content.matches("unverified source").count(), 2);
+    assert!(done.content.contains("\u{60}[[cite:s1|p.9]]\u{60}"));
+    let detail = tutor_session_get(&state.db.lock().unwrap(), &session.id).unwrap();
+    assert_eq!(detail.messages.last().unwrap().content, done.content);
+}
+
+#[tokio::test]
 async fn local_tutor_verifies_before_persistence_and_accounts_for_both_requests() {
     use wiremock::matchers::body_partial_json;
     let tmp = tempdir().unwrap();
@@ -770,13 +836,148 @@ async fn local_tutor_verifies_before_persistence_and_accounts_for_both_requests(
 }
 
 #[tokio::test]
+async fn study_command_skips_router_and_preserves_the_learners_original_turn() {
+    let tmp = tempdir().unwrap();
+    let conn = open_db(&tmp.path().join("study-command.db")).unwrap();
+    crate::skills::seed_community_skills(&conn).unwrap();
+    crate::skills::skill_toggle(&conn, "community.scientific-critical-thinking", true).unwrap();
+    let session = tutor_session_create(
+        &conn,
+        CreateTutorSessionInput {
+            scope_type: Some("global".into()),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let state = build_state(conn, tmp.path(), false);
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+    Mock::given(method("POST")).and(path("/chat/completions"))
+        .respond_with(ResponseTemplate::new(200)
+            .insert_header("content-type", "text/event-stream")
+            .set_body_string(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"answer-key-marker\"}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Which event?\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            )))
+        .mount(&server).await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let content = "/Quiz  Conditional probability";
+    let reasoning = Arc::new(Mutex::new(String::new()));
+    let traces = Arc::clone(&reasoning);
+    let progress = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&progress);
+    tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: session.id.clone(),
+            content: content.into(),
+            smart_skill_mode: Some(true),
+            ..Default::default()
+        },
+        Arc::new(move |event| match event {
+            TutorStreamEvent::Delta(delta) => {
+                let payload = serde_json::to_value(&delta).unwrap();
+                if let Some(text) = &delta.reasoning_delta {
+                    traces.lock().unwrap().push_str(text);
+                }
+                if let Some(step) = payload.get("progress") {
+                    assert!(delta.delta.is_empty() && delta.reasoning_delta.is_none());
+                    observed.lock().unwrap().push(step.clone());
+                }
+            }
+            TutorStreamEvent::Done(done) => {
+                let ready = super::repo::lock_turn(&done.session_id).is_ok();
+                let _ = tx.send((done, ready));
+            }
+            TutorStreamEvent::Error(_) => {}
+        }),
+    )
+    .await
+    .unwrap();
+    let (done, ready) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        ready,
+        "a queued follow-up must be able to start at the terminal event"
+    );
+    assert_eq!(done.content, "Which event?");
+    assert!(
+        reasoning.lock().unwrap().is_empty(),
+        "a quiz cannot stream the hidden solution"
+    );
+    assert_eq!(
+        *progress.lock().unwrap(),
+        vec![
+            serde_json::json!({"phase": "gatheringContext"}),
+            serde_json::json!({"phase": "generating", "sourceCount": 0, "contextTrimmed": false}),
+        ]
+    );
+    assert!(done.auto_selected_skill_ids.is_empty());
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(
+        requests.len(),
+        1,
+        "explicit choice should not invoke a router"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let messages = body["messages"].as_array().unwrap();
+    let system = messages[0]["content"].as_str().unwrap();
+    assert!(system.contains("Ask one self-contained") && system.contains("without a title, hint or key"));
+    assert!(!system.contains("/plan"));
+    let user = messages.last().unwrap()["content"].as_str().unwrap();
+    assert!(user.ends_with("Conditional probability") && !user.contains("/Quiz"));
+    {
+        let conn = state.db.lock().unwrap();
+        let detail = tutor_session_get(&conn, &session.id).unwrap();
+        assert_eq!(detail.messages[0].content, content);
+    }
+    for (question, visible) in [
+        ("/hint Conditional probability", false),
+        ("Explain this", true),
+    ] {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        tutor_send_with_emitter(
+            Arc::clone(&state),
+            TutorSendInput {
+                session_id: session.id.clone(),
+                content: question.into(),
+                ..Default::default()
+            },
+            Arc::new(move |event| {
+                let _ = tx.send(event);
+            }),
+        )
+        .await
+        .unwrap();
+        let mut trace = String::new();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                TutorStreamEvent::Delta(delta) => {
+                    trace.push_str(delta.reasoning_delta.as_deref().unwrap_or(""))
+                }
+                TutorStreamEvent::Done(_) => break,
+                TutorStreamEvent::Error(error) => panic!("{}", error.code),
+            }
+        }
+        assert_eq!(trace.contains("answer-key-marker"), visible, "{question}");
+    }
+}
+
+#[tokio::test]
 async fn cloud_turn_and_session_keep_skill_selection_off_local_fast() {
     use wiremock::matchers::body_partial_json;
     let tmp = tempdir().unwrap();
     let conn = open_db(&tmp.path().join("route.db")).unwrap();
     crate::skills::seed_builtin_skills(&conn).unwrap();
     crate::skills::seed_community_skills(&conn).unwrap();
-    crate::skills::skill_toggle(&conn, "community.brainstorming", true).unwrap();
+    crate::skills::skill_toggle(&conn, "community.scientific-critical-thinking", true).unwrap();
     let state = build_state(conn, tmp.path(), false);
     let cloud = MockServer::start().await;
     let local = MockServer::start().await;
@@ -817,7 +1018,7 @@ async fn cloud_turn_and_session_keep_skill_selection_off_local_fast() {
         .and(path("/chat/completions"))
         .and(body_partial_json(serde_json::json!({"stream":false})))
         .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
-            "choices":[{"message":{"content":"{\"selectedSlugs\":[\"community.brainstorming\"]}"}}]
+            "choices":[{"message":{"content":"{\"selectedSlugs\":[\"community.scientific-critical-thinking\"]}"}}]
         })))
         .mount(&cloud)
         .await;
@@ -866,7 +1067,7 @@ async fn cloud_turn_and_session_keep_skill_selection_off_local_fast() {
             local.received_requests().await.unwrap().is_empty(),
             "{binding} leaked to Fast"
         );
-        assert_eq!(done.auto_selected_skill_ids, ["community.brainstorming"]);
+        assert_eq!(done.auto_selected_skill_ids, ["community.scientific-critical-thinking"]);
     }
     let models: Vec<_> = cloud
         .received_requests()
@@ -994,6 +1195,62 @@ async fn failing_semantic_checks_back_off_without_interrupting_chat_or_other_mod
         verified,
         ["mock-main", "mock-main", "mock-main", "other-local"]
     );
+}
+
+#[tokio::test]
+async fn reasoning_without_an_answer_is_retryable_and_records_real_usage() {
+    let tmp = tempdir().unwrap();
+    let mut conn = open_db(&tmp.path().join("empty-stream.db")).unwrap();
+    let fx = seed_fixtures(&mut conn);
+    let state = build_state(conn, tmp.path(), false);
+    let server = MockServer::start().await;
+    configure_mock_main(&state, &server.uri());
+    let session = tutor_session_create(
+        &state.db.lock().unwrap(),
+        CreateTutorSessionInput {
+            scope_type: Some("material".to_owned()),
+            scope_id: Some(fx.mat1_id.clone()),
+            ..Default::default()
+        },
+    ).unwrap();
+    Mock::given(method("POST"))
+        .and(path("/chat/completions"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_string(concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning\":\"internal\"}}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" \"},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":726,\"completion_tokens\":3370,\"total_tokens\":4096}}\n\n",
+                    "data: [DONE]\n\n"
+                )),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let ack = tutor_send_with_emitter(
+        Arc::clone(&state),
+        TutorSendInput {
+            session_id: session.id.clone(),
+            material_id: Some(fx.mat1_id.clone()),
+            content: "Explain eigenvectors".into(),
+            ..Default::default()
+        },
+        Arc::new(move |event| {
+            if matches!(event, TutorStreamEvent::Done(_) | TutorStreamEvent::Error(_)) {
+                let _ = tx.send(event);
+            }
+        }),
+    ).await.unwrap();
+    let end = tokio::time::timeout(Duration::from_secs(5), rx.recv()).await.unwrap();
+    assert!(matches!(end, Some(TutorStreamEvent::Error(e)) if e.code == "tutor_empty_response"));
+    let conn = state.db.lock().unwrap();
+    let detail = tutor_session_get(&conn, &session.id).unwrap();
+    assert_eq!(detail.messages.len(), 1);
+    assert_eq!(detail.messages[0].id, ack.user_message_id);
+    assert_eq!(detail.messages[0].finish_reason.as_deref(), Some("failed"));
+    let rows: i64 = conn.query_row("SELECT COUNT(*) FROM llm_usage", [], |r| r.get(0)).unwrap();
+    assert_eq!(rows, 1);
 }
 
 #[tokio::test]
@@ -1245,6 +1502,18 @@ async fn streaming_persistence_cancellation_and_errors() {
     ));
     assert!(state.streams.lock().unwrap().is_empty());
     let detail_after_err = tutor_session_get(&state.db.lock().unwrap(), &s_global.id).unwrap();
+    {
+        let conn = state.db.lock().unwrap();
+        let turns = conn.prepare(
+            "SELECT occurrence_id,material_id FROM study_event WHERE kind='tutor' AND entity_id=?1"
+        ).unwrap().query_map([&s_global.id], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?))
+        }).unwrap().collect::<Result<Vec<_>, _>>().unwrap();
+        assert_eq!(
+            turns,
+            vec![(ack.user_message_id.clone(), Some(fx.mat1_id.clone()))]
+        );
+    }
     assert_eq!(
         detail_after_err.messages.iter().find(|m| m.id == ack3.user_message_id)
             .unwrap().finish_reason.as_deref(),

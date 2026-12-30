@@ -1,16 +1,19 @@
 use std::sync::Arc;
 
-use tauri::{Emitter, State};
 use tauri::ipc::Channel;
+use tauri::{Emitter, State};
 
 use crate::error::AppResult;
 use crate::interactive::{
     self, CreateInteractiveArtifactInput, InteractiveRepairResult, InteractiveTemplateDetail,
     InteractiveTemplateView, SandboxRuntimeError, SaveInteractiveTemplateInput,
 };
+use crate::learning::visual::{
+    self, CardPageSource, FigureCardInput, FigurePrompt, FigureReveal, PageLink,
+};
 use crate::learning::{
-    self, AttemptAppealRequest, AttemptView, CreateFlashcardInput, ExamImportResult,
-    FlashcardView, KnowledgeGraph, MistakeCreateFromImageRequest, MistakeCreateFromImageResult,
+    self, AttemptAppealRequest, AttemptView, CreateFlashcardInput, ExamImportResult, FlashcardView,
+    KnowledgeGraph, MistakeCreateFromImageRequest, MistakeCreateFromImageResult,
     MistakeExportRequest, MistakeListFilter, MistakeUpdateStatusRequest, MistakeView,
     PlanDailyTaskView, PracticeGenerateRequest, PracticeImportExamRequest, PrereqCheckReport,
     QuestionListFilter, QuestionSubmitRequest, QuestionView, ReviewCardView, ReviewSubmitResult,
@@ -56,7 +59,7 @@ pub fn questions_list(
     source: Option<String>,
 ) -> AppResult<Vec<QuestionView>> {
     let conn = state.db_read()?;
-    learning::questions_list_filtered(
+    let mut questions = learning::questions_list_filtered(
         &conn,
         &QuestionListFilter {
             course_id,
@@ -67,13 +70,53 @@ pub fn questions_list(
             kind,
             source,
         },
-    )
+    )?;
+    protect_solutions(&conn, &mut questions)?;
+    Ok(questions)
+}
+
+// Internal graders and tutor tools still need the original solution. Only the
+// learner-facing DTOs are redacted, with one lookup per batch, before IPC.
+fn protect_solutions(db: &rusqlite::Connection, rows: &mut [QuestionView]) -> AppResult<()> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<_> = rows.iter().map(|q| &q.id).collect();
+    let mut stmt = db.prepare(
+        "WITH requested AS (SELECT value AS qid FROM json_each(?1))
+         SELECT qid FROM requested
+         LEFT JOIN rs_card_session s ON s.id = (
+            SELECT id FROM rs_card_session h WHERE h.question_id=qid
+            ORDER BY h.status='graded', h.created_at DESC, h.rowid DESC LIMIT 1
+         )
+         WHERE (s.id IS NOT NULL OR
+           EXISTS(SELECT 1 FROM rs_guide_card g WHERE g.question_id=qid) OR
+           EXISTS(SELECT 1 FROM rs_retest t WHERE t.question_id=qid
+             AND t.status IN ('reserved','started','done')))
+           AND (s.id IS NULL OR s.status='started')
+           AND NOT EXISTS(SELECT 1 FROM rs_card_event e
+             WHERE e.session_id=s.id AND e.kind='reveal')",
+    )?;
+    let hidden = stmt
+        .query_map([serde_json::to_string(&ids)?], |r| r.get::<_, String>(0))?
+        .collect::<Result<std::collections::HashSet<_>, _>>()?;
+    for row in rows.iter_mut().filter(|q| hidden.contains(&q.id)) {
+        row.answer_key.clear();
+        row.rubric = None;
+        row.explanation = None;
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub fn question_get(state: State<'_, Arc<AppState>>, question_id: String) -> AppResult<QuestionView> {
+pub fn question_get(
+    state: State<'_, Arc<AppState>>,
+    question_id: String,
+) -> AppResult<QuestionView> {
     let conn = state.db_read()?;
-    learning::question_get(&conn, &question_id)
+    let mut question = learning::question_get(&conn, &question_id)?;
+    protect_solutions(&conn, std::slice::from_mut(&mut question))?;
+    Ok(question)
 }
 
 #[tauri::command]
@@ -271,13 +314,90 @@ pub fn review_due_cards(
 }
 
 #[tauri::command]
-pub fn review_submit_rating(
+pub async fn review_submit_rating(
     state: State<'_, Arc<AppState>>,
     card_id: String,
     rating: i32,
+    elapsed_seconds: Option<u32>,
+    visual_attempt_id: Option<String>,
 ) -> AppResult<ReviewSubmitResult> {
-    let mut conn = state.db_write()?;
-    learning::review_submit_rating(&mut conn, &card_id, rating)
+    let state = Arc::clone(state.inner());
+    let lease = state.begin_workspace_lease()?;
+    tokio::task::spawn_blocking(move || {
+        let mut conn = state.db_write_in_generation(lease.generation())?;
+        learning::review::rate_card(
+            &mut conn,
+            &card_id,
+            rating,
+            elapsed_seconds,
+            visual_attempt_id.as_deref(),
+        )
+    })
+    .await
+    .map_err(|error| crate::error::AppError::unknown(error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn figure_cards_create(
+    state: State<'_, Arc<AppState>>,
+    input: FigureCardInput,
+) -> AppResult<Vec<String>> {
+    let state = Arc::clone(state.inner());
+    let lease = state.begin_workspace_lease()?;
+    tokio::task::spawn_blocking(move || {
+        let png = crate::quick_notes::decode_upload(&input.png_base64)?;
+        let mut conn = state.db_write_in_generation(lease.generation())?;
+        visual::create_cards(&mut conn, input, png)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::unknown(error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn figure_review_get(
+    state: State<'_, Arc<AppState>>,
+    card_id: String,
+) -> AppResult<FigurePrompt> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let conn = state.db_read()?;
+        visual::prompt(&conn, &card_id)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::unknown(error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn figure_review_reveal(
+    state: State<'_, Arc<AppState>>,
+    card_id: String,
+    rep: i64,
+    response: String,
+    assisted: bool,
+) -> AppResult<FigureReveal> {
+    let state = Arc::clone(state.inner());
+    let lease = state.begin_workspace_lease()?;
+    tokio::task::spawn_blocking(move || {
+        let mut conn = state.db_write_in_generation(lease.generation())?;
+        visual::reveal(&mut conn, &card_id, rep, &response, assisted)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::unknown(error.to_string()))?
+}
+
+#[tauri::command]
+pub async fn material_page_links(
+    state: State<'_, Arc<AppState>>,
+    material_id: String,
+    source_hash: String,
+) -> AppResult<Vec<PageLink>> {
+    let state = Arc::clone(state.inner());
+    tokio::task::spawn_blocking(move || {
+        let conn = state.db_read()?;
+        visual::links(&conn, &material_id, &source_hash)
+    })
+    .await
+    .map_err(|error| crate::error::AppError::unknown(error.to_string()))?
 }
 
 #[tauri::command]
@@ -398,14 +518,16 @@ pub fn tutor_turn_recall(
     expected_last_message_id: String,
 ) -> AppResult<TutorSessionDetail> {
     let conn = state.db_write()?;
-    tutor::repo::tutor_turn_recall(&conn, &session_id, &user_message_id, &expected_last_message_id)
+    tutor::repo::tutor_turn_recall(
+        &conn,
+        &session_id,
+        &user_message_id,
+        &expected_last_message_id,
+    )
 }
 
 #[tauri::command]
-pub fn tutor_session_delete(
-    state: State<'_, Arc<AppState>>,
-    session_id: String,
-) -> AppResult<()> {
+pub fn tutor_session_delete(state: State<'_, Arc<AppState>>, session_id: String) -> AppResult<()> {
     let conn = state.db_write()?;
     tutor::tutor_session_delete(&conn, &session_id)
 }
@@ -497,7 +619,53 @@ pub fn tutor_save_to_note(
 pub fn flashcard_create(
     state: State<'_, Arc<AppState>>,
     input: CreateFlashcardInput,
+    source: Option<CardPageSource>,
 ) -> AppResult<FlashcardView> {
     let mut conn = state.db_write()?;
-    learning::create_flashcard(&mut conn, input)
+    learning::review::create_flashcard_at(&mut conn, input, source)
+}
+
+#[cfg(test)]
+mod review_visibility {
+    use super::*;
+
+    #[test]
+    fn legacy_views_respect_latest_session_and_keep_original_data() -> AppResult<()> {
+        let db = crate::db::open_memory()?;
+        db.execute_batch("
+            INSERT INTO course(id,title,is_implicit,created_at,updated_at) VALUES('c','A',0,1,1);
+            INSERT INTO question(id,course_id,source,kind,difficulty,stem,answer_key,rubric,explanation,created_at,updated_at)
+            SELECT column1,'c','ai','short_answer','basic','stem','42','point','proof',1,1
+            FROM (VALUES('card'),('old'));
+            INSERT INTO artifact(id,course_id,skill_id,stage,output_type,title,content_md,out_lang,created_at,updated_at)
+            VALUES('a','c','test','study','guide','test','test','zh-CN',1,1);
+            INSERT INTO rs_guide_card VALUES('a','key','card','fingerprint','selfTest');")?;
+        let fetch = || -> AppResult<QuestionView> {
+            let mut rows = vec![learning::question_get(&db, " card ")?, learning::question_get(&db,"old")?];
+            protect_solutions(&db, &mut rows)?;
+            assert_eq!(rows[1].answer_key, "42");
+            assert_eq!(learning::question_get(&db, "card")?.answer_key, "42");
+            Ok(rows.remove(0))
+        };
+        let hidden = fetch()?;
+        assert_eq!((hidden.answer_key.as_str(), hidden.rubric, hidden.explanation), ("", None, None));
+        db.execute_batch("
+            INSERT INTO rs_card_session(id,question_id,status,assisted,created_at,updated_at)
+            VALUES('s','card','started',1,1,1);
+            INSERT INTO rs_card_event(event_id,session_id,kind,payload_json,created_at)
+            VALUES('e','s','hint','{}',1);")?;
+        assert!(fetch()?.answer_key.is_empty());
+        db.execute_batch("INSERT INTO rs_card_event(event_id,session_id,kind,payload_json,created_at)
+            VALUES('r','s','reveal','{}',1);")?;
+        assert_eq!(fetch()?.answer_key, "42");
+        db.execute_batch("UPDATE rs_card_session SET status='graded',attempt_id='completed',
+            submitted_at=2,answer_json='{}';
+            INSERT INTO rs_card_session(id,question_id,status,assisted,created_at,updated_at)
+            VALUES('next','card','started',0,1,1);")?;
+        assert!(fetch()?.answer_key.is_empty());
+        db.execute_batch("UPDATE rs_card_session SET status='submitted',attempt_id='pending',
+            submitted_at=3,answer_json='{}' WHERE id='next';")?;
+        assert_eq!(fetch()?.rubric.as_deref(), Some("point"));
+        Ok(())
+    }
 }

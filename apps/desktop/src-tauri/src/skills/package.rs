@@ -1931,7 +1931,7 @@ mod tests {
 
         for collision_slug in [
             "ks.learn.lecture-notes",
-            "community.brainstorming",
+            "community.scientific-critical-thinking",
         ] {
             let pkg_path = dir.path().join(format!("{collision_slug}.ksskill"));
             let manifest = valid_manifest_json(collision_slug);
@@ -2085,7 +2085,7 @@ mod tests {
 
         for (src_slug, expected_slug) in [
             ("ks.learn.lecture-notes", "custom.learn.lecture-notes"),
-            ("community.humanizer", "custom.humanizer"),
+            ("community.i-have-adhd", "custom.i-have-adhd"),
             ("community.obsidian-markdown", "custom.obsidian-markdown"),
         ] {
             let pkg = dir.path().join(format!("{src_slug}.ksskill"));

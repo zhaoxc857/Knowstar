@@ -1,4 +1,4 @@
-import { act, cleanup, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, renderHook, screen, waitFor, within } from "@testing-library/react";
 import { listen } from "@tauri-apps/api/event";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router";
@@ -126,9 +126,272 @@ describe("TutorDrawer", () => {
     }, { sessionId: session.id });
     renderWithProviders(<TutorDrawer />);
     await screen.findByText("deepseek-chat");
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     return { input, session, messages, send, recall };
   }
+
+  function enter(input: HTMLElement, content: string) {
+    fireEvent.change(input, { target: { value: content } });
+    fireEvent.keyDown(input, { key: "Enter" });
+  }
+
+  const success = {
+    streamId: "stream", sessionId: "history", messageId: "new-reply",
+    content: "Reply", citations: [], cancelled: false,
+  };
+
+  it("keeps the reader's position during streaming and resumes following only inside the conversation", async () => {
+    const { input, send } = await openHistory([{}]);
+    enter(input, "Explain slowly");
+    await waitFor(() => expect(send).toHaveBeenCalled());
+    const viewport = document.querySelector<HTMLElement>("[data-quick-note-tutor-messages]")!;
+    Object.defineProperties(viewport, {
+      scrollHeight: { value: 900, writable: true }, clientHeight: { value: 300 },
+    });
+    const emit = (delta: string) => act(() => {
+      emitTauriEvent("llm:delta", { ...success, delta, reasoningDelta: null });
+    });
+    viewport.scrollTop = 560;
+    fireEvent.scroll(viewport);
+    emit("First part");
+    await screen.findByText(/First part/);
+    expect(viewport.scrollTop).toBe(560);
+    const jump = { name: /回到最新消息|Jump to latest message/ };
+    fireEvent.click(screen.getByRole("button", jump));
+    expect(viewport.scrollTop).toBe(600);
+    expect(screen.queryByRole("button", jump)).toBeNull();
+    Object.defineProperty(viewport, "scrollHeight", { value: 1000 });
+    emit(" and second part");
+    await waitFor(() => expect(viewport.scrollTop).toBe(700));
+  });
+
+  it("typesets the learner's question and draft without altering recalled text or loading attachments", async () => {
+    const content = "求 $Q_3^{n+1}=\\overline{Q_3^n}$，![remote](https://example.test/q.png)";
+    const { input, send } = await openHistory([{ content }]);
+    const viewport = document.querySelector<HTMLElement>("[data-quick-note-tutor-messages]")!;
+    expect(viewport.querySelectorAll("msubsup")).toHaveLength(2);
+    expect(viewport.querySelector("mover")).not.toBeNull();
+    expect(viewport.querySelector('img[src*="example.test"],.katex-error')).toBeNull();
+    fireEvent.keyDown(input, { key: "ArrowUp" });
+    expect(input).toHaveValue(content);
+    const composer = input.closest(".ks-composer")!;
+    await waitFor(() => expect(composer.querySelectorAll("msubsup")).toHaveLength(2));
+    expect(composer.querySelector("img,.katex-error")).toBeNull();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("browses questions with arrows without rewriting messages, reusing old excerpts or stealing editing keys", async () => {
+    const { input, send, recall } = await openHistory([
+      { content: "第一问", contextSnippet: "旧资料" },
+      { role: "assistant", content: "第一答" },
+      { content: "/quiz 第二问" },
+      { role: "assistant", content: "第二答" },
+    ]);
+    const up = () => fireEvent.keyDown(input, { key: "ArrowUp" });
+    const down = () => fireEvent.keyDown(input, { key: "ArrowDown" });
+    fireEvent.keyDown(input, { key: "ArrowUp", isComposing: true });
+    expect(input).toHaveValue("");
+    up();
+    expect(input).toHaveValue("/quiz 第二问");
+    expect(screen.queryByRole("listbox")).toBeNull();
+    up();
+    expect(input).toHaveValue("第一问");
+    down();
+    expect(input).toHaveValue("/quiz 第二问");
+    down();
+    expect(input).toHaveValue("");
+    fireEvent.change(input, { target: { value: "我的草稿\n第二行" } });
+    up();
+    expect(input).toHaveValue("我的草稿\n第二行");
+    fireEvent.change(input, { target: { value: "" } });
+    up();
+    up();
+    fireEvent.change(input, { target: { value: "第一问补充" } });
+    down();
+    expect(input).toHaveValue("第一问补充");
+    expect(send).not.toHaveBeenCalled();
+    expect(recall).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Enter" });
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0][0].contextSnippet).toContain("different text");
+    expect(send.mock.calls[0][0].replaceFromMessageId).toBeUndefined();
+  });
+
+  it("shows actual source coverage even before acknowledgement, and ignores progress from other turns", async () => {
+    const { input, send } = await openHistory();
+    const step = (progress: object, messageId = "new-reply") => emitTauriEvent("llm:delta", {
+      streamId: "stream", sessionId: "history", messageId, delta: "", reasoningDelta: null, progress,
+    });
+    send.mockImplementationOnce(async () => {
+      step({ phase: "gatheringContext" });
+      return { streamId: "stream", userMessageId: "new-question", assistantMessageId: "new-reply" };
+    });
+    enter(input, "/quiz 特征值");
+    await waitFor(() => expect(screen.getByTestId("tutor-progress")).toHaveTextContent("整理学习上下文"));
+    act(() => step({ phase: "generating", sourceCount: 3, contextTrimmed: true }));
+    const progress = screen.getByTestId("tutor-progress");
+    expect(progress).toHaveTextContent("3 段资料");
+    expect(progress).toHaveTextContent("已截短");
+    act(() => step({ phase: "checkingCitations" }, "other"));
+    expect(progress).not.toHaveTextContent("核对引用");
+    act(() => step({ phase: "checkingCitations" }));
+    expect(progress).toHaveTextContent("核对引用");
+    expect(screen.getByText("部分上下文已截短")).toBeVisible();
+    act(() => emitTauriEvent("llm:done", success));
+    expect(screen.queryByTestId("tutor-progress")).toBeNull();
+    expect(await screen.findByText("Reply")).toBeVisible();
+    expect(screen.getByText("部分上下文已截短")).toHaveAttribute("title", expect.stringContaining("缩小"));
+    act(() => step({ phase: "selectingSkills" }));
+    expect(screen.queryByTestId("tutor-progress")).toBeNull();
+    enter(input, "只看第一章");
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(screen.queryByText("部分上下文已截短")).toBeNull();
+  });
+
+  it("rejects stale text, errors and terminal events that do not match the acknowledged turn", async () => {
+    const { input, send } = await openHistory();
+    enter(input, "Show me the proof");
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    enter(input, "Next step");
+    emitTauriEvent("llm:delta", { ...success, messageId: "older", delta: "Wrong answer", reasoningDelta: null });
+    expect(screen.queryByText("Wrong answer")).toBeNull();
+    emitTauriEvent("llm:error", { ...success, sessionId: "other", code: "ERROR", message: "Other session" });
+    emitTauriEvent("llm:done", { ...success, messageId: "older" });
+    expect(screen.getByTestId("tutor-progress")).toBeVisible();
+    expect(send).toHaveBeenCalledTimes(1);
+    emitTauriEvent("llm:done", success);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+  });
+
+  it("queues follow-ups in order, preserves their context and only advances on the matching reply", async () => {
+    const { input, send } = await openHistory();
+    send.mockResolvedValueOnce({ streamId: "stream", userMessageId: "new-question", assistantMessageId: "new-reply" })
+      .mockResolvedValueOnce({ streamId: "s2", userMessageId: "q2", assistantMessageId: "a2" });
+    enter(input, "Explain the proof");
+    await screen.findByTestId("tutor-stop-btn");
+    enter(input, "Give a counterexample");
+    expect(input).toHaveValue("");
+    act(() => {
+      const { context } = useTutorDrawerStore.getState();
+      useTutorDrawerStore.setState({
+        context: { ...context, page: 17, selectionText: "new selection" }, smartSkillMode: true,
+      });
+    });
+    fireEvent.change(input, { target: { value: "Now quiz me" } });
+    fireEvent.click(screen.getByTestId("tutor-enqueue"));
+    fireEvent.change(input, { target: { value: "Still writing" } });
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(screen.getAllByTestId("tutor-queued-item")).toHaveLength(2);
+    emitTauriEvent("llm:done", { ...success, streamId: "unrelated" });
+    expect(send).toHaveBeenCalledTimes(1);
+    emitTauriEvent("llm:done", success);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1][0]).toMatchObject({
+      sessionId: "history", content: "Give a counterexample", contextSnippet: expect.stringContaining("different text"),
+      providerId: "p1", modelId: "deepseek-chat", smartSkillMode: false,
+    });
+    emitTauriEvent("llm:done", success);
+    expect(send).toHaveBeenCalledTimes(2);
+    emitTauriEvent("llm:done", { ...success, streamId: "s2", messageId: "a2" });
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    expect(send.mock.calls[2][0]).toMatchObject({
+      content: "Now quiz me", contextSnippet: expect.stringContaining("new selection"), smartSkillMode: true,
+    });
+    expect(screen.queryByTestId("tutor-queued-item")).toBeNull();
+    expect(input).toHaveValue("Still writing");
+  });
+
+  it("keeps a rejected follow-up only in the queue and sends it once after explicit resume", async () => {
+    const { input, send } = await openHistory();
+    enter(input, "First");
+    await screen.findByTestId("tutor-stop-btn");
+    enter(input, "My follow-up");
+    send.mockRejectedValueOnce({ code: "tutor_session_busy", message: "Busy" });
+    emitTauriEvent("llm:done", success);
+    const resume = await screen.findByTestId("tutor-queue-resume");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(screen.getAllByText("My follow-up")).toHaveLength(1);
+    expect(screen.queryByRole("button", { name: /重试|Retry/ })).toBeNull();
+    expect(screen.getByRole("alert")).toBeVisible();
+    fireEvent.click(resume);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    expect(send.mock.calls[2][0]).toEqual(send.mock.calls[1][0]);
+    await waitFor(() => expect(screen.queryByTestId("tutor-queued-item")).toBeNull());
+  });
+
+  it("holds later questions when the drawer closes or an empty answer arrives", async () => {
+    const { input, send } = await openHistory();
+    enter(input, "First");
+    await screen.findByTestId("tutor-stop-btn");
+    enter(input, "Second");
+    enter(input, "Third");
+    act(() => useTutorDrawerStore.getState().closeTutor());
+    emitTauriEvent("llm:done", success);
+    act(() => useTutorDrawerStore.getState().toggleTutor());
+    const resume = await screen.findByTestId("tutor-queue-resume");
+    expect(send).toHaveBeenCalledTimes(1);
+    fireEvent.click(resume);
+    await waitFor(() => expect(screen.getAllByTestId("tutor-queued-item")).toHaveLength(1));
+    emitTauriEvent("llm:done", { ...success, content: " " });
+    await screen.findByTestId("tutor-queue-resume");
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(screen.getByTestId("tutor-queued-item")).toHaveTextContent("Third");
+  });
+
+  it("advances once when the queued reply beats its IPC acknowledgement", async () => {
+    const { input, send } = await openHistory();
+    enter(input, "First");
+    await screen.findByTestId("tutor-stop-btn");
+    enter(input, "Second");
+    enter(input, "Third");
+    send.mockImplementationOnce(async () => {
+      emitTauriEvent("llm:done", { ...success, streamId: "s2", messageId: "other" });
+      emitTauriEvent("llm:done", { ...success, streamId: "s2", messageId: "a2" });
+      return { streamId: "s2", userMessageId: "q2", assistantMessageId: "a2" };
+    });
+    emitTauriEvent("llm:done", success);
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(3));
+    expect(send.mock.calls.map(([input]) => input.content)).toEqual(["First", "Second", "Third"]);
+    expect(screen.queryByTestId("tutor-queued-item")).toBeNull();
+  });
+
+  it("gives the slash menu priority over Escape, then stops and holds unsent questions", async () => {
+    const { input, send } = await openHistory();
+    const cancel = vi.spyOn(api, "tutorCancel").mockResolvedValue();
+    enter(input, "First");
+    await screen.findByTestId("tutor-stop-btn");
+    enter(input, "Later");
+    fireEvent.change(input, { target: { value: "/model" } });
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(cancel).not.toHaveBeenCalled();
+    fireEvent.keyDown(input, { key: "Escape" });
+    await waitFor(() => expect(cancel).toHaveBeenCalledWith("stream"));
+    emitTauriEvent("llm:done", { ...success, cancelled: true });
+    expect(useTutorDrawerStore.getState().isOpen).toBe(true);
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(input).toHaveValue("/model");
+    fireEvent.click(screen.getByTestId("tutor-queue-remove"));
+    expect(screen.queryByTestId("tutor-queued-item")).toBeNull();
+  });
+
+  it("pauses on an error and lets the learner edit and explicitly resume a queued question", async () => {
+    const { input, send } = await openHistory();
+    enter(input, "First");
+    await screen.findByTestId("tutor-stop-btn");
+    enter(input, "Unsent");
+    fireEvent.change(input, { target: { value: "Separate draft" } });
+    emitTauriEvent("llm:error", { ...success, code: "network_error", message: "Network lost" });
+    expect(send).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("tutor-queue-edit"));
+    const editor = screen.getByTestId("tutor-queue-editor");
+    enter(editor, "Revised");
+    expect(input).toHaveValue("Separate draft");
+    expect(send).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByTestId("tutor-queue-resume"));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(2));
+    expect(send.mock.calls[1][0].content).toBe("Revised");
+    expect(input).toHaveValue("Separate draft");
+  });
 
   it("recalls an uncommitted send failure locally, leaving the draft editable", async () => {
     const { input, send, recall } = await openHistory();
@@ -214,6 +477,31 @@ describe("TutorDrawer", () => {
     await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
       content: "More detail please", targetPage: 4, contextSnippet: "original selection",
     })));
+    expect(send.mock.calls[0][0].readerPage).toBeUndefined();
+  });
+
+  it.each([
+    ["第 40 页 · CMOS\nselected text", 40],
+    ["p. 16", 16],
+    ["original selection\np. 14", undefined],
+    [null, undefined],
+  ] as const)("preserves the original reader page on retry for %s", async (contextSnippet, page) => {
+    const { send } = await openHistory([{ contextSnippet, finishReason: "failed" }]);
+    fireEvent.click(await screen.findByRole("button", { name: /重试|Retry/ }));
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0][0].readerPage).toBe(page);
+    expect(send.mock.calls[0][0].targetPage).toBeUndefined();
+  });
+
+  it("leaves page summary mode when changing a previous summary to a study command", async () => {
+    const { send } = await openHistory([{ targetPage: 6, contextSnippet: "Page 6", finishReason: "failed" }]);
+    fireEvent.click(await screen.findByRole("button", { name: /编辑问题|Edit question/ }));
+    enter(screen.getByRole("textbox", { name: /编辑问题|Edit question/ }), "/quiz SVD");
+    await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    expect(send.mock.calls[0][0]).toMatchObject({
+      replaceFromMessageId: "m0", expectedLastMessageId: "m0", content: "/quiz SVD", contextSnippet: "Page 6",
+    });
+    expect(send.mock.calls[0][0].targetPage).toBeUndefined();
   });
 
   it("confirms edits to prior history, keeps failed edits and does not merge a new selection", async () => {
@@ -353,6 +641,75 @@ describe("TutorDrawer", () => {
     expect(useTutorDrawerStore.getState().panelWidth).toBe(340);
   });
 
+  it("previews selected equations as math, excludes links and media and submits the unchanged excerpt", async () => {
+    const { input, send } = await openHistory([{}]);
+    const selectionText = "Find $x^2$.\n\n![photo](./private.png) [test](https://example.org)";
+    act(() => {
+      const store = useTutorDrawerStore.getState();
+      store.setContext({ ...store.context, page: null, selectionText });
+    });
+    const quote = screen.getByTestId("tutor-context-snippet");
+    expect(quote.querySelector(".katex")).not.toBeNull();
+    expect(quote.querySelector("a, img")).toBeNull();
+    const toggle = within(quote).getByRole("button", { name: /已引用选中片段|Selected text/ });
+    expect(toggle).toHaveAttribute("aria-expanded", "false");
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-expanded", "true");
+    enter(input, "/hint next");
+    await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({ contextSnippet: selectionText })));
+  });
+
+  it("defers a suggested question until the session list resolves and protects a prior draft and excerpt", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const scope = { scopeType: "material", scopeId: "m1", materialId: "m1", artifactId: "a" } as const;
+    const saved = { ...scope, id: "prior", title: "First" } as TutorSession;
+    let finish!: (sessions: TutorSession[]) => void;
+    vi.spyOn(api, "tutorSessionList").mockImplementation(() => new Promise(done => { finish = done; }));
+    vi.spyOn(api, "tutorSessionGet").mockResolvedValue({ session: saved, messages: [] });
+    const send = vi.spyOn(api, "tutorSend").mockResolvedValue({
+      streamId: "stream", userMessageId: "q", assistantMessageId: "a",
+    });
+    const suggest = (selectionText: string, draftPrompt: string) => {
+      useTutorDrawerStore.getState().openTutor({ ...scope, selectionText }, { draftPrompt });
+    };
+    suggest("First question", "/hint First hint");
+    renderWithProviders(<TutorDrawer />);
+    await screen.findByText("deepseek-chat");
+    await act(async () => finish([saved]));
+    const field = screen.getByRole("textbox");
+    await waitFor(() => expect(field).toHaveValue("/hint First hint"));
+    fireEvent.change(field, { target: { value: "Existing draft" } });
+    act(() => suggest("Second question", "/check New response"));
+    fireEvent.click(await screen.findByRole("button", { name: "保留草稿" }));
+    expect(field).toHaveValue("Existing draft");
+    expect(screen.getByTestId("tutor-context-snippet")).toHaveTextContent("First question");
+    act(() => suggest("Second question", "/check New response"));
+    fireEvent.click(await screen.findByRole("button", { name: "替换草稿" }));
+    expect(field).toHaveValue("/check New response");
+    expect(screen.getByText("找出第一处错误，给出验证方法")).toBeInTheDocument();
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("tutor-send-btn"));
+    await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({
+      content: "/check New response", sessionId: "prior", contextSnippet: "Second question",
+    })));
+  });
+
+  it("restores a new unsent question after switching learning scopes and closing the drawer", async () => {
+    vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
+    const { openTutor, closeTutor } = useTutorDrawerStore.getState();
+    const course = { scopeType: "course", scopeId: "a" } as const;
+    openTutor(course);
+    renderWithProviders(<TutorDrawer />);
+    await screen.findByText("deepseek-chat");
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "work in progress" } });
+    act(() => closeTutor());
+    act(() => openTutor({ scopeType: "course", scopeId: "b" }));
+    expect(screen.getByRole("textbox")).toHaveValue("");
+    act(() => openTutor(course));
+    expect(screen.getByRole("textbox")).toHaveValue("work in progress");
+  });
+
   it("locks the first send, keeps newer edits and ignores stale session creation after a scope change", async () => {
     vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
     vi.spyOn(api, "tutorSessionList").mockResolvedValue([]);
@@ -381,6 +738,25 @@ describe("TutorDrawer", () => {
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
     await waitFor(() => expect(screen.getByTestId("tutor-send-btn")).toBeEnabled());
     expect(next).toHaveValue("retry me");
+  });
+
+  it("does not move pending suggestions or a previous selection to a different scope or page", () => {
+    const store = useTutorDrawerStore.getState();
+    const first = { scopeType: "material", scopeId: "m", materialId: "m", page: 1 } as const;
+    store.openTutor({ ...first, selectionText: "prior selection" });
+    store.openTutor({ ...first, selectionText: "selected problem" }, { draftPrompt: "/check solution" });
+    store.closeTutor();
+    const other = { ...first, scopeId: "other", materialId: "other" };
+    store.setReaderContext(other);
+    store.toggleTutor();
+    expect(useTutorDrawerStore.getState()).toMatchObject({
+      context: other, draftPrompt: "", beforePrompt: undefined,
+    });
+    store.openTutor({ ...other, selectionText: "example" }, { draftPrompt: "/hint example" });
+    store.setReaderContext({ ...other, page: 3 });
+    expect(useTutorDrawerStore.getState()).toMatchObject({
+      context: { ...other, page: 3, selectionText: null }, draftPrompt: "", beforePrompt: undefined,
+    });
   });
 
   it("keeps an explicit excerpt until the reader moves, even across a re-open or an outline refresh", () => {
@@ -559,7 +935,7 @@ describe("TutorDrawer", () => {
     expect(await screen.findByTestId("tutor-drawer")).toBeInTheDocument();
     expect(screen.getByTestId("tutor-context-snippet")).toHaveTextContent("Av = lambda v");
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
     fireEvent.change(input, { target: { value: "Why does Av = lambda v matter?" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
@@ -575,6 +951,7 @@ describe("TutorDrawer", () => {
 
     await waitFor(() => expect(sendSpy).toHaveBeenCalledTimes(1));
     expect(sendSpy.mock.calls[0][0]).not.toHaveProperty("targetPage");
+    expect(sendSpy.mock.calls[0][0]).toHaveProperty("readerPage", 12);
     expect(sendSpy).toHaveBeenCalledWith(
       expect.objectContaining({
         sessionId: "sess_1",
@@ -663,7 +1040,7 @@ describe("TutorDrawer", () => {
       path: "/",
     });
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
     fireEvent.change(input, { target: { value: "Stream then stop" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
@@ -770,7 +1147,7 @@ describe("TutorDrawer", () => {
     useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: "sess_fast" });
     renderWithProviders(<TutorDrawer />, { route: "/", path: "/" });
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
     fireEvent.change(input, { target: { value: "Fast question" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
@@ -856,7 +1233,7 @@ describe("TutorDrawer", () => {
       .openTutor({ scopeType: "global" }, { sessionId: "sess_cancel_cite" });
     renderWithProviders(<TutorDrawer />, { route: "/", path: "/" });
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
     fireEvent.change(input, { target: { value: "Partial then cancel" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
@@ -970,7 +1347,7 @@ describe("TutorDrawer", () => {
     await waitFor(() => expect(select.value).toBe("sess_cA"));
     expect(screen.queryByRole("option", { name: "Mistake Diagnosis" })).toBeNull();
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
     fireEvent.change(input, { target: { value: "Course A question" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
@@ -1065,7 +1442,7 @@ describe("TutorDrawer", () => {
     useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: "sess_inflight" });
     renderWithProviders(<TutorDrawer />, { route: "/", path: "/" });
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
 
     fireEvent.change(input, { target: { value: "First inflight question" } });
@@ -1173,7 +1550,7 @@ describe("TutorDrawer", () => {
       </QueryClientProvider>,
     );
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
 
     fireEvent.change(input, { target: { value: "Inflight question" } });
@@ -1242,7 +1619,7 @@ describe("TutorDrawer", () => {
     useTutorDrawerStore.getState().openTutor({ scopeType: "global" }, { sessionId: "sess_smart" });
     renderWithProviders(<TutorDrawer />);
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     expect(screen.queryByTestId("smart-skill-toggle")).toBeNull();
     expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
     fireEvent.change(input, { target: { value: "/smart" } });
@@ -1282,6 +1659,11 @@ describe("TutorDrawer", () => {
   it("renders auto-selected-skills-badge on reloaded historical assistant messages even when smartSkillMode is off", async () => {
     window.localStorage.removeItem("knowstar.smartSkillMode");
     vi.spyOn(api, "settingsGet").mockResolvedValue(SETTINGS_WITH_MAIN);
+    const list = vi.spyOn(api, "skillList").mockResolvedValue([{
+      id: "community.brainstorming", source: "community", version: "1", stage: "any", scope: ["course"],
+      name: { "zh-CN": "发散思考", "en-US": "Brainstorming" }, description: {},
+      enabled: false, params: {}, outputType: "document",
+    }]);
     const session: TutorSession = {
       id: "sess_reload_smart",
       title: "Reloaded Smart Session",
@@ -1323,7 +1705,7 @@ describe("TutorDrawer", () => {
           tokenIn: 10,
           tokenOut: 12,
           createdAt: "2026-12-03T10:00:01.000Z",
-          autoSelectedSkillIds: ["community.brainstorming"],
+          autoSelectedSkillIds: ["community.brainstorming", "custom.missing"],
         },
       ],
     });
@@ -1340,9 +1722,12 @@ describe("TutorDrawer", () => {
     expect(screen.queryByTestId("smart-skill-chip")).toBeNull();
 
     const badge = await screen.findByTestId("auto-selected-skills-badge");
-    expect(badge).toHaveTextContent("community.brainstorming");
+    await waitFor(() => expect(badge).toHaveTextContent("发散思考"));
+    expect(badge).toHaveTextContent("custom.missing");
+    expect(badge).toHaveAttribute("title", "community.brainstorming, custom.missing");
+    expect(list).toHaveBeenCalledTimes(1);
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
     fireEvent.change(input, { target: { value: "Follow-up without smart mode" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));
@@ -1401,7 +1786,7 @@ describe("TutorDrawer", () => {
       .openTutor({ scopeType: "global" }, { sessionId: session.id });
     renderWithProviders(<TutorDrawer />);
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
     await waitFor(() => expect(eventHandlers.get("llm:delta")?.size).toBe(1));
     const initialListenCallCount = vi.mocked(listen).mock.calls.length;
@@ -1506,7 +1891,7 @@ describe("TutorDrawer", () => {
     });
     renderWithProviders(<TutorDrawer />);
 
-    const composer = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const composer = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     fireEvent.change(composer, { target: { value: "/obsidian" } });
     fireEvent.click(await screen.findByTestId("tutor-skill-community.obsidian-markdown"));
     expect(screen.getByTestId("skill-addon-chip-community.obsidian-markdown")).toBeInTheDocument();
@@ -1521,7 +1906,7 @@ describe("TutorDrawer", () => {
       });
     });
 
-    const input = await screen.findByPlaceholderText(/Ask the AI tutor|结合当前学习内容/);
+    const input = await screen.findByPlaceholderText(/Ask the AI assistant|结合当前学习内容/);
     await screen.findByText("deepseek-chat");
     fireEvent.change(input, { target: { value: "Hello Course B" } });
     fireEvent.click(screen.getByTestId("tutor-send-btn"));

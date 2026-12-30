@@ -1,0 +1,12 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "bundle": {
+    "resources": {
+      "../../../sidecar/models/bge-m3/model_int8.onnx": "sidecar/models/bge-m3/model_int8.onnx",
+      "../../../sidecar/models/bge-m3/tokenizer.json": "sidecar/models/bge-m3/tokenizer.json",
+      "../../../sidecar/models/bge-m3/tokenizer_config.json": "sidecar/models/bge-m3/tokenizer_config.json",
+      "../../../sidecar/models/bge-m3/config.json": "sidecar/models/bge-m3/config.json",
+      "../../../sidecar/models/bge-m3/special_tokens_map.json": "sidecar/models/bge-m3/special_tokens_map.json"
+    }
+  }
+}

@@ -75,6 +75,8 @@ pub struct TutorSendInput {
     pub expected_last_message_id: Option<String>,
     /// One-based page for the reader's explicit page summary action only.
     pub target_page: Option<i32>,
+    /// Prefer this physical reader page for ordinary questions, without restricting the answer.
+    pub reader_page: Option<i32>,
     pub context_snippet: Option<String>,
     pub out_lang: Option<String>,
     pub role: Option<ModelRole>,
@@ -100,6 +102,22 @@ pub struct TutorSendAck {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(
+    tag = "phase",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub enum TutorProgress {
+    SelectingSkills,
+    GatheringContext,
+    Generating {
+        source_count: usize,
+        context_trimmed: bool,
+    },
+    CheckingCitations,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LlmDeltaPayload {
     pub stream_id: String,
@@ -107,6 +125,8 @@ pub struct LlmDeltaPayload {
     pub message_id: String,
     pub delta: String,
     pub reasoning_delta: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<TutorProgress>,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]

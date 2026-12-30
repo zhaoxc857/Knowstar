@@ -298,6 +298,30 @@ pub fn persist_document_artifact_with_addons(
     scope: &ScopeContext,
     addon_skill_ids: Option<&[String]>,
 ) -> AppResult<String> {
+    let tx = conn.transaction()?;
+    let id = persist_document_artifact_in_tx(
+        &tx, task_id, skill_id, stage, output_type, title, content_md, out_lang,
+        detail_tier, scope, addon_skill_ids, None,
+    )?;
+    tx.commit()?;
+    Ok(id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn persist_document_artifact_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    task_id: &str,
+    skill_id: &str,
+    stage: &str,
+    output_type: &str,
+    title: &str,
+    content_md: &str,
+    out_lang: &str,
+    detail_tier: Option<&str>,
+    scope: &ScopeContext,
+    addon_skill_ids: Option<&[String]>,
+    review_v1: Option<&serde_json::Value>,
+) -> AppResult<String> {
     let now = now_millis();
     let artifact_id = Uuid::now_v7().to_string();
     let normalized_md = if output_type == "interactive_html" {
@@ -316,9 +340,11 @@ pub fn persist_document_artifact_with_addons(
     {
         obj.insert("addonSkillIds".to_string(), serde_json::json!(addons));
     }
+    if let Some(review) = review_v1 {
+        meta["reviewV1"] = review.clone();
+    }
     let metadata_json = serde_json::to_string(&meta)?;
 
-    let tx = conn.transaction()?;
     tx.execute(
         "INSERT INTO artifact (
             id, course_id, material_id, plan_id, task_id, skill_id, stage,
@@ -367,7 +393,6 @@ pub fn persist_document_artifact_with_addons(
         }
     }
 
-    tx.commit()?;
     Ok(artifact_id)
 }
 

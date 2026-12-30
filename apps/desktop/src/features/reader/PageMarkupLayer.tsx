@@ -5,9 +5,11 @@ import {
   normalizeAnnotationColor, type AnnotationColor, type MaterialAnnotation,
 } from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
+import { mayContainMath } from "@/components/studyMath";
 import {
   annotationInk, canStraighten, extendStroke, pagePoint, markupFor, straightStroke, type PageMarkup,
 } from "./pageMarkup";
+import { DocExcerpt, MathInputPreview } from "@/components/DocExcerpt";
 import { usePageMarkup } from "./usePageMarkup";
 
 const PAGE_WIDTH = 1000;
@@ -62,7 +64,7 @@ const Mark = memo(function Mark({ mark, height, color, text, interactive }: Mark
             color: color.startsWith("#") ? ink : `color-mix(in srgb, ${ink} ${color === "amber" ? 56 : 82}%, black)`,
             fontSize: [14, 19, 26][mark.width - 1],
           }}
-        >{text}</div>
+        >{text && <DocExcerpt text={text} />}</div>
       </foreignObject>
     );
   }
@@ -100,10 +102,10 @@ function TextDraft({ page, mark, save, cancel }: {
   const finish = () => text.trim() ? save(text.trim()) : cancel();
   return (
     <form
-      className="pointer-events-auto absolute z-10 w-60 max-w-full rounded-lg border border-primary/50 bg-background p-2 shadow-md"
+      className="pointer-events-auto absolute z-10 max-h-full w-60 max-w-full overflow-auto rounded-lg border border-primary/50 bg-background p-2 shadow-md"
       style={{
         left: `clamp(0px, ${x * 100}%, 100% - 15rem)`,
-        top: `clamp(0px, ${y * 100}%, 100% - 7rem)`,
+        top: `clamp(0px, ${y * 100}%, 100% - ${mayContainMath(text) ? 14 : 7}rem)`,
       }}
       onSubmit={e => { e.preventDefault(); finish(); }}
       onBlur={e => {
@@ -127,6 +129,7 @@ function TextDraft({ page, mark, save, cancel }: {
           }
         }}
       />
+      <MathInputPreview text={text} />
       <div className="mt-1 flex justify-end gap-1">
         <Button type="button" variant="ghost" size="sm" onClick={cancel}>{t("reader.markup.cancel")}</Button>
         <Button type="submit" size="sm" disabled={!text.trim()}>{t("reader.annotations.saveAction")}</Button>

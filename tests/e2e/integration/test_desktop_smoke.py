@@ -18,6 +18,17 @@ if str(E2E_ROOT) not in sys.path:
 import desktop_smoke  # noqa: E402
 
 
+def test_single_instance_preflight_rejects_running_app_without_launching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    running = [{"ProcessId": 13, "Name": "KnowStar.EXE", "CreationMs": 128}]
+    monkeypatch.setattr(desktop_smoke, "list_all_processes", lambda: running)
+    with pytest.raises(RuntimeError, match="KnowStar"):
+        desktop_smoke._before_desktop_launch()
+    running[0]["Name"] = "ks-sidecar.exe"
+    assert desktop_smoke._before_desktop_launch() == {(13, 128)}
+
+
 @pytest.fixture(scope="module")
 def live_desktop_smoke_result(request: pytest.FixtureRequest) -> desktop_smoke.DesktopSmokeResult:
     desktop_smoke.run_preflight()

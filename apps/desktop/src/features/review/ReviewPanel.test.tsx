@@ -6,6 +6,12 @@ import { MemoryRouter, Route } from "react-router";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import i18n from "@/i18n";
 import { ReviewPanel } from "@/features/review/ReviewPanel";
+import { api } from "@/lib/ipc";
+import artifact from "@/lib/review-fixtures/artifact.json";
+import cards from "@/lib/review-fixtures/cards.json";
+import quote from "@/lib/review-fixtures/quote.json";
+import source from "@/lib/review-fixtures/source.json";
+import { decodeGuideCards, decodeReviewQuote, decodeSourceList } from "@/lib/reviewIpc";
 import type { KnowledgeGraph, Material, ReviewCardView } from "@/lib/ipc";
 import { createTestQueryClient, renderWithProviders } from "@/test/testUtils";
 
@@ -85,6 +91,21 @@ const GRAPH: KnowledgeGraph = {
 };
 
 describe("ReviewPanel & KnowledgeGraphView", () => {
+  it("opens a linked flashcard outside the due queue without recording a rating", async () => {
+    const rated = vi.spyOn(api, "reviewSubmitRating");
+    mockIPC((cmd) => {
+      if (cmd === "flashcards_list") return [
+        { id: "fc1", courseId: "c1", front: "Another", back: "First", tags: [] },
+        { id: "fc2", courseId: "c1", front: "Specific card", back: "Second", tags: [] },
+      ];
+      return [];
+    });
+    renderWithProviders(<ReviewPanel scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} initialFlashcardId="fc2" />);
+    expect(await screen.findByText("Specific card")).toBeVisible();
+    expect(screen.queryByText("Another")).toBeNull();
+    expect(rated).not.toHaveBeenCalled();
+  });
+
   afterEach(async () => {
     clearMocks();
     vi.restoreAllMocks();
@@ -135,6 +156,242 @@ describe("ReviewPanel & KnowledgeGraphView", () => {
     fireEvent.click(screen.getByTestId("review-export-anki-btn"));
     await screen.findByTestId("review-anki-export-success");
     expect(requests.export_anki[0]).toMatchObject({ courseId: "c1", materialId: "m2" });
+  });
+
+  it("keeps image cards in review but disables text-only export for an image-only collection", async () => {
+    mockIPC((cmd) => {
+      if (cmd === "flashcards_list") return [{ id: "fc1", visual: true, tags: [] }];
+      return [];
+    });
+    renderWithProviders(
+      <ReviewPanel scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />,
+    );
+    await screen.findByText(i18n.t("review.flashcards.allCaughtUp"));
+    fireEvent.click(screen.getByTestId("review-card-tools-toggle"));
+    expect(screen.getByTestId("review-export-anki-btn")).toBeDisabled();
+  });
+
+  it("reads only the legacy due queue by course and limits counts and exports to its one file", async () => {
+    const due = vi.fn();
+    const cards = vi.fn();
+    const artifacts = vi.fn();
+    const anki = vi.fn();
+    const mindmap = vi.fn();
+    vi.mocked(save).mockResolvedValue("C:\\tmp\\standalone.out");
+    mockIPC((cmd, args) => {
+      if (cmd === "review_due_cards") {
+        due(args);
+        return [CARD_1];
+      }
+      if (cmd === "flashcards_list") {
+        cards(args);
+        return [{ id: "fc1" }];
+      }
+      if (cmd === "artifacts_list") artifacts(args);
+      if (cmd === "knowledge_graph_get") return GRAPH;
+      if (cmd === "export_anki") {
+        anki(args);
+        return { outputPath: "cards.apkg", format: "apkg", cardCount: 1, bytesWritten: 120 };
+      }
+      if (cmd === "export_mindmap") {
+        mindmap(args);
+        return { outputPath: "map.html", format: "markmap_html", nodeCount: 2, bytesWritten: 120 };
+      }
+      return [];
+    });
+    renderWithProviders(
+      <ReviewPanel scopeKind="course" scopeId="c1" courseId="c1" materialId="m1" materials={MATERIALS} />,
+    );
+    await screen.findByTestId("review-card-rc1");
+    expect(due).toHaveBeenCalledWith(
+      expect.objectContaining({ courseId: "c1", materialId: null, planId: null }),
+    );
+    expect(artifacts).toHaveBeenCalledWith(
+      expect.objectContaining({ courseId: null, materialId: "m1", planId: null, stage: "review" }),
+    );
+    fireEvent.click(screen.getByTestId("review-card-tools-toggle"));
+    fireEvent.click(screen.getByTestId("review-export-anki-btn"));
+    await screen.findByTestId("review-anki-export-success");
+    fireEvent.click(screen.getByTestId("review-subtab-graph"));
+    await screen.findByTestId("kg-node-kp2");
+    fireEvent.click(screen.getByTestId("kg-mindmap-export-btn"));
+    await screen.findByTestId("kg-mindmap-export-success");
+    expect(mindmap).toHaveBeenCalledWith(expect.objectContaining({
+      req: expect.objectContaining({ materialId: "m1" }),
+    }));
+    const fileScope = expect.objectContaining({ courseId: "c1", materialId: "m1", planId: null });
+    expect.soft(cards).toHaveBeenCalledWith(fileScope);
+    expect.soft(anki).toHaveBeenCalledWith({ req: fileScope });
+  });
+
+  it("limits flashcard creation from a legacy course queue to the selected material", async () => {
+    mockIPC(() => []);
+    const start = vi.spyOn(api, "taskStartSkill").mockRejectedValue({ code: "review_unavailable" });
+    renderWithProviders(
+      <ReviewPanel scopeKind="course" scopeId="c1" courseId="c1" materialId="m1" materials={MATERIALS} />,
+    );
+    fireEvent.click(screen.getByTestId("review-generate-flashcards-btn"));
+    await waitFor(() => expect(start).toHaveBeenCalledOnce());
+    expect(start.mock.calls[0][0]).toMatchObject({
+      skillId: "ks.review.flashcards",
+      scopeKind: "material",
+      scopeId: "m1",
+    });
+  });
+
+  it.each(["cram", "study-guide"])(
+    "estimates and starts %s on the file, even when the due cards use the legacy course",
+    async (kind) => {
+      mockIPC(() => []);
+      const rows = decodeSourceList([source[0]]);
+      const file = { ...MATERIALS[0], id: rows[0].materialId, pageCount: rows[0].pageCount };
+      const read = vi.spyOn(api, "reviewSourceList").mockResolvedValue(rows);
+      const estimate = vi.spyOn(api, "reviewEstimate").mockResolvedValue(decodeReviewQuote(quote));
+      const start = vi.spyOn(api, "reviewStart").mockRejectedValue({ code: "review_source_stale" });
+      renderWithProviders(
+        <ReviewPanel scopeKind="course" scopeId="c1" courseId="c1" materialId={file.id} materials={[file]} />,
+      );
+      fireEvent.click(screen.getByTestId("review-subtab-cram"));
+      fireEvent.click(screen.getByTestId("review-generate-" + kind + "-btn"));
+      const confirm = screen.getByTestId("review-doc-start-btn");
+      await waitFor(() => expect(confirm).toBeEnabled());
+      fireEvent.click(confirm);
+      await waitFor(() => expect(start).toHaveBeenCalledOnce());
+      expect(read).toHaveBeenCalledWith({ materialIds: [file.id] });
+      const draft = estimate.mock.calls[0][0];
+      expect(start.mock.calls[0][0]).toEqual({
+        quoteId: quote.quoteId,
+        digest: quote.digest,
+        requestId: expect.any(String),
+      });
+      expect(draft).toMatchObject({ scopeKind: "material", scopeId: file.id });
+      expect(draft.parts.map((part) => part.range.materialId)).toEqual([file.id]);
+    },
+  );
+
+  it("does not widen the material queue when the standalone file is ambiguous", async () => {
+    mockIPC(() => []);
+    const due = vi.spyOn(api, "reviewDueCards").mockResolvedValue([CARD_1]);
+    renderWithProviders(
+      <ReviewPanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materialId="m1"
+        materials={[...MATERIALS, { ...MATERIALS[0], id: "other" }]}
+      />,
+    );
+    await screen.findByTestId("review-card-rc1");
+    expect(due).toHaveBeenCalledWith(expect.objectContaining({ courseId: "c1", materialId: "m1" }));
+  });
+
+  it.each([
+    { kind: "material" as const, id: "m1", scope: { materialId: "m1" } },
+    { kind: "plan" as const, id: "p1", scope: { planId: "p1" } },
+  ])("keeps documents, the graph and the sprint in the requested $kind without redundant IDs", async ({ kind, id, scope }) => {
+    mockIPC(() => []);
+    const due = vi.spyOn(api, "reviewDueCards").mockResolvedValue([]);
+    const list = vi.spyOn(api, "artifactsList").mockResolvedValue([]);
+    const graph = vi.spyOn(api, "knowledgeGraphGet").mockResolvedValue(GRAPH);
+    renderWithProviders(<ReviewPanel scopeKind={kind} scopeId={id} materials={MATERIALS} />);
+    fireEvent.click(screen.getByTestId("review-subtab-graph"));
+    await screen.findByTestId("kg-node-kp2");
+    expect(due).toHaveBeenCalledWith(expect.objectContaining(scope));
+    expect(list).toHaveBeenCalledWith(expect.objectContaining({ ...scope, courseId: null, stage: "review" }));
+    expect(graph).toHaveBeenCalledWith(scope);
+  });
+
+  it("opens only the selected version and uses the exact base id instead of an unrelated task sibling", async () => {
+    mockIPC(() => []);
+    const read = vi
+      .spyOn(api, "reviewGuideState")
+      .mockResolvedValue(decodeGuideCards([cards.submitted]));
+    const practice = vi.fn();
+    const [general, other, personal] = ["base-id", "other-id", "personal-id"].map((id) => ({
+      id,
+      courseId: "c1",
+      materialId: null,
+      planId: null,
+      taskId: "task",
+      skillId: "ks.review.study-guide",
+      stage: "review",
+      outputType: "document",
+      title: "Review",
+      outLang: "zh-CN",
+      detailTier: "standard",
+      createdAt: 1,
+      updatedAt: 1,
+    }));
+    vi.spyOn(api, "artifactsList").mockResolvedValue([general, other, personal]);
+    const get = vi.spyOn(api, "artifactGet").mockImplementation(async (id) => ({
+      summary: id === general.id ? general : personal,
+      contentMd:
+        id === general.id
+          ? 'General notes\n\n:::question\n{"cardKey":"key-3","type":"short_answer","difficulty":"basic","stem":"Why?","options":[]}\n:::'
+          : "Personal notes",
+      sectionIds: [],
+      citations: {},
+      metadataJson: JSON.stringify({
+        reviewV1:
+          id === personal.id
+            ? { ...artifact, kind: "personal", baseArtifactId: general.id }
+            : artifact,
+      }),
+    }));
+    renderWithProviders(
+      <ReviewPanel
+        scopeKind="course"
+        scopeId="c1"
+        courseId="c1"
+        materials={MATERIALS}
+        onOpenPractice={practice}
+      />,
+    );
+    fireEvent.click(screen.getByTestId("review-subtab-cram"));
+    await screen.findByText("General notes");
+    expect(await screen.findByTestId("guide-original-1")).toHaveTextContent("C");
+    expect(read.mock.calls).toEqual([[{ artifactId: general.id }]]);
+    expect(practice).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByTestId("guide-retest"));
+    expect(practice).toHaveBeenCalledWith();
+    const menu = screen.getByLabelText(i18n.t("review.cram.selectArtifact"));
+    expect(get.mock.calls).toEqual([[general.id]]);
+    expect(menu).toHaveTextContent(personal.id);
+    expect(screen.getByTestId("review-version")).toHaveTextContent(
+      i18n.t("review.v1.generalVersion"),
+    );
+    fireEvent.change(menu, { target: { value: personal.id } });
+    await screen.findByText("Personal notes");
+    expect(screen.queryByTestId("guide-original-1")).toBeNull();
+    expect(menu).toHaveValue(personal.id);
+    expect(screen.getByTestId("review-version-base")).toHaveTextContent(general.id);
+    expect(get.mock.calls).toEqual([[general.id], [personal.id]]);
+    fireEvent.change(menu, { target: { value: other.id } });
+    expect(await screen.findByTestId("review-version-error")).toHaveTextContent(
+      i18n.t("errors.review_source_stale"),
+    );
+    expect(menu).toHaveValue(personal.id);
+    expect(screen.getByText("Personal notes")).toBeVisible();
+  });
+
+  it.each(["cram","study-guide"])("opens only the shared form for %s, even on repeated clicks", async (id) => {
+    const calls:string[]=[];
+    mockIPC(cmd=>{calls.push(cmd);return [];});
+    const start = vi.spyOn(api, "reviewStart");
+    renderWithProviders(<ReviewPanel scopeKind="course" scopeId="c1" courseId="c1" materials={MATERIALS} />);
+    fireEvent.click(screen.getByTestId("review-subtab-cram"));
+    const button=screen.getByTestId("review-generate-"+id+"-btn");
+    button.focus();
+    fireEvent.click(button);
+    fireEvent.click(button);
+    expect(screen.queryAllByTestId("review-doc-generator-modal")).toHaveLength(1);
+    expect(screen.getByTestId(id === "cram" ? "review-style-cram" : "review-primary-skill-ks.review.study-guide")).toHaveAttribute("aria-pressed", "true");
+    expect(start).not.toHaveBeenCalled();
+    expect(calls).not.toContain("skill_recommend_for_review");
+    expect(calls).not.toContain("task_start_skill");
+    fireEvent.keyDown(window,{key:"Escape"});
+    expect(screen.queryByRole("dialog")).toBeNull();
+    start.mockRestore();
   });
 
   it("reviews FSRS flashcards, exports Anki, renders mastery knowledge graph, exports mindmap, and views cram sheet", async () => {

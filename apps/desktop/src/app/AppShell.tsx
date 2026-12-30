@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowUpCircle,
   BookOpen,
@@ -28,8 +28,10 @@ import {
   Sparkles,
   Sun,
   Timer,
+  UserRound,
   X,
 } from "lucide-react";
+import { StudyStatus } from "@/features/studyCapture/StudyRecorder";
 import { showPomodoroWindow } from "@/features/pomodoro/pomodoroWindow";
 import { NavLink, Outlet, useLocation, useMatch } from "react-router";
 import { useTranslation } from "react-i18next";
@@ -46,8 +48,9 @@ import { ModelQuotaCard } from "@/components/ModelQuotaCard";
 import { QuickAppearancePopover } from "@/components/QuickAppearancePopover";
 import { SpotlightCommandPalette } from "@/components/SpotlightCommandPalette";
 import { TaskDrawer } from "@/components/TaskDrawer";
+import { SidebarAvatar } from "@/features/profile/ProfileAvatar";
+import { AgentReminders } from "@/features/workspaceAgent/AgentPreferences";
 import { OnboardingModal, OPEN_ONBOARDING_EVENT } from "@/features/onboarding/OnboardingModal";
-import { TutorDrawer } from "@/features/tutor/TutorDrawer";
 import { Button } from "@/components/ui/button";
 import { api, isProviderReady } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -62,6 +65,22 @@ import {
 
 const SIDEBAR_COLLAPSED_KEY = "knowstar.sidebarCollapsed";
 const LEARNING_SUBNAV_OPEN_KEY = "knowstar.learningSubnavOpen";
+
+const TutorDrawer = lazy(() =>
+  import("@/features/tutor/TutorDrawer").then(({ TutorDrawer }) => ({ default: TutorDrawer })),
+);
+
+function TutorLoading({ maxWidth }: { maxWidth: number }) {
+  const { t } = useTranslation();
+  const width = useTutorDrawerStore(s => s.panelWidth);
+  return (
+    <aside data-quick-note-rail aria-label={t("tutor.drawerTitle")} aria-busy="true"
+      style={{ width: Math.min(width, maxWidth) }}
+      className="ks-glass-sidebar-right flex shrink-0 items-center justify-center border-l">
+      <Loader2 className="size-5 animate-spin text-muted-foreground" />
+    </aside>
+  );
+}
 
 function loadSidebarCollapsed(): boolean {
   try {
@@ -154,6 +173,11 @@ export function AppShell() {
   const openDrawer = useTaskDrawerStore((s) => s.openDrawer);
   const taskDrawerOpen = useTaskDrawerStore((s) => s.isOpen);
   const tutorDrawerOpen = useTutorDrawerStore((s) => s.isOpen);
+  // After the first open, hiding the drawer must not cancel a running reply.
+  const [tutorStarted, setTutorStarted] = useState(false);
+  useEffect(() => {
+    if (tutorDrawerOpen) setTutorStarted(true);
+  }, [tutorDrawerOpen]);
   const toggleTutor = useTutorDrawerStore((s) => s.toggleTutor);
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(loadSidebarCollapsed);
   const width = useSyncExternalStore(subscribeToResize, viewportWidth);
@@ -340,6 +364,9 @@ export function AppShell() {
     }
     if (p.startsWith("/playground")) {
       return { label: t("nav.spaces.aiAssistant"), subLabel: null, icon: Sparkles };
+    }
+    if (p === "/profile") {
+      return { label: t("profile.center"), subLabel: t("profile.title"), icon: UserRound };
     }
     if (p.startsWith("/settings")) {
       return { label: t("nav.settings"), subLabel: null, icon: Settings };
@@ -618,6 +645,17 @@ export function AppShell() {
               {resolvedTheme === "dark" ? <Sun className="size-[18px] shrink-0" /> : <Moon className="size-[18px] shrink-0" />}
               <span className={collapsed ? "sr-only" : "truncate"}>{t("common.toggleTheme")}</span>
             </button>
+            <NavLink
+              to="/profile"
+              aria-label={t("profile.title")}
+              title={t("profile.title")}
+              onMouseEnter={() => void preloadRouteForPathname("/profile").catch(() => {})}
+              onFocus={() => void preloadRouteForPathname("/profile").catch(() => {})}
+              className={navItem}
+            >
+              <SidebarAvatar />
+              <span className={collapsed ? "sr-only" : "truncate"}>{t("profile.mine")}</span>
+            </NavLink>
           </div>
         </aside>
       </div>
@@ -668,6 +706,7 @@ export function AppShell() {
               </kbd>
             </button>
 
+            <StudyStatus />
             {pomodoroCountdown.isRunning && (
               <button
                 type="button"
@@ -767,7 +806,8 @@ export function AppShell() {
           ) : (
             <div
               className={cn(
-                "mx-auto w-full min-w-0 max-w-6xl px-4 py-6",
+                "mx-auto w-full min-w-0 px-4",
+                location.pathname === "/" ? "py-3" : "max-w-6xl py-6",
                 location.pathname === "/notes" && "h-full",
               )}
             >
@@ -777,7 +817,11 @@ export function AppShell() {
         </main>
       </div>
 
-      <TutorDrawer maxWidth={tutorMaxWidth} />
+      {(tutorDrawerOpen || tutorStarted) && (
+        <Suspense fallback={tutorDrawerOpen && <TutorLoading maxWidth={tutorMaxWidth} />}>
+          <TutorDrawer maxWidth={tutorMaxWidth} />
+        </Suspense>
+      )}
       {!tutorDrawerOpen && isReader && <div data-quick-note-rail className="h-full shrink-0 empty:hidden" />}
 
       {zenPeek && (
@@ -799,6 +843,7 @@ export function AppShell() {
         onOpenChange={setSpotlightOpen}
       />
       <TaskDrawer />
+      <AgentReminders />
       <OnboardingModal
         isOpen={onboardingOpen}
         onClose={() => {

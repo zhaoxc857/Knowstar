@@ -106,11 +106,13 @@ export function LearningSpaceTabs({ activeTab, className }: LearningSpaceTabsPro
       <div
         role="tablist"
         aria-label={t("learningSpace.navAriaLabel")}
-        className="flex flex-wrap items-center gap-x-2 @min-[520px]/learning:gap-x-6"
+        className="flex items-stretch justify-between gap-1 @min-[620px]/learning:justify-start @min-[620px]/learning:gap-x-5"
       >
         {LEARNING_SPACE_TABS.map((tab, index) => {
           const Icon = tab.icon;
           const isActive = resolvedActive === tab.id;
+          const label = t(tab.labelKey);
+          const compact = t(`learningSpace.compactTabs.${tab.id}`);
           return (
             <button
               key={tab.id}
@@ -120,6 +122,8 @@ export function LearningSpaceTabs({ activeTab, className }: LearningSpaceTabsPro
               type="button"
               role="tab"
               aria-selected={isActive}
+              aria-label={label}
+              title={label}
               tabIndex={isActive ? 0 : -1}
               data-testid={`learning-space-tab-${tab.id}`}
               onMouseEnter={() => {
@@ -135,14 +139,19 @@ export function LearningSpaceTabs({ activeTab, className }: LearningSpaceTabsPro
                 }
               }}
               className={cn(
-                "-mb-px inline-flex min-w-0 items-center justify-center gap-2 border-b-2 px-1 py-2.5 text-sm font-medium transition-colors",
+                "-mb-px inline-flex min-w-0 items-center justify-center gap-2 border-b-2 px-1 py-2.5 text-sm font-medium transition-colors [overflow-wrap:anywhere]",
                 isActive
                   ? "border-primary text-primary-text"
                   : "border-transparent text-muted-foreground hover:border-foreground/25 hover:text-foreground",
               )}
             >
-              <Icon className={cn("size-3.5 shrink-0", isActive ? "text-primary-text" : "text-muted-foreground")} />
-              <span>{t(tab.labelKey)}</span>
+              <Icon className={cn("hidden size-3.5 shrink-0 @min-[600px]/learning:block", isActive ? "text-primary-text" : "text-muted-foreground")} />
+              {compact === label ? label : (
+                <>
+                  <span className="hidden @min-[460px]/learning:inline">{label}</span>
+                  <span className="@min-[460px]/learning:hidden">{compact}</span>
+                </>
+              )}
             </button>
           );
         })}

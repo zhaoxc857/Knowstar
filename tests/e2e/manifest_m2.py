@@ -197,7 +197,7 @@ M2_TESTS: List[TestEntry] = [
     TestEntry("T1-M2-13-2", "M2-13", 1, "full", "rust_e2e/tests/m2_export_e2e.rs", "t1_m2_13_2_docx_export_emits_valid_zip_with_word_document_xml", "DOCX export produces valid ZIP with word/document.xml", "m2d"),
     TestEntry("T1-M2-13-3", "M2-13", 1, "full", "rust_e2e/tests/m2_export_e2e.rs", "t1_m2_13_3_docx_export_renders_native_word_omml_math", "DOCX export emits native Word <m:oMath> OMML equations", "m2d"),
     TestEntry("T1-M2-13-4", "M2-13", 1, "full", "rust_e2e/tests/m2_export_e2e.rs", "t1_m2_13_4_docx_export_preserves_preprocessed_github_callouts", "DOCX export preserves preprocessed GitHub callouts", "m2d"),
-    TestEntry("T1-M2-13-5", "M2-13", 1, "full", "rust_e2e/tests/m2_export_e2e.rs", "t1_m2_13_5_docx_export_citation_labels_and_references_table", "DOCX export preserves citation labels and references table", "m2d"),
+    TestEntry("T1-M2-13-5", "M2-13", 1, "full", "rust_e2e/tests/m2_export_e2e.rs", "t1_m2_13_5_docx_export_citation_labels_link_to_their_source", "DOCX page labels link to the matching reference bookmark", "m2d"),
     TestEntry("T2-M2-13-1", "M2-13", 2, "full", "rust_e2e/tests/m2_export_e2e.rs", "t2_m2_13_1_docx_export_cjk_plus_omml_mixed_paragraphs", "DOCX handles mixed CJK prose and OMML math", "m2d"),
     TestEntry("T2-M2-13-2", "M2-13", 2, "full", "rust_e2e/tests/m2_export_e2e.rs", "t2_m2_13_2_docx_export_missing_pandoc_yields_export_tool_missing", "Missing pandoc yields export_tool_missing", "m2d"),
     TestEntry("T2-M2-13-3", "M2-13", 2, "full", "rust_e2e/tests/m2_export_e2e.rs", "t2_m2_13_3_docx_export_empty_content_produces_valid_docx_archive", "Empty Markdown produces valid DOCX archive", "m2d"),

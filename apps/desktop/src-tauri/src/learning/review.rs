@@ -144,7 +144,10 @@ mod fsrs7 {
         let weight_sum = (weight1 + weight2).max(1e-9);
         let retention = (weight1 * r1 + weight2 * r2) / weight_sum;
         let derivative = (weight1 * dr1_dt + weight2 * dr2_dt) / weight_sum;
-        (retention.mul_add(1.0 - 2e-5, 1e-5), derivative * (1.0 - 2e-5))
+        (
+            retention.mul_add(1.0 - 2e-5, 1e-5),
+            derivative * (1.0 - 2e-5),
+        )
     }
 
     fn next_interval_bisection(state: MemoryState, desired_retention: f32) -> f32 {
@@ -218,9 +221,11 @@ mod fsrs7 {
         };
         let delta_t = delta_t.max(0.0);
         let retrievability = forgetting_curve(delta_t, last);
-        let new_s_slow = stability_for_set(last.stability, last.difficulty, retrievability, rating, 7);
+        let new_s_slow =
+            stability_for_set(last.stability, last.difficulty, retrievability, rating, 7);
         let r_fast = fast_component_recall(delta_t, last.stability_fast);
-        let mut new_s_fast = stability_for_set(last.stability_fast, last.difficulty, r_fast, rating, 15);
+        let mut new_s_fast =
+            stability_for_set(last.stability_fast, last.difficulty, r_fast, rating, 15);
         if rating == 1 {
             new_s_fast = new_s_fast.min(new_s_slow * 0.8);
         }
@@ -276,6 +281,9 @@ use fsrs7::{Fsrs as FSRS, MemoryState};
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ReviewCardView {
+    #[serde(default)]
+    pub visual: bool,
+    pub mean_seconds: Option<f64>,
     pub id: String,
     pub course_id: String,
     pub flashcard_id: Option<String>,
@@ -330,6 +338,7 @@ pub struct CreateFlashcardInput {
 #[serde(rename_all = "camelCase")]
 pub struct FlashcardView {
     pub id: String,
+    pub visual: bool,
     pub course_id: String,
     pub kp_id: Option<String>,
     pub kp_title: Option<String>,
@@ -342,6 +351,8 @@ pub struct FlashcardView {
 }
 
 struct RawReviewCard {
+    visual: bool,
+    mean_seconds: Option<f64>,
     id: String,
     course_id: String,
     flashcard_id: Option<String>,
@@ -414,6 +425,8 @@ fn to_review_card_view(raw: RawReviewCard, fsrs: &FSRS, now_ms: i64) -> ReviewCa
         now_ms,
     );
     ReviewCardView {
+        visual: raw.visual,
+        mean_seconds: raw.mean_seconds,
         id: raw.id,
         course_id: raw.course_id,
         flashcard_id: raw.flashcard_id,
@@ -448,6 +461,22 @@ const CARD_SOURCE_MATERIAL_SQL: &str = "CASE
     WHEN src.scope_kind = 'section' THEN (SELECT material_id FROM section WHERE id = src.scope_id)
     ELSE kp_raw.material_id
 END";
+
+// A material route is valid only when the card can be opened in that exact
+// file's review queue. The caller joins task src via fc.source_task_id.
+pub(crate) fn scoped_card_material_match_sql() -> String {
+    format!(
+        "m.course_id = c.id AND m.deleted_at IS NULL
+         AND (fc.id IS NULL OR fc.course_id = c.id)
+         AND m.id = {CARD_SOURCE_MATERIAL_SQL}
+         AND (fc.material_id IS NOT NULL OR (
+             src.deleted_at IS NULL AND (
+                 src.scope_kind IN ('material', 'section')
+                 OR (kp_raw.deleted_at IS NULL AND kp_raw.course_id = c.id)
+             )
+         ))"
+    )
+}
 
 /// Shared by the due queue, card count and Anki export. Explicit source beats a
 /// possibly ambiguous topic. Never infer a document from its title or course.
@@ -499,22 +528,21 @@ pub(crate) fn apply_card_scope(
     };
     bind.push(SqlValue::Text(mid.trim().to_string()));
     let idx = bind.len();
+    let source_matches = scoped_card_material_match_sql();
     clauses.push(format!(
         "EXISTS (
             SELECT 1 FROM material m
             LEFT JOIN task src ON src.id = fc.source_task_id
-            WHERE m.id = ?{idx} AND m.course_id = c.id AND m.deleted_at IS NULL
-              AND (fc.id IS NULL OR fc.course_id = c.id)
-              AND m.id = {CARD_SOURCE_MATERIAL_SQL}
-              AND (fc.material_id IS NOT NULL OR (
-                  src.deleted_at IS NULL AND (
-                      src.scope_kind IN ('material', 'section')
-                      OR (kp_raw.deleted_at IS NULL AND kp_raw.course_id = c.id)
-                  )
-              ))
+            WHERE m.id = ?{idx} AND {source_matches}
         )"
     ));
 }
+
+const REVIEW_METADATA: &str = "EXISTS(SELECT 1 FROM figure_card v WHERE v.flashcard_id = fc.id),
+    (SELECT avg(elapsed_seconds) FROM (
+        SELECT elapsed_seconds FROM review_log
+        WHERE card_id = rc.id AND elapsed_seconds IS NOT NULL ORDER BY reviewed_at DESC LIMIT 10
+    ))";
 
 pub fn review_due_cards(
     conn: &Connection,
@@ -538,7 +566,7 @@ pub(crate) fn review_due_cards_scoped(
     if limit == Some(0) {
         return Ok(Vec::new());
     }
-    let cap = limit.unwrap_or(50).clamp(1, 200) as i64;
+    let cap = limit.unwrap_or(50).clamp(1, 1000) as i64;
     let show_all = include_upcoming.unwrap_or(false);
 
     let mut clauses = vec![
@@ -562,7 +590,7 @@ pub(crate) fn review_due_cards_scoped(
         "SELECT rc.id, rc.course_id, rc.flashcard_id, kp.id, kp.title,
                 rc.front, rc.back, fc.tags_json, rc.state, rc.reps, rc.lapses,
                 rc.stability, rc.difficulty, rc.due_at, rc.last_review_at,
-                rc.created_at, rc.updated_at
+                rc.created_at, rc.updated_at, {REVIEW_METADATA}
          FROM review_card rc
          JOIN course c ON c.id = rc.course_id
          LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
@@ -596,6 +624,8 @@ pub(crate) fn review_due_cards_scoped(
             last_review_at: r.get(14)?,
             created_at: r.get(15)?,
             updated_at: r.get(16)?,
+            visual: r.get(17)?,
+            mean_seconds: r.get(18)?,
         })
     })?;
 
@@ -614,10 +644,11 @@ fn load_review_card_raw(conn: &Connection, card_id: &str) -> AppResult<RawReview
 
     let row: Option<RawReviewCard> = conn
         .query_row(
-            &format!("SELECT rc.id, rc.course_id, rc.flashcard_id, kp.id, kp.title,
+            &format!(
+                "SELECT rc.id, rc.course_id, rc.flashcard_id, kp.id, kp.title,
                     rc.front, rc.back, fc.tags_json, rc.state, rc.reps, rc.lapses,
                     rc.stability, rc.difficulty, rc.due_at, rc.last_review_at,
-                    rc.created_at, rc.updated_at
+                    rc.created_at, rc.updated_at, {REVIEW_METADATA}
              FROM review_card rc
              JOIN course c ON c.id = rc.course_id
              LEFT JOIN flashcard fc ON fc.id = rc.flashcard_id
@@ -629,7 +660,8 @@ fn load_review_card_raw(conn: &Connection, card_id: &str) -> AppResult<RawReview
                AND c.deleted_at IS NULL AND c.is_implicit <> 2
                AND (rc.flashcard_id IS NULL OR fc.deleted_at IS NULL)
                AND {ACTIVE_CARD_MATERIAL_SQL}
-               AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)"),
+               AND (kp_raw.id IS NULL OR kp_raw.material_id IS NULL OR km.deleted_at IS NULL)"
+            ),
             [trimmed],
             |r| {
                 Ok(RawReviewCard {
@@ -650,6 +682,8 @@ fn load_review_card_raw(conn: &Connection, card_id: &str) -> AppResult<RawReview
                     last_review_at: r.get(14)?,
                     created_at: r.get(15)?,
                     updated_at: r.get(16)?,
+                    visual: r.get(17)?,
+                    mean_seconds: r.get(18)?,
                 })
             },
         )
@@ -663,13 +697,28 @@ pub fn review_submit_rating(
     card_id: &str,
     rating: i32,
 ) -> AppResult<ReviewSubmitResult> {
+    rate_card(conn, card_id, rating, None, None)
+}
+
+pub(crate) fn rate_card(
+    conn: &mut Connection,
+    card_id: &str,
+    rating: i32,
+    elapsed_seconds: Option<u32>,
+    visual_attempt_id: Option<&str>,
+) -> AppResult<ReviewSubmitResult> {
     if !(1..=4).contains(&rating) {
         return Err(AppError::invalid_input(format!(
             "FSRS rating must be between 1 and 4, got {rating}"
         )));
     }
 
-    let card = load_review_card_raw(conn, card_id)?;
+    let tx = conn.transaction()?;
+    let card = load_review_card_raw(&tx, card_id)?;
+    if card.visual || visual_attempt_id.is_some() {
+        super::visual::validate_rating(&tx, &card.id, visual_attempt_id)?;
+    }
+    let elapsed_seconds = elapsed_seconds.filter(|v| (1..=7200).contains(v));
     let now = now_millis();
     let elapsed_days = compute_elapsed_days(card.last_review_at, now);
 
@@ -723,7 +772,6 @@ pub fn review_submit_rating(
     let next_difficulty = chosen.memory.difficulty as f64;
     let log_id = Uuid::now_v7().to_string();
 
-    let tx = conn.transaction()?;
     tx.execute(
         "UPDATE review_card
          SET state = ?1,
@@ -750,8 +798,8 @@ pub fn review_submit_rating(
     tx.execute(
         "INSERT INTO review_log (
             id, card_id, rating, elapsed_days, scheduled_days,
-            state_before, state_after, reviewed_at, created_at, updated_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8)",
+            state_before, state_after, reviewed_at, created_at, updated_at, elapsed_seconds
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?8, ?8, ?9)",
         params![
             &log_id,
             &card.id,
@@ -761,8 +809,10 @@ pub fn review_submit_rating(
             &state_before,
             &state_after,
             now,
+            elapsed_seconds,
         ],
     )?;
+    crate::learning_activity::events::rating(&tx, &log_id);
     tx.commit()?;
 
     let updated_raw = load_review_card_raw(conn, &card.id)?;
@@ -804,7 +854,8 @@ pub(crate) fn flashcards_list_scoped(
 
     let sql = format!(
         "SELECT fc.id, fc.course_id, kp.id, kp.title, fc.front, fc.back,
-                fc.tags_json, fc.source_task_id, fc.created_at, fc.updated_at
+                fc.tags_json, fc.source_task_id, fc.created_at, fc.updated_at,
+                EXISTS (SELECT 1 FROM figure_card vc WHERE vc.flashcard_id = fc.id)
          FROM flashcard fc
          JOIN course c ON c.id = fc.course_id
          LEFT JOIN knowledge_point kp ON kp.id = fc.kp_id AND kp.deleted_at IS NULL
@@ -830,6 +881,7 @@ pub(crate) fn flashcards_list_scoped(
             source_task_id: r.get(7)?,
             created_at: r.get(8)?,
             updated_at: r.get(9)?,
+            visual: r.get(10)?,
         })
     })?;
 
@@ -883,12 +935,10 @@ fn resolve_course_id_for_flashcard(
             .optional()?;
         return match row {
             None => Err(AppError::material_not_found(mid)),
-            Some((cid, _)) if course_id.is_some_and(|requested| requested != cid) => {
-                Err(AppError::invalid_input("Material does not belong to the selected course"))
-            }
-            Some((cid, is_implicit))
-                if is_implicit == 2 || cid == RESEARCH_LIBRARY_COURSE_ID =>
-            {
+            Some((cid, _)) if course_id.is_some_and(|requested| requested != cid) => Err(
+                AppError::invalid_input("Material does not belong to the selected course"),
+            ),
+            Some((cid, is_implicit)) if is_implicit == 2 || cid == RESEARCH_LIBRARY_COURSE_ID => {
                 Err(AppError::invalid_input(
                     "Select a study course to create flashcards from this file",
                 ))
@@ -966,9 +1016,7 @@ fn resolve_course_id_for_flashcard(
             None => Err(AppError::invalid_input(format!(
                 "Knowledge point not found: {kid}"
             ))),
-            Some((cid, is_implicit))
-                if cid == RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 =>
-            {
+            Some((cid, is_implicit)) if cid == RESEARCH_LIBRARY_COURSE_ID || is_implicit == 2 => {
                 Err(AppError::invalid_input(
                     "Select a study course to create flashcards",
                 ))
@@ -986,6 +1034,26 @@ pub fn create_flashcard(
     conn: &mut Connection,
     input: CreateFlashcardInput,
 ) -> AppResult<FlashcardView> {
+    create_flashcard_at(conn, input, None)
+}
+
+pub(crate) fn create_flashcard_at(
+    conn: &mut Connection,
+    input: CreateFlashcardInput,
+    source: Option<super::visual::CardPageSource>,
+) -> AppResult<FlashcardView> {
+    let tx = conn.transaction()?;
+    let (card, _) = create_flashcard_in_tx(&tx, input, source, now_millis())?;
+    tx.commit()?;
+    Ok(card)
+}
+
+pub(crate) fn create_flashcard_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    input: CreateFlashcardInput,
+    source: Option<super::visual::CardPageSource>,
+    now: i64,
+) -> AppResult<(FlashcardView, String)> {
     let front = input.front.trim().to_string();
     let back = input.back.trim().to_string();
     if front.is_empty() {
@@ -997,18 +1065,22 @@ pub fn create_flashcard(
 
     let material_id = input.material_id.as_deref().map(str::trim);
     let course_id = resolve_course_id_for_flashcard(
-        conn,
+        tx,
         input.course_id.as_deref(),
         material_id,
         input.plan_id.as_deref(),
         input.kp_id.as_deref(),
     )?;
 
-    let (kp_id, kp_title): (Option<String>, Option<String>) =
-        if let Some(kid) = input.kp_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-            let title: Option<String> = conn
-                .query_row(
-                    "SELECT kp.title
+    let (kp_id, kp_title): (Option<String>, Option<String>) = if let Some(kid) = input
+        .kp_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let title: Option<String> = tx
+            .query_row(
+                "SELECT kp.title
                      FROM knowledge_point kp
                      JOIN course c ON c.id = kp.course_id
                      LEFT JOIN material m ON m.id = kp.material_id
@@ -1018,17 +1090,16 @@ pub fn create_flashcard(
                        AND kp.deleted_at IS NULL
                        AND c.deleted_at IS NULL AND c.is_implicit <> 2
                        AND (kp.material_id IS NULL OR m.deleted_at IS NULL)",
-                    params![kid, &course_id, material_id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let kp_title = title.ok_or_else(|| {
-                AppError::invalid_input(format!("Knowledge point not found: {kid}"))
-            })?;
-            (Some(kid.to_string()), Some(kp_title))
-        } else {
-            (None, None)
-        };
+                params![kid, &course_id, material_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let kp_title = title
+            .ok_or_else(|| AppError::invalid_input(format!("Knowledge point not found: {kid}")))?;
+        (Some(kid.to_string()), Some(kp_title))
+    } else {
+        (None, None)
+    };
 
     let mut tags: Vec<String> = input
         .tags
@@ -1040,27 +1111,9 @@ pub fn create_flashcard(
     if tags.is_empty() {
         tags.push("manual".to_string());
     }
-    let tags_json = serde_json::to_string(&tags)?;
-
-    let fc_id = Uuid::now_v7().to_string();
-    let rc_id = Uuid::now_v7().to_string();
-    let now = now_millis();
-
-    let tx = conn.transaction()?;
-    tx.execute(
-        "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, source_task_id, created_at, updated_at, material_id)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7, ?8)",
-        params![&fc_id, &course_id, &kp_id, &front, &back, &tags_json, now, material_id],
-    )?;
-    tx.execute(
-        "INSERT INTO review_card (id, course_id, flashcard_id, kp_id, front, back, state, reps, lapses, stability, difficulty, due_at, created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'new', 0, 0, 0.0, 0.0, ?7, ?7, ?7)",
-        params![&rc_id, &course_id, &fc_id, &kp_id, &front, &back, now],
-    )?;
-    tx.commit()?;
-
-    Ok(FlashcardView {
-        id: fc_id,
+    let card = FlashcardView {
+        id: Uuid::now_v7().to_string(),
+        visual: false,
         course_id,
         kp_id,
         kp_title,
@@ -1070,7 +1123,41 @@ pub fn create_flashcard(
         source_task_id: None,
         created_at: now,
         updated_at: now,
-    })
+    };
+    let review_id = insert_card_pair(tx, &card, material_id)?;
+    if let Some(source) = source {
+        super::visual::link_page(tx, &card.id, material_id.unwrap_or_default(), &source)?;
+    }
+    Ok((card, review_id))
+}
+
+pub(super) fn insert_card_pair(
+    tx: &rusqlite::Transaction<'_>,
+    card: &FlashcardView,
+    material_id: Option<&str>,
+) -> AppResult<String> {
+    let rc_id = Uuid::now_v7().to_string();
+    let tags_json = serde_json::to_string(&card.tags)?;
+    let FlashcardView {
+        id: fc_id,
+        course_id,
+        kp_id,
+        front,
+        back,
+        created_at: now,
+        ..
+    } = card;
+    tx.execute(
+        "INSERT INTO flashcard (id, course_id, kp_id, front, back, tags_json, source_task_id, created_at, updated_at, material_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, NULL, ?7, ?7, ?8)",
+        params![fc_id, course_id, kp_id, front, back, &tags_json, now, material_id],
+    )?;
+    tx.execute(
+        "INSERT INTO review_card (id, course_id, flashcard_id, kp_id, front, back, state, reps, lapses, stability, difficulty, due_at, created_at, updated_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, 'new', 0, 0, 0.0, 0.0, ?7, ?7, ?7)",
+        params![&rc_id, course_id, fc_id, kp_id, front, back, now],
+    )?;
+    Ok(rc_id)
 }
 
 #[cfg(test)]
@@ -1110,19 +1197,40 @@ mod tests {
                  SELECT id, course_id, id, front, back, created_at, created_at, updated_at FROM flashcard;",
         ).unwrap();
         let cards = flashcards_list_scoped(&conn, None, None, Some("a")).unwrap();
-        assert_eq!(cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["section", "gen", "a"]);
-        let due = review_due_cards_scoped(&conn, Some("c"), None, Some("a"), Some(2), None).unwrap();
-        assert_eq!(due.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["a", "gen"]);
+        assert_eq!(
+            cards.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["section", "gen", "a"]
+        );
+        let due =
+            review_due_cards_scoped(&conn, Some("c"), None, Some("a"), Some(2), None).unwrap();
+        assert_eq!(
+            due.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(),
+            ["a", "gen"]
+        );
         for id in ["", "missing"] {
-            assert!(flashcards_list_scoped(&conn, Some("c"), None, Some(id)).unwrap().is_empty());
+            assert!(
+                flashcards_list_scoped(&conn, Some("c"), None, Some(id))
+                    .unwrap()
+                    .is_empty()
+            );
         }
-        conn.execute("UPDATE task SET deleted_at = 10 WHERE id = 'ta'", []).unwrap();
-        conn.execute("UPDATE knowledge_point SET deleted_at = 10 WHERE id = 'ka'", []).unwrap();
+        conn.execute("UPDATE task SET deleted_at = 10 WHERE id = 'ta'", [])
+            .unwrap();
+        conn.execute(
+            "UPDATE knowledge_point SET deleted_at = 10 WHERE id = 'ka'",
+            [],
+        )
+        .unwrap();
         let due = review_due_cards_scoped(&conn, None, None, Some("a"), None, Some(true)).unwrap();
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].id, "section");
-        conn.execute("UPDATE material SET deleted_at = 10 WHERE id = 'a'", []).unwrap();
-        assert!(flashcards_list_scoped(&conn, None, None, Some("a")).unwrap().is_empty());
+        conn.execute("UPDATE material SET deleted_at = 10 WHERE id = 'a'", [])
+            .unwrap();
+        assert!(
+            flashcards_list_scoped(&conn, None, None, Some("a"))
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1151,8 +1259,14 @@ mod tests {
             tags: None,
         };
         for invalid in [
-            CreateFlashcardInput { course_id: Some(target.id.clone()), ..input.clone() },
-            CreateFlashcardInput { kp_id: Some("other_kp".into()), ..input.clone() },
+            CreateFlashcardInput {
+                course_id: Some(target.id.clone()),
+                ..input.clone()
+            },
+            CreateFlashcardInput {
+                kp_id: Some("other_kp".into()),
+                ..input.clone()
+            },
         ] {
             assert!(create_flashcard(&mut conn, invalid).is_err());
         }
@@ -1162,10 +1276,21 @@ mod tests {
         assert_eq!(due.len(), 1);
         assert_eq!(due[0].flashcard_id.as_ref(), Some(&card.id));
         material_delete(&mut conn, "a").unwrap();
-        assert!(create_flashcard(&mut conn, CreateFlashcardInput {
-            course_id: Some(target.id.clone()), ..input
-        }).is_err());
-        assert!(flashcards_list(&conn, Some(&target.id), None).unwrap().is_empty());
+        assert!(
+            create_flashcard(
+                &mut conn,
+                CreateFlashcardInput {
+                    course_id: Some(target.id.clone()),
+                    ..input
+                }
+            )
+            .is_err()
+        );
+        assert!(
+            flashcards_list(&conn, Some(&target.id), None)
+                .unwrap()
+                .is_empty()
+        );
         assert!(review_submit_rating(&mut conn, &due[0].id, 3).is_err());
     }
 
@@ -1249,7 +1374,8 @@ mod tests {
     }
 
     #[test]
-    fn plan_scoped_review_and_flashcards_exclude_null_kp_on_rc_and_soft_deleted_kp_in_excluded_mat() {
+    fn plan_scoped_review_and_flashcards_exclude_null_kp_on_rc_and_soft_deleted_kp_in_excluded_mat()
+    {
         let dir = tempdir().unwrap();
         let mut conn = open_db(&dir.path().join("review_plan_excl.db")).unwrap();
         let course = course_create(&conn, "Review Plan Excl Course", None).unwrap();

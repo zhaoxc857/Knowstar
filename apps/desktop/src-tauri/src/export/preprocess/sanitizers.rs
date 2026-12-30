@@ -34,27 +34,18 @@ fn push_normalized_citation(out: &mut String, body: &str) -> bool {
     if body.contains(']') || body.contains('\n') || body.contains('\r') {
         return false;
     }
-    if let Some((raw_id, raw_label)) = body.split_once('|') {
-        let id = raw_id.trim();
-        if id.is_empty() {
-            return false;
-        }
-        out.push_str("[[cite:");
-        out.push_str(id);
-        out.push('|');
-        out.push_str(raw_label.trim());
-        out.push_str("]]");
-        true
-    } else {
-        let id = body.trim();
-        if id.is_empty() {
-            return false;
-        }
-        out.push_str("[[cite:");
-        out.push_str(id);
-        out.push_str("]]");
-        true
+    let (id, label) = super::citation_parts(body);
+    if id.is_empty() {
+        return false;
     }
+    out.push_str("[[cite:");
+    out.push_str(id);
+    if let Some(label) = label {
+        out.push('|');
+        out.push_str(label);
+    }
+    out.push_str("]]");
+    true
 }
 
 pub(super) fn rescue_standalone_math_citations(segment: &str) -> String {

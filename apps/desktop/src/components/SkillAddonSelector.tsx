@@ -1,7 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Check, Loader2, MessageSquare, Plus, Puzzle, Search, Star, X } from "lucide-react";
+import { Check, Loader2, Plus, Puzzle, Search, Star, X } from "lucide-react";
 import { Link } from "react-router";
+import { localizedSkillText } from "@/features/skills/useSkillCatalog";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
@@ -33,14 +34,6 @@ export function formatSkillStars(stars: number): string {
   if (stars >= 1_000_000) return `${(stars / 1_000_000).toFixed(1)}M`;
   if (stars >= 1_000) return `${(stars / 1_000).toFixed(1)}k`;
   return String(Math.round(stars));
-}
-
-function localizedSkillText(map: Record<string, string>, lang: string, fallback: string): string {
-  return map[lang] ?? map["en-US"] ?? map["zh-CN"] ?? Object.values(map)[0] ?? fallback;
-}
-
-function isTutorSocraticHint(skill: SkillView, stage: AddonStage): boolean {
-  return stage !== "tutor" && skill.attribution?.category === "tutor-socratic";
 }
 
 export function SkillAddonSelector({
@@ -131,31 +124,14 @@ export function SkillAddonSelector({
   const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
   const atMax = selectedIds.length >= MAX_ADDON_SKILLS;
 
-  const { visibleEnabled, tuckedInteractiveEnabled, disabledCandidates } = useMemo(() => {
-    const visible: SkillView[] = [];
-    const tucked: SkillView[] = [];
-    const disabled: SkillView[] = [];
-    for (const s of candidates) {
-      if (!s.enabled) {
-        disabled.push(s);
-      } else if (isTutorSocraticHint(s, stage) && !selectedSet.has(s.id)) {
-        tucked.push(s);
-      } else {
-        visible.push(s);
-      }
-    }
-    return {
-      visibleEnabled: visible,
-      tuckedInteractiveEnabled: tucked,
-      disabledCandidates: disabled,
-    };
-  }, [candidates, selectedSet, stage]);
+  const visibleEnabled = candidates.filter((skill) => skill.enabled);
+  const disabledCandidates = candidates.filter((skill) => !skill.enabled);
 
   if (candidates.length === 0) {
     return null;
   }
 
-  const popoverCount = disabledCandidates.length + tuckedInteractiveEnabled.length;
+  const popoverCount = disabledCandidates.length;
 
   const normalizedAddonQuery = addonSearch.trim().toLowerCase();
   const matchesAddonSearch = (skill: SkillView) => {
@@ -169,7 +145,6 @@ export function SkillAddonSelector({
       (skill.attribution?.category ?? "").toLowerCase().includes(normalizedAddonQuery)
     );
   };
-  const filteredTucked = tuckedInteractiveEnabled.filter(matchesAddonSearch);
   const filteredDisabled = disabledCandidates.filter(matchesAddonSearch);
 
   const toggleSkill = (id: string) => {
@@ -216,7 +191,6 @@ export function SkillAddonSelector({
         const isSelected = selectedSet.has(skill.id);
         const disabled = !isSelected && atMax;
         const label = localizedSkillText(skill.name, i18n.language, skill.id);
-        const tutorHint = isTutorSocraticHint(skill, stage);
         const stars = skill.source === "community" ? skill.attribution?.stars : undefined;
         return (
           <button
@@ -245,14 +219,6 @@ export function SkillAddonSelector({
               <span className="inline-flex items-center gap-0.5 text-[10px] text-amber-700 dark:text-amber-300">
                 <Star className="size-2.5 fill-current" />
                 {formatSkillStars(stars)}
-              </span>
-            )}
-            {tutorHint && (
-              <span
-                data-testid={`skill-addon-tutor-hint-${skill.id}`}
-                className="rounded-full bg-indigo-500/15 px-1.5 py-0 text-[10px] text-indigo-700 dark:text-indigo-300"
-              >
-                {t("skills.addons.bestForTutor")}
               </span>
             )}
           </button>
@@ -341,66 +307,11 @@ export function SkillAddonSelector({
               )}
 
               <div className="max-h-64 space-y-3 overflow-y-auto pr-0.5">
-                {filteredTucked.length === 0 && filteredDisabled.length === 0 && (
+                {filteredDisabled.length === 0 && (
                   <p className="py-3 text-center text-[11px] text-muted-foreground">
                     {t("skills.addons.noMatches")}
                   </p>
                 )}
-                {filteredTucked.length > 0 && (
-                  <div className="space-y-1.5">
-                    <div className="flex items-center gap-1 text-[10px] font-semibold uppercase tracking-wide text-indigo-700 dark:text-indigo-300">
-                      <MessageSquare className="size-3" />
-                      <span>{t("skills.addons.interactiveSection")}</span>
-                    </div>
-                    {filteredTucked.map((skill) => {
-                      const title = localizedSkillText(skill.name, i18n.language, skill.id);
-                      const desc = localizedSkillText(skill.description, i18n.language, "");
-                      return (
-                        <div
-                          key={skill.id}
-                          className="flex items-start justify-between gap-2 rounded-lg border border-border bg-muted/25 p-2"
-                        >
-                          <div className="min-w-0 space-y-0.5">
-                            <div className="flex flex-wrap items-center gap-1">
-                              <span className="truncate text-xs font-medium text-foreground">
-                                {title}
-                              </span>
-                              <Badge
-                                data-testid={`skill-addon-tutor-hint-${skill.id}`}
-                                className="border-indigo-500/40 bg-indigo-500/10 px-1.5 py-0 text-[10px] text-indigo-700 dark:text-indigo-300"
-                              >
-                                {t("skills.addons.bestForTutor")}
-                              </Badge>
-                            </div>
-                            {skill.attribution && (
-                              <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
-                                <span className="text-amber-700 dark:text-amber-300">
-                                  ★ {formatSkillStars(skill.attribution.stars)}
-                                </span>
-                                <span className="font-mono">{skill.attribution.license}</span>
-                              </div>
-                            )}
-                            {desc && (
-                              <p className="line-clamp-2 text-[11px] text-muted-foreground">
-                                {desc}
-                              </p>
-                            )}
-                          </div>
-                          <button
-                            type="button"
-                            disabled={atMax}
-                            data-testid={`skill-addon-select-${skill.id}`}
-                            onClick={() => toggleSkill(skill.id)}
-                            className="shrink-0 rounded-md border border-primary/40 bg-primary/10 px-2 py-1 text-[11px] font-medium text-primary transition-colors hover:bg-primary/20 disabled:cursor-not-allowed disabled:opacity-45"
-                          >
-                            {t("skills.addons.selectAction")}
-                          </button>
-                        </div>
-                      );
-                    })}
-                  </div>
-                )}
-
                 {filteredDisabled.length > 0 && (
                   <div className="space-y-1.5">
                     <div className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
@@ -410,7 +321,6 @@ export function SkillAddonSelector({
                       const title = localizedSkillText(skill.name, i18n.language, skill.id);
                       const desc = localizedSkillText(skill.description, i18n.language, "");
                       const isEnabling = enablingId === skill.id;
-                      const tutorHint = isTutorSocraticHint(skill, stage);
                       return (
                         <div
                           key={skill.id}
@@ -421,14 +331,6 @@ export function SkillAddonSelector({
                               <span className="truncate text-xs font-medium text-foreground">
                                 {title}
                               </span>
-                              {tutorHint && (
-                                <Badge
-                                  data-testid={`skill-addon-tutor-hint-${skill.id}`}
-                                  className="border-indigo-500/40 bg-indigo-500/10 px-1.5 py-0 text-[10px] text-indigo-700 dark:text-indigo-300"
-                                >
-                                  {t("skills.addons.bestForTutor")}
-                                </Badge>
-                              )}
                             </div>
                             <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-muted-foreground">
                               {skill.source === "community" && skill.attribution ? (

@@ -1,9 +1,9 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowLeft, BookOpen, BookOpenCheck, Ellipsis, ExternalLink, FileText, Search, Sparkles, Trash2 } from "lucide-react";
+import { AlertTriangle, BookOpen, BookOpenCheck, Ellipsis, ExternalLink, FileText, Search, Sparkles, Trash2 } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { EmptyState } from "@/components/common";
+import { EmptyState, PageBackLink, PageHeader, PageUnavailable } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import {
   buildPracticeTabSearchParams,
@@ -108,80 +108,60 @@ export function CourseDetailPage() {
     return <div className="py-12 text-center text-sm text-muted-foreground">{t("common.loading")}</div>;
   }
 
-  if (coursesQuery.error || materialsQuery.error) {
+  const loadError = coursesQuery.error ?? materialsQuery.error;
+  if (loadError || !course) {
     return (
-      <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
-        {errorText(coursesQuery.error ?? materialsQuery.error)}
-      </div>
-    );
-  }
-
-  if (!course) {
-    return (
-      <div className="space-y-4">
-        <Link to="/courses" className={buttonVariants({ variant: "ghost", size: "sm" })}>
-          <ArrowLeft className="size-4" />
-          {t("courses.backToCourses")}
-        </Link>
-        <EmptyState icon={BookOpen} title={t("courses.notFound")} description="" />
-      </div>
+      <PageUnavailable
+        back={<PageBackLink to="/courses" label={t("courses.backToCourses")} />}
+        missingTitle={t("courses.notFound")}
+        error={loadError ? errorText(loadError) : undefined}
+        retrying={coursesQuery.isFetching || materialsQuery.isFetching}
+        onRetry={() => {
+          if (coursesQuery.error) void coursesQuery.refetch();
+          if (materialsQuery.error) void materialsQuery.refetch();
+        }}
+      />
     );
   }
 
   return (
     <div className="@container/course min-w-0 space-y-4">
-      <header className="flex flex-wrap items-center justify-between gap-3 py-1">
-        <div className="flex min-w-0 flex-1 items-center gap-2">
-          <Link
-            to="/courses"
-            aria-label={t("courses.backToCourses")}
-            title={t("courses.backToCourses")}
-            className={buttonVariants({ variant: "outline", size: "icon", className: "shrink-0" })}
-          >
-            <ArrowLeft />
-          </Link>
-          <div className="min-w-0">
-            <h1 className="line-clamp-2 text-xl font-semibold tracking-tight [overflow-wrap:anywhere]" title={course.title}>
-              {course.title}
-            </h1>
-            {activeTab === "materials" && course.description && (
-              <p className="mt-1 line-clamp-2 text-sm text-muted-foreground [overflow-wrap:anywhere]" title={course.description}>
-                {course.description}
-              </p>
-            )}
+      <PageHeader
+        leading={<PageBackLink to="/courses" label={t("courses.backToCourses")} />}
+        title={course.title}
+        description={activeTab === "materials" ? course.description ?? undefined : undefined}
+        actions={
+          <div className="flex shrink-0 items-center gap-2">
+            <Button
+              type="button"
+              size="sm"
+              data-testid="course-generate-review-doc-btn"
+              title={t("review.studyGuide.ctaButton")}
+              aria-label={t("review.studyGuide.ctaButton")}
+              disabled={unavailable || readyMaterials.length === 0}
+              onClick={() => setReviewModalOpen(true)}
+            >
+              <BookOpenCheck />
+              <span className="hidden @min-[720px]/course:inline">{t("review.studyGuide.ctaButton")}</span>
+            </Button>
+            <Button
+              type="button"
+              variant="outline"
+              size="sm"
+              data-testid="course-ask-tutor-btn"
+              title={t("tutor.askAction")}
+              aria-label={t("tutor.askAction")}
+              disabled={unavailable}
+              onClick={() => openTutor(selected
+                ? { scopeType: "material", scopeId: selected.id, materialId: selected.id, label: selected.title }
+                : { scopeType: "course", scopeId: course.id, label: course.title })}
+            >
+              <Sparkles className="text-primary" />
+              <span className="hidden @min-[720px]/course:inline">{t("tutor.askAction")}</span>
+            </Button>
           </div>
-        </div>
-        <div className="flex shrink-0 items-center gap-2">
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="course-generate-review-doc-btn"
-            title={t("review.studyGuide.ctaButton")}
-            aria-label={t("review.studyGuide.ctaButton")}
-            disabled={unavailable || readyMaterials.length === 0}
-            onClick={() => setReviewModalOpen(true)}
-          >
-            <BookOpenCheck className="text-primary" />
-            <span className="hidden @min-[720px]/course:inline">{t("review.studyGuide.ctaButton")}</span>
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="course-ask-tutor-btn"
-            title={t("tutor.askAction")}
-            aria-label={t("tutor.askAction")}
-            disabled={unavailable}
-            onClick={() => openTutor(selected
-              ? { scopeType: "material", scopeId: selected.id, materialId: selected.id, label: selected.title }
-              : { scopeType: "course", scopeId: course.id, label: course.title })}
-          >
-            <Sparkles className="text-primary" />
-            <span className="hidden @min-[720px]/course:inline">{t("tutor.askAction")}</span>
-          </Button>
-        </div>
-      </header>
+        }
+      />
 
       <LearningWorkspaceTabs
         tabs={COURSE_TABS}
@@ -219,7 +199,16 @@ export function CourseDetailPage() {
 
       {activeTab === "materials" && (
         <>
-          <MaterialImportPanel key={course.id} courseId={course.id} compact prominentActions />
+          <MaterialImportPanel
+            key={course.id}
+            courseId={course.id}
+            compact
+            prominentActions
+            onGenerateReviewDoc={(batch) => {
+              selectScope("materials", batch.length === 1 ? batch[0].id : "");
+              setReviewModalOpen(true);
+            }}
+          />
 
           {actionError && (
             <div

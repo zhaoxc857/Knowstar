@@ -1,15 +1,130 @@
-import { useQuery } from "@tanstack/react-query";
+import { DocExcerpt } from "@/components/DocExcerpt";
+import { useState } from "react";
+import { useQueries, useQuery } from "@tanstack/react-query";
 import { ChartNoAxesColumn, Play, SlidersHorizontal } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardTitle } from "@/components/ui/card";
 import {
   api,
+  type KnowledgeGraphNode,
   type KnowledgePointView,
   type Material,
   type QuestionDifficulty,
   type QuestionView,
 } from "@/lib/ipc";
+import type { ReviewStagesReq, StageView } from "@/lib/reviewIpc";
+
+function answerText(json: string) {
+  try {
+    const { text, selected } = JSON.parse(json);
+    const value = text ?? selected;
+    if (typeof value === "string") return value;
+    if (Array.isArray(value) && value.every((entry) => typeof entry === "string")) {
+      return value.join(", ");
+    }
+  } catch {
+    // Old records can contain plain text instead of an answer object.
+  }
+  return json;
+}
+
+function EvidenceDetails({ scope, stage }: { scope: ReviewStagesReq; stage: StageView }) {
+  const { t, i18n } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const details = useQuery({
+    queryKey: ["reviewStages", scope, "evidence", stage.kpId, stage.evidenceIds],
+    enabled: open,
+    gcTime: 0,
+    retry: false,
+    queryFn: async () => {
+      const attempts = await api.attemptsList({ courseId: scope.courseId });
+      return Promise.all(stage.evidenceIds.map(async (id) => {
+        const answer = attempts.find((attempt) => attempt.id === id);
+        if (!answer) return null;
+        const question = await api.questionGet(answer.questionId);
+        if (question.id !== answer.questionId || question.courseId !== scope.courseId
+          || (scope.materialId && question.materialId !== scope.materialId)
+          || (question.kpId !== stage.kpId && !question.kpIds.includes(stage.kpId))) return null;
+        return { answer, stem: question.stem };
+      }));
+    },
+  });
+  return (
+    <div>
+      <Button size="sm" type="button" variant="outline" aria-expanded={open} onClick={() => setOpen(!open)}>
+        {t("practice.review.evidence")}
+      </Button>
+      {open && !details.isFetching && (
+        details.isError || details.data?.some((item) => !item)
+          ? <p role="status">{t("practice.review.evidenceUnavailable")}</p>
+          : details.data?.map((item) => item && (
+            <div key={item.answer.id} className="mt-2 space-y-1 border-l-2 pl-3 [overflow-wrap:anywhere]">
+              <p className="whitespace-pre-wrap font-medium"><DocExcerpt text={item.stem} /></p>
+              <p className="whitespace-pre-wrap"><DocExcerpt text={answerText(item.answer.answerJson)} /></p>
+              <p className="text-muted-foreground">
+                {new Date(item.answer.createdAt).toLocaleString(i18n.language)}
+                {" · "}{item.answer.score}/{item.answer.maxScore}
+              </p>
+            </div>
+          ))
+      )}
+    </div>
+  );
+}
+
+interface StageEvidenceProps {
+  nodes: KnowledgeGraphNode[];
+  target: KnowledgeGraphNode;
+  courseId?: string | null;
+  planId?: string | null;
+  materialId?: string | null;
+}
+
+export function StageEvidence({ nodes, target, courseId, planId, materialId }: StageEvidenceProps) {
+  const { t, i18n } = useTranslation();
+  const groups = new Map<string, ReviewStagesReq>();
+  for (const node of nodes) {
+    const id = node.courseId || courseId;
+    if (!id) continue;
+    const group = groups.get(id) ?? {
+      courseId: id, kpIds: [], ...(planId && { planId }), ...(materialId && { materialId }),
+    };
+    group.kpIds.push(node.id);
+    groups.set(id, group);
+  }
+  const scopes = Array.from(groups.values());
+  const results = useQueries({
+    queries: scopes.map((scope) => ({
+      queryKey: ["reviewStages", scope], queryFn: () => api.reviewStages(scope), retry: false,
+    })),
+  });
+  const index = scopes.findIndex((scope) => scope.courseId === (target.courseId || courseId));
+  const current = results[index];
+  if (!current || current.isError || current.isFetching) return null;
+  const stage = current.data?.find((entry) => entry.kpId === target.id);
+  if (!stage) return null;
+  const label = stage.stage === "unseen" && target.attemptCount > 0
+    ? t("practice.review.unverified") : t(`practice.review.${stage.stage}`);
+  return (
+    <div className="space-y-2 text-xs">
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge>{stage.source
+          ? t("practice.review.withSource", { stage: label, source: t(`practice.review.${stage.source}`) })
+          : label}</Badge>
+        {stage.needsPractice && <span>{t("practice.review.needsPractice")}</span>}
+        {stage.dueAt !== null && (
+          <span className="text-muted-foreground">
+            {t("practice.review.due", { date: new Date(stage.dueAt).toLocaleDateString(i18n.language) })}
+          </span>
+        )}
+      </div>
+      {stage.evidenceIds.length > 0 && (
+        <EvidenceDetails key={target.id} scope={scopes[index]} stage={stage} />
+      )}
+    </div>
+  );
+}
 
 interface Props {
   scopeKind: "course" | "plan" | "material";
@@ -72,9 +187,15 @@ export function PracticeInsightCard({
         <span className="inline-flex items-center gap-1.5 text-xs font-medium text-primary">
           <ChartNoAxesColumn className="size-4" />{title}
         </span>
-        <CardTitle className="min-w-0 text-base [overflow-wrap:anywhere]">{target.title}</CardTitle>
+        <CardTitle className="min-w-0 text-base [overflow-wrap:anywhere]"><DocExcerpt text={target.title} /></CardTitle>
         {recommendation && <Badge>{t(`practice.insight.goals.${recommendation.goal}`)}</Badge>}
       </div>
+      <StageEvidence
+        nodes={[target]}
+        target={target}
+        {...scope}
+        courseId={topics.get(target.id)?.courseId ?? scope.courseId}
+      />
       <div className="flex flex-col gap-3 @min-[640px]/practice:flex-row @min-[640px]/practice:items-center">
         <div className="min-w-0 flex-1 space-y-1.5 text-sm">
           <p>{t(`practice.insight.guidance.${guidance.action}`, { ...guidance })}</p>

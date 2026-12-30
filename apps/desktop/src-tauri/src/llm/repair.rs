@@ -571,7 +571,7 @@ fn is_unambiguous_latex_control_cmd(
                     | "igr"
                     | "iggl"
                     | "iggr"
-            ) || (cmd_rest == "egin" && after_cmd == Some('{'))
+            ) || (matches!(cmd_rest, "egin" | "ar") && after_cmd == Some('{'))
         }
         'n' => matches!(
             cmd_rest,

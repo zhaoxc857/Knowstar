@@ -5,6 +5,7 @@ export const UI_STYLE_STORAGE_KEY = "knowstar.uiStyle.v1";
 export const POMODORO_STORAGE_KEY = "knowstar.pomodoro.v1";
 export const SHORT_BREAK_MINUTES = 5;
 export const UI_STYLE_CHANGE_EVENT = "knowstar:ui-style-change";
+export const POMODORO_STARTED_EVENT = "knowstar:pomodoro-started";
 export const FOCUS_TELEMETRY_STORAGE_KEY = "knowstar.focusTelemetry.v1";
 const FOCUS_TELEMETRY_CHANGE_EVENT = "knowstar:focus-telemetry-change";
 
@@ -13,17 +14,23 @@ const MAX_STORED_FOCUS_DAYS = 90;
 
 export type WidgetStyleMode = "bento" | "classic";
 export type ChromeLayoutMode = "docked" | "floating";
-export type BentoWidgetId =
-  | "todayPulse"
-  | "pomodoro"
-  | "libraryTelemetry"
-  | "modelQuota"
-  | "activePipeline";
+export const BENTO_WIDGET_IDS = [
+  "todayPulse",
+  "pomodoro",
+  "libraryTelemetry",
+  "modelQuota",
+  "activePipeline",
+  "todayTasks",
+  "studyPlans",
+] as const;
+export type BentoWidgetId = (typeof BENTO_WIDGET_IDS)[number];
 export type PomodoroPresetMinutes = 25 | 45 | 15;
 export type PomodoroPhase = "focus" | "break";
 export type PomodoroStatus = "idle" | "running" | "paused" | "completed";
 
 export interface PomodoroState {
+  /** Cross-window identity only. Activity and elapsed time live in SQLite. */
+  focusId?: string;
   phase: PomodoroPhase;
   presetMinutes: PomodoroPresetMinutes;
   status: PomodoroStatus;
@@ -58,20 +65,14 @@ export interface FocusTelemetryState {
   pendingCompletionDateYmd: string;
 }
 
-export const BENTO_WIDGET_IDS: readonly BentoWidgetId[] = [
-  "todayPulse",
-  "pomodoro",
-  "libraryTelemetry",
-  "modelQuota",
-  "activePipeline",
-] as const;
-
 const DEFAULT_ENABLED_WIDGETS: Record<BentoWidgetId, boolean> = {
   todayPulse: true,
   pomodoro: true,
   libraryTelemetry: true,
   modelQuota: true,
   activePipeline: true,
+  todayTasks: true,
+  studyPlans: true,
 };
 
 export const DEFAULT_UI_STYLE_STATE: UiStylePersistedState = {
@@ -148,6 +149,8 @@ function parsePomodoro(value: unknown): PomodoroState {
     phase,
     presetMinutes,
     status,
+    focusId: phase === "focus" && typeof raw.focusId === "string" &&
+      /^[0-9a-f-]{36}$/i.test(raw.focusId) ? raw.focusId : undefined,
     remainingMs: status === "completed" ? 0 : status === "idle" ? duration : remaining,
     targetEndAtMs: status === "running" ? target : null,
     completedSessionsToday: typeof raw.completedSessionsToday === "number" &&
@@ -180,28 +183,11 @@ function parseUiStylePersistedState(raw: string | null): UiStylePersistedState {
     const rawWidgets = isPlainRecord(parsed.enabledWidgets)
       ? parsed.enabledWidgets
       : {};
-    const enabledWidgets: Record<BentoWidgetId, boolean> = {
-      todayPulse:
-        typeof rawWidgets.todayPulse === "boolean"
-          ? rawWidgets.todayPulse
-          : DEFAULT_ENABLED_WIDGETS.todayPulse,
-      pomodoro:
-        typeof rawWidgets.pomodoro === "boolean"
-          ? rawWidgets.pomodoro
-          : DEFAULT_ENABLED_WIDGETS.pomodoro,
-      libraryTelemetry:
-        typeof rawWidgets.libraryTelemetry === "boolean"
-          ? rawWidgets.libraryTelemetry
-          : DEFAULT_ENABLED_WIDGETS.libraryTelemetry,
-      modelQuota:
-        typeof rawWidgets.modelQuota === "boolean"
-          ? rawWidgets.modelQuota
-          : DEFAULT_ENABLED_WIDGETS.modelQuota,
-      activePipeline:
-        typeof rawWidgets.activePipeline === "boolean"
-          ? rawWidgets.activePipeline
-          : DEFAULT_ENABLED_WIDGETS.activePipeline,
-    };
+    const enabledWidgets = { ...DEFAULT_ENABLED_WIDGETS };
+    for (const id of BENTO_WIDGET_IDS) {
+      const value = rawWidgets[id];
+      if (typeof value === "boolean") enabledWidgets[id] = value;
+    }
 
     return {
       version: 1,
@@ -721,6 +707,7 @@ function idleTimer(
     ...previous,
     phase,
     presetMinutes: minutes,
+    focusId: undefined,
     status: "idle",
     remainingMs: durationMs(phase, minutes),
     targetEndAtMs: null,
@@ -760,15 +747,20 @@ export function startPausePomodoro(nowMs?: number): UiStyleSnapshot {
     ? pomodoro.remainingMs
     : durationMs(phase, pomodoro.presetMinutes);
   const today = formatLocalYmd(new Date(now));
-  return writePomodoro({
+  const snapshot = writePomodoro({
     ...pomodoro,
     phase,
+    focusId: phase === "focus"
+      ? (pomodoro.status === "paused" && pomodoro.focusId) || crypto.randomUUID()
+      : undefined,
     status: "running",
     remainingMs,
     targetEndAtMs: now + remainingMs,
     completedSessionsToday: pomodoro.lastSessionDateYmd === today ? pomodoro.completedSessionsToday : 0,
     lastSessionDateYmd: today,
   }, now);
+  dispatchWindowEvent(POMODORO_STARTED_EVENT);
+  return snapshot;
 }
 
 export function resetPomodoro(): UiStyleSnapshot {

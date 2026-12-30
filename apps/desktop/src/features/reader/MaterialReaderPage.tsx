@@ -1,8 +1,13 @@
+import { useStudyArea } from "@/features/studyCapture/areas";
+import { DocExcerpt } from "@/components/DocExcerpt";
+import { useStore } from "zustand";
+import { materialImportQueue } from "@/lib/materialImportQueue";
+import { useSourceBusy, useSourceWrite } from "@/components/review/PrepareSelection";
+import { OutlineConfirmation } from "@/components/review/OutlineConfirmation";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
-  ArrowLeft,
   PanelLeft,
   RefreshCw,
   Search,
@@ -11,6 +16,7 @@ import {
 } from "lucide-react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
+import { PageBackButton, PageUnavailable } from "@/components/common";
 import { FlashcardQuickModal } from "@/components/FlashcardQuickModal";
 import { ReaderQuickNotes, type AddQuote } from "@/features/quickNotes/ReaderQuickNotes";
 import { LegacyFormatBanner, VisionSkippedBanner } from "@/components/MaterialWarnings";
@@ -25,6 +31,7 @@ import {
   type SearchHit,
   type SectionNode,
 } from "@/lib/ipc";
+import type { ApplyReq, SourceSummary } from "@/lib/reviewIpc";
 import {
   materialAnnotationsApi,
   type MaterialAnnotation,
@@ -33,6 +40,7 @@ import {
 } from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
 import { useTutorDrawerStore, type TutorContext } from "@/stores/tutorDrawerStore";
+import { usePanelOpen } from "@/lib/usePanelOpen";
 import { AnnotationsSidebar } from "./AnnotationsSidebar";
 import { findDeepestSection, OutlineSidebar } from "./OutlineSidebar";
 import { PdfViewer, type PdfHighlightCreatePayload } from "./PdfViewer";
@@ -112,11 +120,16 @@ function readerTutorContext(
   { material, sections }: MaterialDetail,
   page: number,
   selectionText: string | null = null,
+  selection?: Selection | null,
 ): TutorContext {
+  const rect = selection?.rangeCount && selectionText
+    ? selection.getRangeAt(0).getBoundingClientRect?.() : undefined;
   return {
     scopeType: "material",
     scopeId: material.id,
     materialId: material.id,
+    materialRevision: material.sha256,
+    ...(rect && { selectionRect: { x: rect.x, y: rect.y, width: rect.width, height: rect.height } }),
     page,
     sectionTitle: findDeepestSection(sections, page)?.title ?? null,
     selectionText,
@@ -151,6 +164,20 @@ function buildReaderSelectionPrompt(
 type ReaderPanel = "outline" | "search";
 type ReaderLayout = "wide" | "split" | "overlay";
 
+// Chapters use physical page numbers. Hidden slides and unmapped pages have
+// no reader position, so navigate only to mapped pages within each chapter.
+function refinedSections(row: SourceSummary | undefined): SectionNode[] {
+  if (!row) return [];
+  return row.chapters.flatMap(({ id, title, startPage, endPage, origin }, ord) => {
+    if (origin !== "ai") return [];
+    const pages = row.pages.slice(startPage - 1, endPage).filter((p) => p.readerPage !== null);
+    const pageStart = pages[0]?.readerPage;
+    const pageEnd = pages.at(-1)?.readerPage;
+    if (!pageStart || !pageEnd) return [];
+    return [{ id, title, materialId: row.materialId, parentId: null, level: 1, ord, pageStart, pageEnd }];
+  });
+}
+
 // Reserve room for the document after navigation and the docked tutor take their share.
 function readerLayout(width: number): ReaderLayout {
   if (width >= 1024) return "wide";
@@ -161,7 +188,8 @@ export function MaterialReaderPage() {
   const { materialId } = useParams<{ materialId: string }>();
   const host = useRef<HTMLDivElement>(null);
   const [layout, setLayout] = useState<ReaderLayout>("wide");
-  const [widePanels, setWidePanels] = useState({ outline: true, search: true });
+  const [wideOutline, setWideOutline] = usePanelOpen("reader.outline", true);
+  const [wideSearch, setWideSearch] = usePanelOpen("reader.search");
   const [splitPanel, setSplitPanel] = useState<ReaderPanel | null>("outline");
   const [overlay, setOverlay] = useState<ReaderPanel | null>(null);
 
@@ -185,7 +213,7 @@ export function MaterialReaderPage() {
   useEffect(() => {
     if (!overlay) return;
     const onEscape = (event: KeyboardEvent) => {
-      if (event.target instanceof Element && event.target.closest("[data-quick-note-window]")) return;
+      if (event.target instanceof Element && event.target.closest("[data-quick-note-window],[data-pinned-figure]")) return;
       if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('[role="dialog"],[data-quick-note-capture]')) return;
       event.preventDefault();
       setOverlay(null);
@@ -195,10 +223,12 @@ export function MaterialReaderPage() {
   }, [overlay]);
 
   const visible = (panel: ReaderPanel) =>
-    layout === "wide" ? widePanels[panel] : (layout === "split" ? splitPanel : overlay) === panel;
-  const setPanel = (panel: ReaderPanel, open: boolean) => {
-    if (layout === "wide") setWidePanels((prev) => ({ ...prev, [panel]: open }));
-    else if (layout === "split") setSplitPanel(open ? panel : null);
+    layout === "wide" ? (panel === "outline" ? wideOutline : wideSearch) : (layout === "split" ? splitPanel : overlay) === panel;
+  const setPanel = (panel: ReaderPanel, open: boolean, remember = true) => {
+    if (layout === "wide") {
+      const update = panel === "outline" ? setWideOutline : setWideSearch;
+      update(open, remember);
+    } else if (layout === "split") setSplitPanel(open ? panel : null);
     else setOverlay(open ? panel : null);
   };
 
@@ -212,7 +242,7 @@ export function MaterialReaderPage() {
         onToggleOutline={() => setPanel("outline", !visible("outline"))}
         showSearch={visible("search")}
         onToggleSearch={() => setPanel("search", !visible("search"))}
-        onOpenSidebar={() => setPanel("search", true)}
+        onOpenSidebar={() => setPanel("search", true, false)}
         onDismissOverlay={() => setOverlay(null)}
       />
     </div>
@@ -251,7 +281,9 @@ function ReaderBody({
   const readerRegionRef = useRef<HTMLDivElement | null>(null);
   const addQuote = useRef<AddQuote>(null);
   const handleQuote = useCallback<AddQuote>((text, pages) => addQuote.current?.(text, pages), []);
-  const [flashcardSeed, setFlashcardSeed] = useState<{ front: string; back: string } | null>(null);
+  const [flashcardSeed, setFlashcardSeed] = useState<{
+    front: string; back: string; materialId: string; sourceHash: string; page?: number;
+  } | null>(null);
   const [rightTab, setRightTab] = useState<"search" | "annotations">("search");
   const [focusedAnnotationId, setFocusedAnnotationId] = useState<string | null>(null);
 
@@ -271,16 +303,14 @@ function ReaderBody({
   const [pdfNumPages, setPdfNumPages] = useState<number | null>(null);
   const [pdfLoadFailed, setPdfLoadFailed] = useState(false);
   const [scrollNonce, setScrollNonce] = useState(0);
-  const [reindexing, setReindexing] = useState(false);
+  const { generation, restoring } = useStore(materialImportQueue(qc).workspace);
+  const writing = useSourceBusy();
   const [reindexProgress, setReindexProgress] = useState<{
     stage: string;
     done: number;
     total: number;
   } | null>(null);
   const [reindexError, setReindexError] = useState<string | null>(null);
-  const [generatingOutline, setGeneratingOutline] = useState(false);
-  const [outlineError, setOutlineError] = useState<string | null>(null);
-
   const syncedChunkRef = useRef<string | null>(null);
 
   const detailQuery = useQuery({
@@ -297,7 +327,26 @@ function ReaderBody({
   });
 
   // All navigation paths converge on currentPage, including continuous PDF scrolling.
-  const detail = detailQuery.data;
+  const original = detailQuery.data;
+  const source = useQuery({
+    queryKey: ["reviewSourceList", generation, [materialId]],
+    queryFn: () => api.reviewSourceList({ materialIds: [materialId!] }),
+    enabled: !restoring && !!materialId && original?.material.parseStatus === "ready",
+    retry: false,
+  });
+  const row = !restoring && !source.isError && original?.material.parseStatus === "ready"
+    ? source.data?.[0] : undefined;
+  const detail = useMemo(() => {
+    const sections = refinedSections(row);
+    return original && sections.length ? { ...original, sections } : original;
+  }, [original, row]);
+  const applyOutline = useSourceWrite(async (request: ApplyReq) => {
+    const { items } = await api.reviewPrepareApply(request);
+    const result = items[0];
+    if (items.length !== 1 || result.materialId !== materialId || result.kind !== "outline" || result.page !== null)
+      throw { code: "review_output_invalid", message: "" };
+    if (result.status !== "done") throw { code: result.code, message: "" };
+  }, true);
   useLayoutEffect(() => {
     if (detail) {
       setReaderContext(readerTutorContext(detail, currentPage));
@@ -402,15 +451,16 @@ function ReaderBody({
 
   const handleAnnotationToFlashcard = useCallback(
     (ann: MaterialAnnotation) => {
+      if (!detail) return;
       const front =
         ann.quoteText.trim() ||
         ann.noteText.trim() ||
         t("reader.annotations.bookmarkTitle", { page: ann.page });
       const back = ann.quoteText.trim() ? ann.noteText.trim() : "";
       onDismissOverlay();
-      setFlashcardSeed({ front, back });
+      setFlashcardSeed({ front, back, materialId: detail.material.id, sourceHash: detail.material.sha256, page: ann.page });
     },
-    [onDismissOverlay, t],
+    [detail, onDismissOverlay, t],
   );
 
   const handleAnnotationToTutor = useCallback(
@@ -655,64 +705,52 @@ function ReaderBody({
     jumpToPage(Math.max(1, hit.pageStart), { sectionId: hit.sectionId || null, hit });
   };
 
-  const handleReindex = async (enableVision = false) => {
-    if (!materialId || reindexing) return;
-    setReindexing(true);
+  const reindex = useSourceWrite(async (id: string) => {
     setReindexProgress(null);
     setReindexError(null);
     try {
-      await api.materialReindex({ id: materialId, enableVision }, (ev: ImportEvent) => {
+      await api.materialReindex({ id, enableVision: false }, (ev: ImportEvent) => {
         if (ev.type === "progress") {
           setReindexProgress({ stage: ev.stage, done: ev.done, total: ev.total });
         } else if (ev.type === "error") {
           setReindexError(errorText({ code: ev.code, message: ev.message }));
         }
       });
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["material", materialId] }),
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["usageSummary"] }),
-        qc.invalidateQueries({ queryKey: ["providerBalance"] }),
-      ]);
     } catch (err) {
       setReindexError(errorText(err));
-    } finally {
-      setReindexing(false);
     }
-  };
-
-  const handleGenerateOutline = async () => {
-    if (!materialId || generatingOutline) return;
-    setGeneratingOutline(true);
-    setOutlineError(null);
-    try {
-      await api.materialGenerateOutline(materialId);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["material", materialId] }),
-        qc.invalidateQueries({ queryKey: ["usageSummary"] }),
-        qc.invalidateQueries({ queryKey: ["providerBalance"] }),
-      ]);
-    } catch (err) {
-      setOutlineError(errorText(err));
-    } finally {
-      setGeneratingOutline(false);
-    }
+  });
+  const reindexing = reindex.isPending;
+  const handleReindex = () => {
+    if (materialId && !writing) reindex.run(materialId);
   };
 
   const handleSelectionAction = useCallback(
-    (action: SelectionActionType, selectedText: string) => {
+    (action: SelectionActionType, selectedText: string, pages: Parameters<AddQuote>[1]) => {
+      if (!detail) return;
       if (action === "addFlashcard") {
-        setFlashcardSeed({ front: selectedText, back: "" });
+        setFlashcardSeed({
+          front: selectedText, back: "", materialId: detail.material.id, sourceHash: detail.material.sha256,
+          page: pages && pages.pageStart === pages.pageEnd ? pages.pageStart : undefined,
+        });
         return;
       }
-      if (!detail) return;
       openTutor(
-        readerTutorContext(detail, currentPage, selectedText),
+        readerTutorContext(detail, currentPage, selectedText, window.getSelection()),
         { draftPrompt: buildReaderSelectionPrompt(action, selectedText, i18n.language) },
       );
     },
     [currentPage, detail, i18n.language, openTutor],
   );
+
+  const readable = detail && !restoring && !detailQuery.error && (
+    detail.material.kind === "pdf" && detail.material.parseStatus !== "failed"
+      ? pdfNumPages && !pdfLoadFailed
+      : detail.slideImages.length > 0 || !!detail.textContent?.trim()
+  );
+  const studyArea = useStudyArea(readable ? {
+    kind: "read", materialId: detail.material.id, entityId: detail.material.id, courseId: detail.material.courseId,
+  } : null);
 
   if (detailQuery.isLoading) {
     return (
@@ -722,19 +760,16 @@ function ReaderBody({
     );
   }
 
-  if (detailQuery.error || !detail) {
+  if (detailQuery.error || !detail || !original) {
     return (
-      <div className="space-y-4 p-8">
-        <Button type="button" variant="ghost" size="sm" onClick={handleBack} aria-label={t("reader.back")}>
-          <ArrowLeft className="size-4" />
-          {t("reader.back")}
-        </Button>
-        <div
-          role="alert"
-          className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
-        >
-          {detailQuery.error ? errorText(detailQuery.error) : t("reader.notFound")}
-        </div>
+      <div className="p-4 @min-[480px]/reader:p-6">
+        <PageUnavailable
+          back={<PageBackButton label={t("reader.back")} onClick={handleBack} />}
+          missingTitle={t("reader.notFound")}
+          error={detailQuery.error ? errorText(detailQuery.error) : undefined}
+          retrying={detailQuery.isFetching}
+          onRetry={() => void detailQuery.refetch()}
+        />
       </div>
     );
   }
@@ -775,19 +810,10 @@ function ReaderBody({
 
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="material-reader-page" data-layout={layout}>
-      <header className="flex shrink-0 items-center justify-between gap-2 border-b border-foreground/8 bg-background/90 px-3 py-1.5 [&_button]:px-2">
+      <header className="relative flex shrink-0 items-center justify-between gap-1 border-b border-foreground/8 bg-background/90 px-2 py-1.5 @min-[480px]/reader:gap-2 @min-[480px]/reader:px-3 [&>div>button]:px-2">
         <div className="flex min-w-0 items-center gap-2">
-          <Button
-            type="button"
-            variant="ghost"
-            size="sm"
-            onClick={handleBack}
-            aria-label={t("reader.back")}
-          >
-            <ArrowLeft className="size-4" />
-            <span className="hidden @min-[800px]/reader:inline">{t("reader.back")}</span>
-          </Button>
-          <h1 title={material.title} className="truncate text-[15px] font-semibold">{material.title}</h1>
+          <PageBackButton label={t("reader.back")} onClick={handleBack} />
+          <h1 title={material.title} className="truncate text-base font-semibold tracking-tight">{material.title}</h1>
           <span className="hidden shrink-0 items-center gap-1.5 text-xs text-muted-foreground @min-[720px]/reader:inline-flex">
             <span className="uppercase">{material.kind}</span>
             <span aria-hidden>·</span>
@@ -795,19 +821,21 @@ function ReaderBody({
           </span>
         </div>
 
-        <div className="flex shrink-0 items-center gap-1 text-[13px] [&_button]:text-[13px]">
+        <div className="flex shrink-0 items-center text-[13px] @min-[480px]/reader:gap-1 [&>button]:text-[13px]">
           <Button
             type="button"
             variant="ghost"
             size="sm"
             data-testid="reader-ask-tutor-btn"
+            onMouseDown={(event) => event.preventDefault()}
             aria-label={t("tutor.askAction")}
             title={t("tutor.askAction")}
             onClick={() => {
               const selection = window.getSelection();
               const selectedText = selection?.rangeCount && readerRegionRef.current?.contains(selection.getRangeAt(0).commonAncestorContainer)
                 ? selection.toString().trim() : null;
-              openTutor(readerTutorContext(detail, currentPage, selectedText || activeCitation?.snippet || null));
+              openTutor(readerTutorContext(detail, currentPage, selectedText || activeCitation?.snippet || null,
+                selectedText ? selection : null));
             }}
           >
             <Sparkles className="size-4 text-primary" />
@@ -839,8 +867,17 @@ function ReaderBody({
             <Search className="size-4" />
             <span className="hidden @min-[840px]/reader:inline">{t("reader.search")}</span>
           </Button>
+          <span className="mx-1 hidden h-4 w-px bg-border @min-[480px]/reader:block" aria-hidden />
+          {material.parseStatus === "ready" && (
+            <Button type="button" variant="ghost" size="sm" disabled={writing}
+              title={t("reader.reindex")} aria-label={t("reader.reindex")}
+              onClick={() => void handleReindex()}>
+              <RefreshCw className={reindexing ? "size-4 animate-spin" : "size-4"} />
+            </Button>
+          )}
           <ReaderQuickNotes
-            key={material.id}
+            key={material.id + ":" + material.sha256}
+            sourceHash={material.sha256}
             reader={{ materialId: material.id, title: material.title, page: currentPage, pageCount: totalPages,
               slides: material.kind === "pptx" || material.kind === "ppt", jump: jumpToPage }}
             region={readerRegionRef}
@@ -876,8 +913,8 @@ function ReaderBody({
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={reindexing}
-                  onClick={() => void handleReindex(false)}
+                  disabled={writing}
+                  onClick={() => void handleReindex()}
                 >
                   <RefreshCw className={`size-3.5 ${reindexing ? "animate-spin" : ""}`} />
                   {reindexing ? t("reader.reindexing") : t("reader.reindex")}
@@ -899,8 +936,8 @@ function ReaderBody({
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={reindexing}
-                onClick={() => void handleReindex(false)}
+                disabled={writing}
+                onClick={() => void handleReindex()}
               >
                 <RefreshCw className={`size-3.5 ${reindexing ? "animate-spin" : ""}`} />
                 {reindexing ? t("reader.reindexing") : t("reader.reindex")}
@@ -947,7 +984,7 @@ function ReaderBody({
                 </div>
                 {activeCitation.snippet && (
                   <div className="line-clamp-2 text-muted-foreground">
-                    {activeCitation.snippet}
+                    <DocExcerpt text={activeCitation.snippet} />
                   </div>
                 )}
               </div>
@@ -999,20 +1036,24 @@ function ReaderBody({
             layout === "overlay" && "absolute inset-y-0 left-0 z-30 bg-background shadow-lg",
           )}>
             <OutlineSidebar
+              key={generation}
+              renderConfirmation={row?.revision && row.pages.some((p) => p.state !== "hidden")
+                ? (close) => <OutlineConfirmation rows={[row]} refreshing={source.isFetching}
+                    onConfirm={applyOutline.run} onClose={close} />
+                : undefined}
+              generatingOutline={writing}
+              outlineError={applyOutline.error ? errorText(applyOutline.error) : null}
               sections={sections}
               currentPage={currentPage}
               activeSectionId={activeSectionId}
               onSelectSection={handleSelectSection}
-              onGenerateOutline={() => void handleGenerateOutline()}
-              generatingOutline={generatingOutline}
-              canGenerateOutline={material.parseStatus === "ready"}
-              outlineError={outlineError}
             />
           </div>
         )}
 
         <div
           ref={readerRegionRef}
+          data-study-area={studyArea}
           data-testid="reader-region"
           inert={layout === "overlay" && (showOutline || showSearch)}
           className="@container/document relative min-w-0 flex-1 overflow-hidden"
@@ -1034,7 +1075,7 @@ function ReaderBody({
                   key={material.id}
                   kind={material.kind}
                   textContent={textContent}
-                  sections={sections}
+                  sections={original.sections}
                   currentPage={currentPage}
                   activeSectionId={activeSectionId}
                   activeCitation={activeCitation}
@@ -1077,7 +1118,7 @@ function ReaderBody({
                 key={material.id}
                 kind={material.kind}
                 textContent={textContent}
-                sections={sections}
+                sections={original.sections}
                 currentPage={currentPage}
                 activeSectionId={activeSectionId}
                 activeCitation={activeCitation}
@@ -1102,92 +1143,97 @@ function ReaderBody({
             onAction={handleSelectionAction}
           />
           <FlashcardQuickModal
-            isOpen={Boolean(flashcardSeed)}
+            isOpen={flashcardSeed?.materialId === material.id && flashcardSeed?.sourceHash === material.sha256}
             onClose={() => setFlashcardSeed(null)}
             initialFront={flashcardSeed?.front ?? ""}
             initialBack={flashcardSeed?.back ?? ""}
+            source={flashcardSeed?.page && flashcardSeed.sourceHash
+              ? { page: flashcardSeed.page, sourceHash: flashcardSeed.sourceHash } : undefined}
             courseId={material.courseId}
             materialId={material.id}
           />
         </div>
 
-        {showSearch && (
-          <aside className={cn(
-            "flex w-72 min-w-0 shrink-0 flex-col overflow-hidden border-l p-3 @min-[1160px]/reader:w-80",
+        <aside
+          aria-hidden={!showSearch}
+          className={cn(
+            "w-72 min-w-0 shrink-0 flex-col overflow-hidden border-l p-3 @min-[1160px]/reader:w-80",
+            showSearch ? "flex" : "hidden",
             layout === "overlay"
               ? "absolute inset-y-0 right-0 z-30 max-w-[90%] bg-background shadow-lg"
               : "ks-glass-surface",
-          )}>
-            <div
-              role="tablist"
-              data-testid="reader-right-tabs"
-              className="mb-3 grid shrink-0 grid-cols-2 gap-1 border-b border-foreground/8 pb-2 text-xs"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightTab === "search"}
-                data-testid="reader-tab-search"
-                onClick={() => setRightTab("search")}
-                className={cn(
-                  "truncate rounded-md px-2 py-1 font-medium transition-colors",
-                  rightTab === "search"
-                    ? "bg-foreground/8 text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                {t("reader.tabs.search")}
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={rightTab === "annotations"}
-                data-testid="reader-tab-annotations"
-                onClick={() => setRightTab("annotations")}
-                className={cn(
-                  "inline-flex items-center justify-center gap-1 truncate rounded-md px-2 py-1 font-medium transition-colors",
-                  rightTab === "annotations"
-                    ? "bg-foreground/8 text-foreground"
-                    : "text-muted-foreground hover:text-foreground",
-                )}
-              >
-                <span className="truncate">{t("reader.annotations.tab")}</span>
-                {annotations.length > 0 && (
-                  <span className="rounded-full bg-primary/15 px-1.5 text-[10px] font-semibold text-primary">
-                    {annotations.length}
-                  </span>
-                )}
-              </button>
-            </div>
-            <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
-              {rightTab === "annotations" ? (
-                <AnnotationsSidebar
-                  materialId={material.id}
-                  currentPage={currentPage}
-                  annotations={annotations}
-                  isLoading={annotationsQuery.isLoading}
-                  focusedAnnotationId={focusedAnnotationId}
-                  onJumpToPage={(page) => {
-                    onDismissOverlay();
-                    jumpToPage(page);
-                  }}
-                  onCreateAnnotation={(input) => createAnnotationMutation.mutateAsync(input)}
-                  onUpdateAnnotation={(input) => updateAnnotationMutation.mutateAsync(input)}
-                  onDeleteAnnotation={(id) => deleteAnnotationMutation.mutateAsync(id)}
-                  onToggleBookmark={handleToggleBookmark}
-                  onTurnIntoFlashcard={handleAnnotationToFlashcard}
-                  onSendToTutor={handleAnnotationToTutor}
-                />
-              ) : (
-                <SearchPanel
-                  materialId={material.id}
-                  disabledReason={searchDisabledReason}
-                  onSelectHit={handleSelectHit}
-                />
+          )}
+        >
+          <div
+            role="tablist"
+            data-testid="reader-right-tabs"
+            className="mb-3 grid shrink-0 grid-cols-2 gap-1 border-b border-foreground/8 pb-2 text-xs"
+          >
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightTab === "search"}
+              data-testid="reader-tab-search"
+              onClick={() => setRightTab("search")}
+              className={cn(
+                "truncate rounded-md px-2 py-1 font-medium transition-colors",
+                rightTab === "search"
+                  ? "bg-foreground/8 text-foreground"
+                  : "text-muted-foreground hover:text-foreground",
               )}
+            >
+              {t("reader.tabs.search")}
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={rightTab === "annotations"}
+              data-testid="reader-tab-annotations"
+              onClick={() => setRightTab("annotations")}
+              className={cn(
+                "inline-flex items-center justify-center gap-1 truncate rounded-md px-2 py-1 font-medium transition-colors",
+                rightTab === "annotations"
+                  ? "bg-foreground/8 text-foreground"
+                  : "text-muted-foreground hover:text-foreground",
+              )}
+            >
+              <span className="truncate">{t("reader.annotations.tab")}</span>
+              {annotations.length > 0 && (
+                <span className="rounded-full bg-primary/15 px-1.5 text-[10px] font-semibold text-primary">
+                  {annotations.length}
+                </span>
+              )}
+            </button>
+          </div>
+          <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
+            {rightTab === "annotations" && (
+              <AnnotationsSidebar
+                materialId={material.id}
+                currentPage={currentPage}
+                annotations={annotations}
+                isLoading={annotationsQuery.isLoading}
+                focusedAnnotationId={focusedAnnotationId}
+                onJumpToPage={(page) => {
+                  onDismissOverlay();
+                  jumpToPage(page);
+                }}
+                onCreateAnnotation={(input) => createAnnotationMutation.mutateAsync(input)}
+                onUpdateAnnotation={(input) => updateAnnotationMutation.mutateAsync(input)}
+                onDeleteAnnotation={(id) => deleteAnnotationMutation.mutateAsync(id)}
+                onToggleBookmark={handleToggleBookmark}
+                onTurnIntoFlashcard={handleAnnotationToFlashcard}
+                onSendToTutor={handleAnnotationToTutor}
+              />
+            )}
+            <div hidden={rightTab !== "search"} className="h-full">
+              <SearchPanel
+                materialId={material.id}
+                disabledReason={searchDisabledReason}
+                onSelectHit={handleSelectHit}
+              />
             </div>
-          </aside>
-        )}
+          </div>
+        </aside>
       </div>
     </div>
   );

@@ -64,6 +64,31 @@ const escape = { key: "Escape" };
 const start = { button: 0, pointerId: 1, clientX: 1500, clientY: 160 };
 
 describe("Quick notes in the reader", () => {
+  it("keeps a docked note on the real tutor rail when the loading panel is replaced", async () => {
+    useTutorDrawerStore.setState({ isOpen: true });
+    const layout = (loading: boolean) => (
+      <>
+        <main data-quick-note-workspace>
+          <QuickNoteToggle dirty />
+          <QuickNoteHost materialId="lecture"><textarea aria-label="editor" /></QuickNoteHost>
+        </main>
+        <aside key={String(loading)} data-quick-note-rail aria-busy={loading} />
+      </>
+    );
+    const { rerender } = render(layout(true));
+    toggle();
+    const editor = screen.getByLabelText("editor");
+    fireEvent.change(editor, { target: { value: "保留草稿" } });
+    fireEvent.click(part("dock"));
+    expect(screen.getByRole("complementary")).toContainElement(part("dock-space"));
+    // Let the initial portal insertion settle, then swap the rail without resizing.
+    await act(async () => {});
+    rerender(layout(false));
+    await waitFor(() => expect(screen.getByRole("complementary")).toContainElement(part("dock-space")));
+    expect(screen.getByLabelText("editor")).toBe(editor);
+    expect(editor).toHaveValue("保留草稿");
+  });
+
   it("remembers paper per material without remounting the editor or moving the caret", () => {
     const { rerender } = setup();
     toggle();

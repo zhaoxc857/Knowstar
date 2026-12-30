@@ -168,11 +168,36 @@ pub fn backup_sqlite_to_file(src_conn: &Connection, dst_path: &Path) -> AppResul
     Ok(())
 }
 
+fn upgrade_staged_sqlite(path: &Path) -> AppResult<Connection> {
+    let mut db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    run_migrations(&mut db)
+        .map_err(|err| backup_corrupt(format!("Failed upgrading staged knowstar.db: {err}")))?;
+    // Keep the migrated snapshot self-contained when the staging handle closes.
+    db.execute_batch("PRAGMA journal_mode = DELETE;")?;
+    Ok(db)
+}
+
 /// Safely restores a verified snapshot SQLite file into an active connection using
 /// SQLite's Online Backup API, re-applying KnowStar WAL PRAGMAs and forward migrations.
 pub fn restore_sqlite_from_file(src_path: &Path, dst_conn: &mut Connection) -> AppResult<()> {
     ensure_sqlite_vec();
-    let src_conn = Connection::open_with_flags(src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let staging;
+    let mut src_conn = Connection::open_with_flags(src_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let version: i32 = src_conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if !(1..=LATEST_SCHEMA_VERSION).contains(&version) {
+        return Err(backup_schema_incompatible(format!(
+            "Unsupported SQLite snapshot version {version}"
+        )));
+    }
+    // Archive restores have already migrated their staging file. A direct
+    // SQLite restore must also prove it can upgrade before replacing dst_conn.
+    if version < LATEST_SCHEMA_VERSION {
+        staging = tempdir()?;
+        let copy = staging.path().join("knowstar.db");
+        backup_sqlite_to_file(&src_conn, &copy)?;
+        src_conn = upgrade_staged_sqlite(&copy)?;
+    }
+    crate::db::review_schema(&src_conn, LATEST_SCHEMA_VERSION)?;
     {
         let backup = rusqlite::backup::Backup::new(&src_conn, dst_conn)?;
         backup.run_to_completion(100, Duration::from_millis(25), None)?;
@@ -182,6 +207,7 @@ pub fn restore_sqlite_from_file(src_path: &Path, dst_conn: &mut Connection) -> A
         .map_err(|(_, err)| AppError::db(format!("Failed closing staged SQLite handle: {err}")))?;
 
     run_migrations(dst_conn)?;
+    crate::learning_activity::sessions::interrupt(dst_conn)?;
     crate::settings::invalidate_settings_cache(dst_conn);
     crate::appearance::invalidate_appearance_cache(dst_conn);
     Ok(())
@@ -334,6 +360,53 @@ fn validate_archive_dir_path(raw: &str) -> AppResult<()> {
     Ok(())
 }
 
+fn is_workspace_link(meta: &fs::Metadata) -> bool {
+    // Junctions on Windows can escape the workspace just like symbolic links.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        meta.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        meta.file_type().is_symlink()
+    }
+}
+
+// Only compare with the entries actually streamed into (or verified from) the
+// archive. Never open a path supplied by the database.
+fn check_review_assets(db: &Path, manifest: &BackupManifest) -> AppResult<()> {
+    if manifest.schema_version < 19 {
+        return Ok(());
+    }
+    let conn = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(backup_corrupt("Broken foreign keys in workspace snapshot"));
+    }
+    // The original figure-only v19 stores PNGs inside SQLite. Require its
+    // complete schema before accepting the absence of external review images.
+    let schema = crate::db::review_schema(&conn, manifest.schema_version)
+        .map_err(|err| backup_corrupt(format!("Invalid review schema: {err}")))?;
+    if !schema.sources {
+        return Ok(());
+    }
+    let entries: HashMap<_, _> = manifest.files.iter().map(|f| (f.rel_path.as_str(), f)).collect();
+    let mut stmt = conn.prepare("SELECT rel_path, sha256, byte_len, mime FROM rs_image")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let path: String = row.get(0)?;
+        let sha: String = row.get(1)?;
+        let bytes: i64 = row.get(2)?;
+        let mime: String = row.get(3)?;
+        if !crate::materials::review_source::valid_image_entry(&path, &sha, &mime, bytes)
+            || !entries.get(path.as_str()).is_some_and(|f| f.bytes == bytes as u64 && f.sha256 == sha)
+        {
+            return Err(backup_corrupt("Missing or damaged review image"));
+        }
+    }
+    Ok(())
+}
+
 fn collect_regular_files_recursively(
     root_dir: &Path,
     rel_prefix: &str,
@@ -343,7 +416,7 @@ fn collect_regular_files_recursively(
         return Ok(());
     }
     let root_meta = fs::symlink_metadata(root_dir)?;
-    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+    if is_workspace_link(&root_meta) || !root_meta.is_dir() {
         return Ok(());
     }
 
@@ -358,13 +431,18 @@ fn collect_regular_files_recursively(
 
         for path in children {
             let meta = fs::symlink_metadata(&path)?;
-            if meta.file_type().is_symlink() {
+            if is_workspace_link(&meta) {
                 // Never follow or package symlinks to avoid escaping data_dir.
                 continue;
             }
             let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
                 continue;
             };
+            if prefix.starts_with("materials/") && prefix.matches('/').count() == 1
+                && file_name.starts_with(".review-staging") && meta.is_dir()
+            {
+                continue;
+            }
             let rel_path = format!("{prefix}/{file_name}");
             if meta.is_dir() {
                 stack.push((path, rel_path));
@@ -408,7 +486,7 @@ pub(super) fn write_workspace_snapshot_zip(
     let tmp_db_path = tmp.path().join("knowstar.db");
     backup_sqlite_to_file(conn, &tmp_db_path)?;
 
-    let mut sources: Vec<(String, PathBuf)> = vec![("knowstar.db".to_string(), tmp_db_path)];
+    let mut sources: Vec<(String, PathBuf)> = vec![("knowstar.db".to_string(), tmp_db_path.clone())];
     collect_regular_files_recursively(&data_dir.join("materials"), "materials", &mut sources)?;
     collect_regular_files_recursively(&data_dir.join("mistakes"), "mistakes", &mut sources)?;
     if include_wallpapers {
@@ -480,6 +558,7 @@ pub(super) fn write_workspace_snapshot_zip(
             files: manifest_files,
         };
 
+        check_review_assets(&tmp_db_path, &manifest)?;
         let manifest_json = serde_json::to_vec_pretty(&manifest)?;
         check_export_limits(sources.len(), total_bytes, manifest_json.len() as u64)?;
         zip.start_file("manifest.json", options)
@@ -810,7 +889,7 @@ fn ensure_no_symlink_components(root: &Path, target_dir: &Path) -> AppResult<()>
         cur.push(comp);
         if cur.exists() {
             let meta = fs::symlink_metadata(&cur)?;
-            if meta.file_type().is_symlink() {
+            if is_workspace_link(&meta) {
                 return Err(backup_corrupt(format!(
                     "Refusing to traverse symlink during restore: {}",
                     cur.display()
@@ -823,7 +902,7 @@ fn ensure_no_symlink_components(root: &Path, target_dir: &Path) -> AppResult<()>
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
     let src_meta = fs::symlink_metadata(src)?;
-    if src_meta.file_type().is_symlink() || !src_meta.is_dir() {
+    if is_workspace_link(&src_meta) || !src_meta.is_dir() {
         return Err(backup_corrupt(format!(
             "Expected directory {}",
             src.display()
@@ -835,6 +914,9 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
         let entry = entry?;
         let path = entry.path();
         let meta = fs::symlink_metadata(&path)?;
+        if is_workspace_link(&meta) {
+            return Err(backup_corrupt("Cannot copy a linked workspace entry"));
+        }
         let target = dst.join(entry.file_name());
         if meta.is_dir() {
             copy_dir_recursive(&path, &target)?;
@@ -853,7 +935,8 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> AppResult<()> {
 fn replace_dir_from(target: &Path, staged_source: &Path) -> AppResult<()> {
     let has_source = staged_source.try_exists()?;
     if target.try_exists()? {
-        if !fs::symlink_metadata(target)?.is_dir() {
+        let meta = fs::symlink_metadata(target)?;
+        if is_workspace_link(&meta) || !meta.is_dir() {
             return Err(backup_corrupt(format!(
                 "Expected directory {}",
                 target.display()
@@ -1044,6 +1127,62 @@ pub(crate) fn restore_workspace_from_zip_bytes_with_hook(
     )
 }
 
+/// Check the JSON that plan state will decode before swapping any live data.
+/// A valid location may refer to an older source revision. Keep it for review.
+fn check_plan_state(path: &Path) -> AppResult<()> {
+    use crate::learning::review_api::Cursor as CourseCursor;
+    use crate::review_contract::StoredAllocation;
+    use std::collections::BTreeMap;
+
+    let db = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let mut policies = db
+        .prepare("SELECT mode,cursor_json,focus_kp_ids_json FROM rs_course_policy")
+        .map_err(|_| backup_corrupt("Missing course policy"))?;
+    let mut rows = policies.query([])?;
+    while let Some(row) = rows.next()? {
+        let mode: String = row.get(0)?;
+        let cursor: Option<String> = row.get(1)?;
+        let focus: String = row.get(2)?;
+        let location = cursor
+            .as_deref()
+            .map(serde_json::from_str::<CourseCursor>)
+            .transpose()
+            .map_err(|_| backup_corrupt("Unreadable classroom location"))?;
+        let ids: Vec<String> = serde_json::from_str(&focus)
+            .map_err(|_| backup_corrupt("Unreadable course focus"))?;
+        let mut seen = HashSet::new();
+        if (mode == "classroom" && location.is_none())
+            || location.is_some_and(|c| !c.valid_shape())
+            || ids.iter().any(|id| id.trim().is_empty() || !seen.insert(id))
+        {
+            return Err(backup_corrupt("Invalid course policy"));
+        }
+    }
+
+    let mut stmt = db.prepare("SELECT allocations_json,total_minutes FROM rs_day_budget")
+        .map_err(|_| backup_corrupt("Missing daily schedule budget"))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let raw: String = row.get(0)?;
+        let values: BTreeMap<String, StoredAllocation> = serde_json::from_str(&raw)
+            .map_err(|_| backup_corrupt("Invalid daily schedule allocations"))?;
+        let mut remaining: i64 = row.get(1)?;
+        for (course, a) in values {
+            if course.trim().is_empty()
+                || [Some(a.minutes), a.locked_minutes, a.requested_minutes]
+                    .into_iter().flatten().any(|n| !(0..=1440).contains(&n))
+                || a.minutes > remaining
+                || a.locked_minutes.is_some_and(|n| n != a.minutes)
+                || a.requested_minutes.is_some_and(|n| n != a.minutes)
+            {
+                return Err(backup_corrupt("Invalid course budget"));
+            }
+            remaining -= a.minutes;
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct StagedWorkspaceRestore {
     directory: tempfile::TempDir,
     manifest: BackupManifest,
@@ -1060,10 +1199,18 @@ pub(super) fn stage_workspace_restore(
         .prefix(".restore-staging-")
         .tempdir_in(data_dir)?;
     let manifest = validate_and_inspect_zip_internal(input, Some(directory.path()))?;
-    verify_staged_sqlite_db(
-        &directory.path().join("knowstar.db"),
-        manifest.schema_version,
-    )?;
+    let staged_db = directory.path().join("knowstar.db");
+    verify_staged_sqlite_db(&staged_db, manifest.schema_version)?;
+    check_review_assets(&staged_db, &manifest)?;
+    if manifest.schema_version >= 23 {
+        check_plan_state(&staged_db)?;
+    }
+    // Only upgrade the verified, disposable copy. A migration failure must
+    // precede cancellation of live tasks, directory swaps and database writes.
+    // Retain the original archive version in the manifest returned to callers.
+    if manifest.schema_version < LATEST_SCHEMA_VERSION {
+        upgrade_staged_sqlite(&staged_db)?;
+    }
     Ok(StagedWorkspaceRestore {
         directory,
         manifest,
@@ -1162,6 +1309,17 @@ pub(super) fn apply_staged_workspace_restore(
         relocate_workspace_assets(&tx, data_dir)?;
         crate::materials::recover_interrupted_imports(&tx)?;
         crate::tasks::recover_interrupted_tasks(&tx)?;
+        crate::workspace_agent::revoke_on_restore(&tx)?;
+        crate::recover_interrupted_reviews(&tx)?;
+        // Consent does not transfer between workspaces. Keep accepted runs as
+        // durable receipts, including any unconfirmed provider responses.
+        tx.execute("DELETE FROM rs_review_quote", [])?;
+        tx.execute("UPDATE rs_prepare_quote SET state='expired' WHERE state='quoted'", [])?;
+        tx.execute(
+            "UPDATE rs_grade_item SET state='expired', code='review_quote_stale' WHERE state='quoted'",
+            [],
+        )?;
+        tx.execute("UPDATE rs_retest SET status='expired' WHERE status='quoted'", [])?;
         let now = now_millis();
         for (key, value) in &preserved_kv {
             tx.execute(
@@ -1283,6 +1441,516 @@ pub(super) fn write_atomic_backup(
 mod tests {
     use super::*;
     use crate::db::open_db;
+
+    fn review_workspace(root: &Path) -> (Connection, String) {
+        let conn = open_db(&root.join("knowstar.db")).unwrap();
+        conn.execute_batch(
+            "INSERT INTO course (id,title,created_at,updated_at) VALUES ('c','Course',1,1);
+             INSERT INTO rs_review_quote VALUES('unused','d','{}','[]',1,9999999999999);
+             INSERT INTO task (id,kind,scope_kind,scope_id,title,status,created_at,updated_at)
+             VALUES ('t','review_v1','course','c','Guide','running',1,1);
+             INSERT INTO rs_review_run VALUES('t','request','used','d','{}',1);
+             INSERT INTO artifact (id,task_id,skill_id,stage,output_type,title,content_md,out_lang,metadata_json,created_at,updated_at)
+             VALUES ('legacy',NULL,'ks.review.study-guide','review','document','Legacy','original','zh-CN','{}',1,1);",
+        ).unwrap();
+        let image = seed_review_image(&conn, root);
+        (conn, image)
+    }
+
+    fn seed_review_image(conn: &Connection, root: &Path) -> String {
+        let original = root.join("materials/source.pdf");
+        let data = b"synthetic figure";
+        let sha = hex_encode(&Sha256::digest(data));
+        let image =
+            format!("materials/00000000-0000-7000-8000-000000000001/figures/embedded/{sha}.png");
+        fs::create_dir_all(root.join(&image).parent().unwrap()).unwrap();
+        fs::write(root.join(&image), data).unwrap();
+        fs::write(&original, b"source").unwrap();
+        conn.execute(
+            "INSERT INTO material (id,course_id,kind,title,file_path,sha256,page_count,parse_status,created_at,updated_at)
+             VALUES ('m','c','pdf','Synthetic',?1,'abc',1,'ready',1,1)",
+            [original.to_string_lossy()],
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO rs_image VALUES('m','i',?1,?2,'image/png',?3)",
+            params![sha, image, data.len() as i64],
+        )
+        .unwrap();
+        image
+    }
+
+    fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |row| row.get(0)).unwrap()
+    }
+
+    #[test]
+    fn review_plan_restore_preserves_locked_minutes_and_the_actual_completion_day() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let (conn, _) = review_workspace(src.path());
+        conn.execute_batch(r#"
+            INSERT INTO study_plan(id,title,course_id,goal,created_at,updated_at)
+                VALUES('p','Exam','c','Keep me',1,1);
+            INSERT INTO plan_daily_task(id,plan_id,course_id,stage,title,scheduled_date,completed,created_at,updated_at)
+                VALUES('task','p','c','review','Review','2031-01-01',1,1,1);
+            INSERT INTO rs_course_policy VALUES('c','goal',NULL,'p','pass','2031-01-05','v',1,'[]',660);
+            INSERT INTO rs_task_slot VALUES('task','["v1","c","card","card","3"]',20,1,600,'2031-01-02','v','m',0);
+            INSERT INTO rs_task_link SELECT occurrence_key,task_id,'sprint','p' FROM rs_task_slot;
+            INSERT INTO rs_day_budget VALUES('2031-01-02',90,
+              '{"c":{"minutes":60,"lockedMinutes":60,"requestedMinutes":null,"planIds":["p"]}}','v',1);
+        "#).unwrap();
+        let (zip, _) = build_workspace_snapshot_zip(&conn,src.path(),"test",false).unwrap();
+        let path = dst.path().join("knowstar.db");
+        let mut dest = open_db(&path).unwrap();
+        restore_workspace_from_zip_bytes(&mut dest,dst.path(),&zip,&[]).unwrap();
+        drop(dest);
+        let dest = open_db(&path).unwrap();
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_task_link l JOIN rs_task_slot s USING(task_id,occurrence_key)
+            JOIN plan_daily_task t ON s.task_id=t.id JOIN rs_day_budget b ON b.day=s.completed_day
+            JOIN rs_course_policy c ON t.course_id=c.course_id JOIN study_plan p ON p.id=l.source_id
+            WHERE b.allocations_json->>'$.c.lockedMinutes'=60 AND b.total_minutes=90 AND c.exam_minute=660
+              AND p.goal='Keep me' AND t.scheduled_date='2031-01-01' AND t.completed=1
+              AND s.completed_day='2031-01-02' AND s.completed_day_estimated=0 AND s.start_minute=600 AND s.manual=1"),1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM pragma_foreign_key_check"),0);
+    }
+
+    #[test]
+    fn review_plan_restore_keeps_a_paused_class_and_its_old_location_after_reopening() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let (conn, _) = review_workspace(src.path());
+        conn.execute_batch(r#"
+            INSERT INTO study_plan(id,title,course_id,created_at,updated_at)
+            VALUES('p','Final','c',1,1);
+            INSERT INTO rs_course_policy VALUES('c','free',
+              '{"materialId":"m","revision":"previous","chapterId":null,"page":3}',
+              'p','coverage','2031-01-05','v',1,'["k1"]',660);
+        "#).unwrap();
+        let (zip, _) = build_workspace_snapshot_zip(&conn, src.path(), "test", false).unwrap();
+        let path = dst.path().join("knowstar.db");
+        let mut dest = open_db(&path).unwrap();
+        restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]).unwrap();
+        drop(dest);
+        let reopened = open_db(&path).unwrap();
+        assert_eq!(count(&reopened, "SELECT count(*) FROM rs_course_policy WHERE course_id='c'
+            AND mode='free' AND owner_plan_id='p' AND goal='coverage' AND exam_minute=660
+            AND cursor_json->>'$.page'=3 AND cursor_json->>'$.revision'='previous'
+            AND focus_kp_ids_json->>'$[0]'='k1'"), 1);
+    }
+
+    #[test]
+    fn review_plan_restore_rejects_unreadable_course_state_before_the_swap() {
+        for (cursor, focus) in [
+            (None, "[]"),
+            (Some("{}"), "[]"),
+            (Some(r#"{"materialId":"m","revision":"r","chapterId":"ch","page":1}"#), "[]"),
+            (Some(r#"{"materialId":"m","revision":"r","chapterId":null,"page":0}"#), "[]"),
+            (Some(r#"{"materialId":"m","revision":"r","chapterId":"ch","page":null}"#), "[42]"),
+            (Some(r#"{"materialId":"m","revision":"r","chapterId":"ch","page":null}"#), r#"[" "]"#),
+            (Some(r#"{"materialId":"m","revision":"r","chapterId":"ch","page":null}"#), r#"["k1","k1"]"#),
+        ] {
+            let src = tempdir().unwrap();
+            let dst = tempdir().unwrap();
+            let (conn, _) = review_workspace(src.path());
+            conn.execute("INSERT INTO rs_course_policy(course_id,mode,cursor_json,focus_kp_ids_json,version,updated_at)
+                VALUES('c','classroom',?1,?2,'v',1)", params![cursor, focus]).unwrap();
+            let (zip, _) = build_workspace_snapshot_zip(&conn, src.path(), "test", false).unwrap();
+            let mut dest = open_db(&dst.path().join("knowstar.db")).unwrap();
+            dest.execute("INSERT INTO course(id,title,created_at,updated_at) VALUES('local','Keep',1,1)", []).unwrap();
+            let result = restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]);
+            assert_eq!(result.unwrap_err().code, "backup_corrupt");
+            assert_eq!(count(&dest, "SELECT count(*) FROM course WHERE id='local'"), 1);
+        }
+    }
+
+    #[test]
+    fn review_plan_restore_rejects_unreadable_allocations_before_replacing_workspace() {
+        for bad in [
+            r#"{"c":null}"#,
+            r#"{"c":{"minutes":-1,"planIds":[]}}"#,
+            r#"{"c":{"minutes":60,"planIds":[]},"d":{"minutes":40,"planIds":[]}}"#,
+            r#"{"c":{"minutes":50,"lockedMinutes":60,"planIds":[]}}"#,
+        ] {
+            let src = tempdir().unwrap();
+            let dst = tempdir().unwrap();
+            let (conn, _) = review_workspace(src.path());
+            conn.execute("INSERT INTO rs_day_budget VALUES('2031-01-02',90,?1,'v',1)", [bad]).unwrap();
+            let (zip, _) = build_workspace_snapshot_zip(&conn,src.path(),"test",false).unwrap();
+            let mut dest = open_db(&dst.path().join("knowstar.db")).unwrap();
+            dest.execute("INSERT INTO course(id,title,created_at,updated_at) VALUES ('local','Keep',1,1)",[]).unwrap();
+            let result = restore_workspace_from_zip_bytes(&mut dest,dst.path(),&zip,&[]);
+            assert_eq!(result.unwrap_err().code,"backup_corrupt");
+            assert_eq!(count(&dest,"SELECT count(*) FROM course WHERE id='local'"),1);
+        }
+    }
+
+    #[test]
+    fn review_restore_invalidates_only_pending_consent_and_relocates_figures() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let (conn, image) = review_workspace(src.path());
+        let (zip, manifest) = build_workspace_snapshot_zip(&conn, src.path(), "test", false).unwrap();
+        assert!(manifest.files.iter().any(|f| f.rel_path == image));
+        let mut dest = open_db(&dst.path().join("knowstar.db")).unwrap();
+        restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]).unwrap();
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_review_quote"), 0);
+        assert_eq!(count(&conn,"SELECT count(*) FROM rs_review_quote"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_review_run WHERE request_id='request' AND quote_id='used'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM task WHERE id='t' AND status NOT IN ('queued','running')"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM artifact WHERE id='legacy' AND content_md='original'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(fs::read(dst.path().join(image)).unwrap(), b"synthetic figure");
+    }
+
+    fn seed_review_evidence(conn: &Connection) {
+        conn.execute_batch(
+            "INSERT INTO knowledge_point(id,course_id,title,created_at,updated_at) VALUES('k','c','Test',1,1);
+             INSERT INTO question(id,course_id,kind,stem,created_at,updated_at)
+                VALUES('q','c','short_answer','Test?',1,1),('r','c','tf','Reserved?',1,1);
+             INSERT INTO artifact(id,course_id,skill_id,stage,output_type,title,content_md,out_lang,metadata_json,created_at,updated_at)
+                VALUES ('extra','c','review','review','document','Personal','Only mine','zh-CN','{}',1,1);
+             INSERT INTO rs_review_version VALUES('legacy','t','general',NULL,'d','{}',1),
+                ('extra','t','personal','legacy','d2','{}',1);
+             INSERT INTO rs_guide_card VALUES ('legacy','key','q','fingerprint','selfTest');
+             INSERT INTO rs_card_session VALUES ('s','q','legacy','key','future','[1]',10,0,'submitted',10,10);
+             INSERT INTO rs_card_event(event_id,session_id,kind,payload_json,created_at)
+                VALUES('first','s','submit','{}',10),('late','s','reveal','{}',10);
+             INSERT INTO rs_grade_item VALUES('open','future','v1','{}','quoted',NULL,NULL,1),
+                ('sent','future','v1','{}','running',NULL,NULL,1);
+             INSERT INTO rs_retest VALUES('p','p','c','k',NULL,NULL,'quoted','p','d','{}',1),
+                ('s','s','c','k',NULL,NULL,'generating','s','d','{}',1),
+                ('ready','ready','c','k','r',20,'reserved',NULL,NULL,NULL,1);",
+        ).unwrap();
+    }
+
+    #[test]
+    fn review_restore_protects_pending_answers_and_does_not_reopen_sent_requests() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let (conn, _) = review_workspace(src.path());
+        seed_review_evidence(&conn);
+        let (zip, _) = build_workspace_snapshot_zip(&conn, src.path(), "test", false).unwrap();
+        let mut dest = open_db(&dst.path().join("knowstar.db")).unwrap();
+        restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]).unwrap();
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_grade_item WHERE state='expired' AND quote_id='open'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_retest WHERE status='expired' AND quote_id='p'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_grade_item WHERE state='unknown' AND quote_id='sent' AND code='review_usage_uncertain'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_retest WHERE status='failed' AND quote_id='s'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_retest WHERE status='reserved' AND question_id='r'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_review_version WHERE artifact_id='extra' AND base_artifact_id='legacy'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_card_session WHERE answer_json='[1]' AND assisted=0 AND submitted_at=10"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_card_event a JOIN rs_card_event b USING(session_id)
+            WHERE a.kind='submit' AND b.kind='reveal' AND a.seq < b.seq"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM attempt"), 0);
+        assert_eq!(count(&dest,"SELECT count(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(count(&conn,"SELECT count(*) FROM rs_grade_item WHERE state='running'"), 1);
+        assert_eq!(crate::recover_review_on_startup(&dest).unwrap(), 0);
+    }
+
+    #[test]
+    fn review_restore_startup_closes_abandoned_learning_claims_once() {
+        let root = tempdir().unwrap();
+        let (conn, _) = review_workspace(root.path());
+        seed_review_evidence(&conn);
+        drop(conn);
+        for expected in [2, 0] {
+            let db = open_db(&root.path().join("knowstar.db")).unwrap();
+            assert_eq!(crate::recover_review_on_startup(&db).unwrap(), expected);
+            assert_eq!(count(&db, "SELECT count(*) FROM rs_grade_item WHERE state='unknown'"), 1);
+            assert_eq!(count(&db, "SELECT count(*) FROM rs_retest WHERE status='failed'"), 1);
+            assert_eq!(count(&db, "SELECT count(*) FROM rs_retest WHERE status='reserved'"), 1);
+        }
+    }
+
+    #[test]
+    fn review_restore_failed_startup_recovery_rolls_back_all_claims() {
+        let root = tempdir().unwrap();
+        let (conn, _) = review_workspace(root.path());
+        seed_review_evidence(&conn);
+        conn.execute_batch(
+            "CREATE TEMP TRIGGER inject_failure BEFORE UPDATE ON rs_retest
+             BEGIN SELECT RAISE(ABORT, 'recovery interrupted'); END;",
+        ).unwrap();
+        assert!(crate::recover_review_on_startup(&conn).is_err());
+        assert_eq!(count(&conn, "SELECT count(*) FROM rs_grade_item WHERE state='running'"), 1);
+        assert_eq!(count(&conn, "SELECT count(*) FROM rs_retest WHERE status='generating'"), 1);
+        conn.execute_batch("DROP TRIGGER inject_failure").unwrap();
+        assert_eq!(crate::recover_review_on_startup(&conn).unwrap(), 2);
+    }
+
+    #[test]
+    fn review_restore_expires_preparation_quotes_without_losing_history() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let (conn, _) = review_workspace(src.path());
+        conn.execute_batch(
+            "INSERT INTO rs_source VALUES ('m','a1',NULL,'abc','1',1,1,1);
+             INSERT INTO rs_prepare_quote VALUES ('pending','d1','cfg','quoted',1,9999999999999);
+             INSERT INTO rs_prepare_quote VALUES ('complete','d2','cfg','finished',1,9999999999999);
+             INSERT INTO rs_prepare_item VALUES ('pending',0,'m','a1','outline',NULL,'[]',NULL,'pending',NULL);
+             INSERT INTO rs_prepare_item VALUES ('complete',0,'m','a1','page',1,'[]','{}','done',NULL);",
+        ).unwrap();
+        let (zip, _) = build_workspace_snapshot_zip(&conn, src.path(), "test", false).unwrap();
+        let path = dst.path().join("knowstar.db");
+        let mut dest = open_db(&path).unwrap();
+        restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]).unwrap();
+        drop(dest);
+        let dest = open_db(&path).unwrap();
+        assert_eq!(count(&conn,"SELECT count(*) FROM rs_prepare_quote WHERE state='quoted'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_prepare_quote WHERE quote_id='pending' AND state='expired'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_prepare_quote q JOIN rs_prepare_item i USING(quote_id)
+            WHERE q.state='finished' AND i.state='done' AND i.result_json='{}' AND q.quote_id='complete'"), 1);
+        assert_eq!(count(&dest,"SELECT count(*) FROM pragma_foreign_key_check"), 0);
+    }
+
+    #[test]
+    fn review_restore_startup_never_reopens_a_sent_preparation() {
+        let root = tempdir().unwrap();
+        let path = root.path().join("knowstar.db");
+        let (conn, _) = review_workspace(root.path());
+        conn.execute_batch(
+            r#"INSERT INTO rs_source VALUES ('m','a1',NULL,'abc','1',2,1,1);
+               INSERT INTO rs_prepare_quote VALUES ('batch','d','cfg','running',1,9999999999999);
+               INSERT INTO rs_prepare_item VALUES ('batch',0,'m','a1','page',1,'[]',
+                 '{"calls":["done","running","pending"]}','running',NULL);"#,
+        ).unwrap();
+        drop(conn);
+        for expected in [1, 0] {
+            let reopened = open_db(&path).unwrap();
+            assert_eq!(crate::recover_review_on_startup(&reopened).unwrap(), expected);
+            assert_eq!(count(&reopened, r#"SELECT count(*) FROM rs_prepare_item i
+                JOIN rs_prepare_quote q USING(quote_id)
+                WHERE q.state='finished' AND i.state='failed' AND i.code='review_prepare_interrupted'
+                AND json_extract(i.result_json,'$.calls')='["done","failed","failed"]'"#), 1);
+        }
+    }
+
+    #[test]
+    fn review_restore_closes_interrupted_preparation_and_keeps_published_results() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let (conn, _) = review_workspace(src.path());
+        conn.execute_batch(
+            "INSERT INTO rs_source VALUES ('m','a1',NULL,'abc','1',2,1,1);
+             INSERT INTO rs_prepare_quote VALUES ('batch','d','cfg','running',1,9999999999999);
+             INSERT INTO rs_prepare_item VALUES ('batch',0,'m','a1','outline',NULL,'[]','{}','done',NULL);
+             INSERT INTO rs_prepare_item VALUES ('batch',1,'m','a1','page',1,'[]',NULL,'running',NULL);
+             INSERT INTO rs_prepare_item VALUES ('batch',2,'m','a1','page',2,'[]',NULL,'pending',NULL);",
+        ).unwrap();
+        let (zip, _) = build_workspace_snapshot_zip(&conn, src.path(), "test", false).unwrap();
+        let path = dst.path().join("knowstar.db");
+        let mut dest = open_db(&path).unwrap();
+        restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]).unwrap();
+        drop(dest);
+        let dest = open_db(&path).unwrap();
+        assert_eq!(count(&dest, "SELECT count(*) FROM rs_prepare_quote
+            WHERE quote_id='batch' AND state='finished'"), 1);
+        assert_eq!(count(&dest, "SELECT count(*) FROM rs_prepare_item
+            WHERE ord=0 AND state='done' AND result_json='{}'"), 1);
+        assert_eq!(count(&dest, "SELECT count(*) FROM rs_prepare_item
+            WHERE ord IN (1,2) AND state='failed' AND code='review_prepare_interrupted'"), 2);
+        assert_eq!(count(&dest, "SELECT count(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(count(&conn, "SELECT count(*) FROM rs_prepare_quote WHERE state='running'"), 1);
+    }
+
+    #[test]
+    fn review_restore_keeps_uncertain_sends_paused_across_reopen() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let (conn, _) = review_workspace(src.path());
+        let ledger = r#"{"sending":"subcall-1","done":{"saved":{"unit":"u1"}}}"#;
+        conn.execute("INSERT INTO task_step
+            (id,task_id,step_key,ord,title,step_kind,status,output_json,created_at,updated_at)
+            VALUES ('st','t','analyze',0,'Analysis','analysis','running',?1,1,1)", [ledger]).unwrap();
+        let (zip, _) = build_workspace_snapshot_zip(&conn, src.path(), "test", false).unwrap();
+        let path = dst.path().join("knowstar.db");
+        let mut dest = open_db(&path).unwrap();
+        restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]).unwrap();
+        drop(dest);
+        let dest = open_db(&path).unwrap();
+        assert_eq!(crate::tasks::recover_interrupted_tasks(&dest).unwrap(), 0);
+        assert_eq!(count(&dest, "SELECT count(*) FROM task
+            WHERE id='t' AND status='paused' AND error_code='review_quote_stale'"), 1);
+        let saved: String = dest.query_row(
+            "SELECT output_json FROM task_step WHERE id='st' AND status='paused'",
+            [], |r| r.get(0),
+        ).unwrap();
+        assert_eq!(saved, ledger);
+        assert_eq!(count(&dest, "SELECT count(*) FROM rs_review_quote"), 0);
+        assert_eq!(count(&dest, "SELECT count(*) FROM rs_review_run WHERE request_id='request'"), 1);
+    }
+
+    #[test]
+    fn review_snapshot_rejects_unusable_image_metadata_even_with_matching_digest() {
+        let src = tempdir().unwrap();
+        let (conn, image) = review_workspace(src.path());
+        let mut previous = image.clone();
+        for (path, mime) in [
+            (image.clone(), "image/jpeg"),
+            (image.replace(".png", ".svg"), "image/svg+xml"),
+            (image.replace("00000000-0000-7000-8000-000000000001", "tmp"), "image/png"),
+        ] {
+            if path != previous {
+                let target = src.path().join(&path);
+                fs::create_dir_all(target.parent().unwrap()).unwrap();
+                fs::rename(src.path().join(&previous), target).unwrap();
+                previous = path.clone();
+            }
+            conn.execute("UPDATE rs_image SET rel_path=?1, mime=?2", params![path, mime]).unwrap();
+            assert!(build_workspace_snapshot_zip(&conn, src.path(), "test", false).is_err(),
+                "backup should reject {path} {mime}");
+        }
+    }
+
+    #[test]
+    fn review_snapshot_rejects_corrupted_or_missing_images_and_omits_staging() {
+        let src = tempdir().unwrap();
+        let (conn, image) = review_workspace(src.path());
+        let work = src.path().join("materials/run/.review-staging-123");
+        fs::create_dir_all(&work).unwrap();
+        fs::write(work.join("pending.png"), b"temporary").unwrap();
+        let (_, manifest) = build_workspace_snapshot_zip(&conn, src.path(), "test", false).unwrap();
+        assert!(!manifest.files.iter().any(|file| file.rel_path.contains(".review-staging")));
+        fs::write(src.path().join(&image), b"synthetic defect").unwrap();
+        assert!(build_workspace_snapshot_zip(&conn, src.path(), "test", false).is_err());
+        fs::remove_file(src.path().join(&image)).unwrap();
+        assert!(build_workspace_snapshot_zip(&conn, src.path(), "test", false).is_err());
+        conn.execute("UPDATE rs_image SET rel_path='materials/../mistakes/file'", []).unwrap();
+        assert!(build_workspace_snapshot_zip(&conn, src.path(), "test", false).is_err());
+    }
+
+    #[test]
+    fn both_v19_backups_restore_and_reopen_with_figures_and_review_tables() {
+        use crate::db::merged_upgrade_tests::{assert_figure_history, figure_v19};
+        for figures in [true, false] {
+            let src = tempdir().unwrap();
+            let dst = tempdir().unwrap();
+            let path = src.path().join("knowstar.db");
+            let old = if figures {
+                figure_v19(&path)
+            } else {
+                let db = crate::db::open_db_at_schema_version(&path, 19).unwrap();
+                db.execute_batch(
+                    "INSERT INTO course(id,title,created_at,updated_at) VALUES ('c','Logic',1,1);
+                     INSERT INTO rs_bundle VALUES ('req','keep','c',1);",
+                )
+                .unwrap();
+                db
+            };
+            let external_image = (!figures).then(|| seed_review_image(&old, src.path()));
+            let (zip, manifest) =
+                build_workspace_snapshot_zip(&old, src.path(), "old", false).unwrap();
+            assert_eq!(manifest.schema_version, 19);
+            let dest_path = dst.path().join("knowstar.db");
+            let mut dest = open_db(&dest_path).unwrap();
+            let result =
+                restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]).unwrap();
+            assert_eq!(result.manifest.schema_version, 19);
+            drop(dest);
+            let reopened = open_db(&dest_path).unwrap();
+            assert_eq!(
+                count(&reopened, "PRAGMA user_version"),
+                i64::from(LATEST_SCHEMA_VERSION)
+            );
+            assert_eq!(
+                count(&reopened, "SELECT count(*) FROM pragma_foreign_key_check"),
+                0
+            );
+            if let Some(image) = external_image {
+                assert_eq!(count(&reopened, "SELECT count(*) FROM rs_image"), 1);
+                assert_eq!(
+                    fs::read(dst.path().join(&image)).unwrap(),
+                    b"synthetic figure"
+                );
+                assert_eq!(
+                    count(
+                        &reopened,
+                        "SELECT count(*) FROM rs_bundle WHERE input_digest='keep'"
+                    ),
+                    1
+                );
+                assert_eq!(count(&reopened, "SELECT count(*) FROM figure_attempt"), 0);
+                fs::remove_file(src.path().join(image)).unwrap();
+                assert!(build_workspace_snapshot_zip(&old, src.path(), "old", false).is_err());
+            } else {
+                assert_eq!(count(&reopened, "SELECT count(*) FROM rs_image"), 0);
+                assert_figure_history(&reopened);
+            }
+            assert_eq!(count(&old, "PRAGMA user_version"), 19);
+        }
+    }
+
+    #[test]
+    fn direct_sqlite_restore_never_replaces_a_live_database_with_an_unusable_copy() {
+        use crate::db::merged_upgrade_tests::{assert_figure_history, figure_v19};
+        let root = tempdir().unwrap();
+        let src = root.path().join("snapshot.sqlite");
+        let mut live = open_db(&root.path().join("live.sqlite")).unwrap();
+        live.execute_batch(
+            "INSERT INTO course(id,title,created_at,updated_at) VALUES ('live','Keep me',1,1);",
+        )
+        .unwrap();
+        let source = figure_v19(&src);
+        source
+            .pragma_update(None, "user_version", LATEST_SCHEMA_VERSION + 1)
+            .unwrap();
+        assert!(restore_sqlite_from_file(&src, &mut live).is_err());
+        assert_eq!(
+            count(&live, "SELECT count(*) FROM course WHERE id='live'"),
+            1
+        );
+        source
+            .execute_batch("PRAGMA user_version=19; CREATE TABLE rs_task_link(sentinel TEXT)")
+            .unwrap();
+        assert!(restore_sqlite_from_file(&src, &mut live).is_err());
+        assert_eq!(
+            count(&live, "SELECT count(*) FROM course WHERE id='live'"),
+            1
+        );
+        source.execute_batch("DROP TABLE rs_task_link").unwrap();
+        restore_sqlite_from_file(&src, &mut live).unwrap();
+        assert_figure_history(&live);
+        assert_eq!(count(&live, "SELECT count(*) FROM rs_source"), 0);
+        assert_eq!(count(&source, "PRAGMA user_version"), 19);
+    }
+
+    #[test]
+    fn failed_legacy_migration_is_rejected_before_any_workspace_swap() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let old =
+            crate::db::open_db_at_schema_version(&src.path().join("knowstar.db"), 18).unwrap();
+        old.execute_batch("CREATE TABLE rs_task_link(sentinel TEXT)")
+            .unwrap();
+        let (zip, _) = build_workspace_snapshot_zip(&old, src.path(), "old", false).unwrap();
+        let (mut dest, image) = review_workspace(dst.path());
+        assert!(restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]).is_err());
+        assert!(!dst.path().join(".restore-safety").exists());
+        assert_eq!(count(&dest, "SELECT count(*) FROM rs_review_quote"), 1);
+        assert_eq!(
+            fs::read(dst.path().join(image)).unwrap(),
+            b"synthetic figure"
+        );
+    }
+
+    #[test]
+    fn review_restore_rollback_keeps_live_consent_and_v18_upgrade_runs_once() {
+        let src = tempdir().unwrap();
+        let dst = tempdir().unwrap();
+        let conn = crate::db::open_db_at_schema_version(&src.path().join("knowstar.db"), 18).unwrap();
+        let (zip, _) = build_workspace_snapshot_zip(&conn, src.path(), "old", false).unwrap();
+        let (mut dest, image) = review_workspace(dst.path());
+        let staged = stage_workspace_restore(dst.path(), Cursor::new(&zip)).unwrap();
+        let result = apply_staged_workspace_restore(&mut dest, dst.path(), staged, &[], None,
+            Some(&|_, _| Err(AppError::db("injected metadata failure"))));
+        assert!(result.is_err());
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_review_quote"), 1);
+        assert_eq!(fs::read(dst.path().join(&image)).unwrap(), b"synthetic figure");
+        restore_workspace_from_zip_bytes(&mut dest, dst.path(), &zip, &[]).unwrap();
+        assert_eq!(count(&dest,"PRAGMA user_version"), i64::from(LATEST_SCHEMA_VERSION));
+        assert_eq!(count(&dest,"SELECT count(*) FROM rs_review_quote"), 0);
+        assert_eq!(count(&dest,"SELECT count(*) FROM pragma_foreign_key_check"), 0);
+    }
 
     #[test]
     fn startup_recovery_guard_allows_only_resolved_safety_copies() {

@@ -1,7 +1,7 @@
 use std::collections::{HashMap, HashSet};
 
-use serde::Deserialize;
 use rusqlite::{Connection, OptionalExtension, params, params_from_iter, types::Value as SqlValue};
+use serde::{Deserialize, Serialize};
 
 use crate::error::{AppError, AppResult};
 use crate::learning::mastery::{Guidance, LearningProfile, RootCause, root_cause_summary};
@@ -12,6 +12,16 @@ use crate::rag::chunker::estimate_tokens;
 use crate::settings::{self, ModelRole};
 
 use super::types::{ResolvedRoleTarget, ScopeContext, ScopeSectionItem};
+
+// Old task checkpoints address units by index. Missing metadata must replay
+// their original import order, including the original section tie-break.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum ScopeOrder {
+    #[default]
+    Import,
+    Chapter,
+}
 
 pub fn resolve_scope_context(
     conn: &Connection,
@@ -28,6 +38,24 @@ pub fn resolve_scope_context_with_options(
     scope_id: &str,
     requested_section_ids: Option<&[String]>,
     allow_empty_materials: bool,
+) -> AppResult<ScopeContext> {
+    resolve_scope_context_in_order(
+        conn,
+        scope_kind,
+        scope_id,
+        requested_section_ids,
+        allow_empty_materials,
+        ScopeOrder::Chapter,
+    )
+}
+
+pub(crate) fn resolve_scope_context_in_order(
+    conn: &Connection,
+    scope_kind: &str,
+    scope_id: &str,
+    requested_section_ids: Option<&[String]>,
+    allow_empty_materials: bool,
+    order: ScopeOrder,
 ) -> AppResult<ScopeContext> {
     let scope_id = scope_id.trim();
     if scope_id.is_empty() {
@@ -61,8 +89,8 @@ pub fn resolve_scope_context_with_options(
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            let (mid, cid, mtitle, stitle, page_count) =
-                row.ok_or_else(|| AppError::invalid_input(format!("Section not found: {scope_id}")))?;
+            let (mid, cid, mtitle, stitle, page_count) = row
+                .ok_or_else(|| AppError::invalid_input(format!("Section not found: {scope_id}")))?;
             course_id = Some(cid.clone());
             material_id = Some(mid.clone());
             default_title = stitle;
@@ -218,6 +246,7 @@ pub fn resolve_scope_context_with_options(
         }
     }
 
+    let mut section_ranks = HashMap::new();
     if materials.is_empty() {
         if allow_empty_materials || scope_kind == "mistake" {
             return Ok(ScopeContext {
@@ -228,6 +257,8 @@ pub fn resolve_scope_context_with_options(
                 default_title,
                 materials,
                 sections: Vec::new(),
+                order,
+                section_ranks,
             });
         }
         return Err(AppError::invalid_input(
@@ -235,39 +266,36 @@ pub fn resolve_scope_context_with_options(
         ));
     }
 
+    if order == ScopeOrder::Chapter && matches!(scope_kind, "course" | "mistake") {
+        crate::materials::sort_by_chapter(&mut materials, |m| &m.2);
+        // Retrieval and document assembly both use these ranks.
+        for (idx, material) in materials.iter_mut().enumerate() {
+            material.4 = idx as i64;
+        }
+    }
+
     let mut sections = Vec::new();
     let explicit_set: HashSet<String> = explicit_sections.iter().cloned().collect();
 
-    struct RawSectionRow {
-        id: String,
-        parent_id: Option<String>,
-        ord: i64,
-        level: i32,
-        title: String,
-        page_start: i32,
-        page_end: i32,
-    }
-
     for (mid, cid, mtitle, page_count, mat_ord) in &materials {
-        let mut stmt = conn.prepare(
-            "SELECT id, parent_id, ord, level, title, page_start, page_end
-             FROM section
-             WHERE material_id = ?1
-             ORDER BY ord ASC, id ASC",
-        )?;
-        let raw_secs: Vec<RawSectionRow> = stmt
-            .query_map([mid], |r| {
-                Ok(RawSectionRow {
-                    id: r.get(0)?,
-                    parent_id: r.get(1)?,
-                    ord: r.get(2)?,
-                    level: r.get(3)?,
-                    title: r.get(4)?,
-                    page_start: r.get(5)?,
-                    page_end: r.get(6)?,
+        let outline = crate::materials::load_sections(conn, mid)?;
+        let permutation = match order {
+            ScopeOrder::Chapter => crate::materials::generation_order(&outline),
+            ScopeOrder::Import => None,
+        };
+        let raw_secs: Vec<_> = if let Some(indices) = permutation {
+            indices
+                .into_iter()
+                .enumerate()
+                .map(|(rank, i)| {
+                    let section = &outline[i];
+                    section_ranks.insert(section.id.clone(), rank);
+                    section
                 })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
+                .collect()
+        } else {
+            outline.iter().collect()
+        };
 
         if raw_secs.is_empty() {
             if explicit_set.is_empty() {
@@ -290,79 +318,48 @@ pub fn resolve_scope_context_with_options(
             continue;
         }
 
-        let parent_map: HashMap<String, Option<String>> = raw_secs
+        let min_level = raw_secs.iter().map(|s| s.level).min().unwrap_or(1);
+        let parent_map: HashMap<_, _> = raw_secs
             .iter()
-            .map(|s| (s.id.clone(), s.parent_id.clone()))
+            .map(|s| (s.id.as_str(), s.parent_id.as_deref()))
             .collect();
 
-        if explicit_set.is_empty() {
-            let min_level = raw_secs.iter().map(|s| s.level).min().unwrap_or(1);
-            for sec in &raw_secs {
-                let is_root = sec.parent_id.is_none() || sec.level == min_level;
-                if is_root {
-                    let est = estimate_section_subtree_tokens(
-                        conn,
-                        mid,
-                        &sec.id,
-                        sec.page_start,
-                        sec.page_end,
-                    )?;
-                    sections.push(ScopeSectionItem {
-                        id: sec.id.clone(),
-                        material_id: mid.clone(),
-                        material_title: mtitle.clone(),
-                        course_id: cid.clone(),
-                        material_ord: *mat_ord,
-                        ord: sec.ord,
-                        title: sec.title.clone(),
-                        page_start: sec.page_start,
-                        page_end: sec.page_end,
-                        is_virtual: false,
-                        section_ids: vec![sec.id.clone()],
-                        est_tokens: est,
-                    });
+        for sec in raw_secs {
+            if explicit_set.is_empty() {
+                if sec.parent_id.is_some() && sec.level != min_level {
+                    continue;
                 }
-            }
-        } else {
-            for sec in &raw_secs {
+            } else {
                 if !explicit_set.contains(&sec.id) {
                     continue;
                 }
-                // Skip if an ancestor is also explicitly selected (since parent covers its subtree).
-                let mut cur = parent_map.get(&sec.id).and_then(|p| p.as_ref());
-                let mut covered_by_ancestor = false;
-                while let Some(pid) = cur {
-                    if explicit_set.contains(pid) {
-                        covered_by_ancestor = true;
-                        break;
-                    }
-                    cur = parent_map.get(pid).and_then(|p| p.as_ref());
-                }
-                if covered_by_ancestor {
+                // A selected parent covers all its descendants, regardless of click order.
+                let ancestors = std::iter::successors(sec.parent_id.as_deref(), |id| {
+                    parent_map.get(id).copied().flatten()
+                });
+                if ancestors
+                    .take(parent_map.len())
+                    .any(|id| explicit_set.contains(id))
+                {
                     continue;
                 }
-                let est = estimate_section_subtree_tokens(
-                    conn,
-                    mid,
-                    &sec.id,
-                    sec.page_start,
-                    sec.page_end,
-                )?;
-                sections.push(ScopeSectionItem {
-                    id: sec.id.clone(),
-                    material_id: mid.clone(),
-                    material_title: mtitle.clone(),
-                    course_id: cid.clone(),
-                    material_ord: *mat_ord,
-                    ord: sec.ord,
-                    title: sec.title.clone(),
-                    page_start: sec.page_start,
-                    page_end: sec.page_end,
-                    is_virtual: false,
-                    section_ids: vec![sec.id.clone()],
-                    est_tokens: est,
-                });
             }
+            let est =
+                estimate_section_subtree_tokens(conn, mid, &sec.id, sec.page_start, sec.page_end)?;
+            sections.push(ScopeSectionItem {
+                id: sec.id.clone(),
+                material_id: mid.clone(),
+                material_title: mtitle.clone(),
+                course_id: cid.clone(),
+                material_ord: *mat_ord,
+                ord: sec.ord,
+                title: sec.title.clone(),
+                page_start: sec.page_start,
+                page_end: sec.page_end,
+                is_virtual: false,
+                section_ids: vec![sec.id.clone()],
+                est_tokens: est,
+            });
         }
     }
 
@@ -376,6 +373,8 @@ pub fn resolve_scope_context_with_options(
                 default_title,
                 materials,
                 sections,
+                order,
+                section_ranks,
             });
         }
         return Err(AppError::invalid_input(
@@ -383,12 +382,16 @@ pub fn resolve_scope_context_with_options(
         ));
     }
 
-    sections.sort_by(|a, b| {
-        a.material_ord
-            .cmp(&b.material_ord)
-            .then_with(|| a.ord.cmp(&b.ord))
-            .then_with(|| a.id.cmp(&b.id))
-    });
+    // The loop already visited each outline in order, keeping a plan's explicit
+    // material order intact even if two entries share the same rank.
+    if order == ScopeOrder::Import {
+        sections.sort_by(|a, b| {
+            a.material_ord
+                .cmp(&b.material_ord)
+                .then_with(|| a.ord.cmp(&b.ord))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+    }
 
     Ok(ScopeContext {
         scope_kind: scope_kind.to_string(),
@@ -398,6 +401,8 @@ pub fn resolve_scope_context_with_options(
         default_title,
         materials,
         sections,
+        order,
+        section_ranks,
     })
 }
 
@@ -431,10 +436,10 @@ pub fn expand_section_subtree(conn: &Connection, root_ids: &[String]) -> AppResu
     let sql = format!(
         "WITH RECURSIVE subtree(id) AS (
             SELECT id FROM section WHERE id IN ({placeholders})
-            UNION ALL
+            UNION
             SELECT s.id FROM section s JOIN subtree st ON s.parent_id = st.id
          )
-         SELECT DISTINCT id FROM subtree"
+         SELECT id FROM subtree"
     );
     let bind: Vec<SqlValue> = real_ids
         .into_iter()
@@ -499,9 +504,23 @@ fn estimate_section_subtree_tokens(
     Ok(total.max(32))
 }
 
+impl ScopeContext {
+    pub(crate) fn plan_batches(&self, max_tokens: usize) -> Vec<ScopeSectionItem> {
+        plan_batches_in_order(&self.sections, max_tokens, self.order)
+    }
+}
+
 pub fn plan_section_batches(
     sections: &[ScopeSectionItem],
     max_batch_tokens: usize,
+) -> Vec<ScopeSectionItem> {
+    plan_batches_in_order(sections, max_batch_tokens, ScopeOrder::Chapter)
+}
+
+fn plan_batches_in_order(
+    sections: &[ScopeSectionItem],
+    max_batch_tokens: usize,
+    order: ScopeOrder,
 ) -> Vec<ScopeSectionItem> {
     let budget = max_batch_tokens.max(1_000);
     let mut batches: Vec<ScopeSectionItem> = Vec::new();
@@ -522,6 +541,11 @@ pub fn plan_section_batches(
                     && !cur.is_virtual
                     && !sec.is_virtual
                 {
+                    // Chapter order may run backwards across the original PDF.
+                    // Legacy checkpoints stored the first section's start verbatim.
+                    if order == ScopeOrder::Chapter {
+                        cur.page_start = cur.page_start.min(sec.page_start);
+                    }
                     cur.page_end = cur.page_end.max(sec.page_end);
                     cur.est_tokens += sec.est_tokens;
                     cur.title = format!("{} + {}", cur.title, sec.title);

@@ -1,0 +1,104 @@
+{
+  "chapter": {
+    "materialId": "alpha",
+    "revision": "a1",
+    "title": "卡诺图",
+    "startPage": 8,
+    "endPage": 10
+  },
+  "request": {
+    "items": [
+      {
+        "materialId": "alpha",
+        "revision": "a1",
+        "outline": true,
+        "pages": [
+          48
+        ]
+      },
+      {
+        "materialId": "beta",
+        "revision": "b1",
+        "outline": true,
+        "pages": []
+      }
+    ]
+  },
+  "quote": {
+    "quoteId": "prep-q1",
+    "digest": "prep-d1",
+    "lines": [
+      {
+        "materialId": "alpha",
+        "kind": "outline",
+        "page": null,
+        "promptTokens": 200,
+        "completionTokens": 500,
+        "costCny": 0.02,
+        "targets": [
+          {
+            "providerId": "local-mock",
+            "modelId": "text"
+          }
+        ]
+      },
+      {
+        "materialId": "alpha",
+        "kind": "page",
+        "page": 48,
+        "promptTokens": 200,
+        "completionTokens": 500,
+        "costCny": null,
+        "targets": [
+          {
+            "providerId": "local-mock",
+            "modelId": "image"
+          }
+        ]
+      },
+      {
+        "materialId": "beta",
+        "kind": "outline",
+        "page": null,
+        "promptTokens": 200,
+        "completionTokens": 500,
+        "costCny": 0.02,
+        "targets": [
+          {
+            "providerId": "local-mock",
+            "modelId": "text"
+          }
+        ]
+      }
+    ]
+  },
+  "apply": {
+    "quoteId": "prep-q1",
+    "digest": "prep-d1"
+  },
+  "result": {
+    "items": [
+      {
+        "materialId": "alpha",
+        "kind": "outline",
+        "page": null,
+        "status": "done",
+        "code": null
+      },
+      {
+        "materialId": "alpha",
+        "kind": "page",
+        "page": 48,
+        "status": "failed",
+        "code": "review_prepare_interrupted"
+      },
+      {
+        "materialId": "beta",
+        "kind": "outline",
+        "page": null,
+        "status": "skipped",
+        "code": "review_source_stale"
+      }
+    ]
+  }
+}

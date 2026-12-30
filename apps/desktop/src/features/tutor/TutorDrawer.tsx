@@ -5,10 +5,12 @@ import { Brain, ChevronDown, Expand, PanelRightClose, Quote, SquarePen, Trash2, 
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { buildCitationReaderUrl } from "@/components/CitationLink";
+import { DocExcerpt } from "@/components/DocRenderer";
+import { slideBookmark } from "@/components/studyMath";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
 import { useErrorText } from "@/lib/errors";
-import { api, type ResolvedChunk, type TutorSession } from "@/lib/ipc";
+import { api, type ResolvedChunk, type TutorSendInput, type TutorSession } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
 import {
   isSameTutorScope,
@@ -20,6 +22,8 @@ import { useUiStyleStore } from "@/stores/uiStyleStore";
 import { AgentMemoryModal } from "@/components/AgentMemoryModal";
 import { TutorChatPane, type QuickPromptItem, type TutorResendContext } from "./TutorChatPane";
 import { TutorSessionRename } from "./TutorSessionRename";
+import { TutorCoach } from "./TutorCoach";
+import type { LearningAgentId } from "@/lib/agentIpc";
 import { useTutorModel } from "./useTutorModel";
 import {
   toAddonSelectorScopeKind,
@@ -27,6 +31,29 @@ import {
   useSmartSkillModeSync,
 } from "./tutorSessionHelpers";
 import { useTutorStream } from "./useTutorStream";
+import { AgentHistory, AgentMode } from "@/features/workspaceAgent/AgentMode";
+import { useAgentSessions } from "@/features/workspaceAgent/agentQueries";
+import { WorkspaceAgent } from "@/features/workspaceAgent/WorkspaceAgent";
+import { agentDraft, draftKey } from "@/features/workspaceAgent/agentDraft";
+
+function SelectedExcerpt({ text }: { text: string }) {
+  const { t } = useTranslation();
+  const [expanded, setExpanded] = useState(false);
+  return (
+    <div className="min-w-0 flex-1">
+      <button type="button" className="mb-0.5 flex items-center gap-1 rounded text-xs font-medium hover:text-primary-text"
+        aria-expanded={expanded} onClick={() => setExpanded(v => !v)}>
+        <Quote aria-hidden className="size-3.5 text-primary" />
+        {t("tutor.selectionLabel")}
+        <ChevronDown aria-hidden className={cn("size-3.5", expanded && "rotate-180")} />
+      </button>
+      <div className={cn("ks-prose-inline text-muted-foreground [overflow-wrap:anywhere]",
+        expanded ? "max-h-[24vh] overflow-auto overscroll-contain" : "line-clamp-3 max-h-16")}>
+        <DocExcerpt text={text} />
+      </div>
+    </div>
+  );
+}
 
 export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: number }) {
   const { t } = useTranslation();
@@ -38,6 +65,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     isOpen,
     panelWidth: preferredWidth,
     context,
+    readerContext,
     selectedSessionId,
     draftPrompt,
     closeTutor,
@@ -45,7 +73,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     resetPanelWidth,
     setContext,
     selectSession,
-    setDraftPrompt,
+    finishDraftPrompt,
   } = useTutorDrawerStore();
   const panelWidth = Math.min(preferredWidth, maxWidth);
   const uiStyle = useUiStyleStore();
@@ -53,6 +81,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   const zenPeek = uiStyle.zenPeek;
 
   const [isNewDraft, setIsNewDraft] = useState(false);
+  const [agent, setAgent] = useState(false);
   const creatingSession = useRef<symbol | null>(null);
   const scopeKey = JSON.stringify([
     context.scopeType, context.scopeId, context.materialId,
@@ -60,6 +89,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   ]);
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
+  const [activeCoach, setActiveCoach] = useState<LearningAgentId | null>(null);
   const [drawerError, setDrawerError] = useState<string | null>(null);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
   const [isResizing, setIsResizing] = useState(false);
@@ -121,6 +151,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     }
     return null;
   }, [isNewDraft, matchingSessions, selectedSessionId]);
+  const agentSessions = useAgentSessions(isOpen && !!effectiveSessionId);
 
   // Keep the default selection stable if another window updates the session list.
   useEffect(() => {
@@ -139,6 +170,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     activeSessionId: effectiveSessionId,
     onMutateClearError: () => setDrawerError(null),
     onDeletedActive: () => {
+      setAgent(false);
       stream.resetStream();
       setIsNewDraft(true);
       selectSession(null);
@@ -156,6 +188,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
 
   useEffect(() => {
     resetStream();
+    setAgent(false);
     setIsNewDraft(false);
     setDrawerError(null);
     setAddonSkillIds([]);
@@ -172,10 +205,11 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     if (!isOpen) {
       resizeDragRef.current = null;
       setIsResizing(false);
+      setActiveCoach(null);
       return;
     }
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || document.querySelector('[role="dialog"], [role="alertdialog"]')) return;
+      if (e.defaultPrevented || e.isComposing || document.querySelector('dialog[open], [role="dialog"], [role="alertdialog"]')) return;
       if (e.key === "Escape" && !confirmDeleteSession && !memoryModalOpen) {
         closeTutor();
       }
@@ -277,7 +311,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     matchingSessions.find((s) => s.id === effectiveSessionId) ??
     null;
   const messages = sessionDetailQuery.data?.messages ?? [];
-  const source = [context.label, context.sectionTitle].filter(Boolean).join(" · ");
+  const source = [context.label, context.sectionTitle && slideBookmark(context.sectionTitle, false)].filter(Boolean).join(" · ");
   const scopeLabel = t(`playground.scopes.${context.scopeType}`);
 
   async function handleSend(text: string, targetPage?: number, resend?: TutorResendContext) {
@@ -320,6 +354,10 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
       }
     }
 
+    return Boolean(await stream.sendMessage(buildInput(targetSessionId, text, targetPage, resend)));
+  }
+
+  function buildInput(targetSessionId: string, text: string, targetPage?: number, resend?: TutorResendContext): TutorSendInput {
     const snippetParts: string[] = [];
     if (context.page && context.materialId) {
       snippetParts.push(
@@ -332,11 +370,16 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
       snippetParts.push(context.selectionText.trim());
     }
     const combinedSnippet = snippetParts.length > 0 ? snippetParts.join("\n") : null;
+    // Retried turns keep their own saved badge. Never silently attach today's
+    // page to a previous question or treat a page number in the selection as a badge.
+    const badge = resend?.contextSnippet?.match(/^(?:第 ([1-9]\d{0,8}) 页|p\. ([1-9]\d{0,8}))(?= · |\n|$)/);
+    const sourcePage = resend ? (badge ? Number(badge[1] ?? badge[2]) : undefined) : context.page;
+    const readerPage = context.scopeType === "material" && context.materialId ? sourcePage : undefined;
 
-    const sent = await stream.sendMessage({
+    return {
       sessionId: targetSessionId,
       content: text,
-      ...(targetPage ? { targetPage } : {}),
+      ...(targetPage ? { targetPage } : readerPage ? { readerPage } : {}),
       contextSnippet: combinedSnippet,
       ...resend,
       materialId: context.materialId ?? null,
@@ -348,11 +391,11 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
       modelId: mainModel?.model,
       smartSkillMode,
       ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
-    });
-    return Boolean(sent);
+    };
   }
 
   function handleNewChat() {
+    setAgent(false);
     selection.resetDraft();
     creatingSession.current = null;
     stream.resetStream();
@@ -362,6 +405,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   }
 
   function handleSwitchSession(nextId: string) {
+    setAgent(false);
     if (!nextId) {
       handleNewChat();
       return;
@@ -378,12 +422,27 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   }
 
   function handleOpenInPlayground() {
-    const url = effectiveSessionId
-      ? `/playground?sessionId=${encodeURIComponent(effectiveSessionId)}`
-      : "/playground";
+    const params = new URLSearchParams();
+    if (effectiveSessionId) params.set("sessionId", effectiveSessionId);
+    if (agent) {
+      params.set("agent", "1");
+      if (!effectiveSessionId && context.scopeId) {
+        params.set("agentScope", context.scopeType);
+        params.set("agentTarget", context.scopeId);
+      }
+      if (live) agentDraft(qc, draftKey(effectiveSessionId, context)).setState({
+        reader: { ...live, selectionText: showSelection ? context.selectionText : null, selectionRect: context.selectionRect },
+      });
+    }
     closeTutor();
-    navigate(url);
+    navigate("/playground" + (params.size ? "?" + params : ""));
   }
+
+  // A tutor excerpt can point at a different page, e.g. an old annotation.
+  // Only use the mounted reader's page, and only keep a selection from that page.
+  const live = readerContext && isSameTutorScope(readerContext, context) ? readerContext : null;
+  const page = agent ? live?.page : context.page;
+  const showSelection = !agent || (live && context.page === live.page && context.selectionRect);
 
   return (
     <aside
@@ -430,13 +489,15 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
           <div className="flex min-w-0 items-center gap-2 pl-1">
             <h2 className="shrink-0 text-sm font-semibold">{t("tutor.drawerTitle")}</h2>
             <span aria-hidden className="h-3 w-px shrink-0 bg-foreground/15" />
-            {context.page && context.materialId ? (
+            {page && context.materialId ? (
               <span className="shrink-0 text-xs font-medium tabular-nums text-primary-text">
-                {t("tutor.pageBadge", { page: context.page })}
+                {t("tutor.pageBadge", { page })}
               </span>
             ) : source && <span className="shrink-0 text-xs font-medium text-muted-foreground">{scopeLabel}</span>}
             <span className="truncate text-xs text-muted-foreground" title={[scopeLabel, source].filter(Boolean).join(" · ")}>
-              {source || scopeLabel}
+              {context.sectionTitle
+                ? <>{context.label && context.label + " · "}<DocExcerpt text={context.sectionTitle} /></>
+                : source || scopeLabel}
             </span>
           </div>
           <div className="flex shrink-0 items-center gap-1">
@@ -479,21 +540,22 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         </div>
       </div>
 
-      <div className="flex items-center gap-1 border-b border-foreground/8 px-2.5 pb-2 pt-0.5">
-        <div className="relative mr-auto flex min-w-0 items-center rounded-lg hover:bg-foreground/5 focus-within:ring-1 focus-within:ring-ring">
+      <div className="flex items-center gap-1 border-b border-foreground/8 px-2.5 pb-2 pt-0.5 [&_.ks-segments>button]:px-2 [&_.ks-segments>button]:text-xs">
+        <AgentMode active={agent} onChange={setAgent} />
+        <div className="relative mr-auto flex min-w-0 flex-1 items-center rounded-lg hover:bg-foreground/5 focus-within:ring-1 focus-within:ring-ring">
           <ChevronDown aria-hidden className="pointer-events-none absolute right-1.5 size-3.5 text-muted-foreground" />
           <select
             aria-label={t("tutor.sessionSelect")}
             title={activeSession?.title ?? t("tutor.sessionSelect")}
             data-testid="tutor-session-select"
-            className="h-8 min-w-0 max-w-full cursor-pointer appearance-none truncate bg-transparent pr-6 pl-1.5 text-[13px] font-medium outline-none [field-sizing:content]"
+            className="h-8 w-full min-w-0 cursor-pointer appearance-none truncate bg-transparent pr-6 pl-1.5 text-[13px] font-medium outline-none"
             value={effectiveSessionId ?? ""}
             onChange={(e) => handleSwitchSession(e.target.value)}
           >
             <option value="">{t("tutor.newSession")}</option>
             {matchingSessions.map((s) => (
               <option key={s.id} value={s.id}>
-                {s.title}
+                {s.title}{agentSessions.includes(s.id) ? " · Agent" : ""}
               </option>
             ))}
           </select>
@@ -528,25 +590,19 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         )}
       </div>
 
-      {context.selectionText && (
+      {showSelection && context.selectionText && (
         <div
           data-testid="tutor-context-snippet"
           className="mx-4 mt-3 flex items-start justify-between gap-2 border-l-2 border-foreground/20 pl-3 text-xs"
         >
-          <div className="flex min-w-0 items-start gap-2">
-            <Quote className="mt-0.5 size-3.5 shrink-0 text-primary" />
-            <div className="min-w-0">
-              <div className="font-medium text-foreground">{t("tutor.selectionLabel")}</div>
-              <p className="line-clamp-2 text-muted-foreground [overflow-wrap:anywhere]">{context.selectionText}</p>
-            </div>
-          </div>
+          <SelectedExcerpt key={context.selectionText} text={context.selectionText} />
           <Button
             type="button"
             variant="ghost"
             size="icon"
             aria-label={t("tutor.clearSelection")}
             title={t("tutor.clearSelection")}
-            onClick={() => setContext({ ...context, selectionText: null })}
+            onClick={() => setContext({ ...context, selectionText: null, selectionRect: undefined })}
           >
             <X className="size-3.5" />
           </Button>
@@ -562,28 +618,48 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         </div>
       )}
 
+      {agent ? (
+        <WorkspaceAgent
+          key={effectiveSessionId ?? scopeKey}
+          drawer
+          sessionId={effectiveSessionId}
+          disabled={!isNewDraft && sessionsQuery.isPending && !effectiveSessionId}
+          context={{ ...context, page, materialRevision: live?.materialRevision ?? context.materialRevision,
+            selectionText: showSelection ? context.selectionText : null }}
+          onCreated={id => {
+            selection.onCreated(id);
+            setIsNewDraft(false);
+            selectSession(id);
+          }}
+        />
+      ) : <>
+      {effectiveSessionId && agentSessions.includes(effectiveSessionId) && <AgentHistory sessionId={effectiveSessionId} />}
       <TutorChatPane
         key={scopeKey}
         sessionId={effectiveSessionId}
+        draftCourseId={context.scopeType === "course" ? context.scopeId : null}
+        draftMaterialId={context.materialId}
         messages={messages}
         pendingTurn={stream.pendingTurn}
         streamError={stream.streamError}
         onReset={stream.resetStream}
         isStreaming={stream.isStreaming}
-        lastUsage={stream.lastUsage}
         hasModel={Boolean(mainModel)}
         modelLabel={mainModel?.model ?? null}
         modelProviderId={mainModel?.providerId}
         modelPinned={selection.pinned}
         onModelChange={selection.choose}
+        onCoach={setActiveCoach}
         emptyDesc={context.scopeType === "global" ? t("tutor.globalDesc") : undefined}
         quickPrompts={quickPrompts}
         smartSkillMode={smartSkillMode}
         onSmartSkillModeChange={setSmartSkillMode}
-        draftPrompt={draftPrompt}
-        onDraftPromptConsumed={() => setDraftPrompt("")}
+        newDraftKey={"new:" + scopeKey}
+        draftPrompt={effectiveSessionId || isNewDraft || !sessionsQuery.isPending ? draftPrompt : undefined}
+        onDraftPromptConsumed={finishDraftPrompt}
         onBeforeNavigateArtifact={closeTutor}
         onSend={handleSend}
+        followUps={{ buildInput, send: stream.sendMessage }}
         onCancel={stream.cancelStream}
         onNavigateCitation={handleNavigateCitation}
         onBeforeNavigateSettings={closeTutor}
@@ -593,13 +669,28 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
           onChange: setAddonSkillIds,
         }}
       />
+      </>}
+
+      {activeCoach && (
+        <TutorCoach key={activeCoach} agentId={activeCoach}
+          title={source || scopeLabel}
+          scopeKind={context.scopeType}
+          scopeId={context.scopeId ?? (context.scopeType === "material" ? context.materialId : null)}
+          materialId={context.materialId}
+          kpId={context.kpId}
+          mistakeId={context.mistakeId}
+          selectedText={activeCoach === "socratic-coach" ? context.selectionText : null}
+          model={selection.pinned ? mainModel : undefined}
+          onClose={() => setActiveCoach(null)}
+        />
+      )}
 
       <ConfirmModal
         isOpen={Boolean(confirmDeleteSession)}
         title={t("tutor.deleteSession")}
         description={t("tutor.deleteSessionConfirm", {
           title: confirmDeleteSession?.title ?? "",
-        })}
+        }) + " " + t("workspaceAgent.keepResults")}
         isPending={deleteMutation.isPending}
         onCancel={() => setConfirmDeleteSession(null)}
         onConfirm={() => {

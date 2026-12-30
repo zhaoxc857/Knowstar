@@ -266,7 +266,7 @@ export function GeneralSettings() {
   return (
     <div className="space-y-4">
       <Card>
-        <CardContent className="grid gap-5 pt-5 sm:grid-cols-[200px_1fr] sm:items-center">
+        <CardContent className="grid items-center gap-x-4 gap-y-3 pt-5 @min-[380px]/workspace:grid-cols-[min(42%,200px)_minmax(0,1fr)]">
           <Label htmlFor="ui-lang">{t("settings.general.uiLang")}</Label>
           <Select
             id="ui-lang"
@@ -322,14 +322,7 @@ export function GeneralSettings() {
 
       <Card>
         <CardHeader className="flex flex-row flex-wrap items-start justify-between gap-3">
-          <div className="space-y-1">
-            <CardTitle className="text-base">
-              {t("settings.general.exportToolsTitle")}
-            </CardTitle>
-            <CardDescription>
-              {t("settings.general.exportToolsDesc")}
-            </CardDescription>
-          </div>
+          <CardTitle className="text-base">{t("settings.general.exportToolsTitle")}</CardTitle>
           <Button
             type="button"
             variant="outline"
@@ -348,91 +341,97 @@ export function GeneralSettings() {
         </CardHeader>
 
         <CardContent className="space-y-4">
-          <div className="grid gap-4 sm:grid-cols-[200px_1fr] sm:items-center">
-            <Label htmlFor="pandoc-path">
-              {t("settings.general.pandocPath")}
-            </Label>
-            <div className="flex gap-2">
-              <Input
-                id="pandoc-path"
-                data-testid="settings-pandoc-path"
-                value={pandocVal}
-                placeholder={t("settings.general.autoDetectPlaceholder")}
-                onChange={(e) => setPandocDraft(e.target.value)}
-                onBlur={() => commitPandoc(pandocVal)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") commitPandoc(pandocVal);
-                }}
-              />
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="settings-pandoc-browse"
-                onClick={() => void browseTool("pandoc")}
-              >
-                <FolderOpen className="size-3.5" />
-                {t("settings.general.browseBinary")}
-              </Button>
-              {settings.pandocPath && (
+          <details className="space-y-3">
+            <summary className="cursor-pointer text-sm font-medium" data-testid="settings-path-toggle">
+              {t("settings.general.customPaths")}
+            </summary>
+            <CardDescription>{t("settings.general.exportToolsDesc")}</CardDescription>
+            <div className="grid gap-4 @min-[640px]/workspace:grid-cols-[200px_minmax(0,1fr)] @min-[640px]/workspace:items-center">
+              <Label htmlFor="pandoc-path">
+                {t("settings.general.pandocPath")}
+              </Label>
+              <div className="flex min-w-0 gap-2 [&>input]:min-w-0">
+                <Input
+                  id="pandoc-path"
+                  data-testid="settings-pandoc-path"
+                  value={pandocVal}
+                  placeholder={t("settings.general.autoDetectPlaceholder")}
+                  onChange={(e) => setPandocDraft(e.target.value)}
+                  onBlur={() => commitPandoc(pandocVal)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitPandoc(pandocVal);
+                  }}
+                />
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
-                  data-testid="settings-pandoc-clear"
-                  aria-label={t("settings.general.clearBinary")}
-                  onClick={() => {
-                    setPandocDraft(null);
-                    update({ pandocPath: null });
-                  }}
+                  data-testid="settings-pandoc-browse"
+                  onClick={() => void browseTool("pandoc")}
                 >
-                  <X className="size-3.5" />
-                  {t("settings.general.clearBinary")}
+                  <FolderOpen className="size-3.5" />
+                  {t("settings.general.browseBinary")}
                 </Button>
-              )}
-            </div>
+                {settings.pandocPath && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    data-testid="settings-pandoc-clear"
+                    aria-label={t("settings.general.clearBinary")}
+                    onClick={() => {
+                      setPandocDraft(null);
+                      update({ pandocPath: null });
+                    }}
+                  >
+                    <X className="size-3.5" />
+                    {t("settings.general.clearBinary")}
+                  </Button>
+                )}
+              </div>
 
-            <Label htmlFor="typst-path">{t("settings.general.typstPath")}</Label>
-            <div className="flex gap-2">
-              <Input
-                id="typst-path"
-                data-testid="settings-typst-path"
-                value={typstVal}
-                placeholder={t("settings.general.autoDetectPlaceholder")}
-                onChange={(e) => setTypstDraft(e.target.value)}
-                onBlur={() => commitTypst(typstVal)}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter") commitTypst(typstVal);
-                }}
-              />
-              <Button
-                type="button"
-                variant="outline"
-                size="sm"
-                data-testid="settings-typst-browse"
-                onClick={() => void browseTool("typst")}
-              >
-                <FolderOpen className="size-3.5" />
-                {t("settings.general.browseBinary")}
-              </Button>
-              {settings.typstPath && (
+              <Label htmlFor="typst-path">{t("settings.general.typstPath")}</Label>
+              <div className="flex min-w-0 gap-2 [&>input]:min-w-0">
+                <Input
+                  id="typst-path"
+                  data-testid="settings-typst-path"
+                  value={typstVal}
+                  placeholder={t("settings.general.autoDetectPlaceholder")}
+                  onChange={(e) => setTypstDraft(e.target.value)}
+                  onBlur={() => commitTypst(typstVal)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") commitTypst(typstVal);
+                  }}
+                />
                 <Button
                   type="button"
-                  variant="ghost"
+                  variant="outline"
                   size="sm"
-                  data-testid="settings-typst-clear"
-                  aria-label={t("settings.general.clearBinary")}
-                  onClick={() => {
-                    setTypstDraft(null);
-                    update({ typstPath: null });
-                  }}
+                  data-testid="settings-typst-browse"
+                  onClick={() => void browseTool("typst")}
                 >
-                  <X className="size-3.5" />
-                  {t("settings.general.clearBinary")}
+                  <FolderOpen className="size-3.5" />
+                  {t("settings.general.browseBinary")}
                 </Button>
-              )}
+                {settings.typstPath && (
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    data-testid="settings-typst-clear"
+                    aria-label={t("settings.general.clearBinary")}
+                    onClick={() => {
+                      setTypstDraft(null);
+                      update({ typstPath: null });
+                    }}
+                  >
+                    <X className="size-3.5" />
+                    {t("settings.general.clearBinary")}
+                  </Button>
+                )}
+              </div>
             </div>
-          </div>
+          </details>
 
           {tools && (
             <div
@@ -591,9 +590,9 @@ export function GeneralSettings() {
           <CardTitle className="text-base">{t("settings.general.ecosystemTitle")}</CardTitle>
           <CardDescription>{t("settings.general.ecosystemDesc")}</CardDescription>
         </CardHeader>
-        <CardContent className="grid gap-4 sm:grid-cols-[200px_1fr] sm:items-center">
+        <CardContent className="grid gap-4 @min-[640px]/workspace:grid-cols-[200px_minmax(0,1fr)] @min-[640px]/workspace:items-center">
           <Label htmlFor="obsidian-vault-path">{t("settings.general.obsidianVaultPath")}</Label>
-          <div className="flex gap-2">
+          <div className="flex min-w-0 gap-2 [&>input]:min-w-0">
             <Input
               id="obsidian-vault-path"
               data-testid="settings-obsidian-vault-path"
@@ -759,7 +758,7 @@ export function GeneralSettings() {
               </p>
             </div>
           )}
-          <div className="grid gap-2 sm:grid-cols-2">
+          <div className="grid gap-2 @min-[640px]/workspace:grid-cols-2">
             <div className="flex items-center justify-between rounded-lg border border-border bg-muted/20 px-3 py-2 text-xs">
               <span className="font-medium">{t("settings.modelBgeM3")}</span>
               <span

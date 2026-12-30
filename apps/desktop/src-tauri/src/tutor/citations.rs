@@ -96,10 +96,12 @@ fn is_fence_close(trimmed: &str, ch: u8, min_len: usize) -> bool {
     count >= min_len && trimmed[count..].trim().is_empty()
 }
 
-fn parse_cite_token(s: &str, idx: usize) -> Option<(usize, bool, &str, Option<&str>)> {
+fn parse_cite_token(s: &str, idx: usize, document: bool) -> Option<(usize, bool, &str, Option<&str>)> {
     let rest = &s[idx..];
     let (double, prefix_len, close_pat) = if rest.starts_with("[[cite:") {
         (true, 7usize, "]]")
+    } else if document && rest.starts_with("[chunk:") {
+        (false, 7usize, "]")
     } else if rest.starts_with("[cite:") {
         if idx > 0 && s.as_bytes()[idx - 1] == b'[' {
             return None;
@@ -115,10 +117,7 @@ fn parse_cite_token(s: &str, idx: usize) -> Option<(usize, bool, &str, Option<&s
     if inner.contains('\n') || inner.contains('\r') || inner.contains('[') || inner.contains(']') {
         return None;
     }
-    let (raw_id, raw_label) = match inner.split_once('|') {
-        Some((id, label)) => (id.trim(), Some(label.trim())),
-        None => (inner.trim(), None),
-    };
+    let (raw_id, raw_label) = crate::export::preprocess::citation_parts(inner);
     if raw_id.is_empty() {
         return None;
     }
@@ -178,6 +177,40 @@ pub fn align_citation_pages(markdown: &str, pages: &HashMap<&str, i32>, out_lang
     })
 }
 
+/// Models can echo the retrieval tag verbatim, including an escaped table
+/// separator. Only an exact id + physical page in this step may become a link.
+/// Keep this separate from tutor parsing and literal examples.
+pub(crate) fn align_document_sources(
+    markdown: &str,
+    pages: &HashMap<&str, i32>,
+    out_lang: &str,
+) -> String {
+    if !markdown.contains("[chunk:") {
+        return align_citation_pages(markdown, pages, out_lang);
+    }
+    let mut out = String::with_capacity(markdown.len());
+    let mut cursor = 0;
+    visit_markers(markdown, true, |start, end, id, label| {
+        if !markdown[start..end].starts_with("[chunk:") {
+            return;
+        }
+        out.push_str(&markdown[cursor..start]);
+        if let Some(&page) = pages.get(id)
+            && page > 0
+            && label.is_some_and(|p| p == format!("p.{page}"))
+        {
+            let _ = write!(out, "[[cite:{id}|p.{page}]]");
+        } else if out_lang.starts_with("zh") {
+            out.push_str("〔出处未核实〕");
+        } else {
+            out.push_str("(unverified source)");
+        }
+        cursor = end;
+    });
+    out.push_str(&markdown[cursor..]);
+    align_citation_pages(&out, pages, out_lang)
+}
+
 fn rewrite_citations(
     markdown: &str,
     mut render: impl FnMut(&mut String, &str, &str, Option<&str>),
@@ -191,6 +224,27 @@ fn rewrite_citations(
     });
     out.push_str(&markdown[cursor..]);
     out
+}
+
+/// Only rewrite keys issued for this answer. Unknown keys and contradictory
+/// page labels must still be rejected by the live-source check. Never
+/// reinterpret examples in code or math as evidence.
+pub(crate) fn restore_source_keys(
+    markdown: String,
+    keys: &HashMap<String, (String, i32)>,
+) -> String {
+    if keys.is_empty() || !markdown.contains("[cite:") {
+        return markdown;
+    }
+    rewrite_citations(&markdown, |out, token, key, label| {
+        if let Some((id, page)) = keys.get(key)
+            && label.is_none_or(|value| value == format!("p.{page}"))
+        {
+            let _ = write!(out, "[[cite:{id}|p.{page}]]");
+        } else {
+            out.push_str(token);
+        }
+    })
 }
 
 /// Unique IDs, in first-citation order, outside literal code and mathematics.
@@ -214,8 +268,15 @@ fn citation_ids(pre: &str) -> Vec<String> {
 
 // Keep extraction, normalization and verification on the same Markdown scan.
 // Offsets are UTF-8 byte offsets into the original string.
-fn visit_citations(pre: &str, mut visit: impl FnMut(usize, usize, &str, Option<&str>)) {
-    if !pre.contains("[cite:") {
+fn visit_citations(pre: &str, visit: impl FnMut(usize, usize, &str, Option<&str>)) {
+    visit_markers(pre, false, visit);
+}
+
+fn visit_markers(
+    pre: &str, document: bool,
+    mut visit: impl FnMut(usize, usize, &str, Option<&str>),
+) {
+    if !pre.contains("[cite:") && !(document && pre.contains("[chunk:")) {
         return;
     }
     let mut offset = 0;
@@ -244,7 +305,7 @@ fn visit_citations(pre: &str, mut visit: impl FnMut(usize, usize, &str, Option<&
                 prev_blank = false;
                 continue;
             }
-            in_display_math = visit_line_citations(line, start, true, &mut visit);
+            in_display_math = visit_line_citations(line, start, true, document, &mut visit);
             prev_blank = !in_display_math && line.trim().is_empty();
             continue;
         }
@@ -296,7 +357,7 @@ fn visit_citations(pre: &str, mut visit: impl FnMut(usize, usize, &str, Option<&
                 continue;
             }
         }
-        visit_line_citations(line, start, false, &mut visit);
+        visit_line_citations(line, start, false, document, &mut visit);
         let is_blank = line.trim().is_empty();
         let is_indented = line.len() > trimmed.len();
         if starts_with_list_marker(trimmed)
@@ -314,6 +375,7 @@ fn visit_line_citations(
     line: &str,
     start: usize,
     start_in_display_math: bool,
+    document: bool,
     visit: &mut impl FnMut(usize, usize, &str, Option<&str>),
 ) -> bool {
     let bytes = line.as_bytes();
@@ -351,7 +413,7 @@ fn visit_line_citations(
                     continue;
                 }
                 if bytes[i] == b'['
-                    && let Some((consumed, _double, id, label)) = parse_cite_token(line, i)
+                    && let Some((consumed, _double, id, label)) = parse_cite_token(line, i, document)
                 {
                     visit(start + i, start + i + consumed, id, label);
                     i += consumed;
@@ -448,6 +510,16 @@ pub(super) fn finalize_citations(
     target_page: Option<i32>,
     out_lang: &str,
 ) -> (String, Vec<ResolvedChunk>, String) {
+    finalize_citations_by_page(conn, markdown, allowed_ids, |_| target_page, out_lang)
+}
+
+pub(super) fn finalize_citations_by_page(
+    conn: &Connection,
+    markdown: &str,
+    allowed_ids: &[String],
+    page_for: impl Fn(&str) -> Option<i32>,
+    out_lang: &str,
+) -> (String, Vec<ResolvedChunk>, String) {
     let mut ids = citation_ids(markdown);
     if ids.is_empty() {
         return (markdown.to_owned(), Vec::new(), "[]".to_owned());
@@ -461,14 +533,18 @@ pub(super) fn finalize_citations(
         );
         Vec::new()
     });
-    if let Some(page) = target_page {
-        // A page summary may point inside a spanning chunk, not at its start.
-        resolved.retain(|c| (c.page_start..=c.page_end).contains(&page));
-        for chunk in &mut resolved {
+    // A reader question may mix exact page slices with related passages.
+    // Only trust a slice if its source still covers that physical page.
+    resolved.retain_mut(|chunk| {
+        if let Some(page) = page_for(&chunk.chunk_id) {
+            if !(chunk.page_start..=chunk.page_end).contains(&page) {
+                return false;
+            }
             chunk.page_start = page;
             chunk.page_end = page;
         }
-    }
+        true
+    });
     let pages = resolved
         .iter()
         .map(|c| (c.chunk_id.as_str(), c.page_start.max(1)))

@@ -219,6 +219,15 @@ fn os_fallback_candidates(tool_name: &str) -> Vec<PathBuf> {
     out
 }
 
+// Never resolve a compiler from a relative PATH entry or from the document.
+pub(super) fn resolve_xelatex() -> Option<PathBuf> {
+    let file = format!("xelatex{}", exe_suffix());
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join(&file))
+        .find(|p| p.is_file())
+}
+
 fn find_in_path(tool_name: &str) -> Option<PathBuf> {
     let file_name = format!("{tool_name}{}", exe_suffix());
     let path_var = std::env::var_os("PATH")?;
@@ -514,6 +523,7 @@ pub async fn check_tools_with_data_dir(
 ) -> ExportToolsStatus {
     let pandoc_path = resolve_pandoc_with_data_dir(settings, resource_dir, data_dir).ok();
     let typst_path = resolve_typst_with_data_dir(settings, resource_dir, data_dir).ok();
+    let xelatex_path = resolve_xelatex();
 
     let pandoc_probe = async {
         match pandoc_path {
@@ -538,12 +548,21 @@ pub async fn check_tools_with_data_dir(
     };
     let fonts_probe = detect_cjk_fonts(typst_path.as_deref(), resource_dir);
 
-    let (pandoc_res, typst_res, cjk_fonts) = tokio::join!(pandoc_probe, typst_probe, fonts_probe);
+    let xelatex_probe = async {
+        match xelatex_path.as_deref() {
+            Some(path) => probe_version(path).await.is_some_and(|name| name.contains("XeTeX")),
+            None => false,
+        }
+    };
+    let (pandoc_res, typst_res, cjk_fonts, xelatex_available) =
+        tokio::join!(pandoc_probe, typst_probe, fonts_probe, xelatex_probe);
 
     ExportToolsStatus {
         pandoc_available: pandoc_res.as_ref().is_some_and(|r| r.version.is_some()),
         pandoc_path: pandoc_res.as_ref().map(|r| r.path.to_string_lossy().into_owned()),
         pandoc_version: pandoc_res.and_then(|r| r.version),
+        xelatex_available,
+        xelatex_path: xelatex_path.map(|p| p.to_string_lossy().into_owned()),
         typst_available: typst_res.as_ref().is_some_and(|r| r.version.is_some()),
         typst_path: typst_res.as_ref().map(|r| r.path.to_string_lossy().into_owned()),
         typst_version: typst_res.and_then(|r| r.version),

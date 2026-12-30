@@ -978,7 +978,12 @@ describe("M2-C KnowStar Doc Renderer (`DocRenderer` & `CitationLink`) (M2-09)", 
     );
     const md = '```ks-question\n{"stem":"What is det(I_3)?","options":["0","1","3"],"answer":"1"}\n```';
     render(wrapQuery(<DocRenderer content={md} />));
-    expect(screen.getByText(/What is det\(I_3\)\?/)).toBeInTheDocument();
+    const stem = screen.getByText(/What is det\(/);
+    const subscript = stem.querySelector("math msub");
+    expect(subscript?.querySelector("mi")).toHaveTextContent(/^I$/);
+    expect(subscript?.querySelector("mn")).toHaveTextContent(/^3$/);
+    expect(stem).toHaveTextContent(/\)\?$/);
+    expect(stem.querySelector(".katex-error")).toBeNull();
   });
 
   it("T2-M2-09-1: DocRenderer handles INVALID_MERMAID error gracefully without crashing", async () => {
@@ -1336,7 +1341,7 @@ describe("M2-C Generation Workspace, TaskDrawer, KPs & Artifacts (M2-11)", () =>
     );
   });
 
-  it("T1-M2-11-2: Generation UI invokes skill_estimate_cost and shows token & CNY cost preview", async () => {
+  it("T1-M2-11-2: Generation UI invokes skill_estimate_cost and shows only the estimated amount", async () => {
     seedReaderMaterial("pdf");
     m2Store.skills = [sampleSkill];
     m2Store.costEstimateOverride = {
@@ -1371,9 +1376,9 @@ describe("M2-C Generation Workspace, TaskDrawer, KPs & Artifacts (M2-11)", () =>
         }),
       ),
     );
-    expect(await screen.findByText(/3,?600|6,?000/)).toBeInTheDocument();
-    expect(screen.getByText(/0\.012/)).toBeInTheDocument();
-    expect(screen.getByText(/deepseek-chat|claude-sonnet-4-5|main\+reasoner/i)).toBeInTheDocument();
+    const preview = screen.getByTestId("cost-estimate-box");
+    await waitFor(() => expect(preview).toHaveTextContent(/^Estimated cost ¥0\.01$/));
+    expect(preview).not.toHaveTextContent(/3600|2400|tokens|steps|deepseek-chat|main\+reasoner/i);
   });
 
   it("T1-M2-11-3: TaskDrawer updates live progress from task://updated events", async () => {

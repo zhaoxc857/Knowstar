@@ -18,7 +18,11 @@ use super::preprocess::{
 use super::{ExportFormat, ExportResult, atomic_copy_file};
 
 const REFERENCE_DOCX_BYTES: &[u8] = include_bytes!("../../assets/reference.docx");
-const KNOWSTAR_DOCX_LUA: &str = include_str!("../../assets/pandoc/knowstar-docx.lua");
+const KNOWSTAR_DOCX_LUA: &str = concat!(
+    include_str!("../../assets/pandoc/knowstar-math.lua"),
+    "\n",
+    include_str!("../../assets/pandoc/knowstar-docx.lua"),
+);
 const PANDOC_FROM_FORMAT_NO_CITATIONS: &str =
     "markdown-citations-yaml_metadata_block-raw_attribute+tex_math_dollars+pipe_tables+strikeout+task_lists+fenced_divs";
 const PANDOC_FROM_FORMAT_WITH_CITATIONS: &str =
@@ -319,6 +323,7 @@ pub async fn export_docx_with_options(
     let bytes_written = atomic_copy_file(&temp_out, output_path)?;
 
     Ok(ExportResult {
+        pdf_engine: None,
         output_path: output_path.to_string_lossy().into_owned(),
         format: ExportFormat::Docx,
         bytes_written,
@@ -368,11 +373,15 @@ mod tests {
 
         let md = concat!(
             "# 线性代数核心定理 (Linear Algebra)\n\n",
+            "$$\n\\begin{array}{c@{\\quad}c} A & B \\\\ \\cline{1-2} 0 & 1\\end{array}\n$$\n\n",
+            "双撇 $x''_i^2$ 和代码 `\\cline{1-2}`。\n\n",
+            "直接等价填 $\\surd$，保留 $\\sqrt{x_1}$ 和代码 `\\surd`。\n\n",
             "能量公式 $E = mc^2$ 与积分公式 [[cite:ck_uuid_1|p.12]]：\n\n",
             "$$\n\\int_0^1 x^2\\,dx = \\frac{1}{3}\n$$\n\n",
             "> [!NOTE] 重要提示\n",
             "> 这是一条中文提示框内容。\n\n",
-            "| 概念 | 含义 |\n| --- | --- |\n| 特征值 | 缩放因子 |\n",
+            "| 概念 | 含义 |\n| --- | --- |\n| 特征值 | 缩放因子 |\n\n",
+            ":::question\nstem: 特征向量可以取零向量吗？\nanswer: 不可以。\n:::\n",
         );
 
         let res = export_docx(
@@ -406,6 +415,20 @@ mod tests {
         assert!(doc_xml.contains("CalloutNote"), "expected CalloutNote custom style");
         assert!(doc_xml.contains("线性代数核心定理"));
         assert!(doc_xml.contains("Linear Algebra"));
+        assert!(doc_xml.contains("<m:t>√</m:t>"));
+        assert!(doc_xml.contains("<m:rad>"));
+        assert!(doc_xml.contains("<m:sSubSup>"), "both indices on the primed variable");
+        let (_, matrix) = doc_xml.split_once("<m:m>").expect("editable matrix");
+        let (matrix, _) = matrix.split_once("</m:m>").unwrap();
+        assert_eq!(matrix.matches("<m:mr>").count(), 2, "keep both matrix rows");
+        assert_eq!(matrix.matches("<m:e>").count(), 4, "keep every matrix cell");
+        assert_eq!(doc_xml.matches(r"\cline").count(), 1, "keep the literal code example");
+        assert_eq!(doc_xml.matches(r"\surd").count(), 1, "only the code example remains literal");
+        let (work, key) = doc_xml.split_once(r#"<w:br w:type="page"/>"#).unwrap();
+        assert!(work.contains("特征向量可以取零向量吗") && work.contains("<w:pBdr>"));
+        assert!(!work.contains("不可以"));
+        assert!(key.contains("参考答案与解析") && key.contains("不可以"));
+        assert!(key.contains("参考来源"));
         assert!(!doc_xml.contains("ck_uuid_1"), "must not leak raw chunk UUID");
     }
 

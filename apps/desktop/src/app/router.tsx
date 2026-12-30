@@ -219,6 +219,10 @@ const playgroundRoute = createLazyRoute(
   () => import("@/features/playground/PlaygroundPage"),
   "PlaygroundPage",
 );
+const profileRoute = createLazyRoute(
+  () => import("@/features/profile/ProfilePage"),
+  "ProfilePage",
+);
 const settingsRoute = createLazyRoute(
   () => import("@/features/settings/SettingsPage"),
   "SettingsPage",
@@ -236,6 +240,7 @@ const PRELOAD_BY_PATH: Record<string, () => Promise<unknown>> = {
   "reader/:materialId": materialReaderRoute.preload,
   skills: skillsRoute.preload,
   playground: playgroundRoute.preload,
+  profile: profileRoute.preload,
   settings: settingsRoute.preload,
 };
 
@@ -257,6 +262,7 @@ const routes: RouteObject[] = [
       { path: "reader/:materialId", element: materialReaderRoute.element },
       { path: "skills", element: skillsRoute.element },
       { path: "playground", element: playgroundRoute.element },
+      { path: "profile", element: profileRoute.element },
       { path: "settings", element: settingsRoute.element },
       { path: "*", element: <RouteNotFoundPage /> },
     ],

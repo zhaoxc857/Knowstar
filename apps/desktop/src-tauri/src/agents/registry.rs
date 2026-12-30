@@ -84,6 +84,14 @@ pub const BUILTIN_AGENT_ASSETS: &[BuiltinAgentAsset] = &[
         ],
     },
     // === End P2 Learning Agent ===
+    BuiltinAgentAsset {
+        id: "workspace-agent",
+        yaml: include_str!("../../../../../agents/workspace-agent/agent.yaml"),
+        prompts: &[
+            ("zh-CN", include_str!("../../../../../agents/workspace-agent/prompts/zh-CN.md.j2")),
+            ("en-US", include_str!("../../../../../agents/workspace-agent/prompts/en-US.md.j2")),
+        ],
+    },
 ];
 
 static SHARED_BUILTIN_REGISTRY: OnceLock<AgentRegistry> = OnceLock::new();
@@ -265,7 +273,7 @@ mod tests {
     #[test]
     fn builtin_registry_parses_all_builtin_agents_and_prompts() {
         let registry = AgentRegistry::try_builtin().expect("builtin agents must parse");
-        assert_eq!(registry.len(), 3);
+        assert_eq!(registry.len(), 4);
 
         let ids: Vec<&str> = registry.list().iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
@@ -275,12 +283,14 @@ mod tests {
                 "feynman-examiner",
                 // === P2 Learning Agent ===
                 "misconception-diagnostician",
+                "workspace-agent",
             ]
         );
 
-        assert_eq!(registry.list_by_domain(AgentDomain::Learning).len(), 3);
+        assert_eq!(registry.list_by_domain(AgentDomain::Learning).len(), 4);
         assert_eq!(registry.list_by_mode(AgentMode::Interactive).len(), 3);
-        assert_eq!(registry.list_by_mode(AgentMode::Background).len(), 0);
+        assert_eq!(registry.list_by_mode(AgentMode::Background).len(), 1);
+        assert_eq!(registry.get("workspace-agent").unwrap().allowed_tools, ["workspace_propose"]);
 
         let ctx = json!({
             "state": { "phase": "diagnose", "hint_tier": 1, "attempts": 1, "probe_count": 1, "turn_count": 1 },

@@ -26,6 +26,13 @@ import type { QueryClient } from "@tanstack/react-query";
 export const LEARNING_MATERIAL_SCOPE_QUERY_KEYS = [
   "materials",
   "material",
+  "reviewSourceList",
+  "reviewEstimate",
+  "reviewPrepareEstimate",
+  "reviewGuideState",
+  "reviewStages",
+  "reviewRetest",
+  "reviewPlanState",
   "courses",
   "knowledgePoints",
   "artifacts",
@@ -102,6 +109,9 @@ export function invalidateLearningSkillTaskOutputs(
   for (const key of keys) {
     void qc.invalidateQueries({ queryKey: [key] });
   }
+  if (keys.some((key) => ["knowledgeGraph", "reviewDueCards", "attempts"].includes(key))) {
+    void qc.invalidateQueries({ queryKey: ["reviewPlanState"] });
+  }
   void qc.invalidateQueries({ queryKey: ["homeDashboardSummary"] });
   return true;
 }
@@ -114,6 +124,15 @@ export async function invalidateQueryKeys(
   keys: readonly (readonly unknown[])[],
 ): Promise<void> {
   await Promise.all(keys.map((queryKey) => qc.invalidateQueries({ queryKey })));
+}
+
+const planKeys = [
+  ["plans"], ["planSchedule"], ["planDailyTasks"], ["todayTasks"],
+  ["homeTodayTasks"], ["homeDashboardSummary"], ["reviewPlanState"],
+] as const;
+
+export function invalidateAfterPlanMutation(qc: QueryClient): Promise<void> {
+  return invalidateQueryKeys(qc, planKeys);
 }
 
 /**
@@ -135,13 +154,19 @@ export async function invalidateAfterQuestionBankMutation(
   if (trimmedId) {
     qc.removeQueries({ queryKey: ["question", trimmedId] });
     qc.removeQueries({ queryKey: ["attempts", trimmedId] });
+    qc.removeQueries({ queryKey: ["attempts", { questionId: trimmedId }] });
   }
   await invalidateQueryKeys(qc, [
     ["questions"],
+    ["question"],
+    ["reviewStages"],
+    ["reviewGuideState"],
+    ["reviewRetest"],
     ["knowledgeGraph"],
     ["prereqCheck"],
     ["mistakes"],
-    ["homeDashboardSummary"],
+    ["flashcards", "pageLinks"],
+    ...planKeys,
   ]);
 }
 
@@ -154,8 +179,7 @@ export async function invalidateAfterExamImport(qc: QueryClient): Promise<void> 
     ["questions"],
     ["materials"],
     ["tasks"],
-    ["plans"],
-    ["homeDashboardSummary"],
+    ...planKeys,
   ]);
 }
 
@@ -169,13 +193,15 @@ export async function invalidateAfterPracticeAttempt(
 ): Promise<void> {
   const trimmedId = questionId?.trim();
   await invalidateQueryKeys(qc, [
-    trimmedId ? ["attempts", trimmedId] : ["attempts"],
+    ...(trimmedId ? [["attempts", trimmedId], ["attempts", { questionId: trimmedId }]] : [["attempts"]]),
+    ["reviewGuideState"],
+    ["reviewStages"],
+    ["reviewRetest"],
     ["prereqCheck"],
     ["mistakes"],
+    ["flashcards", "pageLinks"],
     ["knowledgeGraph"],
-    ["todayTasks"],
-    ["planSchedule"],
-    ["homeDashboardSummary"],
+    ...planKeys,
   ]);
 }
 
@@ -189,11 +215,10 @@ export async function invalidateAfterMistakeMutation(
 ): Promise<void> {
   const keys: (readonly unknown[])[] = [
     ["mistakes"],
+    ["flashcards", "pageLinks"],
     ["knowledgeGraph"],
     ["prereqCheck"],
-    ["todayTasks"],
-    ["planSchedule"],
-    ["homeDashboardSummary"],
+    ...planKeys,
   ];
   if (opts?.includeUsage) {
     keys.push(["usageSummary"], ["providerBalance"]);
@@ -210,9 +235,7 @@ export async function invalidateAfterReviewRating(qc: QueryClient): Promise<void
     ["reviewDueCards"],
     ["knowledgeGraph"],
     ["prereqCheck"],
-    ["todayTasks"],
-    ["planSchedule"],
-    ["homeDashboardSummary"],
+    ...planKeys,
   ]);
 }
 
@@ -225,7 +248,7 @@ export async function invalidateAfterFlashcardCreate(qc: QueryClient): Promise<v
     ["flashcards"],
     ["reviewDueCards"],
     ["knowledgeGraph"],
-    ["homeDashboardSummary"],
+    ...planKeys,
   ]);
 }
 
@@ -242,9 +265,7 @@ export async function invalidateAfterAgentTurn(qc: QueryClient): Promise<void> {
     ["flashcards"],
     ["reviewDueCards"],
     ["prereqCheck"],
-    ["todayTasks"],
-    ["planSchedule"],
-    ["homeDashboardSummary"],
+    ...planKeys,
     ["agentMemories"],
   ]);
 }
@@ -266,11 +287,19 @@ export async function invalidateAfterArtifactMutation(
  */
 export async function invalidateAfterMaterialOrCourseMutation(
   qc: QueryClient,
+  opts?: { includeUsage?: boolean },
 ): Promise<void> {
   await invalidateQueryKeys(qc, [
     ["materials"],
+    ["material"],
+    ...(opts?.includeUsage ? [["usageSummary"], ["providerBalance"]] : []),
     ["courses"],
-    ["plans"],
-    ["homeDashboardSummary"],
+    ["reviewSourceList"],
+    ["reviewEstimate"],
+    ["reviewPrepareEstimate"],
+    ["reviewGuideState"],
+    ["reviewStages"],
+    ["reviewRetest"],
+    ...planKeys,
   ]);
 }

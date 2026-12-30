@@ -424,21 +424,6 @@ pub fn recommend_review_skills(
         &goal_lower,
         &["obsidian", "双链", "笔记库", "wikilink", "pkm", "vault"],
     );
-    let wants_polish = contains_any(
-        &goal_lower,
-        &[
-            "润色",
-            "通顺",
-            "去ai",
-            "去 ai",
-            "自然",
-            "可读",
-            "humanize",
-            "polish",
-            "readable",
-            "natural",
-        ],
-    );
     let wants_critical = contains_any(
         &goal_lower,
         &[
@@ -453,10 +438,6 @@ pub fn recommend_review_skills(
             "evidence",
             "scientific",
         ],
-    );
-    let wants_socratic = contains_any(
-        &goal_lower,
-        &["头脑风暴", "苏格拉底", "brainstorm", "socratic"],
     );
     let wants_brief = contains_any(
         &goal_lower,
@@ -670,22 +651,6 @@ pub fn recommend_review_skills(
             continue;
         }
 
-        let category = skill
-            .attribution
-            .as_ref()
-            .map(|a| a.category.as_str())
-            .unwrap_or("");
-        if category == "tutor-socratic" && !wants_socratic {
-            continue;
-        }
-        // Keep language-appropriate humanizer only.
-        if skill.id == "community.humanizer" && is_zh {
-            continue;
-        }
-        if skill.id == "community.humanizer-zh" && !is_zh {
-            continue;
-        }
-
         let name = pick_skill_name(skill, &out_lang);
         let (score, reason) = match skill.id.as_str() {
             "community.markdown-mermaid-writing" => {
@@ -730,18 +695,6 @@ pub fn recommend_review_skills(
                     "在关键复习节点补充审辨追问与假设核查，强化主动回忆与易混边界辨析。".to_string()
                 } else {
                     "Adds targeted critical follow-up questions to probe assumptions and strengthen active recall.".to_string()
-                };
-                (s, r)
-            }
-            "community.humanizer-zh" | "community.humanizer" => {
-                let mut s = 72;
-                if wants_polish {
-                    s += 24;
-                }
-                let r = if is_zh {
-                    "去除模板化 AI 表达，在严格保留公式与原文引用的前提下让复习文档更精炼好读。".to_string()
-                } else {
-                    "Removes templated AI phrasing so study notes read naturally while strictly preserving formulas and citations.".to_string()
                 };
                 (s, r)
             }
@@ -925,20 +878,11 @@ mod tests {
             .collect();
         assert!(auto_addons.contains(&"community.markdown-mermaid-writing"));
         assert!(auto_addons.contains(&"community.i-have-adhd"));
-        assert!(
-            rec.addon_candidates
-                .iter()
-                .any(|a| a.skill_id == "community.humanizer-zh")
-        );
-        assert!(
-            !rec.addon_candidates
-                .iter()
-                .any(|a| a.skill_id == "community.humanizer")
-        );
+        assert!(rec.addon_candidates.iter().any(|a| a.skill_id == "community.discernment-nudge"));
     }
 
     #[test]
-    fn goal_hint_switches_primary_to_cram_sheet_and_respects_en_us_humanizer() {
+    fn goal_hint_switches_primary_to_cram_sheet_and_matches_evidence_goal() {
         let conn = open_memory().unwrap();
         seed_builtin_skills(&conn).unwrap();
         seed_community_skills(&conn).unwrap();
@@ -960,23 +904,16 @@ mod tests {
                 scope_kind: "material".to_string(),
                 scope_id: "m1".to_string(),
                 out_lang: Some("en-US".to_string()),
-                goal_hint: Some("last-minute exam cram sheet, concise and natural polish".to_string()),
+                goal_hint: Some("last-minute exam cram sheet, concise, evaluate scientific evidence".to_string()),
             },
         )
         .unwrap();
 
         assert_eq!(rec.primary_skill_id, "ks.review.cram-sheet");
         assert_eq!(rec.recommended_detail, "brief");
-        assert!(
-            rec.addon_candidates
-                .iter()
-                .any(|a| a.skill_id == "community.humanizer")
-        );
-        assert!(
-            !rec.addon_candidates
-                .iter()
-                .any(|a| a.skill_id == "community.humanizer-zh")
-        );
+        assert!(rec.addon_candidates.iter().any(|a|
+            a.skill_id == "community.scientific-critical-thinking" && a.reason.contains("evidence")
+        ));
     }
 
     #[test]

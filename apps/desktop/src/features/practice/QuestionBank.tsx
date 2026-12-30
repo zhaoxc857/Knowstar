@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { FileQuestion, Play, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
@@ -19,7 +20,11 @@ import {
 } from "@/lib/ipc";
 import { invalidateAfterQuestionBankMutation } from "@/lib/learningCacheSync";
 
+import { RetestControls, useRetestBatches } from "./RetestControls";
+
 export interface QuestionBankProps {
+  materialId?: string | null;
+  planId?: string | null;
   questions: QuestionView[];
   isLoading: boolean;
   questionsError?: unknown;
@@ -38,6 +43,8 @@ export interface QuestionBankProps {
 }
 
 export function QuestionBank({
+  materialId,
+  planId,
   questions,
   isLoading,
   questionsError,
@@ -60,7 +67,14 @@ export function QuestionBank({
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const filterCount = [difficultyFilter, kindFilter, sourceFilter, kpFilter].filter(Boolean).length;
+  const selectedKp = kpById.get(kpFilter);
+  const batches = useRetestBatches(
+    selectedKp ? [{ courseId: selectedKp.courseId, kpId: selectedKp.id }] : [],
+    materialId,
+    planId,
+  );
+  const filterCount = [difficultyFilter, kindFilter, sourceFilter].filter(Boolean).length;
+  const hasFilters = filterCount > 0 || !!kpFilter;
   const [filtersOpen, setFiltersOpen] = useState(filterCount > 0);
   const clearFilters = () => {
     onDifficultyFilterChange("");
@@ -83,6 +97,22 @@ export function QuestionBank({
     <div className="space-y-4" data-testid="practice-question-bank">
       <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
+          {knowledgePoints.length > 0 && (
+            <Select
+              aria-label={t("practice.review.selectTopic")}
+              title={selectedKp?.title}
+              value={kpFilter}
+              onChange={(e) => onKpFilterChange(e.target.value)}
+              className="h-8 min-w-0 truncate px-2 @min-[560px]/practice:max-w-72 @min-[560px]/practice:flex-[1_1_14rem]"
+            >
+              <option value="">{kpFilter ? t("practice.bank.filterKp") : t("practice.review.selectTopic")}</option>
+              {knowledgePoints.map((kp) => (
+                <option key={kp.id} value={kp.id}>
+                  {kp.title}
+                </option>
+              ))}
+            </Select>
+          )}
           <Button
             type="button"
             size="sm"
@@ -96,7 +126,7 @@ export function QuestionBank({
             {t("practice.tools.filters")}
             {filterCount > 0 && <span className="text-primary">({filterCount})</span>}
           </Button>
-          {filterCount > 0 && (
+          {hasFilters && (
             <Button type="button" size="sm" variant="ghost" onClick={clearFilters}>
               {t("practice.tools.reset")}
             </Button>
@@ -116,7 +146,7 @@ export function QuestionBank({
         <div
           id="practice-filters"
           hidden={!filtersOpen}
-          className="ks-glass-chrome grid gap-2 rounded-xl border p-3 @min-[420px]/practice:grid-cols-2 @min-[820px]/practice:grid-cols-4"
+          className="ks-glass-chrome grid gap-2 rounded-xl border p-3 @min-[540px]/practice:grid-cols-3"
         >
           <Select
             aria-label={t("practice.bank.filterDifficulty")}
@@ -160,24 +190,22 @@ export function QuestionBank({
             <option value="variant">{t("practice.bank.sources.variant")}</option>
             <option value="manual">{t("practice.bank.sources.manual")}</option>
           </Select>
-
-          {knowledgePoints.length > 0 && (
-            <Select
-              aria-label={t("practice.bank.filterKp")}
-              value={kpFilter}
-              onChange={(e) => onKpFilterChange(e.target.value)}
-              className="h-9 min-w-0 w-full text-sm"
-            >
-              <option value="">{t("practice.bank.filterKp")}</option>
-              {knowledgePoints.map((kp) => (
-                <option key={kp.id} value={kp.id}>
-                  {kp.title}
-                </option>
-              ))}
-            </Select>
-          )}
         </div>
       </div>
+
+      {selectedKp && (
+        <RetestControls
+          unfinished={batches.get(selectedKp.id)}
+          scope={{
+            courseId: selectedKp.courseId,
+            kpId: selectedKp.id,
+            ...(planId ? { planId } : {}),
+            ...(materialId ? { materialId } : {}),
+            ...(difficultyFilter ? { difficulty: difficultyFilter } : {}),
+          }}
+          kpById={kpById}
+        />
+      )}
 
       {deleteError && (
         <div
@@ -201,8 +229,8 @@ export function QuestionBank({
       ) : questions.length === 0 ? (
         <EmptyState
           icon={FileQuestion}
-          title={filterCount ? t("practice.tools.noMatches") : t("practice.bank.empty")}
-          description={filterCount ? t("practice.tools.changeFilters") : t("practice.bank.emptyDesc")}
+          title={hasFilters ? t("practice.tools.noMatches") : t("practice.bank.empty")}
+          description={hasFilters ? t("practice.tools.changeFilters") : t("practice.bank.emptyDesc")}
         />
       ) : (
         <div className="space-y-3">
@@ -220,7 +248,7 @@ export function QuestionBank({
                       const kp = kpById.get(kid);
                       return kp ? (
                         <Badge key={kid} className="max-w-full whitespace-normal [overflow-wrap:anywhere] border-primary/30 bg-primary/10 text-primary">
-                          {kp.title}
+                          <DocExcerpt text={kp.title} />
                         </Badge>
                       ) : null;
                     })}

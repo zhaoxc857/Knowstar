@@ -1,7 +1,14 @@
 pub mod annotations;
+mod chapter_order;
+pub(crate) use chapter_order::{generation_order, needs_chapter_title, sort_by_chapter};
+pub mod bundle;
 pub mod clipper;
 pub mod import;
 pub mod obsidian_sync;
+pub(crate) mod review_pdf;
+pub mod review_prepare;
+pub(crate) mod review_source;
+mod source_store;
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -167,6 +174,8 @@ pub struct SlideImage {
 pub struct MaterialDetail {
     pub material: Material,
     pub sections: Vec<SectionNode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation_order: Option<Vec<usize>>,
     pub slide_images: Vec<SlideImage>,
     pub text_content: Option<String>,
 }
@@ -365,7 +374,9 @@ pub fn course_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
         params![id, now],
     )?;
 
+    let files = source_store::detach_deleted(&tx, None, Some(id))?;
     tx.commit()?;
+    source_store::cleanup_deleted(conn, files);
     Ok(())
 }
 
@@ -513,20 +524,29 @@ pub fn material_list(
 ) -> AppResult<Vec<Material>> {
     let mut sql = String::from(ACTIVE_MATERIAL_SUMMARY);
     let mut bind: Vec<SqlValue> = Vec::new();
-    if let Some(cid) = course_id.map(str::trim).filter(|s| !s.is_empty()) {
+    let course_id = course_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(cid) = course_id {
         sql.push_str(" AND m.course_id = ?");
         bind.push(SqlValue::Text(cid.to_string()));
     }
     if only_implicit {
         sql.push_str(" AND c.is_implicit = 1");
     }
-    sql.push_str(" ORDER BY m.created_at DESC, m.id DESC");
+    let course_order = course_id.is_some() && !only_implicit;
+    sql.push_str(if course_order {
+        " ORDER BY m.created_at ASC, m.id ASC"
+    } else {
+        " ORDER BY m.created_at DESC, m.id DESC"
+    });
 
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map(params_from_iter(bind), row_to_material_summary)?;
     let mut out = Vec::new();
     for row in rows {
         out.push(row?);
+    }
+    if course_order {
+        sort_by_chapter(&mut out, |m| &m.title);
     }
     Ok(out)
 }
@@ -596,14 +616,12 @@ pub fn material_rename(
     Ok(material)
 }
 
-pub fn material_get(conn: &Connection, id: &str) -> AppResult<MaterialDetail> {
-    let (material, text_content) = get_material(conn, id)?;
-
+pub(crate) fn load_sections(conn: &Connection, id: &str) -> AppResult<Vec<SectionNode>> {
     let mut sec_stmt = conn.prepare(
         "SELECT id, material_id, parent_id, ord, level, title, page_start, page_end
          FROM section
          WHERE material_id = ?1
-         ORDER BY ord ASC",
+         ORDER BY ord ASC, page_start ASC, level ASC, id ASC",
     )?;
     let sec_rows = sec_stmt.query_map([id], |r| {
         Ok(SectionNode {
@@ -617,10 +635,12 @@ pub fn material_get(conn: &Connection, id: &str) -> AppResult<MaterialDetail> {
             page_end: r.get(7)?,
         })
     })?;
-    let mut sections = Vec::new();
-    for r in sec_rows {
-        sections.push(r?);
-    }
+    Ok(sec_rows.collect::<Result<_, _>>()?)
+}
+
+pub fn material_get(conn: &Connection, id: &str) -> AppResult<MaterialDetail> {
+    let (material, text_content) = get_material(conn, id)?;
+    let sections = load_sections(conn, id)?;
 
     let mut slide_stmt = conn.prepare(
         "SELECT page, image_path, notes
@@ -642,6 +662,7 @@ pub fn material_get(conn: &Connection, id: &str) -> AppResult<MaterialDetail> {
 
     Ok(MaterialDetail {
         material,
+        generation_order: generation_order(&sections),
         sections,
         slide_images,
         text_content,
@@ -654,6 +675,32 @@ fn managed_path(root: &Path, path: &Path) -> bool {
         return false;
     };
     path != root && path.starts_with(root)
+}
+
+fn managed_slide(root: &Path, path: &Path) -> bool {
+    let (Ok(root), Ok(path)) = (root.canonicalize(), path.canonicalize()) else { return false };
+    path.starts_with(root) && path.parent().and_then(Path::file_name).is_some_and(|s| s == "slides")
+}
+
+// Mirrors tasks::repo::ARTIFACT_MATERIAL_VISIBLE for a live implicit course.
+// A published guide can outlive its original file, even when a different
+// material was the last one removed from this container.
+fn has_published_review(conn: &Connection, course_id: &str) -> AppResult<bool> {
+    Ok(conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM artifact a
+            JOIN rs_review_version v ON v.artifact_id=a.id AND v.task_id IS a.task_id
+            LEFT JOIN material m ON m.id=a.material_id
+            LEFT JOIN study_plan sp ON sp.id=a.plan_id
+            WHERE a.course_id=?1 AND a.deleted_at IS NULL AND v.kind='general'
+              AND a.stage='review' AND a.output_type='document' AND a.skill_id='ks.review.study-guide'
+              AND (a.material_id IS NULL OR m.course_id=a.course_id)
+              AND (a.plan_id IS NULL OR (sp.id IS NOT NULL AND sp.deleted_at IS NULL
+                   AND (sp.course_id IS NULL OR sp.course_id=a.course_id)))
+        )",
+        [course_id],
+        |r| r.get(0),
+    )?)
 }
 
 pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
@@ -707,7 +754,7 @@ pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
             [&mat.course_id],
             |r| r.get(0),
         )?;
-        if remaining == 0 {
+        if remaining == 0 && !has_published_review(&tx, &mat.course_id)? {
             tx.execute(
                 "UPDATE study_plan SET course_id = NULL, updated_at = ?2 WHERE course_id = ?1 AND deleted_at IS NULL",
                 params![&mat.course_id, now],
@@ -719,7 +766,9 @@ pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
         }
     }
 
+    let files = source_store::detach_deleted(&tx, Some(id), None)?;
     tx.commit()?;
+    source_store::cleanup_deleted(conn, files);
 
     // Clean up managed material copy & unreferenced slide/image assets under `materials/` outside transaction.
     let file_path = Path::new(&mat.file_path);
@@ -732,7 +781,7 @@ pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
     };
     let root = data_dir.join("materials");
     if shared_file_refs == 0 {
-        if file_path.is_file() && managed_path(&root, file_path) {
+        if file_path.is_file() && file_path.parent() == Some(&root) && managed_path(&root, file_path) {
             let _ = std::fs::remove_file(file_path);
         }
         let cached_slides = cache_slides_json
@@ -745,7 +794,7 @@ pub fn material_delete(conn: &mut Connection, id: &str) -> AppResult<()> {
             .collect();
         for sp in &slide_paths {
             let p = Path::new(sp);
-            if !cached_paths.contains(sp.as_str()) && managed_path(&root, p) {
+            if !cached_paths.contains(sp.as_str()) && managed_slide(&root, p) {
                 if p.is_file() {
                     let _ = std::fs::remove_file(p);
                 }
@@ -825,7 +874,7 @@ fn update_course_id_batched(
         "mistake" => "UPDATE mistake SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
         "flashcard" => "UPDATE flashcard SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
         "review_card" => "UPDATE review_card SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
-        "plan_daily_task" => "UPDATE plan_daily_task SET course_id = ?1, updated_at = ?2 WHERE deleted_at IS NULL AND id IN (",
+        "plan_daily_task" => "UPDATE plan_daily_task SET course_id = ?1, updated_at = ?2 WHERE completed = 0 AND deleted_at IS NULL AND id IN (",
         other => return Err(AppError::db(format!("Unsupported course migration table: {other}"))),
     };
     for batch in ids.chunks(400) {
@@ -847,8 +896,115 @@ pub fn material_move_to_course(
     material_id: &str,
     target_course_id: &str,
 ) -> AppResult<Material> {
-    let (mat, _) = get_material(conn, material_id)?;
-    let _ = get_course(conn, target_course_id)?;
+    let tx = conn.transaction()?;
+    let result = move_in_tx(&tx, material_id, target_course_id)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+// Read the original task and plan bindings while the material itself is
+// already in the destination. Other source materials distinguish legacy
+// plan-level rows from rows attributable to this particular material.
+fn plan_tasks_for_move(
+    tx: &rusqlite::Transaction<'_>,
+    source_course_id: &str,
+    material_id: &str,
+    moved_kps: &HashSet<String>,
+    retiring: bool,
+) -> AppResult<Vec<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT t.id, t.kp_id, s.material_id, t.completed, s.completed_day IS NOT NULL,
+                EXISTS(SELECT 1 FROM plan_material WHERE plan_id=p.id),
+                EXISTS(SELECT 1 FROM plan_material WHERE plan_id=p.id AND material_id=?2),
+                EXISTS(SELECT 1 FROM plan_material pm JOIN material m ON m.id=pm.material_id
+                       WHERE pm.plan_id=p.id AND m.course_id=?1 AND m.deleted_at IS NULL)
+         FROM plan_daily_task t
+         JOIN study_plan p ON p.id=t.plan_id AND p.deleted_at IS NULL
+         LEFT JOIN rs_task_slot s ON s.task_id=t.id
+         WHERE t.course_id=?1 AND t.deleted_at IS NULL",
+    )?;
+    let mut rows = stmt.query(params![source_course_id, material_id])?;
+    let mut moving = Vec::new();
+    let conflict = || AppError::new("review_move_conflict", "");
+    while let Some(row) = rows.next()? {
+        if row.get::<_, bool>(3)? || row.get::<_, bool>(4)? {
+            // Scheduler visibility requires the historical course to remain live.
+            if retiring {
+                return Err(conflict());
+            }
+            continue;
+        }
+        let kp = row
+            .get::<_, Option<String>>(1)?
+            .map(|id| moved_kps.contains(&id));
+        let slot = row
+            .get::<_, Option<String>>(2)?
+            .map(|id| id == material_id);
+        let explicit = row.get::<_, bool>(5)?;
+        let includes = row.get::<_, bool>(6)?;
+        let other_source = row.get::<_, bool>(7)?;
+        if matches!((kp, slot), (Some(a), Some(b)) if a != b) {
+            return Err(conflict());
+        }
+        let exclusive = includes && !other_source;
+        let should_move = slot.or(kp).unwrap_or(exclusive || retiring);
+        if (should_move && explicit && !includes) || (!should_move && (exclusive || retiring)) {
+            return Err(conflict());
+        }
+        if should_move {
+            moving.push(row.get(0)?);
+        }
+    }
+    Ok(moving)
+}
+
+// Check final plan bindings after the policy hook, explicit plan migration
+// and any implicit course retirement. A slot can have extra source plans.
+fn validate_moved_plan_scopes(
+    tx: &rusqlite::Transaction<'_>,
+    task_ids: &[String],
+    material_id: &str,
+    target_course_id: &str,
+) -> AppResult<()> {
+    if task_ids.is_empty() {
+        return Ok(());
+    }
+    let outside: bool = tx.query_row(
+        "WITH managed AS (
+             SELECT t.id, t.plan_id FROM plan_daily_task t
+             JOIN rs_task_slot s ON s.task_id=t.id
+             WHERE t.id IN (SELECT value FROM json_each(?1))
+         ), sources(plan_id) AS (
+             SELECT plan_id FROM managed
+             UNION
+             SELECT l.source_id FROM managed t JOIN rs_task_link l ON l.task_id=t.id
+         )
+         SELECT EXISTS(
+             SELECT 1 FROM sources x WHERE NOT EXISTS(
+                 SELECT 1 FROM study_plan p LEFT JOIN course c ON c.id=p.course_id
+                 WHERE p.id=x.plan_id AND p.deleted_at IS NULL
+                   AND (p.course_id IS NULL OR (c.deleted_at IS NULL AND c.is_implicit<>2))
+                   AND (EXISTS(SELECT 1 FROM plan_material WHERE plan_id=p.id AND material_id=?2)
+                        OR (p.course_id=?3 AND NOT EXISTS(
+                            SELECT 1 FROM plan_material WHERE plan_id=p.id)))
+             )
+         )",
+        params![serde_json::to_string(task_ids)?, material_id, target_course_id],
+        |r| r.get(0),
+    )?;
+    if outside {
+        return Err(AppError::new("review_move_conflict", ""));
+    }
+    Ok(())
+}
+
+fn move_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    material_id: &str,
+    target_course_id: &str,
+) -> AppResult<Material> {
+    let (mat, _) = get_material(tx, material_id)?;
+    let _ = get_course(tx, target_course_id)?;
     let source_course_id = mat.course_id.clone();
 
     if source_course_id == target_course_id {
@@ -856,7 +1012,6 @@ pub fn material_move_to_course(
     }
 
     let now = now_millis();
-    let tx = conn.transaction()?;
 
     let src_implicit: Option<i64> = tx
         .query_row(
@@ -1187,78 +1342,63 @@ pub fn material_move_to_course(
         }
     }
 
-    // 8. Plan daily tasks tied to moved KPs, exclusive material plans (kp_id IS NULL), or sole implicit course.
-    let mut moved_plan_task_ids: Vec<String> = Vec::new();
-    {
-        let mut plan_exclusive_cache: HashMap<String, bool> = HashMap::new();
-        let mut t_stmt = tx.prepare(
-            "SELECT id, plan_id, kp_id
-             FROM plan_daily_task
-             WHERE deleted_at IS NULL AND course_id = ?1",
-        )?;
-        let mut pm_has_moved_stmt = tx.prepare(
-            "SELECT EXISTS(SELECT 1 FROM plan_material WHERE plan_id = ?1 AND material_id = ?2)",
-        )?;
-        let mut pm_has_other_src_stmt = tx.prepare(
-            "SELECT EXISTS(
-                SELECT 1
-                FROM plan_material pm
-                JOIN material m ON m.id = pm.material_id
-                WHERE pm.plan_id = ?1 AND m.deleted_at IS NULL AND m.course_id = ?2
-             )",
-        )?;
-        let rows = t_stmt.query_map([&source_course_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?,
-            ))
-        })?;
-        for row in rows {
-            let (tid, pid, kp_opt) = row?;
-            let should_move = if is_sole_implicit
-                || kp_opt.as_ref().is_some_and(|kid| moved_kp_set.contains(kid))
-            {
-                true
-            } else if kp_opt.is_none() {
-                if let Some(&cached) = plan_exclusive_cache.get(&pid) {
-                    cached
-                } else {
-                    let has_moved: bool = pm_has_moved_stmt
-                        .query_row(params![&pid, material_id], |r| r.get(0))?;
-                    let has_other_src: bool = pm_has_other_src_stmt
-                        .query_row(params![&pid, &source_course_id], |r| r.get(0))?;
-                    let exclusive = has_moved && !has_other_src;
-                    plan_exclusive_cache.insert(pid, exclusive);
-                    exclusive
-                }
-            } else {
-                false
-            };
-            if should_move {
-                moved_plan_task_ids.push(tid);
-            }
-        }
-    }
+    let moved_plan_task_ids = plan_tasks_for_move(
+        tx,
+        &source_course_id,
+        material_id,
+        &moved_kp_set,
+        is_sole_implicit,
+    )?;
 
-    update_course_id_batched(&tx, "knowledge_point", &moved_kp_ids, target_course_id, now)?;
-    update_course_id_batched(&tx, "artifact", &moved_artifact_ids, target_course_id, now)?;
-    update_course_id_batched(&tx, "question", &moved_question_ids, target_course_id, now)?;
-    update_course_id_batched(&tx, "mistake", &moved_mistake_ids, target_course_id, now)?;
-    update_course_id_batched(&tx, "flashcard", &moved_flashcard_ids, target_course_id, now)?;
+    update_course_id_batched(tx, "knowledge_point", &moved_kp_ids, target_course_id, now)?;
+    update_course_id_batched(tx, "artifact", &moved_artifact_ids, target_course_id, now)?;
+    update_course_id_batched(tx, "question", &moved_question_ids, target_course_id, now)?;
+    update_course_id_batched(tx, "mistake", &moved_mistake_ids, target_course_id, now)?;
+    update_course_id_batched(tx, "flashcard", &moved_flashcard_ids, target_course_id, now)?;
     update_course_id_batched(
-        &tx,
+        tx,
         "review_card",
         &moved_review_card_ids,
         target_course_id,
         now,
     )?;
     update_course_id_batched(
-        &tx,
+        tx,
         "plan_daily_task",
         &moved_plan_task_ids,
         target_course_id,
         now,
+    )?;
+
+    crate::review_contract::on_material_reassigned(
+        tx,
+        material_id,
+        &source_course_id,
+        target_course_id,
+        &moved_kp_ids,
+        &moved_question_ids,
+    )?;
+
+    crate::review_contract::reassign_plan_slots(
+        tx,
+        material_id,
+        &source_course_id,
+        target_course_id,
+        &moved_plan_task_ids,
+        now,
+    )?;
+
+    // Keep the plan binding aligned with its daily tasks only when this
+    // material is the entire explicit scope of a source-course plan.
+    tx.execute(
+        "UPDATE study_plan SET course_id = ?1, updated_at = ?2
+         WHERE course_id = ?3 AND deleted_at IS NULL
+           AND id IN (SELECT plan_id FROM plan_material WHERE material_id = ?4)
+           AND NOT EXISTS (
+               SELECT 1 FROM plan_material
+               WHERE plan_id = study_plan.id AND material_id <> ?4
+           )",
+        params![target_course_id, now, &source_course_id, material_id],
     )?;
 
     if is_sole_implicit {
@@ -1277,9 +1417,8 @@ pub fn material_move_to_course(
         )?;
     }
 
-    tx.commit()?;
-
-    let (updated, _) = get_material(conn, material_id)?;
+    validate_moved_plan_scopes(tx, &moved_plan_task_ids, material_id, target_course_id)?;
+    let (updated, _) = get_material(tx, material_id)?;
     Ok(updated)
 }
 
@@ -1701,6 +1840,15 @@ fn is_supported_material_file(path: &Path) -> bool {
     MaterialKind::from_extension(ext).is_ok()
 }
 
+fn sort_import_paths(paths: &mut [std::path::PathBuf]) {
+    paths.sort_by_cached_key(|p| {
+        natural_sort_key(&p.file_name().unwrap_or_default().to_string_lossy())
+    });
+    sort_by_chapter(paths, |p| {
+        p.file_name().and_then(|s| s.to_str()).unwrap_or_default()
+    });
+}
+
 fn collect_materials_from_dir(
     dir: &Path,
     depth: usize,
@@ -1737,11 +1885,7 @@ fn collect_materials_from_dir(
         }
     }
 
-    files.sort_by(|a, b| {
-        let ka = natural_sort_key(&a.file_name().unwrap_or_default().to_string_lossy());
-        let kb = natural_sort_key(&b.file_name().unwrap_or_default().to_string_lossy());
-        ka.cmp(&kb)
-    });
+    sort_import_paths(&mut files);
     for f in files {
         if out.len() >= MAX_SCAN_FILES {
             return Ok(());
@@ -1749,11 +1893,7 @@ fn collect_materials_from_dir(
         out.push(f);
     }
 
-    subdirs.sort_by(|a, b| {
-        let ka = natural_sort_key(&a.file_name().unwrap_or_default().to_string_lossy());
-        let kb = natural_sort_key(&b.file_name().unwrap_or_default().to_string_lossy());
-        ka.cmp(&kb)
-    });
+    sort_import_paths(&mut subdirs);
     for sub in subdirs {
         if out.len() >= MAX_SCAN_FILES {
             return Ok(());
@@ -1811,6 +1951,112 @@ mod tests {
     use super::*;
     use crate::db::open_memory;
     use tempfile::tempdir;
+
+    fn standalone_review(db: &Connection) {
+        db.execute_batch(
+            "INSERT INTO course(id,title,is_implicit,created_at,updated_at)
+               VALUES('solo','Single file',1,1,1);
+             INSERT INTO material(id,course_id,kind,title,file_path,sha256,page_count,parse_status,created_at,updated_at)
+               VALUES('file','solo','pdf','Notes','notes.pdf','abc',1,'ready',1,1);
+             INSERT INTO task(id,kind,scope_kind,scope_id,status,created_at,updated_at)
+               VALUES('t','review_v1','material','file','completed',1,1);
+             INSERT INTO artifact(id,course_id,material_id,task_id,skill_id,stage,output_type,title,content_md,out_lang,created_at,updated_at)
+               VALUES('guide','solo','file','t','ks.review.study-guide','review','document','Guide','Published notes','en-US',1,1);
+             INSERT INTO rs_review_version(artifact_id,task_id,kind,digest,source_json,created_at)
+               VALUES('guide','t','general','digest','{}',1);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn standalone_delete_keeps_published_text_but_removes_source_and_image() {
+        use crate::tasks::{artifact_get, artifacts_list};
+        use review_source::{ImageReq, image_get};
+        use sha2::{Digest, Sha256};
+
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        let mut db = crate::db::open_db(&root.join("knowstar.db")).unwrap();
+        standalone_review(&db);
+        let png = root.join("source.png");
+        image::RgbImage::new(2, 2).save(&png).unwrap();
+        let bytes = std::fs::read(&png).unwrap();
+        let sha = format!("{:x}", Sha256::digest(&bytes));
+        let rel = format!("materials/{}/figures/embedded/{sha}.png", Uuid::now_v7());
+        std::fs::create_dir_all(root.join(&rel).parent().unwrap()).unwrap();
+        std::fs::write(root.join(&rel), &bytes).unwrap();
+        db.execute(
+            "INSERT INTO rs_image VALUES('file','img',?1,?2,'image/png',?3)",
+            params![sha, rel, bytes.len() as i64],
+        )
+        .unwrap();
+        db.execute_batch(
+            "INSERT INTO rs_source VALUES('file','v1',NULL,'abc','version',1,1,1);
+             INSERT INTO rs_page VALUES('file','v1',1,1,'ready','source',NULL,'d','[]','[]');
+             INSERT INTO rs_page_image VALUES('file','v1',1,0,'img','embedded');",
+        )
+        .unwrap();
+        let image = || ImageReq {
+            material_id: "file".into(),
+            revision: "v1".into(),
+            image_id: "img".into(),
+        };
+        image_get(&db, root, image()).unwrap();
+        let guide = artifact_get(&db, "guide").unwrap();
+        assert_eq!(guide.content_md, "Published notes");
+
+        material_delete(&mut db, "file").unwrap();
+        assert!(get_material(&db, "file").is_err());
+        assert!(!root.join(rel).exists());
+        assert_eq!(
+            image_get(&db, root, image()).unwrap_err().code,
+            "review_image_unavailable"
+        );
+        assert_eq!(artifact_get(&db, "guide").unwrap(), guide);
+        assert_eq!(
+            artifacts_list(&db, Some("solo"), None, None, Some("review")).unwrap(),
+            vec![guide.summary]
+        );
+        course_delete(&mut db, "solo").unwrap();
+        assert!(artifact_get(&db, "guide").is_err());
+    }
+
+    #[test]
+    fn standalone_delete_last_file_preserves_review_bound_to_an_earlier_file() {
+        let mut db = open_memory().unwrap();
+        standalone_review(&db);
+        db.execute_batch(
+            "INSERT INTO material(id,course_id,kind,title,file_path,sha256,parse_status,created_at,updated_at)
+               VALUES('last','solo','pdf','Last','last.pdf','xyz','ready',1,1);",
+        )
+        .unwrap();
+        material_delete(&mut db, "file").unwrap();
+        material_delete(&mut db, "last").unwrap();
+        let guide = crate::tasks::artifact_get(&db, "guide").unwrap();
+        assert_eq!(guide.summary.material_id.as_deref(), Some("file"));
+    }
+
+    #[test]
+    fn standalone_delete_cleans_up_without_a_visible_review_version() {
+        for invalid in [
+            "DELETE FROM artifact",
+            "DELETE FROM rs_review_version",
+            "UPDATE artifact SET deleted_at=2",
+            "UPDATE artifact SET stage='research'",
+            "UPDATE artifact SET skill_id='ks.research.old'",
+            "UPDATE rs_review_version SET task_id=NULL",
+            "INSERT INTO course(id,title,is_implicit,created_at,updated_at) VALUES('other','Other',0,1,1);
+             INSERT INTO material(id,course_id,kind,title,file_path,sha256,parse_status,created_at,updated_at)
+               VALUES('elsewhere','other','pdf','Other','other.pdf','def','ready',1,1);
+             UPDATE artifact SET material_id='elsewhere'",
+        ] {
+            let mut db = open_memory().unwrap();
+            standalone_review(&db);
+            db.execute_batch(invalid).unwrap();
+            material_delete(&mut db, "file").unwrap();
+            assert!(get_course(&db, "solo").is_err(), "{invalid}");
+        }
+    }
 
     #[test]
     fn import_event_serializes_with_camel_case_fields() {
@@ -2903,6 +3149,18 @@ mod tests {
         }
         assert!(!pdf_file.exists(), "managed material file copy must be removed on material_delete");
         assert!(!slide_file.exists(), "unreferenced slide image must be removed on material_delete");
+    }
+
+    #[test]
+    fn chapter_order_applies_to_folder_import_before_generation() {
+        let dir = tempdir().unwrap();
+        for name in ["第十章.pdf", "第三章.pdf", "第二章.pdf"] {
+            std::fs::write(dir.path().join(name), b"pdf").unwrap();
+        }
+        let files = material_scan_paths(&[dir.path().to_string_lossy().to_string()]).unwrap();
+        assert!(files[0].ends_with("第二章.pdf"));
+        assert!(files[1].ends_with("第三章.pdf"));
+        assert!(files[2].ends_with("第十章.pdf"));
     }
 
     #[test]

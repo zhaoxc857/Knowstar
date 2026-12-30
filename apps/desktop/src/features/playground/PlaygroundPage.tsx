@@ -8,7 +8,7 @@ import { SessionSidebar } from "./SessionSidebar";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
 import { useSettings } from "@/app/useSettings";
-import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
+import { TutorCoach } from "@/features/tutor/TutorCoach";
 import { TutorChatPane, type TutorResendContext } from "@/features/tutor/TutorChatPane";
 import { useTutorModel } from "@/features/tutor/useTutorModel";
 import {
@@ -17,6 +17,9 @@ import {
   useSmartSkillModeSync,
 } from "@/features/tutor/tutorSessionHelpers";
 import { useTutorStream } from "@/features/tutor/useTutorStream";
+import { AgentHistory, AgentMode } from "@/features/workspaceAgent/AgentMode";
+import { WorkspaceAgent } from "@/features/workspaceAgent/WorkspaceAgent";
+import { useAgentSessions } from "@/features/workspaceAgent/agentQueries";
 import type { LearningAgentId } from "@/lib/agentIpc";
 import { useErrorText } from "@/lib/errors";
 import {
@@ -24,6 +27,7 @@ import {
   type ModelRole,
   type ResolvedChunk,
   type TutorScopeType,
+  type TutorSendInput,
   type TutorSession,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
@@ -53,12 +57,23 @@ export function PlaygroundPage() {
   const { settings } = useSettings();
 
   const sessionIdParam = searchParams.get("sessionId")?.trim() || null;
+  const agentTask = searchParams.get("agentTask")?.trim() || null;
+  const agent = !!agentTask || searchParams.get("agent") === "1";
+
+  function changeMode(next: boolean) {
+    const params = new URLSearchParams(searchParams);
+    params.delete("agentTask");
+    if (next) params.set("agent", "1");
+    else params.delete("agent");
+    setSearchParams(params, { replace: true });
+  }
 
   const [role, setRole] = useState<ModelRole>("main");
+  const handoff = agent && !sessionIdParam ? searchParams.get("agentScope") : null;
   const [draftScopeType, setDraftScopeType] = useState<
     "global" | "course" | "plan" | "material"
-  >("global");
-  const [draftScopeTargetId, setDraftScopeTargetId] = useState<string>("");
+  >(handoff === "course" || handoff === "material" || handoff === "plan" ? handoff : "global");
+  const [draftScopeTargetId, setDraftScopeTargetId] = useState<string>(handoff ? searchParams.get("agentTarget") ?? "" : "");
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
   const [pageError, setPageError] = useState<string | null>(null);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
@@ -101,6 +116,7 @@ export function PlaygroundPage() {
   });
 
   const sessions = sessionsQuery.data ?? [];
+  const agentSessions = useAgentSessions(!!sessions.length || !!sessionIdParam);
   const messages = sessionDetailQuery.data?.messages ?? [];
   const activeSession =
     sessionDetailQuery.data?.session ??
@@ -134,6 +150,8 @@ export function PlaygroundPage() {
         (prev) => {
           const next = new URLSearchParams(prev);
           next.delete("sessionId");
+          next.delete("agent");
+          next.delete("agentTask");
           return next;
         },
         { replace: true },
@@ -196,8 +214,8 @@ export function PlaygroundPage() {
     if (draftScopeTargetId && targetOptions.some((o) => o.id === draftScopeTargetId)) {
       return draftScopeTargetId;
     }
-    return targetOptions[0]?.id ?? null;
-  }, [activeSession, displayedScopeType, draftScopeTargetId, targetOptions]);
+    return agent ? null : targetOptions[0]?.id ?? null;
+  }, [activeSession, displayedScopeType, draftScopeTargetId, targetOptions, agent]);
 
   const activeScopeDetailLabel = useMemo(() => {
     if (!activeSession || isDraftableScope(activeSession.scopeType)) return null;
@@ -232,7 +250,7 @@ export function PlaygroundPage() {
     };
   }, [effectiveScopeKey, sessionIdParam]);
 
-  function selectSession(sessionId: string | null) {
+  function selectSession(sessionId: string | null, keepAgent = false) {
     setOverlayOpen(false);
     selection.resetDraft();
     pendingCreation.current = null;
@@ -241,6 +259,11 @@ export function PlaygroundPage() {
     setSearchParams(
       (prev) => {
         const next = new URLSearchParams(prev);
+        next.delete("agentTask");
+        next.delete("agentScope");
+        next.delete("agentTarget");
+        if (keepAgent) next.set("agent", "1");
+        else next.delete("agent");
         if (sessionId) {
           next.set("sessionId", sessionId);
         } else {
@@ -257,7 +280,7 @@ export function PlaygroundPage() {
     setDraftScopeType(nextScope);
     setDraftScopeTargetId("");
     if (sessionIdParam) {
-      selectSession(null);
+      selectSession(null, agent);
     }
   }
 
@@ -265,7 +288,7 @@ export function PlaygroundPage() {
     setAddonSkillIds([]);
     setDraftScopeTargetId(nextTargetId);
     if (sessionIdParam) {
-      selectSession(null);
+      selectSession(null, agent);
     }
   }
 
@@ -311,18 +334,21 @@ export function PlaygroundPage() {
       }
     }
 
-    const sent = await stream.sendMessage({
+    return Boolean(await stream.sendMessage(buildInput(targetSessionId, text, targetPage, resend)));
+  }
+
+  function buildInput(targetSessionId: string, text: string, targetPage?: number, resend?: TutorResendContext): TutorSendInput {
+    return {
       sessionId: targetSessionId,
       content: text,
       ...(targetPage ? { targetPage } : {}),
       ...resend,
       role,
-      providerId: modelRef.providerId,
-      modelId: modelRef.model,
+      providerId: modelRef?.providerId,
+      modelId: modelRef?.model,
       smartSkillMode,
       ...(addonSkillIds.length > 0 ? { addonSkillIds } : {}),
-    });
-    return Boolean(sent);
+    };
   }
 
   function handleNavigateCitation(resolved: ResolvedChunk) {
@@ -368,11 +394,15 @@ export function PlaygroundPage() {
       {historyOpen && (
         <SessionSidebar
           sessions={sessions}
+          agentSessions={agentSessions}
           activeId={sessionIdParam}
           streaming={stream.isStreaming}
           onSelect={selectSession}
           onDelete={setConfirmDeleteSession}
-          onCoach={setActiveCoach}
+          onCoach={(id) => {
+            if (compact) setOverlayOpen(false);
+            setActiveCoach(id);
+          }}
           onDismiss={compact ? () => setOverlayOpen(false) : undefined}
         />
       )}
@@ -390,6 +420,7 @@ export function PlaygroundPage() {
           >
             <PanelLeft />
           </Button>
+          <AgentMode active={agent} onChange={changeMode} />
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
             <select
               aria-label={t("playground.scopeLabel")}
@@ -436,12 +467,15 @@ export function PlaygroundPage() {
                       {activeSession?.title || effectiveTargetId}
                     </option>
                   )}
+                {agent && !effectiveTargetId && !!targetOptions.length && (
+                  <option value="">{t("playground.scopeTargetPlaceholder")}</option>
+                )}
                 {targetOptions.length === 0 && !effectiveTargetId ? (
                   <option value="">{t("playground.scopeTargetPlaceholder")}</option>
                 ) : (
                   targetOptions.map((opt) => (
                     <option key={opt.id} value={opt.id}>
-                      {opt.label}
+                      {opt.label}{agent && targetOptions.some(other => other.id !== opt.id && other.label === opt.label) ? " · " + opt.id : ""}
                     </option>
                   ))
                 )}
@@ -458,7 +492,7 @@ export function PlaygroundPage() {
               </span>
             )}
 
-            <span className="ml-1 h-4 w-px bg-border" aria-hidden />
+            {!agent && <><span className="ml-1 h-4 w-px bg-border" aria-hidden />
             <select
               aria-label={t("playground.role")}
               className={selectClass}
@@ -474,7 +508,7 @@ export function PlaygroundPage() {
                   {t(`settings.models.role.${r}`)}
                 </option>
               ))}
-            </select>
+            </select></>}
           </div>
           <Button
             type="button"
@@ -496,26 +530,48 @@ export function PlaygroundPage() {
             {displayError}
           </div>
         )}
+        {agent ? (
+          <WorkspaceAgent
+            key={sessionIdParam ?? effectiveScopeKey}
+            sessionId={sessionIdParam}
+            taskId={agentTask}
+            context={{
+              scopeType: displayedScopeType, scopeId: effectiveTargetId,
+              materialId: displayedScopeType === "material" ? effectiveTargetId : null,
+              label: coachContextLabel,
+            }}
+            disabled={!!sessionIdParam && !activeSession}
+            onCreated={(id) => {
+              selection.onCreated(id);
+              setSearchParams({ sessionId: id, agent: "1" }, { replace: true });
+            }}
+          />
+        ) : <>
+        {sessionIdParam && agentSessions.includes(sessionIdParam) && <AgentHistory sessionId={sessionIdParam} />}
         <TutorChatPane
           className="ks-chat-main overflow-hidden"
+          newDraftKey="new:playground"
           emptyTitle={t("playground.title")}
           sessionId={sessionIdParam}
+          draftCourseId={displayedScopeType === "course" ? effectiveTargetId : null}
+          draftMaterialId={displayedScopeType === "material" ? effectiveTargetId : null}
           messages={messages}
           pendingTurn={stream.pendingTurn}
           streamError={stream.streamError}
           onReset={stream.resetStream}
           isStreaming={stream.isStreaming}
-          lastUsage={stream.lastUsage}
           hasModel={Boolean(modelRef)}
           modelLabel={modelRef?.model ?? null}
           modelProviderId={modelRef?.providerId}
           modelPinned={selection.pinned}
           onModelChange={selection.choose}
+          onCoach={setActiveCoach}
           placeholder={t("playground.placeholder")}
           emptyDesc={displayedScopeType === "global" ? t("tutor.globalDesc") : undefined}
           smartSkillMode={smartSkillMode}
           onSmartSkillModeChange={setSmartSkillMode}
           onSend={handleSend}
+          followUps={{ buildInput, send: stream.sendMessage }}
           onCancel={stream.cancelStream}
           onNavigateCitation={handleNavigateCitation}
           skills={{
@@ -524,28 +580,31 @@ export function PlaygroundPage() {
             onChange: setAddonSkillIds,
           }}
         />
+        </>}
       </div>
 
-      <SpecializedAgentModal
-        isOpen={Boolean(activeCoach)}
+      {activeCoach && <TutorCoach
+        key={activeCoach}
         onClose={() => setActiveCoach(null)}
-        agentId={activeCoach ?? "socratic-coach"}
+        agentId={activeCoach}
+        model={selection.pinned || role !== "main" ? modelRef : undefined}
         title={coachContextLabel}
         scopeKind={coachScopeKind}
         scopeId={coachScopeId}
+        materialId={activeSession?.materialId}
         kpId={activeSession?.kpId ?? null}
         mistakeId={activeSession?.mistakeId ?? null}
         onCompleted={() => {
           void qc.invalidateQueries({ queryKey: ["tutorSessions"] });
         }}
-      />
+      />}
 
       <ConfirmModal
         isOpen={Boolean(confirmDeleteSession)}
         title={t("common.delete")}
         description={t("playground.deleteSessionConfirm", {
           title: confirmDeleteSession?.title ?? "",
-        })}
+        }) + " " + t("workspaceAgent.keepResults")}
         isPending={deleteMutation.isPending}
         onCancel={() => setConfirmDeleteSession(null)}
         onConfirm={() => {

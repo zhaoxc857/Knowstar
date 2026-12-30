@@ -1,0 +1,144 @@
+{
+  "draft": {
+    "scopeKind": "course",
+    "scopeId": "digital",
+    "outLang": "zh-CN",
+    "detail": "standard",
+    "title": null,
+    "customPrompt": null,
+    "addonSkillIds": [],
+    "forceReanalysis": false,
+    "personal": {
+      "baseArtifactId": null,
+      "selections": [
+        {
+          "recordType": "mistakes",
+          "ranges": [
+            {
+              "materialId": "alpha",
+              "revision": "a1",
+              "startPage": 8,
+              "endPage": 10
+            }
+          ]
+        },
+        {
+          "recordType": "notes",
+          "ranges": [
+            {
+              "materialId": "beta",
+              "revision": "b1",
+              "startPage": 14,
+              "endPage": 14
+            }
+          ]
+        }
+      ]
+    },
+    "prepareRetests": true,
+    "parts": [
+      {
+        "range": {
+          "materialId": "alpha",
+          "revision": "a1",
+          "startPage": 8,
+          "endPage": 10
+        },
+        "style": "layered"
+      },
+      {
+        "range": {
+          "materialId": "beta",
+          "revision": "b1",
+          "startPage": 14,
+          "endPage": 14
+        },
+        "style": "layered"
+      }
+    ]
+  },
+  "quote": {
+    "quoteId": "q1",
+    "digest": "quote-1",
+    "maxRetestCount": 2,
+    "lines": [
+      {
+        "kind": "analysis",
+        "promptTokens": 1000,
+        "completionTokens": 500,
+        "costCny": null,
+        "reusedUnits": 0
+      },
+      {
+        "kind": "compose",
+        "promptTokens": 1000,
+        "completionTokens": 500,
+        "costCny": 0.1,
+        "reusedUnits": 0
+      },
+      {
+        "kind": "overview",
+        "promptTokens": 1000,
+        "completionTokens": 500,
+        "costCny": 0.1,
+        "reusedUnits": 0
+      },
+      {
+        "kind": "personal_mistakes",
+        "promptTokens": 110,
+        "completionTokens": 300,
+        "costCny": null,
+        "reusedUnits": 0
+      },
+      {
+        "kind": "personal_notes",
+        "promptTokens": 110,
+        "completionTokens": 300,
+        "costCny": null,
+        "reusedUnits": 0
+      },
+      {
+        "kind": "retest",
+        "promptTokens": 110,
+        "completionTokens": 300,
+        "costCny": null,
+        "reusedUnits": 0
+      }
+    ],
+    "warnings": [
+      "price_unknown"
+    ],
+    "targets": [
+      {
+        "kind": "analysis",
+        "providerId": "synthetic",
+        "modelId": "fixture"
+      },
+      {
+        "kind": "compose",
+        "providerId": "synthetic",
+        "modelId": "fixture"
+      },
+      {
+        "kind": "overview",
+        "providerId": "synthetic",
+        "modelId": "fixture"
+      },
+      {
+        "kind": "personal_mistakes",
+        "providerId": "local-mock",
+        "modelId": "model"
+      },
+      {
+        "kind": "personal_notes",
+        "providerId": "local-mock",
+        "modelId": "model"
+      },
+      {
+        "kind": "retest",
+        "providerId": "local-mock",
+        "modelId": "model"
+      }
+    ]
+  }
+}

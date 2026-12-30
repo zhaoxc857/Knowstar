@@ -47,7 +47,7 @@ fn validate_png(bytes: &[u8]) -> AppResult<()> {
     Ok(())
 }
 
-pub(super) fn decode_upload(data: &str) -> AppResult<Vec<u8>> {
+pub(crate) fn decode_upload(data: &str) -> AppResult<Vec<u8>> {
     if data.len() > MAX_BYTES.div_ceil(3) * 4 {
         return Err(AppError::invalid_input("PNG exceeds 5 MiB"));
     }

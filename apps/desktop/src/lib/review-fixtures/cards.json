@@ -1,0 +1,59 @@
+{
+  "request": {
+    "artifactId": "guide"
+  },
+  "cards": [
+    {
+      "cardKey": "key-3",
+      "questionId": "q3",
+      "sessionId": null,
+      "attemptId": null,
+      "status": "new",
+      "assisted": false,
+      "score": null,
+      "source": null,
+      "feedback": null,
+      "answerJson": null,
+      "rubric": null,
+      "answerKey": null
+    }
+  ],
+  "event": {
+    "questionId": "q3",
+    "artifactId": "guide",
+    "cardKey": "key-3",
+    "sessionId": "s3",
+    "eventId": "e3",
+    "kind": "submit",
+    "answerJson": "\"C\""
+  },
+  "submitted": {
+    "cardKey": "key-3",
+    "questionId": "q3",
+    "sessionId": "s3",
+    "attemptId": "a3",
+    "status": "submitted",
+    "assisted": false,
+    "score": null,
+    "source": null,
+    "feedback": null,
+    "answerJson": "\"C\"",
+    "rubric": "Explain both conditions",
+    "answerKey": "C"
+  },
+  "stages": [
+    {
+      "kpId": "kp1",
+      "stage": "retained",
+      "source": "self",
+      "attemptId": "a7",
+      "evidenceIds": [
+        "a3",
+        "a7"
+      ],
+      "dueAt": 1900000000000,
+      "needsPractice": false,
+      "ruleVersion": "v1"
+    }
+  ]
+}

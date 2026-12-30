@@ -4,28 +4,6 @@ import type {
   RenderTask,
 } from "pdfjs-dist/legacy/build/pdf.mjs";
 
-type PdfJsModule = typeof import("pdfjs-dist/legacy/build/pdf.mjs");
-
-let cachedPdfJsPromise: Promise<PdfJsModule> | null = null;
-
-async function getPdfJsModule(): Promise<PdfJsModule> {
-  if (!cachedPdfJsPromise) {
-    cachedPdfJsPromise = Promise.all([
-      import("pdfjs-dist/legacy/build/pdf.mjs"),
-      import("pdfjs-dist/legacy/build/pdf.worker.min.mjs?url"),
-    ])
-      .then(([pdfjsLib, workerMod]) => {
-        pdfjsLib.GlobalWorkerOptions.workerSrc = workerMod.default;
-        return pdfjsLib;
-      })
-      .catch((err) => {
-        cachedPdfJsPromise = null;
-        throw err;
-      });
-  }
-  return cachedPdfJsPromise;
-}
-
 export type RawPdfBytes = number[] | Uint8Array | ArrayBuffer;
 
 export interface PdfUrlLoadOptions {
@@ -60,6 +38,38 @@ export interface PdfUrlLoadingHandle {
 
 export type PdfLoadingHandle = PdfBytesLoadingHandle;
 
+type PdfOptions = PdfUrlLoadingHandle["opts"] | PdfBytesLoadingHandle["opts"];
+
+function openPdf<T extends PdfOptions>(opts: T) {
+  let task: PDFDocumentLoadingTask | undefined;
+  let closing: Promise<void> | undefined;
+  const cancelled = () => new DOMException("PDF closed", "AbortError");
+  const promise = import("./pdfRuntime").then(async ({ getDocument }) => {
+    if (closing) throw cancelled();
+    task = getDocument(opts);
+    const doc = await task.promise;
+    if (closing) throw cancelled();
+    return doc;
+  });
+
+  async function close() {
+    if (!task) return;
+    // PDF.js can throw inside its worker if Terminate races initial parsing.
+    // Let startup settle, but bound the wait for stalled or password-locked files.
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, 2_000);
+      const done = () => {
+        clearTimeout(timer);
+        resolve();
+      };
+      void promise.then(done, done);
+    });
+    await task.destroy();
+  }
+
+  return { promise, opts, destroy: () => (closing ??= close()) };
+}
+
 function isPdfUrlLoadOptions(
   source: RawPdfBytes | PdfUrlLoadOptions,
 ): source is PdfUrlLoadOptions {
@@ -88,28 +98,7 @@ function loadPdfDocumentFromUrl(
     disableStream: options?.disableStream ?? false,
     rangeChunkSize: options?.rangeChunkSize ?? 65536,
   };
-  let innerTask: PDFDocumentLoadingTask | null = null;
-  let destroyed = false;
-
-  const promise = getPdfJsModule().then(async (pdfjsLib) => {
-    const task = pdfjsLib.getDocument(opts);
-    innerTask = task;
-    if (destroyed) {
-      await task.destroy();
-    }
-    return task.promise;
-  });
-
-  return {
-    promise,
-    opts,
-    destroy: async () => {
-      destroyed = true;
-      if (innerTask) {
-        await innerTask.destroy();
-      }
-    },
-  };
+  return openPdf(opts);
 }
 
 /**
@@ -133,28 +122,7 @@ export function loadPdfDocument(
 
   const cloned = toUint8Array(source).slice();
   const opts = { data: cloned };
-  let innerTask: PDFDocumentLoadingTask | null = null;
-  let destroyed = false;
-
-  const promise = getPdfJsModule().then(async (pdfjsLib) => {
-    const task = pdfjsLib.getDocument(opts);
-    innerTask = task;
-    if (destroyed) {
-      await task.destroy();
-    }
-    return task.promise;
-  });
-
-  return {
-    promise,
-    opts,
-    destroy: async () => {
-      destroyed = true;
-      if (innerTask) {
-        await innerTask.destroy();
-      }
-    },
-  };
+  return openPdf(opts);
 }
 
 export type PdfDocumentProxy = PDFDocumentProxy;

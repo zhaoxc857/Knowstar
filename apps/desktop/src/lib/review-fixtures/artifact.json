@@ -1,0 +1,90 @@
+{
+  "version": 1,
+  "digest": "publication-1",
+  "kind": "general",
+  "baseArtifactId": null,
+  "parts": [
+    {
+      "range": {
+        "materialId": "alpha",
+        "revision": "a1",
+        "startPage": 8,
+        "endPage": 10
+      },
+      "style": "layered"
+    },
+    {
+      "range": {
+        "materialId": "beta",
+        "revision": "b1",
+        "startPage": 14,
+        "endPage": 14
+      },
+      "style": "layered"
+    }
+  ],
+  "refs": [
+    {
+      "key": "alpha-8",
+      "materialId": "alpha",
+      "materialTitle": "数电甲",
+      "revision": "a1",
+      "page": 8,
+      "chunkId": null,
+      "imageId": "alpha-8-figure",
+      "state": "ready"
+    },
+    {
+      "key": "alpha-9",
+      "materialId": "alpha",
+      "materialTitle": "数电甲",
+      "revision": "a1",
+      "page": 9,
+      "chunkId": null,
+      "imageId": "alpha-9-figure",
+      "state": "ready"
+    },
+    {
+      "key": "alpha-10",
+      "materialId": "alpha",
+      "materialTitle": "数电甲",
+      "revision": "a1",
+      "page": 10,
+      "chunkId": null,
+      "imageId": "alpha-10-figure",
+      "state": "ready"
+    },
+    {
+      "key": "beta-14",
+      "materialId": "beta",
+      "materialTitle": "数电乙",
+      "revision": "b1",
+      "page": 14,
+      "chunkId": null,
+      "imageId": "beta-figure",
+      "state": "ready"
+    }
+  ],
+  "coverage": [
+    {
+      "materialId": "alpha",
+      "page": 8,
+      "state": "complete"
+    },
+    {
+      "materialId": "alpha",
+      "page": 9,
+      "state": "complete"
+    },
+    {
+      "materialId": "alpha",
+      "page": 10,
+      "state": "complete"
+    },
+    {
+      "materialId": "beta",
+      "page": 14,
+      "state": "complete"
+    }
+  ]
+}

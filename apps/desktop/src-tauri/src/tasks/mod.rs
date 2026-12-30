@@ -1,6 +1,7 @@
 pub mod agent_loop;
 pub mod estimator;
 pub mod repo;
+pub mod review;
 pub mod runner;
 pub mod types;
 

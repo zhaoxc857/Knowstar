@@ -1,3 +1,4 @@
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarDays, ExternalLink, Sparkles } from "lucide-react";
@@ -7,15 +8,16 @@ import { EmptyState } from "@/components/common";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
-import { api, type LearningStage, type PlanDailyTaskView, type StudyPlan } from "@/lib/ipc";
+import { api, isAppError, type LearningStage, type PlanDailyTaskView } from "@/lib/ipc";
+import { invalidateAfterPlanMutation } from "@/lib/learningCacheSync";
 import { buildPlanTaskDeepLink, formatLocalDateYmd } from "@/lib/learningNavigation";
 import { cn } from "@/lib/utils";
+import { AllocationEditor, type PlanScope } from "./AllocationEditor";
+import { CourseModeControl } from "./CourseModeControl";
 
 export { formatLocalDateYmd };
 
-export interface PlanSchedulePanelProps {
-  plan: StudyPlan;
-}
+export type PlanSchedulePanelProps = PlanScope;
 
 function stageBadgeClass(stage: LearningStage): string {
   switch (stage) {
@@ -32,8 +34,10 @@ function stageBadgeClass(stage: LearningStage): string {
   }
 }
 
-export function PlanSchedulePanel({ plan }: PlanSchedulePanelProps) {
-  const { t } = useTranslation();
+export function PlanSchedulePanel({ plan, ...scope }: PlanSchedulePanelProps) {
+  const { t, i18n } = useTranslation();
+  const zh = i18n.language.startsWith("zh");
+  const [editing, setEditing] = useState(false);
   const qc = useQueryClient();
   const errorText = useErrorText();
   const [actionError, setActionError] = useState<string | null>(null);
@@ -48,24 +52,19 @@ export function PlanSchedulePanel({ plan }: PlanSchedulePanelProps) {
     onMutate: () => setActionError(null),
     onSuccess: async (tasks) => {
       qc.setQueryData(["planSchedule", { planId: plan.id }], tasks);
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["planSchedule", { planId: plan.id }] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-      ]);
+      await invalidateAfterPlanMutation(qc);
     },
-    onError: (err) => setActionError(errorText(err)),
+    onError: (err) => {
+      if (isAppError(err) && err.code === "review_request_conflict") setEditing(true);
+      else setActionError(errorText(err));
+    },
   });
 
   const toggleMutation = useMutation({
     mutationFn: ({ taskId, completed }: { taskId: string; completed: boolean }) =>
       api.planDailyTaskUpdateStatus(taskId, completed),
     onMutate: () => setActionError(null),
-    onSuccess: async () => {
-      await Promise.all([
-        qc.invalidateQueries({ queryKey: ["planSchedule", { planId: plan.id }] }),
-        qc.invalidateQueries({ queryKey: ["todayTasks"] }),
-      ]);
-    },
+    onSuccess: () => invalidateAfterPlanMutation(qc),
     onError: (err) => setActionError(errorText(err)),
   });
 
@@ -99,8 +98,11 @@ export function PlanSchedulePanel({ plan }: PlanSchedulePanelProps) {
           type="button"
           size="sm"
           data-testid="plan-generate-schedule-btn"
-          disabled={generateMutation.isPending}
-          onClick={() => generateMutation.mutate()}
+          disabled={generateMutation.isPending || editing || toggleMutation.isPending}
+          onClick={() => {
+            if (tasks.some((task) => task.occurrenceKey)) setEditing(true);
+            else generateMutation.mutate();
+          }}
         >
           <Sparkles className="size-4" />
           {generateMutation.isPending
@@ -108,6 +110,21 @@ export function PlanSchedulePanel({ plan }: PlanSchedulePanelProps) {
             : t("plans.schedule.generate")}
         </Button>
       </div>
+
+      <AllocationEditor
+        plan={plan}
+        {...scope}
+        expanded={editing}
+        onExpand={setEditing}
+        disabled={generateMutation.isPending || toggleMutation.isPending}
+      />
+      <CourseModeControl
+        planId={plan.id}
+        courseId={plan.courseId}
+        materials={scope.materials}
+        onOpenBudget={() => setEditing(true)}
+        disabled={generateMutation.isPending || toggleMutation.isPending}
+      />
 
       {actionError && (
         <div
@@ -177,11 +194,21 @@ export function PlanSchedulePanel({ plan }: PlanSchedulePanelProps) {
                       </Badge>
                       <span
                         className={cn(
-                          "truncate font-medium",
+                          "min-w-0 break-words py-1 font-medium",
                           task.completed && "line-through text-muted-foreground",
                         )}
                       >
-                        {task.title}
+                        <DocExcerpt text={task.title} />
+                      </span>
+                      <span className="text-muted-foreground empty:hidden">
+                        {[
+                          task.minutes != null && `${task.minutes} ${zh ? "分钟" : "min"}`,
+                          task.locked && (zh ? "已锁定" : "Locked"),
+                          task.sourcePlanIds && task.sourcePlanIds.length > 1 &&
+                            `${task.sourcePlanIds.length} ${zh ? "份计划" : "plans"}`,
+                          task.completed && task.completedDay,
+                          task.completed && task.completedDayEstimated && (zh ? "估算" : "Estimate"),
+                        ].filter(Boolean).join(" · ")}
                       </span>
                     </label>
 

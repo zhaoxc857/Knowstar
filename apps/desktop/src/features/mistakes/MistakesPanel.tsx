@@ -1,4 +1,6 @@
-import { useMemo, useState, type Dispatch, type SetStateAction } from "react";
+import { useStudyArea } from "@/features/studyCapture/areas";
+import { useId, useMemo, useState, type Dispatch, type SetStateAction } from "react";
+import { RetestControls, useRetestBatches } from "@/features/practice/RetestControls";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -16,12 +18,13 @@ import {
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
 import { DocRenderer } from "@/components/DocRenderer";
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { ExportDialog } from "@/components/ExportModal";
 import { SkillAddonSelector } from "@/components/SkillAddonSelector";
 import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { VirtualizedList } from "@/components/VirtualizedList";
 import { Button } from "@/components/ui/button";
-import { Badge, Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
+import { Badge, Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import type { AgentSessionSnapshot } from "@/lib/agentIpc";
@@ -84,6 +87,15 @@ function localizeMistakeReason(
   return trimmed;
 }
 
+function MistakeStudyCard({ mistake, busy, children }: {
+  mistake: MistakeView; busy: boolean; children: React.ReactNode;
+}) {
+  const studyArea = useStudyArea(!busy && mistake.questionId ? {
+    kind: "practice", entityId: mistake.questionId, courseId: mistake.courseId,
+  } : null);
+  return <Card data-study-area={studyArea} data-testid={`mistake-card-${mistake.id}`}>{children}</Card>;
+}
+
 export function MistakesPanel({
   scopeKind,
   scopeId,
@@ -107,6 +119,8 @@ export function MistakesPanel({
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
 
   // Photo/OCR capture state
+  const photoPanelId = useId();
+  const [photoOpen, setPhotoOpen] = useState(false);
   const [imagePath, setImagePath] = useState("");
   const [photoKpId, setPhotoKpId] = useState("");
   const [photoNotes, setPhotoNotes] = useState("");
@@ -364,6 +378,8 @@ export function MistakesPanel({
 
   const mistakes = useMemo(() => mistakesQuery.data ?? [], [mistakesQuery.data]);
   const knowledgePoints: KnowledgePointView[] = useMemo(() => kpQuery.data ?? [], [kpQuery.data]);
+  const kpById = useMemo(() => new Map(knowledgePoints.map((kp) => [kp.id, kp])), [knowledgePoints]);
+  const batches = useRetestBatches(mistakes, materialId, planId);
   const liveDiagnoseTarget = useMemo(() => {
     if (!diagnoseTargetId) return null;
     return mistakes.find((m) => m.id === diagnoseTargetId) ?? diagnoseSnapshot;
@@ -375,15 +391,28 @@ export function MistakesPanel({
   };
 
   return (
-    <div className="space-y-6" data-testid="mistakes-panel">
+    <div className="space-y-4" data-testid="mistakes-panel">
       {/* Header & Top Action Bar */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div>
           <h2 className="text-lg font-semibold">{t("mistakes.title")}</h2>
-          <p className="text-sm text-muted-foreground">{t("mistakes.desc")}</p>
+          {mistakes.length === 0 && <p className="ks-hint">{t("mistakes.desc")}</p>}
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant={photoOpen ? "secondary" : "outline"}
+            size="sm"
+            data-testid="mistake-photo-toggle"
+            aria-controls={photoPanelId}
+            aria-expanded={photoOpen}
+            disabled={photoMutation.isPending}
+            onClick={() => setPhotoOpen((open) => !open)}
+          >
+            <Camera className="size-4" />
+            {t("mistakes.photo.title")}
+          </Button>
           <Button
             type="button"
             variant="outline"
@@ -418,20 +447,17 @@ export function MistakesPanel({
       />
 
       {/* Photo / OCR Capture Card */}
-      <Card data-testid="mistake-photo-upload-card">
+      <Card id={photoPanelId} hidden={!photoOpen} data-testid="mistake-photo-upload-card">
         <CardHeader className="pb-3">
-          <CardTitle className="flex items-center gap-2 text-base">
-            <Camera className="size-4 text-primary" />
-            {t("mistakes.photo.title")}
-          </CardTitle>
           <CardDescription>{t("mistakes.photo.desc")}</CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
-          <div className="grid gap-3 md:grid-cols-3">
-            <div className="space-y-1.5 md:col-span-2">
+          <div className="grid gap-3 @min-[720px]/workspace:grid-cols-3">
+            <div className="space-y-1.5 @min-[720px]/workspace:col-span-2">
               <Label htmlFor="mistake-photo-path">{t("mistakes.photo.pathLabel")}</Label>
-              <div className="flex gap-2">
+              <div className="flex min-w-0 gap-2">
                 <Input
+                  className="min-w-0"
                   id="mistake-photo-path"
                   data-testid="mistake-photo-path-input"
                   value={imagePath}
@@ -490,42 +516,42 @@ export function MistakesPanel({
               {photoMutation.isPending ? t("mistakes.photo.submitting") : t("mistakes.photo.submit")}
             </Button>
           </div>
-
-          {photoError && (
-            <div
-              role="alert"
-              className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
-            >
-              {photoError}
-            </div>
-          )}
-
-          {photoWarnings.length > 0 && (
-            <div
-              role="status"
-              data-testid="mistake-photo-warnings"
-              className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300"
-            >
-              <AlertTriangle className="mt-0.5 size-4 shrink-0" />
-              <div className="space-y-0.5">
-                {Array.from(
-                  new Set(
-                    photoWarnings
-                      .map((w) =>
-                        w === "vision_skipped_ocr_only"
-                          ? t("mistakes.photo.ocrOnlyNotice")
-                          : w.trim(),
-                      )
-                      .filter(Boolean),
-                  ),
-                ).map((msg, idx) => (
-                  <div key={idx}>{msg}</div>
-                ))}
-              </div>
-            </div>
-          )}
         </CardContent>
       </Card>
+
+      {photoError && (
+        <div
+          role="alert"
+          className="rounded-lg border border-destructive/40 bg-destructive/10 p-2.5 text-xs text-destructive"
+        >
+          {photoError}
+        </div>
+      )}
+
+      {photoWarnings.length > 0 && (
+        <div
+          role="status"
+          data-testid="mistake-photo-warnings"
+          className="flex items-start gap-2 rounded-lg border border-amber-500/40 bg-amber-500/10 p-2.5 text-xs text-amber-800 dark:text-amber-300"
+        >
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" />
+          <div className="space-y-0.5">
+            {Array.from(
+              new Set(
+                photoWarnings
+                  .map((w) =>
+                    w === "vision_skipped_ocr_only"
+                      ? t("mistakes.photo.ocrOnlyNotice")
+                      : w.trim(),
+                  )
+                  .filter(Boolean),
+              ),
+            ).map((msg, idx) => (
+              <div key={idx}>{msg}</div>
+            ))}
+          </div>
+        </div>
+      )}
 
       {/* Filters */}
       <div className="flex flex-wrap items-center gap-3">
@@ -534,7 +560,7 @@ export function MistakesPanel({
           data-testid="mistakes-filter-status"
           value={statusFilter}
           onChange={(e) => setStatusFilter(e.target.value as MistakeStatus | "")}
-          className="h-9 max-w-[180px]"
+          className="h-9 min-w-0 max-w-[180px] flex-1"
         >
           <option value="">{t("mistakes.filters.allStatus")}</option>
           {MISTAKE_STATUSES.map((st) => (
@@ -549,7 +575,7 @@ export function MistakesPanel({
           data-testid="mistakes-filter-error-type"
           value={errorTypeFilter}
           onChange={(e) => setErrorTypeFilter(e.target.value as MistakeErrorType | "")}
-          className="h-9 max-w-[220px]"
+          className="h-9 min-w-0 max-w-[220px] flex-1"
         >
           <option value="">{t("mistakes.filters.allErrorTypes")}</option>
           {MISTAKE_ERROR_TYPES.map((et) => (
@@ -602,19 +628,16 @@ export function MistakesPanel({
             const isGeneratingVariantThis = Boolean(generatingVariantById[m.id]);
 
             return (
-              <Card data-testid={`mistake-card-${m.id}`}>
+              <MistakeStudyCard mistake={m} busy={isClassifyingThis || isGeneratingVariantThis || isUpdatingThis}>
                 <CardHeader className="pb-3">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">
-                      <Badge className={statusBadgeClass(m.status)}>
-                        {t(`mistakes.status.${m.status}`)}
-                      </Badge>
                       <Badge className="bg-muted">
                         {MISTAKE_ERROR_TYPES.includes(m.errorType as MistakeErrorType)
                           ? t(`mistakes.errorTypes.${m.errorType}`)
                           : m.errorType}
                       </Badge>
-                      {m.kpTitle && <Badge className="bg-primary/10 text-primary">{m.kpTitle}</Badge>}
+                      {m.kpTitle && <Badge className="max-w-full whitespace-normal bg-primary/10 text-primary [overflow-wrap:anywhere]" title={m.kpTitle}><DocExcerpt text={m.kpTitle} /></Badge>}
                       {m.sourceImagePath && (
                         <Badge className="bg-muted">
                           <Camera className="mr-1 size-3" />
@@ -635,7 +658,7 @@ export function MistakesPanel({
                             status: e.target.value as MistakeStatus,
                           })
                         }
-                        className="h-8 w-auto text-xs"
+                        className={`h-8 w-auto text-xs ${statusBadgeClass(m.status)}`}
                       >
                         {MISTAKE_STATUSES.map((st) => (
                           <option key={st} value={st}>
@@ -643,72 +666,6 @@ export function MistakesPanel({
                           </option>
                         ))}
                       </Select>
-
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        data-testid={`mistake-deep-diagnose-${m.id}`}
-                        onClick={() => {
-                          setDiagnoseTargetId(m.id);
-                          setDiagnoseSnapshot(m);
-                        }}
-                      >
-                        <Stethoscope className="size-3.5 text-rose-600 dark:text-rose-400" />
-                        {t("p2Learning.deepDiagnoseBtn")}
-                      </Button>
-
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        data-testid={`mistake-classify-${m.id}`}
-                        disabled={isClassifyingThis}
-                        onClick={() => classifyOneMutation.mutate(m.id)}
-                      >
-                        <Sparkles className="size-3.5" />
-                        {t("mistakes.card.classifyOne")}
-                      </Button>
-
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        data-testid={`mistake-variant-${m.id}`}
-                        disabled={isGeneratingVariantThis}
-                        onClick={() => variantMutation.mutate(m.id)}
-                      >
-                        <Wand2 className="size-3.5" />
-                        {isGeneratingVariantThis
-                          ? t("mistakes.card.generatingVariant")
-                          : t("mistakes.card.generateVariant")}
-                      </Button>
-
-                      <Button
-                        type="button"
-                        size="sm"
-                        variant="outline"
-                        data-testid={`mistake-ask-tutor-${m.id}`}
-                        onClick={() =>
-                          openTutor({
-                            scopeType: planId
-                              ? "plan"
-                              : materialId
-                                ? "material"
-                                : effectiveCourseId
-                                  ? "course"
-                                  : "global",
-                            scopeId: planId ?? materialId ?? effectiveCourseId ?? null,
-                            materialId: materialId ?? null,
-                            kpId: m.kpId,
-                            mistakeId: m.id,
-                            label: m.kpTitle ?? m.stem.slice(0, 48),
-                          })
-                        }
-                      >
-                        <Sparkles className="size-3.5 text-primary" />
-                        {t("tutor.askAction")}
-                      </Button>
                     </div>
                   </div>
                 </CardHeader>
@@ -716,6 +673,77 @@ export function MistakesPanel({
                 <CardContent className="space-y-3">
                   <div className="ks-glass-surface rounded-xl border p-3 text-sm">
                     <DocRenderer content={m.stem} autoResolveCitations={false} />
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1 text-muted-foreground">
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="px-2 text-xs"
+                      data-testid={`mistake-deep-diagnose-${m.id}`}
+                      onClick={() => {
+                        setDiagnoseTargetId(m.id);
+                        setDiagnoseSnapshot(m);
+                      }}
+                    >
+                      <Stethoscope className="size-3.5 text-rose-600 dark:text-rose-400" />
+                      {t("p2Learning.deepDiagnoseBtn")}
+                    </Button>
+
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="px-2 text-xs"
+                      data-testid={`mistake-classify-${m.id}`}
+                      disabled={isClassifyingThis}
+                      onClick={() => classifyOneMutation.mutate(m.id)}
+                    >
+                      <Sparkles className="size-3.5" />
+                      {t("mistakes.card.classifyOne")}
+                    </Button>
+
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="px-2 text-xs"
+                      data-testid={`mistake-variant-${m.id}`}
+                      disabled={isGeneratingVariantThis}
+                      onClick={() => variantMutation.mutate(m.id)}
+                    >
+                      <Wand2 className="size-3.5" />
+                      {isGeneratingVariantThis
+                        ? t("mistakes.card.generatingVariant")
+                        : t("mistakes.card.generateVariant")}
+                    </Button>
+
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="px-2 text-xs"
+                      data-testid={`mistake-ask-tutor-${m.id}`}
+                      onClick={() =>
+                        openTutor({
+                          scopeType: planId
+                            ? "plan"
+                            : materialId
+                              ? "material"
+                              : effectiveCourseId
+                                ? "course"
+                                : "global",
+                          scopeId: planId ?? materialId ?? effectiveCourseId ?? null,
+                          materialId: materialId ?? null,
+                          kpId: m.kpId,
+                          mistakeId: m.id,
+                          label: m.kpTitle ?? m.stem.slice(0, 48),
+                        })
+                      }
+                    >
+                      <Sparkles className="size-3.5 text-primary" />
+                      {t("tutor.askAction")}
+                    </Button>
                   </div>
 
                   {m.sourceImagePath && (
@@ -824,7 +852,7 @@ export function MistakesPanel({
                   {/* User notes */}
                   <div className="space-y-1.5">
                     <Label htmlFor={`mistake-notes-${m.id}`}>{t("mistakes.card.notesLabel")}</Label>
-                    <div className="flex flex-col gap-2 sm:flex-row sm:items-start">
+                    <div className="flex flex-col gap-2 @min-[540px]/workspace:flex-row @min-[540px]/workspace:items-start">
                       <Textarea
                         id={`mistake-notes-${m.id}`}
                         data-testid={`mistake-notes-input-${m.id}`}
@@ -856,6 +884,18 @@ export function MistakesPanel({
                     </div>
                   </div>
 
+                  {m.kpId && (
+                    <RetestControls
+                      unfinished={batches.get(m.kpId)}
+                      scope={{
+                        courseId: m.courseId,
+                        kpId: m.kpId,
+                        ...(planId ? { planId } : {}),
+                        ...(materialId ? { materialId } : {}),
+                      }}
+                      kpById={kpById}
+                    />
+                  )}
                   {/* Variant practice links */}
                   {m.variantQuestionIds.length > 0 && (
                     <div className="flex flex-wrap items-center gap-2 border-t border-border pt-2.5">
@@ -880,7 +920,7 @@ export function MistakesPanel({
                     </div>
                   )}
                 </CardContent>
-              </Card>
+              </MistakeStudyCard>
             );
           }}
         />

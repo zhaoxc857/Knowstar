@@ -1,7 +1,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, Row, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Row, Transaction, TransactionBehavior, params};
 use uuid::Uuid;
 
 use super::{
@@ -56,7 +56,7 @@ fn conflict() -> AppError {
     )
 }
 
-fn valid_id(id: &str) -> AppResult<()> {
+pub(super) fn valid_id(id: &str) -> AppResult<()> {
     if id.is_empty()
         || id.len() > 256
         || id.contains("..")
@@ -104,19 +104,26 @@ pub(super) fn list(db: &Connection, input: QuickNoteListInput) -> AppResult<Vec<
 }
 
 pub(super) fn get(db: &Connection, material_id: &str) -> AppResult<Option<QuickNote>> {
-    valid_id(material_id)?;
     // Keep the revision, Markdown and reference collection on one WAL snapshot.
+    if !db.is_autocommit() {
+        return get_in_snapshot(db, material_id);
+    }
     let tx = db.unchecked_transaction()?;
-    let id: Option<String> = tx
+    let note = get_in_snapshot(&tx, material_id)?;
+    tx.commit()?;
+    Ok(note)
+}
+
+fn get_in_snapshot(db: &Connection, material_id: &str) -> AppResult<Option<QuickNote>> {
+    valid_id(material_id)?;
+    let id: Option<String> = db
         .query_row(
             "SELECT id FROM learning_quick_note WHERE material_id=?1",
             [material_id],
             |r| r.get(0),
         )
         .optional()?;
-    let note = id.map(|id| load(&tx, &id)).transpose()?;
-    tx.commit()?;
-    Ok(note)
+    id.map(|id| load(db, &id)).transpose()
 }
 
 pub(super) fn get_by_id(db: &Connection, id: &str) -> AppResult<QuickNote> {
@@ -191,15 +198,15 @@ fn load(db: &Connection, id: &str) -> AppResult<QuickNote> {
     Ok(note)
 }
 
-struct Source {
-    title: String,
-    sha: String,
-    course_id: String,
+pub(super) struct Source {
+    pub(super) title: String,
+    pub(super) sha: String,
+    pub(super) course_id: String,
     course_title: String,
-    pages: i32,
+    pub(super) pages: i32,
 }
 
-fn source(db: &Connection, id: &str) -> AppResult<Source> {
+pub(super) fn source(db: &Connection, id: &str) -> AppResult<Source> {
     valid_id(id)?;
     db.query_row(
         "SELECT m.title,m.sha256,c.id,c.title,m.page_count FROM material m JOIN course c ON m.course_id=c.id
@@ -222,6 +229,44 @@ pub(super) fn save(
     root: &Path,
     input: QuickNoteSaveInput,
 ) -> AppResult<QuickNote> {
+    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut pending = assets::Pending::default();
+    // Only this user-facing entry point can attest to an editing session.
+    // Agent patches and undo deliberately call save_in_tx directly.
+    let edit = input
+        .edit_id
+        .as_deref()
+        .filter(|_| {
+            if !input.refs.is_empty() {
+                return true;
+            }
+            if input.body_markdown.trim().is_empty() {
+                return false;
+            }
+            input.expected_revision == 0 || tx.query_row(
+            "SELECT title<>?1 OR body_markdown<>?2 FROM learning_quick_note WHERE material_id=?3",
+            params![input.title.trim(), input.body_markdown, input.material_id],
+            |row| row.get(0),
+        ).unwrap_or(false)
+        })
+        .map(str::to_owned);
+    let saved = save_in_tx(&tx, input, now_millis(), Some((root, &mut pending)))?;
+    if let Some(id) = edit {
+        crate::learning_activity::events::note(&tx, &saved.meta.id, &id);
+    }
+    tx.commit()?;
+    pending.committed();
+    Ok(saved)
+}
+
+/// The caller owns the transaction and keeps new files pending until commit.
+/// Without an upload context even a malformed patch cannot create a file.
+pub(super) fn save_in_tx(
+    tx: &Transaction<'_>,
+    input: QuickNoteSaveInput,
+    now: i64,
+    mut uploads: Option<(&Path, &mut assets::Pending)>,
+) -> AppResult<QuickNote> {
     valid_id(&input.material_id)?;
     let title = input.title.trim();
     if title.is_empty()
@@ -236,15 +281,13 @@ pub(super) fn save(
             "Invalid title, Markdown, reference count or revision",
         ));
     }
-    let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let now = now_millis();
     let id = if input.expected_revision == 0 {
         if input.body_markdown.trim().is_empty() && input.refs.is_empty() {
             return Err(AppError::invalid_input(
                 "An empty draft does not create a note",
             ));
         }
-        let src = source(&tx, &input.material_id)?;
+        let src = source(tx, &input.material_id)?;
         let id = Uuid::now_v7().to_string();
         let inserted = tx.execute(
             "INSERT INTO learning_quick_note(id,material_id,material_title_snapshot,material_sha256,course_id,
@@ -270,13 +313,12 @@ pub(super) fn save(
         .ok_or_else(conflict)?
     };
     // Never destroy a detached reference: undo and older text can still refer to it.
-    let mut pending = assets::Pending::default();
     let mut seen = HashSet::new();
     for reference in &input.refs {
         if !seen.insert(&reference.id) {
             return Err(AppError::invalid_input("Duplicate reference"));
         }
-        append(&tx, root, &id, &input.material_id, reference, &mut pending)?;
+        append(tx, &id, &input.material_id, reference, &mut uploads, now)?;
     }
     if !input.refs.is_empty() {
         let (count, bytes): (i64, i64) = tx.query_row(
@@ -288,19 +330,16 @@ pub(super) fn save(
             return Err(AppError::invalid_input("Note reference quota exceeded"));
         }
     }
-    let saved = load(&tx, &id)?;
-    tx.commit()?;
-    pending.committed();
-    Ok(saved)
+    load(tx, &id)
 }
 
 fn append(
     db: &Connection,
-    root: &Path,
     note_id: &str,
     material_id: &str,
     r: &QuickNoteRef,
-    pending: &mut assets::Pending,
+    uploads: &mut Option<(&Path, &mut assets::Pending)>,
+    now: i64,
 ) -> AppResult<()> {
     use QuickNoteRefKind::*;
     assets::validate_uuid(&r.id)?;
@@ -414,10 +453,11 @@ fn append(
         params![
             r.id, note_id, kind, source_id, title, sha, r.page_start, end, r.quote_snapshot,
             r.conversation_id, r.message_id, r.citations_json,
-            r.rect.as_ref().map(serde_json::to_string).transpose()?, r.chunk_id, now_millis(),
+            r.rect.as_ref().map(serde_json::to_string).transpose()?, r.chunk_id, now,
         ],
     )?;
     if r.kind == Image {
+        let (root, pending) = uploads.as_mut().ok_or_else(invalid)?;
         pending.store(
             db,
             root,
@@ -434,9 +474,20 @@ pub(super) fn set_deleted(
     revision: i64,
     deleted: bool,
 ) -> AppResult<QuickNote> {
-    assets::validate_uuid(id)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-    let now = now_millis();
+    let note = set_deleted_in_tx(&tx, id, revision, deleted, now_millis())?;
+    tx.commit()?;
+    Ok(note)
+}
+
+pub(super) fn set_deleted_in_tx(
+    tx: &Transaction<'_>,
+    id: &str,
+    revision: i64,
+    deleted: bool,
+    now: i64,
+) -> AppResult<QuickNote> {
+    assets::validate_uuid(id)?;
     let count = tx.execute(
         "UPDATE learning_quick_note SET deleted_at=?1,updated_at=?2,revision=revision+1
          WHERE id=?3 AND revision=?4 AND (deleted_at IS NULL)=?5",
@@ -445,7 +496,5 @@ pub(super) fn set_deleted(
     if count != 1 {
         return Err(conflict());
     }
-    let note = load(&tx, id)?;
-    tx.commit()?;
-    Ok(note)
+    load(tx, id)
 }

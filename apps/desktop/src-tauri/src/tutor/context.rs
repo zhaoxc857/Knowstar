@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params_from_iter, types::Value as 
 
 use crate::db::{RESEARCH_LIBRARY_COURSE_ID, now_millis};
 use crate::error::AppResult;
+use crate::export::preprocess::without_question_solutions;
 use crate::learning;
 use crate::llm::{ChatMessage, ChatRole};
 use crate::rag::chunker::estimate_tokens;
@@ -28,6 +29,12 @@ pub struct HydratedChunk {
 pub struct AssembledTutorPrompt {
     pub messages: Vec<ChatMessage>,
     pub retrieved_chunk_ids: Vec<String>,
+    pub(super) citation_keys: HashMap<String, (String, i32)>,
+    /// Exact reader-page slices admitted to this turn, including spanning chunks.
+    pub(super) reader_pages: HashMap<String, i32>,
+    /// Whether the final budget omitted or shortened supplied context.
+    pub context_trimmed: bool,
+    pub has_mistake_context: bool,
     pub max_output_tokens: u32,
 }
 
@@ -306,32 +313,31 @@ pub(super) struct PageSummary {
 
 // The chunker joins segments with a blank line and emits one box per positioned
 // segment. Only trim a spanning chunk when every segment can be matched.
-fn text_on_page(text: String, bbox_json: Option<String>, page: i32) -> String {
+fn text_on_page(text: &str, bbox_json: Option<String>, page: i32) -> Option<String> {
     #[derive(serde::Deserialize)]
     struct BoxPage {
         page: i32,
     }
-    let Some(boxes) = bbox_json.and_then(|json| serde_json::from_str::<Vec<BoxPage>>(&json).ok())
-    else {
-        return text;
-    };
+    let boxes = serde_json::from_str::<Vec<BoxPage>>(&bbox_json?).ok()?;
     let segments = text.split("\n\n");
     if boxes.len() != segments.clone().count() {
-        return text;
+        return None;
     }
-    segments
-        .zip(boxes)
-        .filter_map(|(segment, location)| (location.page == page).then_some(segment))
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    Some(
+        segments
+            .zip(boxes)
+            .filter_map(|(segment, location)| (location.page == page).then_some(segment))
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+    )
 }
 
-pub(super) fn load_page_summary(
+fn load_page_chunks(
     conn: &Connection,
     material_id: &str,
     page: i32,
-    out_lang: &str,
-) -> AppResult<PageSummary> {
+    allow_unmapped_spans: bool,
+) -> AppResult<Vec<HydratedChunk>> {
     if page < 1 {
         return Err(crate::error::AppError::invalid_input(
             "Page numbers start at 1",
@@ -350,7 +356,11 @@ pub(super) fn load_page_summary(
     let rows = stmt.query_map(rusqlite::params![material_id, page], |r| {
         let text: String = r.get(3)?;
         let text = if r.get::<_, i32>(4)? != r.get::<_, i32>(5)? {
-            text_on_page(text, r.get(6)?, page)
+            // Summaries warn about ambiguous spans. A normal question should
+            // never move a whole unlocated span to the current page.
+            text_on_page(&text, r.get(6)?, page)
+                .or_else(|| allow_unmapped_spans.then_some(text))
+                .unwrap_or_default()
         } else {
             text
         };
@@ -364,6 +374,16 @@ pub(super) fn load_page_summary(
     })?;
     let mut chunks = rows.collect::<Result<Vec<_>, _>>()?;
     chunks.retain(|chunk| !chunk.text.trim().is_empty());
+    Ok(chunks)
+}
+
+pub(super) fn load_page_summary(
+    conn: &Connection,
+    material_id: &str,
+    page: i32,
+    out_lang: &str,
+) -> AppResult<PageSummary> {
+    let chunks = load_page_chunks(conn, material_id, page, true)?;
     if chunks.is_empty() {
         let message = if out_lang == "zh-CN" {
             format!("第 {page} 页没有可总结的文字。请确认这页已完成文字识别，或选择其他页面。")
@@ -755,7 +775,7 @@ pub async fn build_tutor_context_with_addons(
     params: BuildTutorContextParams<'_>,
     addon_guidance: Option<&str>,
 ) -> AppResult<AssembledTutorPrompt> {
-    build_tutor_context_for_turn(state, params, addon_guidance, None).await
+    build_tutor_context_for_turn(state, params, addon_guidance, None, None, false, false).await
 }
 
 pub(super) async fn build_tutor_context_for_turn(
@@ -763,6 +783,9 @@ pub(super) async fn build_tutor_context_for_turn(
     params: BuildTutorContextParams<'_>,
     addon_guidance: Option<&str>,
     page_summary: Option<PageSummary>,
+    reader_page: Option<i32>,
+    withhold_answer: bool,
+    short_citations: bool,
 ) -> AppResult<AssembledTutorPrompt> {
     let session = params.session;
     let user_query = params.user_query;
@@ -816,6 +839,7 @@ pub(super) async fn build_tutor_context_for_turn(
             addon_guidance,
             effective_cw,
             PromptSources {
+                short_citations,
                 target_page: Some(summary.page),
                 hydrated: summary.chunks,
                 ..Default::default()
@@ -825,6 +849,7 @@ pub(super) async fn build_tutor_context_for_turn(
     let memories_char_budget = (((effective_cw as f64) * 0.06) as usize * 3).clamp(600, 2_400);
 
     // Phase 1: DB read for entity context, RAG scope resolution & prior messages
+    let mut excerpt_trimmed = false;
     let (
         rag_course_id,
         rag_material_id,
@@ -980,7 +1005,13 @@ pub(super) async fn build_tutor_context_for_turn(
                     rag_course_id = art.summary.course_id;
                 }
             }
-            let excerpt = truncate_to_tokens(&art.content_md, 2_500);
+            let content = if withhold_answer {
+                without_question_solutions(&art.content_md)
+            } else {
+                art.content_md
+            };
+            let excerpt = truncate_to_tokens(&content, 2_500);
+            excerpt_trimmed = excerpt != content;
             entity_sections.push(format!(
                 "### Study Artifact Context\n- Title: {} (stage: {})\n\n{}",
                 art.summary.title, art.summary.stage, excerpt
@@ -1029,7 +1060,14 @@ pub(super) async fn build_tutor_context_for_turn(
             }
         }
 
-        let prior_messages = load_prior_messages(&conn, &session.id, exclude_msg_ids)?;
+        let mut prior_messages = load_prior_messages(&conn, &session.id, exclude_msg_ids)?;
+        if withhold_answer {
+            for msg in &mut prior_messages {
+                if let Some(snippet) = &mut msg.context_snippet {
+                    *snippet = without_question_solutions(snippet);
+                }
+            }
+        }
         (
             rag_course_id,
             rag_material_id,
@@ -1088,9 +1126,29 @@ pub(super) async fn build_tutor_context_for_turn(
     candidate_ids.extend(priority_chunk_ids);
     candidate_ids.extend(rag_chunk_ids);
 
+    // Ordinary reader questions keep selections, history and complementary
+    // search results. A lexical match elsewhere cannot displace the actual page.
+    let mut reader_pages = HashMap::new();
     let hydrated = {
         let conn = state.db_read()?;
-        hydrate_chunks(&conn, &candidate_ids)?
+        let mut focused = Vec::new();
+        if let (Some(page), Some(material)) =
+            (reader_page.filter(|&p| p > 0), rag_material_id.as_deref())
+            && session.scope_type == "material"
+            && session.scope_id.as_deref() == Some(material)
+        {
+            focused = load_page_chunks(&conn, material, page, false)?;
+            for chunk in &mut focused {
+                if withhold_answer {
+                    chunk.text = without_question_solutions(&chunk.text);
+                }
+                reader_pages.insert(chunk.chunk_id.clone(), page);
+            }
+            candidate_ids.retain(|id| !reader_pages.contains_key(id));
+            focused.retain(|c| !c.text.trim().is_empty());
+        }
+        focused.extend(hydrate_chunks(&conn, &candidate_ids)?);
+        focused
     };
 
     assemble_tutor_prompt(
@@ -1098,8 +1156,11 @@ pub(super) async fn build_tutor_context_for_turn(
         addon_guidance,
         effective_cw,
         PromptSources {
+            short_citations,
             target_page: None,
+            reader_pages,
             hydrated,
+            excerpt_trimmed,
             has_mistake_context,
             clean_snippet,
             entity_sections,
@@ -1110,8 +1171,11 @@ pub(super) async fn build_tutor_context_for_turn(
 
 #[derive(Default)]
 struct PromptSources {
+    short_citations: bool,
     target_page: Option<i32>,
+    reader_pages: HashMap<String, i32>,
     hydrated: Vec<HydratedChunk>,
+    excerpt_trimmed: bool,
     has_mistake_context: bool,
     clean_snippet: Option<String>,
     entity_sections: Vec<String>,
@@ -1125,13 +1189,20 @@ fn assemble_tutor_prompt(
     sources: PromptSources,
 ) -> AppResult<AssembledTutorPrompt> {
     let PromptSources {
+        short_citations,
         target_page,
-        hydrated,
+        mut reader_pages,
+        mut hydrated,
+        excerpt_trimmed,
         has_mistake_context,
         clean_snippet,
         entity_sections,
         prior_messages,
     } = sources;
+    // Blank OCR results must neither consume the label budget nor prompt the
+    // model to cite a passage it never received.
+    hydrated.retain(|chunk| !chunk.text.trim().is_empty());
+    let had_sources = !hydrated.is_empty();
     let out_lang = params.out_lang;
     let user_query = params.user_query;
     let cw = params.context_window.unwrap_or(32_768) as usize;
@@ -1147,7 +1218,7 @@ fn assemble_tutor_prompt(
     };
     let mut system = build_system_prompt(
         out_lang,
-        !hydrated.is_empty(),
+        had_sources,
         has_mistake_context,
         addon_guidance,
     );
@@ -1159,6 +1230,12 @@ fn assemble_tutor_prompt(
         } else {
             system.push_str(&format!("\nSummarize page {page} only, using the supplied passages. Omit details from spanning passages that cannot be attributed to this page."));
         }
+    } else if let Some(page) = hydrated.first().and_then(|c| reader_pages.get(&c.chunk_id)) {
+        if out_lang == "zh-CN" {
+            system.push_str(&format!("\n学习者正在阅读第 {page} 页。问到本页时，优先依据并引用本页中直接支持结论的片段。其他页可用于补充，注明各自出处，不要把推论当成原文。"));
+        } else {
+            system.push_str(&format!("\nThe learner is reading page {page}. For questions about this page, use and cite passages on it that directly support the answer. Cite other pages separately for context and distinguish inferences from source text."));
+        }
     }
     let question = user_query.trim();
     let fixed = estimate_tokens(&system) + estimate_tokens(question) + 16;
@@ -1166,10 +1243,12 @@ fn assemble_tutor_prompt(
         return Err(error());
     }
     let mut available = input_budget.saturating_sub(fixed + 24);
+    let mut context_trimmed = excerpt_trimmed;
     let mut sections = Vec::new();
     if let Some(snippet) = clean_snippet {
         let selected = format!("### Selected / Focused Excerpt\n{snippet}");
         let excerpt = truncate_to_tokens(&selected, available / 2);
+        context_trimmed |= excerpt != selected;
         if !excerpt.is_empty() {
             available = available.saturating_sub(estimate_tokens(&excerpt) + 2);
             sections.push(excerpt);
@@ -1181,35 +1260,51 @@ fn assemble_tutor_prompt(
         } else {
             available * 2 / 3
         };
-        let context = truncate_to_tokens(&entity_sections.join("\n\n"), cap);
+        let entities = entity_sections.join("\n\n");
+        let context = truncate_to_tokens(&entities, cap);
+        context_trimmed |= context != entities;
         if !context.is_empty() {
             available = available.saturating_sub(estimate_tokens(&context) + 2);
             sections.push(context);
         }
     }
 
+    // Long UUIDs are easily mistyped by small local models. Expose a
+    // short key only for the passages actually admitted to this turn.
+    let short_citations = short_citations && hydrated.iter().all(|c| c.chunk_id.len() >= 20);
+    let mut citation_keys = HashMap::new();
     let mut retrieved_chunk_ids = Vec::new();
     let mut chunks = String::from("### Retrieved Source Chunks");
     let mut room = available
         .min(chunk_budget)
         .saturating_sub(estimate_tokens(&chunks) + 2);
     for chunk in hydrated {
+        let key = if short_citations {
+            format!("s{}", retrieved_chunk_ids.len() + 1)
+        } else {
+            chunk.chunk_id.clone()
+        };
         let label = format!(
             "\n\n[chunk:{}|p.{}] ({} - {})\n",
-            chunk.chunk_id,
+            key,
             chunk.page_start.max(1),
             chunk.material_title,
             chunk.section_title
         );
         if room <= estimate_tokens(&label) + 4 {
+            context_trimmed = true;
             break;
         }
         room -= estimate_tokens(&label);
         let text = truncate_to_tokens(chunk.text.trim(), room);
+        context_trimmed |= text != chunk.text.trim();
         if !text.trim().is_empty() {
             chunks.push_str(&label);
             chunks.push_str(&text);
             room = room.saturating_sub(estimate_tokens(&text));
+            if short_citations {
+                citation_keys.insert(key, (chunk.chunk_id.clone(), chunk.page_start.max(1)));
+            }
             retrieved_chunk_ids.push(chunk.chunk_id);
         }
     }
@@ -1217,6 +1312,8 @@ fn assemble_tutor_prompt(
         sections.push(chunks);
     } else if target_page.is_some() {
         return Err(error());
+    } else if had_sources {
+        system = build_system_prompt(out_lang, false, has_mistake_context, addon_guidance);
     }
     let user_turn_content = if sections.is_empty() {
         question.to_owned()
@@ -1246,15 +1343,19 @@ fn assemble_tutor_prompt(
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
         {
+            let excerpt = truncate_to_tokens(snippet, 384);
+            context_trimmed |= excerpt != snippet;
             format!(
                 "{}\n\n### Previously Selected Excerpt\n{}",
                 msg.content,
-                truncate_to_tokens(snippet, 384)
+                excerpt
             )
         } else {
             msg.content.clone()
         };
-        let content = truncate_to_tokens(&content, room - 8);
+        let clipped = truncate_to_tokens(&content, room - 8);
+        context_trimmed |= clipped != content;
+        let content = clipped;
         room = room.saturating_sub(estimate_tokens(&content) + 8);
         let role = if msg.role == "assistant" {
             ChatRole::Assistant
@@ -1266,9 +1367,14 @@ fn assemble_tutor_prompt(
     if crate::skills::executor::estimate_messages_tokens(&messages) > input_budget {
         return Err(error());
     }
+    reader_pages.retain(|id, _| retrieved_chunk_ids.contains(id));
     Ok(AssembledTutorPrompt {
+        reader_pages,
+        has_mistake_context,
+        context_trimmed: context_trimmed || messages.len() - 2 < prior_messages.len(),
         messages,
         retrieved_chunk_ids,
+        citation_keys,
         max_output_tokens: output as u32,
     })
 }
@@ -1336,6 +1442,127 @@ mod addon_tests {
             app_version: "0.1.0".to_string(),
             import_locks: Arc::new(Mutex::new(HashMap::new())),
         })
+    }
+
+    #[test]
+    fn prompt_reports_omitted_history_excerpts_and_chunks_without_advertising_empty_sources() {
+        use super::{BuildTutorContextParams, HydratedChunk, PromptSources, assemble_tutor_prompt};
+        use crate::tutor::repo::{load_prior_messages, tutor_session_create};
+
+        let conn = open_memory().unwrap();
+        let session = tutor_session_create(&conn, Default::default()).unwrap();
+        let long = "较长的课程文字。".repeat(2_000);
+        conn.execute(
+            "INSERT INTO tutor_message (id, session_id, role, content, token_in, token_out, created_at)
+             VALUES ('old', ?1, 'user', ?2, 0, 0, '2026-01-01')",
+            params![session.id, long],
+        ).unwrap();
+        let assemble = |sources| {
+            let params = BuildTutorContextParams {
+                session: &session,
+                user_query: "What is a basis?",
+                out_lang: "en-US",
+                context_window: Some(2_048),
+                top_k: 2,
+                exclude_msg_ids: &[],
+                context_snippet: None,
+                focus_material_id: None,
+                focus_kp_id: None,
+                focus_mistake_id: None,
+                focus_artifact_id: None,
+            };
+            let result = assemble_tutor_prompt(&params, None, 2_048, sources).unwrap();
+            assert!(crate::skills::executor::estimate_messages_tokens(&result.messages) <= 1_536);
+            assert!(
+                result
+                    .messages
+                    .last()
+                    .unwrap()
+                    .content
+                    .ends_with(params.user_query)
+            );
+            result
+        };
+        let chunk = |text: &str, title: &str| HydratedChunk {
+            chunk_id: "source".into(),
+            material_title: title.into(),
+            section_title: "Basis".into(),
+            page_start: 2,
+            text: text.into(),
+        };
+        for sources in [
+            PromptSources {
+                clean_snippet: Some(long.clone()),
+                ..Default::default()
+            },
+            PromptSources {
+                prior_messages: load_prior_messages(&conn, &session.id, &[]).unwrap(),
+                ..Default::default()
+            },
+            PromptSources {
+                hydrated: vec![chunk(&long, "Book")],
+                ..Default::default()
+            },
+        ] {
+            assert!(assemble(sources).context_trimmed);
+        }
+        for skipped in [chunk("Short", &long), chunk("  ", "Book")] {
+            let result = assemble(PromptSources {
+                hydrated: vec![skipped],
+                ..Default::default()
+            });
+            assert!(result.retrieved_chunk_ids.is_empty());
+            assert_eq!(
+                result.messages[0].content,
+                build_system_prompt("en-US", false, false, None)
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn artifact_excerpt_limit_also_sets_the_trimmed_indicator() {
+        use super::{BuildTutorContextParams, build_tutor_context, build_tutor_context_for_turn};
+        use crate::tutor::repo::tutor_session_create;
+        let dir = tempfile::tempdir().unwrap();
+        let conn = open_memory().unwrap();
+        conn.execute_batch(
+            "INSERT INTO task (id, kind, scope_kind, scope_id, title, status, params_json, created_at, updated_at)
+             VALUES ('task', 'skill', 'global', '', 'Notes', 'completed', '{}', 1, 1);"
+        ).unwrap();
+        conn.execute(
+            "INSERT INTO artifact (id, task_id, skill_id, stage, output_type, title, content_md, out_lang, metadata_json, created_at, updated_at)
+             VALUES ('notes', 'task', 'notes', 'preview', 'document', 'Notes', ?1, 'en-US', '{}', 1, 1)",
+            [format!(":::question\nstem: Basis?\nanswer: SECRET\n:::\n{}", "Course notes on linear algebra. ".repeat(1_500))],
+        ).unwrap();
+        let session = tutor_session_create(&conn, Default::default()).unwrap();
+        let state = build_test_state(conn, dir.path().to_owned());
+        let params = || BuildTutorContextParams {
+                session: &session,
+                user_query: "What is a basis?",
+                out_lang: "en-US",
+                context_window: Some(32_768),
+                top_k: 2,
+                exclude_msg_ids: &[],
+                context_snippet: None,
+                focus_material_id: None,
+                focus_kp_id: None,
+                focus_mistake_id: None,
+                focus_artifact_id: Some("notes"),
+        };
+        let hint = build_tutor_context_for_turn(&state, params(), None, None, None, true, false).await.unwrap();
+        let prompt = &hint.messages.last().unwrap().content;
+        assert!(hint.context_trimmed && prompt.contains("Basis?") && !prompt.contains("SECRET"));
+        let result = build_tutor_context(&state, params()).await.unwrap();
+        assert!(result.messages.last().unwrap().content.contains("SECRET"));
+        assert!(
+            result
+                .messages
+                .last()
+                .unwrap()
+                .content
+                .contains("Course notes")
+        );
+        assert!(result.context_trimmed);
     }
 
     #[tokio::test]
@@ -1413,6 +1640,7 @@ mod addon_tests {
         let sys = &assembled.messages[0].content;
         let user = &assembled.messages.last().unwrap().content;
         assert!(sys.contains("Anti-Spoiler Socratic Rule"), "sys={sys}");
+        assert!(assembled.has_mistake_context);
         assert!(sys.contains("Withhold the final answer"), "sys={sys}");
         assert!(user.contains("Learner's wrong answer: cos(x^2)"), "user={user}");
         assert!(user.contains("Current KP mastery: Chain rule"), "user={user}");
@@ -1664,14 +1892,10 @@ mod addon_tests {
         }
     }
 
-    #[tokio::test]
-    async fn page_summary_uses_only_the_requested_page_and_refuses_blank_scans() {
-        use super::{BuildTutorContextParams, build_tutor_context_for_turn, load_page_summary};
-        use crate::tutor::citations::finalize_citations;
+    fn page_fixture() -> (rusqlite::Connection, super::TutorSession) {
         use crate::tutor::repo::tutor_session_create;
-        use crate::tutor::types::{CreateTutorSessionInput, TutorSendInput};
+        use crate::tutor::types::CreateTutorSessionInput;
 
-        let tmp = tempfile::tempdir().unwrap();
         let conn = open_memory().unwrap();
         let now = now_millis();
         conn.execute(
@@ -1709,6 +1933,105 @@ mod addon_tests {
             },
         )
         .unwrap();
+        (conn, session)
+    }
+
+    #[test]
+    fn reader_page_cannot_relabel_an_unmapped_spanning_chunk() {
+        let (conn, _) = page_fixture();
+        conn.execute("UPDATE chunk SET bbox_json = NULL WHERE id = 'span'", []).unwrap();
+        let chunks = super::load_page_chunks(&conn, "m_pages", 3, false).unwrap();
+        assert_eq!(chunks.len(), 1);
+        assert_eq!(chunks[0].chunk_id, "exact");
+    }
+
+    #[tokio::test]
+    async fn reader_page_has_priority_even_when_only_a_different_page_matches_search() {
+        use super::{BuildTutorContextParams, build_tutor_context_for_turn};
+        use crate::tutor::types::TutorSendInput;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (conn, session) = page_fixture();
+        let state = build_test_state(conn, tmp.path().to_path_buf());
+        let input: TutorSendInput = serde_json::from_value(serde_json::json!({
+            "sessionId": session.id,
+            "content": "irrelevant chapter",
+            "materialId": "m_pages",
+            "readerPage": 3
+        }))
+        .unwrap();
+        assert!(input.target_page.is_none());
+        let params = || BuildTutorContextParams {
+            session: &session,
+            user_query: &input.content,
+            context_snippet: Some("My own selection"),
+            focus_material_id: input.material_id.as_deref(),
+            focus_kp_id: None,
+            focus_mistake_id: None,
+            focus_artifact_id: None,
+            top_k: 1,
+            context_window: Some(32_000),
+            out_lang: "en-US",
+            exclude_msg_ids: &[],
+        };
+        let assembled = build_tutor_context_for_turn(
+            &state, params(), None, None, input.reader_page, false, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(assembled.retrieved_chunk_ids, ["span", "exact", "first"]);
+        let text = &assembled.messages.last().unwrap().content;
+        for included in ["[chunk:span|p.3]", "bridging text", "current page", "My own selection", "[chunk:first|p.1]"] {
+            assert!(text.contains(included), "{text}");
+        }
+        for excluded in ["previous page", "different book"] {
+            assert!(!text.contains(excluded), "{text}");
+        }
+        assert!(!assembled.messages[0].content.contains("Summarize page"));
+        assert!(assembled.messages[0].content.contains("reading page 3"));
+        let (body, refs, _) = crate::tutor::citations::finalize_citations_by_page(
+            &state.db_read().unwrap(),
+            "[[cite:span|p.2]] [[cite:first|p.3]] [[cite:other|p.3]]",
+            &assembled.retrieved_chunk_ids,
+            |id| assembled.reader_pages.get(id).copied(),
+            "en-US",
+        );
+        assert_eq!(body, "[[cite:span|p.3]] [[cite:first|p.1]] (unverified source)");
+        assert_eq!(refs.len(), 2);
+        assert_eq!((refs[0].page_start, refs[0].page_end), (3, 3));
+        // The same chunk can be both the displayed source and a search hit.
+        let adjacent = build_tutor_context_for_turn(
+            &state, params(), None, None, Some(1), false, false,
+        )
+        .await
+        .unwrap();
+        assert_eq!(adjacent.retrieved_chunk_ids, ["first"]);
+        let mut different = params();
+        different.focus_material_id = Some("m_other");
+        let mismatch = build_tutor_context_for_turn(
+            &state, different, None, None, Some(3), false, false,
+        )
+        .await
+        .unwrap();
+        assert!(mismatch.reader_pages.is_empty());
+        // An unreadable or stale page is a soft hint, never a license to
+        // invent a page label or to discard the normal book search.
+        for hint in [None, Some(0), Some(4), Some(99)] {
+            let other = build_tutor_context_for_turn(&state, params(), None, None, hint, false, false)
+                .await
+                .unwrap();
+            assert_eq!(other.retrieved_chunk_ids, ["first"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn page_summary_uses_only_the_requested_page_and_refuses_blank_scans() {
+        use super::{BuildTutorContextParams, build_tutor_context_for_turn, load_page_summary};
+        use crate::tutor::citations::finalize_citations;
+        use crate::tutor::types::TutorSendInput;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (conn, session) = page_fixture();
         let input: TutorSendInput = serde_json::from_value(serde_json::json!({
             "sessionId": session.id,
             "content": "Summarize this page",
@@ -1744,10 +2067,14 @@ mod addon_tests {
             },
             None,
             Some(summary),
+            Some(1),
+            false,
+            true,
         )
         .await
         .unwrap();
         assert_eq!(assembled.retrieved_chunk_ids, ["span", "exact"]);
+        assert!(!assembled.context_trimmed);
         let text = &assembled.messages.last().unwrap().content;
         for included in [
             "[chunk:span|p.3]",

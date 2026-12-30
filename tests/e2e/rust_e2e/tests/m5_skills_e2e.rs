@@ -735,7 +735,7 @@ async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
         seed_community_skills(&conn).unwrap();
         let all = skill_list(&conn).unwrap();
         let community: Vec<_> = all.iter().filter(|s| s.source == "community").collect();
-        assert_eq!(community.len(), 9, "Expected nine learning-edition community skills");
+        assert_eq!(community.len(), 5, "Expected five learning-edition community skills");
         assert!(community.iter().all(|s| !matches!(
             s.id.as_str(),
             "community.literature-review" | "community.research-paper-writing" | "community.scientific-writing"
@@ -783,7 +783,7 @@ async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
         skill_toggle(&conn, "community.discernment-nudge", true).unwrap();
         seed_community_skills(&conn).unwrap();
         assert!(skill_get(&conn, "community.obsidian-markdown").unwrap().enabled);
-        assert!(!skill_get(&conn, "community.humanizer").unwrap().enabled);
+        assert!(!skill_get(&conn, "community.markdown-mermaid-writing").unwrap().enabled);
     }
 
     // 1. Run builtin lecture-notes with two community add-on skills
@@ -849,7 +849,9 @@ async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
     assert!(sys_content.contains("### Optional Add-on Skill Guidelines"));
     assert!(sys_content.contains("#### Add-on Skill: community.obsidian-markdown"));
     assert!(sys_content.contains("#### Add-on Skill: community.discernment-nudge"));
-    assert!(sys_content.contains("Override the passive auto-skip carve-out"));
+    assert!(sys_content.contains("link existing course concepts"));
+    assert!(sys_content.contains("test one specific assumption"));
+    assert!(!sys_content.contains("Override the passive auto-skip carve-out"));
 
     // 2. Run a community skill standalone once enabled
     server.reset().await;
@@ -898,7 +900,7 @@ async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
         TutorSendInput {
             session_id: sess.id.clone(),
             content: "Help me scope an essay".to_string(),
-            addon_skill_ids: Some(vec!["community.brainstorming".to_string()]),
+            addon_skill_ids: Some(vec!["community.scientific-critical-thinking".to_string()]),
             ..Default::default()
         },
         Arc::new(|_| {}),
@@ -909,7 +911,7 @@ async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
     {
         let conn = state.db.lock().unwrap();
         assert_eq!(tutor_session_get(&conn, &sess.id).unwrap().messages.len(), 0);
-        skill_toggle(&conn, "community.brainstorming", true).unwrap();
+        skill_toggle(&conn, "community.scientific-critical-thinking", true).unwrap();
     }
 
     server.reset().await;
@@ -936,7 +938,7 @@ async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
             session_id: sess.id.clone(),
             content: "Help me brainstorm a thesis topic".to_string(),
             out_lang: Some("en-US".to_string()),
-            addon_skill_ids: Some(vec!["community.brainstorming".to_string()]),
+            addon_skill_ids: Some(vec!["community.scientific-critical-thinking".to_string()]),
             ..Default::default()
         },
         Arc::new(move |ev| {
@@ -957,7 +959,8 @@ async fn t1_m5_04_1_community_skills_seeding_addons_and_tutor_injection() {
     let tutor_sys = tutor_body["messages"][0]["content"].as_str().unwrap_or("");
     assert_eq!(tutor_body["messages"][0]["role"].as_str(), Some("system"));
     assert!(tutor_sys.contains("### Optional Add-on Skill Guidelines"));
-    assert!(tutor_sys.contains("#### Add-on Skill: community.brainstorming"));
+    assert!(tutor_sys.contains("#### Add-on Skill: community.scientific-critical-thinking"));
+    assert!(tutor_sys.contains("distinguish the observation from the inference"));
 }
 
 #[test]
@@ -1114,13 +1117,13 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
     {
         let conn = state.db.lock().unwrap();
         seed_community_skills(&conn).unwrap();
-        skill_toggle(&conn, "community.brainstorming", true).unwrap();
+        skill_toggle(&conn, "community.scientific-critical-thinking", true).unwrap();
     }
     let server = MockServer::start().await;
     configure_mock_main(&state, &server.uri());
 
     // 1st POST: non-streaming smart skill router returning JSON
-    let router_resp = openai_chat_json(r#"{"selectedSlugs":["community.brainstorming"]}"#);
+    let router_resp = openai_chat_json(r#"{"selectedSlugs":["community.scientific-critical-thinking"]}"#);
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(router_resp))
@@ -1196,7 +1199,7 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
         .expect("Expected Done event");
     assert_eq!(
         done_payload.auto_selected_skill_ids,
-        vec!["community.brainstorming".to_string()]
+        vec!["community.scientific-critical-thinking".to_string()]
     );
 
     {
@@ -1205,7 +1208,7 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
         let last_msg = detail.messages.last().unwrap();
         assert_eq!(
             last_msg.auto_selected_skill_ids,
-            vec!["community.brainstorming".to_string()]
+            vec!["community.scientific-critical-thinking".to_string()]
         );
     }
 
@@ -1213,7 +1216,7 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
     {
         let conn = state.db.lock().unwrap();
         for slug in [
-            "community.humanizer",
+            "community.markdown-mermaid-writing",
             "community.i-have-adhd",
             "community.discernment-nudge",
             "community.obsidian-markdown",
@@ -1226,7 +1229,7 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
     Mock::given(method("POST"))
         .and(path("/chat/completions"))
         .respond_with(ResponseTemplate::new(200).set_body_json(openai_chat_json(
-            r#"{"selectedSlugs":["community.brainstorming","community.discernment-nudge"]}"#,
+            r#"{"selectedSlugs":["community.scientific-critical-thinking","community.discernment-nudge"]}"#,
         )))
         .up_to_n_times(1)
         .mount(&server)
@@ -1253,7 +1256,7 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
             content: "Help brainstorm with 3 manual addons".to_string(),
             out_lang: Some("en-US".to_string()),
             addon_skill_ids: Some(vec![
-                "community.humanizer".to_string(),
+                "community.markdown-mermaid-writing".to_string(),
                 "community.i-have-adhd".to_string(),
                 "community.obsidian-markdown".to_string(),
             ]),
@@ -1286,7 +1289,7 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
         .expect("Expected Done event for capped smart selection");
     assert_eq!(
         cap_done_payload.auto_selected_skill_ids,
-        vec!["community.brainstorming".to_string()]
+        vec!["community.scientific-critical-thinking".to_string()]
     );
 
     // 3. Invalid router JSON falls back to keyword selection
@@ -1316,7 +1319,7 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
         Arc::clone(&state),
         TutorSendInput {
             session_id: sess.id.clone(),
-            content: "Use brainstorming and socratic scoping".to_string(),
+            content: "Use scientific critical thinking to assess biases and confounders".to_string(),
             out_lang: Some("en-US".to_string()),
             smart_skill_mode: Some(true),
             ..Default::default()
@@ -1349,8 +1352,8 @@ async fn t1_m5b_02_smart_skill_selection_streaming_and_cap() {
     assert!(
         fb_done_payload
             .auto_selected_skill_ids
-            .contains(&"community.brainstorming".to_string()),
-        "Expected keyword fallback to pick community.brainstorming, got {:?}",
+            .contains(&"community.scientific-critical-thinking".to_string()),
+        "Expected keyword fallback to pick community.scientific-critical-thinking, got {:?}",
         fb_done_payload.auto_selected_skill_ids
     );
 

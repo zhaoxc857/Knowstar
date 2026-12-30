@@ -34,8 +34,7 @@ function baseProps() {
     materialsCount: 5,
     plansCount: 1,
     artifactsCount: 3,
-    todayTokens: 1200,
-    totalRequests: 4,
+    dailyCost: "≈ ¥0.12",
     providerSummaryLabel: "DeepSeek",
     activeTaskCount: 0,
     onOpenQuickClip: vi.fn(),
@@ -55,6 +54,7 @@ it("keeps the four library destinations available without empty counters or an e
     />,
   );
 
+  expect(screen.getByTestId("bento-widget-libraryTelemetry")).toBeVisible();
   expect(screen.queryByTestId("bento-library-bar")).not.toBeInTheDocument();
   expect(screen.getByTestId("bento-widget-libraryTelemetry")).not.toHaveTextContent("0");
   for (const id of ["courses", "materials", "plans", "artifacts"]) {
@@ -70,6 +70,7 @@ describe("HomeBentoWidgets Pomodoro focus telemetry closure", () => {
     vi.restoreAllMocks();
     vi.clearAllMocks();
     window.localStorage.removeItem(UI_STYLE_STORAGE_KEY);
+    window.localStorage.removeItem("knowstar.panel.home.overview");
     window.localStorage.removeItem(POMODORO_STORAGE_KEY);
     window.localStorage.removeItem(FOCUS_TELEMETRY_STORAGE_KEY);
     delete document.documentElement.dataset.widgetStyle;
@@ -163,6 +164,9 @@ describe("HomeBentoWidgets Pomodoro focus telemetry closure", () => {
 
     const todayTask: PlanDailyTaskView = {
       id: "dt-focus-1",
+      minutes: 20,
+      locked: true,
+      sourcePlanIds: ["p1", "p2"],
       planId: "p1",
       planTitle: "Finals Sprint",
       courseId: "c1",
@@ -189,6 +193,7 @@ describe("HomeBentoWidgets Pomodoro focus telemetry closure", () => {
 
     const queryClient = createTestQueryClient();
     queryClient.setQueryData(["todayTasks", "2026-12-13"], [todayTask]);
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
     render(
       <QueryClientProvider client={queryClient}>
         <MemoryRouter initialEntries={["/"]}>
@@ -225,15 +230,56 @@ describe("HomeBentoWidgets Pomodoro focus telemetry closure", () => {
     // Click "Log & Check Off Today Task" action button
     const checkoffBtn = screen.getByTestId("pomodoro-checkoff-task-btn");
     expect(checkoffBtn).toHaveTextContent("Practice Eigenvalues");
+    expect(checkoffBtn).toHaveTextContent("20 分钟");
+    expect(checkoffBtn).toHaveTextContent("已锁定");
+    expect(checkoffBtn).toHaveTextContent("2 份计划");
     fireEvent.click(checkoffBtn);
 
     await waitFor(() =>
       expect(statusCalls).toEqual([{ taskId: "dt-focus-1", completed: true }]),
     );
+    for (const key of ["planSchedule", "todayTasks", "homeDashboardSummary", "reviewPlanState"]) {
+      expect(invalidate).toHaveBeenCalledWith({ queryKey: [key] });
+    }
     expect(screen.queryByTestId("pomodoro-completion-banner")).not.toBeInTheDocument();
     expect(screen.getByTestId("pomodoro-checkoff-feedback")).toHaveTextContent(
       "Practice Eigenvalues",
     );
+  });
+
+  it("logs focus without checking off another date's cached task when today is empty", () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    vi.setSystemTime(new Date(2026, 11, 13, 11, 0, 0));
+    const queryClient = createTestQueryClient();
+    queryClient.setQueryDefaults(["todayTasks"], { gcTime: Infinity });
+    queryClient.setQueryData(
+      ["todayTasks", "2026-12-12"],
+      [{ id: "other", title: "Yesterday", completed: false }],
+    );
+    queryClient.setQueryData(["todayTasks", "2026-12-13"], []);
+    const calls: string[] = [];
+    mockIPC((cmd) => {
+      calls.push(cmd);
+      return undefined;
+    });
+    render(
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter>
+          <HomeBentoWidgets {...baseProps()} totalTodayCount={0} />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    fireEvent.click(screen.getByTestId("pomodoro-preset-15"));
+    fireEvent.click(screen.getByTestId("pomodoro-start-pause-btn"));
+    act(() => {
+      vi.advanceTimersByTime(15 * 60 * 1000 + 1000);
+    });
+    const button = screen.getByTestId("pomodoro-checkoff-task-btn");
+    expect(button).not.toHaveTextContent("Yesterday");
+    fireEvent.click(button);
+    expect(screen.getByTestId("pomodoro-checkoff-feedback")).toHaveTextContent("本次专注已记录");
+    expect(calls).not.toContain("plan_daily_task_update_status");
+    expect(calls).not.toContain("home_today_tasks");
   });
 
   it("handles completion banner gracefully when no incomplete today tasks exist", () => {

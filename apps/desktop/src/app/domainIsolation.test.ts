@@ -9,7 +9,7 @@ describe("Learning workspace routes", () => {
     expect(children.filter((route) => route.index)).toHaveLength(1);
     expect(new Set(spaces)).toEqual(new Set([
       "courses", "files", "notes", "review-studio", "plans", "artifacts", "reader",
-      "skills", "playground", "settings", "*",
+      "skills", "playground", "profile", "settings", "*",
     ]));
   });
 

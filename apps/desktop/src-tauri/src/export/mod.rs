@@ -4,11 +4,13 @@ pub mod discovery;
 pub mod docx;
 pub mod html;
 pub mod image_util;
+mod latex;
 pub mod markdown;
 pub mod mindmap;
 pub mod obsidian;
 pub mod pdf;
 pub mod preprocess;
+mod review;
 
 use std::collections::{HashMap};
 use std::io::Write;
@@ -50,6 +52,8 @@ pub struct ExportArtifactRequest {
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ExportResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pdf_engine: Option<&'static str>,
     pub output_path: String,
     pub format: ExportFormat,
     pub bytes_written: u64,
@@ -64,6 +68,8 @@ pub struct ExportToolsStatus {
     pub pandoc_available: bool,
     pub pandoc_path: Option<String>,
     pub pandoc_version: Option<String>,
+    pub xelatex_available: bool,
+    pub xelatex_path: Option<String>,
     pub typst_available: bool,
     pub typst_path: Option<String>,
     pub typst_version: Option<String>,
@@ -189,7 +195,7 @@ pub async fn export_artifact_with_mermaid(
         )));
     }
 
-    let (settings, artifacts) = {
+    let (settings, mut artifacts) = {
         let conn = state.db.lock().map_err(|_| AppError::db("DB lock poisoned"))?;
         let settings = get_settings(&conn)?;
         let mut loaded = Vec::with_capacity(req.artifact_ids.len());
@@ -216,24 +222,21 @@ pub async fn export_artifact_with_mermaid(
 
     // Validate required external tools BEFORE creating any directories or touching output_path.
     match req.format {
-        ExportFormat::Docx => {
+        ExportFormat::Docx | ExportFormat::Pdf => {
             discovery::resolve_pandoc_with_data_dir(
                 &settings,
                 state.resource_dir.as_deref(),
                 Some(&state.data_dir),
             )?;
-        }
-        ExportFormat::Pdf => {
-            discovery::resolve_pandoc_with_data_dir(
-                &settings,
-                state.resource_dir.as_deref(),
-                Some(&state.data_dir),
-            )?;
-            discovery::resolve_typst_with_data_dir(
-                &settings,
-                state.resource_dir.as_deref(),
-                Some(&state.data_dir),
-            )?;
+            // Lite can use a system XeLaTeX installation on its own. The PDF
+            // writer resolves Typst again if this document needs the fallback.
+            if req.format == ExportFormat::Pdf && discovery::resolve_xelatex().is_none() {
+                discovery::resolve_typst_with_data_dir(
+                    &settings,
+                    state.resource_dir.as_deref(),
+                    Some(&state.data_dir),
+                )?;
+            }
         }
         _ => {}
     }
@@ -257,6 +260,18 @@ pub async fn export_artifact_with_mermaid(
                 "KnowStar Export".to_string()
             }
         });
+
+    // Source keys have artifact-local meaning, even in a multi-document export.
+    let mut missing_figures = 0;
+    let mut sheets = review::Budget::default();
+    for art in &mut artifacts {
+        if let Some(rendered) =
+            review::resolve_export(state, art, req.include_citations, &mut sheets).await
+        {
+            missing_figures += rendered.missing;
+            art.content_md = rendered.markdown;
+        }
+    }
 
     let mut merged_citations: HashMap<String, ResolvedChunk> = HashMap::new();
     for art in &artifacts {
@@ -293,7 +308,7 @@ pub async fn export_artifact_with_mermaid(
         .and_then(|s| s.to_str())
         .unwrap_or(&doc_title);
 
-    match req.format {
+    let mut result = match req.format {
         ExportFormat::Markdown => markdown::export_markdown_with_bibliography(
             &combined_md,
             &merged_citations,
@@ -365,7 +380,9 @@ pub async fn export_artifact_with_mermaid(
                 )
             }
         }
-    }
+    }?;
+    review::warn_missing(&mut result.warnings, missing_figures, &out_lang);
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -383,7 +400,7 @@ mod tests {
 
     use super::*;
 
-    fn make_state(data_dir: &std::path::Path) -> Arc<AppState> {
+    pub(super) fn make_state(data_dir: &std::path::Path) -> Arc<AppState> {
         let conn = open_memory().unwrap();
         let http = crate::http_client();
         Arc::new(AppState {
@@ -401,7 +418,7 @@ mod tests {
         })
     }
 
-    fn seed_artifact(state: &AppState, id: &str, title: &str, content_md: &str) {
+    pub(super) fn seed_artifact(state: &AppState, id: &str, title: &str, content_md: &str) {
         let conn = state.db.lock().unwrap();
         let now = now_millis();
         let course = course_create(&conn, "Test Course", None).unwrap();

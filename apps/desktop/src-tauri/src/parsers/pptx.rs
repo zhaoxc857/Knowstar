@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::path::{Path, PathBuf};
 
+use super::source_manifest::{FigureStore, SourceManifest, SourcePage};
 use image::imageops::FilterType;
 use image::{DynamicImage, ImageFormat, Rgb, RgbImage};
 use quick_xml::Reader as XmlReader;
@@ -96,10 +97,13 @@ fn parse_ordered_slide_paths(archive: &mut ZipArchive<File>) -> AppResult<Vec<St
         .ok_or_else(|| AppError::parse_failed("Invalid PPTX: missing ppt/presentation.xml"))?;
     let pres_xml = decode_text_bytes(&pres_bytes);
 
-    let pres_rels =
-        read_zip_entry_bytes(archive, "ppt/_rels/presentation.xml.rels", MAX_PPTX_XML_BYTES)
-            .map(|b| parse_opc_rels(&decode_text_bytes(&b), "ppt"))
-            .unwrap_or_default();
+    let pres_rels = read_zip_entry_bytes(
+        archive,
+        "ppt/_rels/presentation.xml.rels",
+        MAX_PPTX_XML_BYTES,
+    )
+    .map(|b| parse_opc_rels(&decode_text_bytes(&b), "ppt"))
+    .unwrap_or_default();
 
     let mut ordered_paths = Vec::new();
     let mut reader = XmlReader::from_str(&pres_xml);
@@ -113,23 +117,27 @@ fn parse_ordered_slide_paths(archive: &mut ZipArchive<File>) -> AppResult<Vec<St
                 let local: &str = q.as_ref();
                 if local == "sldIdLst" {
                     in_sld_id_lst = true;
-                } else if in_sld_id_lst
-                    && local == "sldId"
-                    && let Some(rid) = attr_rel_id_val(&e)
-                    && let Some(rel) = pres_rels.get(&rid)
-                {
-                    ordered_paths.push(rel.target_zip_path.clone());
+                } else if in_sld_id_lst && local == "sldId" {
+                    // A broken slide relationship still occupies its physical slot.
+                    ordered_paths.push(
+                        attr_rel_id_val(&e)
+                            .and_then(|rid| pres_rels.get(&rid))
+                            .map(|rel| rel.target_zip_path.clone())
+                            .unwrap_or_default(),
+                    );
                 }
             }
             Ok(Event::Empty(e)) => {
                 let q = e.local_name();
                 let local: &str = q.as_ref();
-                if in_sld_id_lst
-                    && local == "sldId"
-                    && let Some(rid) = attr_rel_id_val(&e)
-                    && let Some(rel) = pres_rels.get(&rid)
-                {
-                    ordered_paths.push(rel.target_zip_path.clone());
+                if in_sld_id_lst && local == "sldId" {
+                    // A broken slide relationship still occupies its physical slot.
+                    ordered_paths.push(
+                        attr_rel_id_val(&e)
+                            .and_then(|rid| pres_rels.get(&rid))
+                            .map(|rel| rel.target_zip_path.clone())
+                            .unwrap_or_default(),
+                    );
                 }
             }
             Ok(Event::End(e)) => {
@@ -190,7 +198,6 @@ fn parse_slide_xml(xml_str: &str) -> ParsedSlideXml {
     let mut sp_in_a_t = false;
 
     // Picture tracking
-    let mut pic_depth = 0usize;
 
     // Table tracking (<a:tbl> inside <p:graphicFrame>)
     let mut tbl_depth = 0usize;
@@ -271,14 +278,9 @@ fn parse_slide_xml(xml_str: &str) -> ParsedSlideXml {
                     continue;
                 }
 
-                if local == "pic" {
-                    pic_depth += 1;
-                    continue;
-                }
-
                 if local == "blip"
-                    && (pic_depth > 0 || sp_depth > 0)
-                    && let Some(rid) = attr_local_val(&e, "embed").or_else(|| attr_local_val(&e, "link"))
+                    && let Some(rid) =
+                        attr_local_val(&e, "embed").or_else(|| attr_local_val(&e, "link"))
                     && !rid.is_empty()
                 {
                     out.image_rids.push(rid);
@@ -316,8 +318,8 @@ fn parse_slide_xml(xml_str: &str) -> ParsedSlideXml {
                 let local: &str = q.as_ref();
 
                 if local == "blip"
-                    && (pic_depth > 0 || sp_depth > 0)
-                    && let Some(rid) = attr_local_val(&e, "embed").or_else(|| attr_local_val(&e, "link"))
+                    && let Some(rid) =
+                        attr_local_val(&e, "embed").or_else(|| attr_local_val(&e, "link"))
                     && !rid.is_empty()
                 {
                     out.image_rids.push(rid);
@@ -416,11 +418,6 @@ fn parse_slide_xml(xml_str: &str) -> ParsedSlideXml {
                         }
                         _ => {}
                     }
-                    continue;
-                }
-
-                if pic_depth > 0 && local == "pic" {
-                    pic_depth -= 1;
                     continue;
                 }
 
@@ -856,21 +853,38 @@ pub(crate) fn parse_pptx(
 
     // First pass: parse slide XMLs & filter hidden slides so visible count is exact for slide card badges.
     struct StagedVisibleSlide {
+        slot: usize,
         parsed: ParsedSlideXml,
         rels: HashMap<String, OpcRel>,
         notes_text: Option<String>,
     }
 
+    let mut source = SourceManifest {
+        version: 1,
+        pages: Vec::with_capacity(total_raw_slides),
+    };
+    let mut figures = FigureStore::default();
     let mut staged_slides: Vec<StagedVisibleSlide> = Vec::with_capacity(total_raw_slides);
     for (idx, slide_zip_path) in slide_zip_paths.iter().enumerate() {
         let raw_slide_num = idx + 1;
+        source.pages.push(SourcePage {
+            page: i32::try_from(raw_slide_num)
+                .map_err(|_| AppError::parse_failed("Too many slides"))?,
+            reader_page: None,
+            text: String::new(),
+            hidden: false,
+            warnings: vec![],
+            figures: vec![],
+        });
         let Some(slide_bytes) =
             read_zip_entry_bytes(&mut archive, slide_zip_path, MAX_PPTX_XML_BYTES)
         else {
+            source.pages[idx].warnings.push("missing_slide".into());
             continue;
         };
         let parsed = parse_slide_xml(&decode_text_bytes(&slide_bytes));
         if parsed.is_hidden {
+            source.pages[idx].hidden = true;
             warnings.push(format!("skipped_hidden_slide_{raw_slide_num}"));
             continue;
         }
@@ -892,6 +906,7 @@ pub(crate) fn parse_pptx(
             .and_then(|b| parse_notes_slide_xml(&decode_text_bytes(&b)));
 
         staged_slides.push(StagedVisibleSlide {
+            slot: idx,
             parsed,
             rels,
             notes_text,
@@ -908,6 +923,8 @@ pub(crate) fn parse_pptx(
 
     for (vis_idx, staged) in staged_slides.into_iter().enumerate() {
         let page_num = (vis_idx + 1) as i32;
+        let physical = &mut source.pages[staged.slot];
+        physical.reader_page = Some(page_num);
         let slide_title = staged
             .parsed
             .title
@@ -929,13 +946,18 @@ pub(crate) fn parse_pptx(
 
         for rid in &staged.parsed.image_rids {
             let Some(rel) = staged.rels.get(rid) else {
+                physical.warnings.push("missing_image".into());
                 continue;
             };
             let Some(raw_img) =
                 read_zip_entry_bytes(&mut archive, &rel.target_zip_path, MAX_PPTX_MEDIA_BYTES)
             else {
+                physical.warnings.push("missing_or_oversized_image".into());
                 continue;
             };
+            if let Some(root) = images_out_dir {
+                figures.save(root, physical, &rel.target_zip_path, &raw_img)?;
+            }
             if let Some((maybe_meta, decoded)) = image_extractor.save_image(&raw_img, page_num) {
                 if first_embedded_decoded.is_none() {
                     first_embedded_decoded = Some(decoded);
@@ -950,6 +972,12 @@ pub(crate) fn parse_pptx(
         if let Some(notes_txt) = staged.notes_text {
             blocks.push(make_text_block("notes", page_num, notes_txt));
         }
+
+        physical.text = blocks
+            .iter()
+            .filter_map(|b| b.text.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n\n");
 
         if render_slides && let Some(s_dir) = slides_out_dir {
             let slide_png = s_dir.join(format!("slide_{page_num}.png"));
@@ -1003,6 +1031,10 @@ pub(crate) fn parse_pptx(
     }
 
     on_progress("parse", progress_total, progress_total);
+
+    if let Some(root) = images_out_dir {
+        source.write(root)?;
+    }
 
     if used_fallback_renderer && !soffice_available {
         warnings.push("soffice_not_found_used_fallback_slide_renderer".to_string());

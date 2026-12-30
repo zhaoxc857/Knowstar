@@ -80,6 +80,26 @@ describe("uiStyleStore", () => {
     expect(sanitized.pomodoro.status).toBe("paused");
   });
 
+  it("keeps existing widget choices as tasks and plans become independently configurable", () => {
+    window.localStorage.setItem(UI_STYLE_STORAGE_KEY, JSON.stringify({
+      version: 1,
+      enabledWidgets: { pomodoro: false, modelQuota: false, todayPulse: "invalid" },
+    }));
+    const initial = getUiStyleSnapshot().enabledWidgets;
+    expect(initial).toMatchObject({
+      pomodoro: false, modelQuota: false, todayPulse: true, todayTasks: true, studyPlans: true,
+    });
+
+    expect(toggleBentoWidget("todayTasks").enabledWidgets).toEqual({ ...initial, todayTasks: false });
+    toggleBentoWidget("studyPlans");
+    const saved = window.localStorage.getItem(UI_STYLE_STORAGE_KEY)!;
+    expect(JSON.parse(saved).enabledWidgets).toEqual({ ...initial, todayTasks: false, studyPlans: false });
+    expect(resetBentoWidgets().enabledWidgets).toEqual(DEFAULT_UI_STYLE_STATE.enabledWidgets);
+
+    window.localStorage.setItem(UI_STYLE_STORAGE_KEY, saved);
+    expect(getUiStyleSnapshot().enabledWidgets).toEqual({ ...initial, todayTasks: false, studyPlans: false });
+  });
+
   it("persists widgetStyle, chromeLayout, and enabledWidgets while keeping zenPeek ephemeral and synced to dataset", () => {
     let eventCount = 0;
     const onChange = () => {

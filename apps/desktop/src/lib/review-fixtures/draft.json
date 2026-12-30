@@ -1,0 +1,32 @@
+{
+  "scopeKind": "course",
+  "scopeId": "digital",
+  "outLang": "zh-CN",
+  "detail": "standard",
+  "title": null,
+  "customPrompt": null,
+  "addonSkillIds": [],
+  "forceReanalysis": false,
+  "personal": null,
+  "prepareRetests": false,
+  "parts": [
+    {
+      "range": {
+        "materialId": "alpha",
+        "revision": "a1",
+        "startPage": 8,
+        "endPage": 10
+      },
+      "style": "layered"
+    },
+    {
+      "range": {
+        "materialId": "beta",
+        "revision": "b1",
+        "startPage": 14,
+        "endPage": 14
+      },
+      "style": "layered"
+    }
+  ]
+}

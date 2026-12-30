@@ -3,8 +3,41 @@ import ReactMarkdown from "react-markdown";
 import remarkMath from "remark-math";
 import remarkGfm from "remark-gfm";
 import rehypeKatex from "rehype-katex";
+import { mathOptions, rehypeStudyMath } from "@/components/studyMath";
+import { normalizeKnowStarMarkdown } from "@/components/docPlugins";
+import "katex/dist/katex.min.css";
 import { useTranslation } from "react-i18next";
 import { quickNotesApi, type QuickNoteRef } from "@/lib/quickNotesIpc";
+import { recallComponents, rehypeRecall } from "./noteRecall";
+
+// referenceMarkdown escapes the excerpt as literal Markdown. In particular,
+// escaped links contain both kinds of LaTeX delimiter (\[...\] and \(...\)).
+const excerpts = /(^> \[[^\r\n]+\]\(ks-note-ref:[^)\r\n]+\)\r?\n>\r?\n> [^\r\n]*(?:\r?\n> [^\r\n]*)*)/gm;
+
+function normalizeNoteMarkdown(body: string) {
+  return body.split(excerpts)
+    .map((part, i) => i % 2 ? part : normalizeKnowStarMarkdown(part))
+    .join("");
+}
+
+// Markdown has removed the escapes by now. Set excerpt children aside so
+// plain notation like I_OH or ==text== cannot become a recall question.
+function rehypeNotePreview(): ReturnType<typeof rehypeKatex> {
+  const transforms = [rehypeStudyMath(), rehypeKatex(mathOptions), rehypeRecall()];
+  return (tree, file) => {
+    const starts = new Set(Array.from(String(file).matchAll(excerpts), match => match.index));
+    const restore = [];
+    for (const node of tree.children) {
+      if (node.type !== "element" || node.tagName !== "blockquote" ||
+          !starts.has(node.position?.start.offset ?? -1)) continue;
+      const children = node.children;
+      node.children = [];
+      restore.push(() => { node.children = children; });
+    }
+    for (const transform of transforms) transform(tree, file);
+    for (const restoreChildren of restore) restoreChildren();
+  };
+}
 
 function Attachment({ noteId, item, label }: { noteId?: string; item: QuickNoteRef; label: string }) {
   const { t } = useTranslation();
@@ -49,16 +82,15 @@ export function NotePreview({ body, refs, noteId, onJump }: {
     );
   };
   return (
-    <div className="ks-prose h-full overflow-auto px-4 py-1 text-[15px] leading-relaxed [overflow-wrap:anywhere]" data-testid="quick-note-preview">
-      <ReactMarkdown
-        skipHtml remarkPlugins={[remarkMath, remarkGfm]}
-        rehypePlugins={[[rehypeKatex, { trust: false, strict: false, throwOnError: false, maxSize: 20 }]]}
-        urlTransform={url => index.has(url) ? url : ""}
-        components={{
-          a: ({ href, children }) => render(href, children),
-          img: ({ src, alt }) => render(typeof src === "string" ? src : undefined, alt),
-        }}
-      >{body}</ReactMarkdown>
-    </div>
+    <ReactMarkdown key={body}
+      skipHtml remarkPlugins={[remarkMath, remarkGfm]}
+      rehypePlugins={[rehypeNotePreview]}
+      urlTransform={url => index.has(url) ? url : ""}
+      components={{
+        ...recallComponents,
+        a: ({ href, children }) => render(href, children),
+        img: ({ src, alt }) => render(typeof src === "string" ? src : undefined, alt),
+      }}
+    >{normalizeNoteMarkdown(body)}</ReactMarkdown>
   );
 }

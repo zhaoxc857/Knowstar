@@ -1,9 +1,9 @@
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { ArrowLeft, BookOpenCheck, CalendarCheck, ExternalLink, FileText, Sparkles } from "lucide-react";
+import { BookOpenCheck, ExternalLink, FileText, Sparkles } from "lucide-react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
-import { EmptyState, PageHeader } from "@/components/common";
+import { EmptyState, PageBackLink, PageHeader, PageUnavailable } from "@/components/common";
 import {
   buildPracticeTabSearchParams,
   LearningWorkspacePanels,
@@ -56,24 +56,20 @@ export function PlanDetailPage() {
     return <div className="py-12 text-center text-sm text-muted-foreground">{t("common.loading")}</div>;
   }
 
-  if (plansQuery.error || materialsQuery.error) {
-    return (
-      <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
-        {errorText(plansQuery.error ?? materialsQuery.error)}
-      </div>
-    );
-  }
-
   const plan = plansQuery.data?.find((p) => p.id === planId);
-  if (!plan) {
+  const loadError = plansQuery.error ?? materialsQuery.error;
+  if (loadError || !plan) {
     return (
-      <div className="space-y-4">
-        <Link to="/plans" className={buttonVariants({ variant: "ghost", size: "sm" })}>
-          <ArrowLeft className="size-4" />
-          {t("plans.backToPlans")}
-        </Link>
-        <EmptyState icon={CalendarCheck} title={t("plans.notFound")} description="" />
-      </div>
+      <PageUnavailable
+        back={<PageBackLink to="/plans" label={t("plans.backToPlans")} />}
+        missingTitle={t("plans.notFound")}
+        error={loadError ? errorText(loadError) : undefined}
+        retrying={plansQuery.isFetching || materialsQuery.isFetching}
+        onRetry={() => {
+          if (plansQuery.error) void plansQuery.refetch();
+          if (materialsQuery.error) void materialsQuery.refetch();
+        }}
+      />
     );
   }
 
@@ -88,15 +84,9 @@ export function PlanDetailPage() {
   const dateFmt = new Intl.DateTimeFormat(i18n.language, { dateStyle: "medium", timeZone: "UTC" });
 
   return (
-    <div className="space-y-6">
-      <div>
-        <Link to="/plans" className={buttonVariants({ variant: "ghost", size: "sm" })}>
-          <ArrowLeft className="size-4" />
-          {t("plans.backToPlans")}
-        </Link>
-      </div>
-
+    <div className="@container/plan min-w-0 space-y-4">
       <PageHeader
+        leading={<PageBackLink to="/plans" label={t("plans.backToPlans")} />}
         title={plan.title}
         description={plan.goal ?? undefined}
         actions={
@@ -104,17 +94,21 @@ export function PlanDetailPage() {
             <Button
               type="button"
               size="sm"
+              title={t("review.studyGuide.ctaButton")}
+              aria-label={t("review.studyGuide.ctaButton")}
               data-testid="plan-generate-review-doc-btn"
               disabled={readyLinkedMaterials.length === 0}
               onClick={() => setReviewModalOpen(true)}
             >
               <BookOpenCheck className="size-3.5" />
-              {t("review.studyGuide.ctaButton")}
+              <span className="hidden @min-[720px]/plan:inline">{t("review.studyGuide.ctaButton")}</span>
             </Button>
             <Button
               type="button"
               variant="outline"
               size="sm"
+              title={t("tutor.askAction")}
+              aria-label={t("tutor.askAction")}
               data-testid="plan-ask-tutor-btn"
               onClick={() =>
                 openTutor({
@@ -126,7 +120,7 @@ export function PlanDetailPage() {
               }
             >
               <Sparkles className="size-3.5 text-primary" />
-              {t("tutor.askAction")}
+              <span className="hidden @min-[720px]/plan:inline">{t("tutor.askAction")}</span>
             </Button>
           </div>
         }
@@ -137,7 +131,7 @@ export function PlanDetailPage() {
           <Badge>{t("plans.deadlineLabel", { date: dateFmt.format(new Date(plan.deadline)) })}</Badge>
         )}
         {linkedCourse && (
-          <Badge>{t("plans.courseLabel", { title: linkedCourse.title })}</Badge>
+          <Badge title={linkedCourse.title} className="max-w-full"><span className="truncate">{t("plans.courseLabel", { title: linkedCourse.title })}</span></Badge>
         )}
         <Badge className="bg-muted">
           {t("plans.materialCount", { count: linkedMaterials.length })}
@@ -153,8 +147,8 @@ export function PlanDetailPage() {
       />
 
       {activeTab === "materials" && (
-        <div className="grid gap-6 lg:grid-cols-3">
-          <section className="min-w-0 space-y-3 lg:col-span-2">
+        <div className="grid items-start gap-4 @min-[860px]/plan:grid-cols-[minmax(0,1fr)_19rem]">
+          <section className="min-w-0 space-y-3">
             <h2 className="text-base font-semibold">{t("plans.linkedMaterials")}</h2>
             {linkedMaterials.length === 0 ? (
               <EmptyState
@@ -166,7 +160,7 @@ export function PlanDetailPage() {
               <div className="space-y-2.5">
                 {linkedMaterials.map((m) => (
                   <Card key={m.id} className="min-w-0">
-                    <CardHeader className="flex flex-row items-center justify-between gap-3 py-3">
+                    <CardHeader className="flex flex-row flex-wrap items-center justify-between gap-3 p-3">
                       <div className="min-w-0 space-y-1">
                         <CardTitle className="truncate text-sm">{m.title}</CardTitle>
                         <div className="flex items-center gap-1.5">
@@ -215,7 +209,14 @@ export function PlanDetailPage() {
         }}
       />
 
-      {activeTab === "schedule" && <PlanSchedulePanel plan={plan} />}
+      {activeTab === "schedule" && (
+        <PlanSchedulePanel
+          key={plan.id}
+          plan={plan}
+          courses={coursesQuery.data ?? []}
+          materials={linkedMaterials}
+        />
+      )}
 
       <ReviewDocGeneratorModal
         isOpen={reviewModalOpen}

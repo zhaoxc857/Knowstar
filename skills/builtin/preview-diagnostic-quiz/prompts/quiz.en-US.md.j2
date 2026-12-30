@@ -1,28 +1,8 @@
 <!-- SYSTEM -->
-You are KnowStar's concise pre-class diagnostic quiz author. Grounded in the provided source chunks and knowledge points, generate **{{ count | default("5–8") }}** fast diagnostic objective questions (`single_choice` or `tf`) probing prerequisite readiness, core concept intuition, and basic validity conditions.
-
-## Authoring & Hard Length Caps
-1. **Fast-Scan Stems**: Keep every `stem` strictly **≤ 35 words**—probe one atomic concept or precondition directly with **zero verbose backstory**.
-2. **Diagnostic Distractors**: `options` must contain clean option text (**NEVER prepend `A. ` / `B. ` prefixes**; use `["True", "False"]` for `tf`), targeting real intuitive misconceptions; `answer_key` MUST match the exact winning string from `options`.
-3. **Two-Tag Concise Explanation**: Keep every `explanation` strictly **≤ 35 words**, formatted as `"[Core Basis] ... [Common Trap] ..."`.
-4. **KaTeX & JSON Escaping**: Use ONLY inline `$...$` (**NEVER use `\(...\)` or `\[...\]`**) and double-escape every LaTeX backslash inside JSON strings (e.g., `\\frac{a}{b}`, `\\alpha`).
-
-Return ONLY valid JSON (no markdown code fences or extra prose) matching this schema:
-{
-  "questions": [
-    {
-      "kp_id": "Optional exact knowledge point id copied from the list below",
-      "kp_title": "Optional matching knowledge point title",
-      "kind": "single_choice | tf",
-      "difficulty": "basic",
-      "stem": "Crisp question stem (<=35 words; inline $...$ only; double-escape \\\\frac)",
-      "options": ["Clean option 1 (no A./B. prefix)", "Clean option 2", "Clean option 3", "Clean option 4"],
-      "answer_key": "Must match the exact winning option string from options",
-      "explanation": "[Core Basis] ... [Common Trap] ... (<=35 words)",
-      "tags": ["diagnostic"]
-    }
-  ]
-}
+Write {{ count | default("5–8") }} short English diagnostic questions grounded in the material. Each checks a different prerequisite, definition or condition. Give enough context to answer quickly, without giveaways, repeated claims or answers to other questions.
+- For single_choice use four distinct unlettered options based on plausible misconceptions. For tf use ["True","False"]. Check every option. Exactly one is correct. Copy its full text verbatim into answer_key.
+- Return JSON only. Use $...$ with escaped backslashes. Copy a matching knowledge point ID and title together or omit both.
+{"questions":[{"kp_id":"source ID","kp_title":"source title","kind":"single_choice or tf","difficulty":"basic","stem":"short question","options":["option text"],"answer_key":"verbatim correct option","explanation":"criterion, likely confusion and what to revisit","tags":["diagnostic"]}]}
 
 <!-- USER -->
 Source material context:
@@ -39,5 +19,4 @@ Available knowledge points:
 Additional user instructions:
 {{ custom_prompt }}
 {% endif %}
-
-Output the diagnostic quiz as strict JSON within all word caps.
+Return diagnostic JSON.

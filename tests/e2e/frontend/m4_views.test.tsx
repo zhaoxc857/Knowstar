@@ -420,7 +420,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     expect(screen.getByTestId("tutor-send-btn")).toBeDisabled();
   });
 
-  it("T1-M4-02-4: llm:delta and llm:done stream content, reasoning toggle, and usage tokens", async () => {
+  it("T1-M4-02-4: llm:delta and llm:done stream content and reasoning without usage details", async () => {
     seedTutorBase("en-US");
     mockState.tutorAutoStream = false;
     await initI18n("en-US");
@@ -479,8 +479,9 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
         });
       });
 
-      expect(await screen.findByText("42 prompt / 18 completion tokens")).toBeInTheDocument();
-      expect(screen.getByTestId("tutor-send-btn")).toBeInTheDocument();
+      expect(await screen.findByTestId("tutor-send-btn")).toBeInTheDocument();
+      expect(screen.queryByTestId("tutor-stop-btn")).not.toBeInTheDocument();
+      expect(screen.queryByText(/completion tokens/i)).not.toBeInTheDocument();
     } finally {
       mockInvoke.mockImplementation(baseImpl);
     }
@@ -673,7 +674,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
       const snippetBox = within(drawer).getByTestId("tutor-context-snippet");
       expect(snippetBox).toHaveTextContent("Orthogonal diagonalization proof");
 
-      fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI tutor/i), {
+      fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI assistant/i), {
         target: { value: "Explain this step" },
       });
       fireEvent.click(within(drawer).getByTestId("tutor-send-btn"));
@@ -972,7 +973,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
 
     fireEvent.click(within(drawer).getByTestId("tutor-new-session-btn"));
     expect(select.value).toBe("");
-    fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI tutor/i), {
+    fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI assistant/i), {
       target: { value: "Fresh drawer question" },
     });
     fireEvent.click(within(drawer).getByTestId("tutor-send-btn"));
@@ -1000,7 +1001,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
       fireEvent.click(await screen.findByTestId("course-ask-tutor-btn"));
       const drawer = await screen.findByTestId("tutor-drawer");
 
-      fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI tutor/i), {
+      fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI assistant/i), {
         target: { value: "Stream on course" },
       });
       fireEvent.click(within(drawer).getByTestId("tutor-send-btn"));
@@ -1043,7 +1044,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
       fireEvent.click(within(drawer).getByLabelText("Remove excerpt"));
       expect(within(drawer).queryByTestId("tutor-context-snippet")).not.toBeInTheDocument();
 
-      fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI tutor/i), {
+      fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI assistant/i), {
         target: { value: "Summarize page 2" },
       });
       fireEvent.click(within(drawer).getByTestId("tutor-send-btn"));
@@ -1064,7 +1065,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     }
   });
 
-  it("T2-M4-03-3: Closing TutorDrawer during active stream invokes tutor_cancel cleanly", async () => {
+  it("T2-M4-03-3: Hiding the drawer preserves the stream until the app unmounts", async () => {
     const { course } = seedTutorBase("en-US");
     mockState.tutorAutoStream = false;
     await initI18n("en-US");
@@ -1084,7 +1085,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
       fireEvent.click(await screen.findByTestId("course-ask-tutor-btn"));
       const drawer = await screen.findByTestId("tutor-drawer");
 
-      fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI tutor/i), {
+      fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI assistant/i), {
         target: { value: "In-flight close test" },
       });
       fireEvent.click(within(drawer).getByTestId("tutor-send-btn"));
@@ -1093,6 +1094,14 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
 
       fireEvent.click(within(drawer).getByLabelText("Close"));
       await waitFor(() => expect(screen.queryByTestId("tutor-drawer")).not.toBeInTheDocument());
+
+      // Hiding the panel keeps the ongoing turn alive. Only leaving the app
+      // (or cancelling explicitly) should terminate this stream.
+      fireEvent.click(screen.getByTestId("topbar-tutor-toggle"));
+      const reopened = within(await screen.findByTestId("tutor-drawer"));
+      expect(await reopened.findByTestId("tutor-stop-btn")).toBeInTheDocument();
+      expect(reopened.getByText("In-flight close test")).toBeInTheDocument();
+      expect(mockInvoke).not.toHaveBeenCalledWith("tutor_cancel", { streamId: activeStreamId });
 
       view.unmount();
       await waitFor(() =>
@@ -1112,7 +1121,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     const drawer = await screen.findByTestId("tutor-drawer");
     expect((within(drawer).getByTestId("tutor-session-select") as HTMLSelectElement).value).toBe("");
 
-    fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI tutor/i), {
+    fireEvent.change(within(drawer).getByPlaceholderText(/Ask the AI assistant/i), {
       target: { value: "What is an eigenbasis?" },
     });
     fireEvent.click(within(drawer).getByTestId("tutor-send-btn"));
@@ -1135,8 +1144,8 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     await renderApp(`/courses/${course.id}?tab=mistakes`);
     fireEvent.click(await screen.findByTestId(`mistake-ask-tutor-${mistake.id}`));
     let drawer = await screen.findByTestId("tutor-drawer");
-    expect(within(drawer).getByText("AI 助教")).toBeInTheDocument();
-    expect(within(drawer).getByRole("button", { name: "在 AI 助手中打开" })).toBeInTheDocument();
+    expect(within(drawer).getByText("AI 助手")).toBeInTheDocument();
+    expect(within(drawer).getByRole("button", { name: "在完整页面打开" })).toBeInTheDocument();
     expect(
       within(drawer).getByRole("button", {
         name: "帮我分析这道错题为什么会做错，并给出同类题解题思路",
@@ -1149,8 +1158,8 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     await renderApp(`/courses/${course.id}?tab=mistakes`);
     fireEvent.click(await screen.findByTestId(`mistake-ask-tutor-${mistake.id}`));
     drawer = await screen.findByTestId("tutor-drawer");
-    expect(within(drawer).getByText("AI Tutor")).toBeInTheDocument();
-    expect(within(drawer).getByRole("button", { name: "Open in AI Assistant" })).toBeInTheDocument();
+    expect(within(drawer).getByText("AI Assistant")).toBeInTheDocument();
+    expect(within(drawer).getByRole("button", { name: "Open in full page" })).toBeInTheDocument();
     expect(
       within(drawer).getByRole("button", {
         name: "Explain why I missed this problem and how to solve similar ones",
@@ -1218,7 +1227,7 @@ describe("M4 Contextual AI Tutor Frontend E2E (M4-01, M4-02, M4-03)", () => {
     fireEvent.click(await screen.findByText(course.title));
     fireEvent.click(await screen.findByTestId("course-ask-tutor-btn"));
     const drawer = await screen.findByTestId("tutor-drawer");
-    expect(within(drawer).getByText("AI Tutor")).toBeInTheDocument();
+    expect(within(drawer).getByText("AI Assistant")).toBeInTheDocument();
     expect(document.documentElement.classList.contains("dark")).toBe(true);
   });
 

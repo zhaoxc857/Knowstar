@@ -287,68 +287,23 @@ describe("SkillAddonSelector", () => {
     expect(chip.textContent).toContain("56.3k");
   });
 
-  it("tucks tutor-socratic brainstorming into popover with hint outside tutor, and shows inline in tutor", async () => {
-    const skills: SkillView[] = [
-      makeSkill({
-        id: "community.brainstorming",
-        name: { "zh-CN": "头脑风暴引导", "en-US": "Brainstorming" },
-        enabled: true,
-        stage: "any",
-        attribution: makeAttribution({
-          repo: "obra/superpowers",
-          stars: 332962,
-          category: "tutor-socratic",
-        }),
-      }),
-      makeSkill({
-        id: "community.humanizer",
-        name: { "zh-CN": "自然化润色", "en-US": "Humanizer" },
-        enabled: true,
-        stage: "any",
-        attribution: makeAttribution({
-          repo: "blader/humanizer",
-          stars: 77165,
-          category: "writing-polish",
-        }),
-      }),
-    ];
-
+  it.each(["learn", "tutor"] as const)("shows enabled skills directly during %s", async (stage) => {
+    const skills = [makeSkill({ id: "community.discernment-nudge", enabled: true })];
     mockIPC((cmd) => (cmd === "skill_list" ? skills : undefined));
-
-    const { unmount } = renderWithProviders(<SelectorHarness stage="learn" />, {
+    renderWithProviders(<SelectorHarness stage={stage} />, {
       route: "/courses/c1",
       path: "/courses/:courseId",
     });
-
-    // Humanizer is inline; brainstorming is tucked in the popover
-    await screen.findByTestId("skill-addon-chip-community.humanizer");
-    expect(screen.queryByTestId("skill-addon-chip-community.brainstorming")).not.toBeInTheDocument();
-
-    fireEvent.click(screen.getByTestId("skill-addon-popover-trigger"));
-    expect(await screen.findByTestId("skill-addon-tutor-hint-community.brainstorming")).toBeInTheDocument();
-
-    // Explicitly selecting brainstorming surfaces it inline with hint
-    fireEvent.click(screen.getByTestId("skill-addon-select-community.brainstorming"));
-    const selectedChip = await screen.findByTestId("skill-addon-chip-community.brainstorming");
-    expect(selectedChip).toHaveAttribute("aria-pressed", "true");
-    expect(screen.getByTestId("skill-addon-tutor-hint-community.brainstorming")).toBeInTheDocument();
-    unmount();
-
-    // In tutor stage, brainstorming appears directly inline with no warning hint
-    renderWithProviders(<SelectorHarness stage="tutor" />, {
-      route: "/playground",
-      path: "/playground",
-    });
-    await screen.findByTestId("skill-addon-chip-community.brainstorming");
-    expect(
-      screen.queryByTestId("skill-addon-tutor-hint-community.brainstorming"),
-    ).not.toBeInTheDocument();
+    const chip = await screen.findByTestId("skill-addon-chip-community.discernment-nudge");
+    fireEvent.click(chip);
+    expect(chip).toHaveAttribute("aria-pressed", "true");
+    expect(screen.queryByTestId("skill-addon-popover-trigger")).not.toBeInTheDocument();
   });
 
   it("shows inline error alert if enabling a disabled skill fails", async () => {
     mockIPC((cmd) => {
       if (cmd === "skill_list") {
-        return [makeSkill({ id: "community.humanizer", enabled: false })];
+        return [makeSkill({ id: "community.scientific-critical-thinking", enabled: false })];
       }
       if (cmd === "skill_toggle") {
         throw { code: "skill_invalid", message: "toggle blocked" };
@@ -362,7 +317,7 @@ describe("SkillAddonSelector", () => {
     });
 
     fireEvent.click(await screen.findByTestId("skill-addon-popover-trigger"));
-    fireEvent.click(await screen.findByTestId("skill-addon-enable-community.humanizer"));
+    fireEvent.click(await screen.findByTestId("skill-addon-enable-community.scientific-critical-thinking"));
 
     const alert = await screen.findByTestId("skill-addon-error");
     expect(alert).toHaveAttribute("role", "alert");
@@ -409,7 +364,7 @@ describe("SkillAddonSelector", () => {
   it("filters popover candidates using the built-in search box when 4+ candidates are tucked", async () => {
     const skills = [
       makeSkill({ id: "community.obsidian-markdown", enabled: false, name: { "zh-CN": "Obsidian 双链", "en-US": "Obsidian Markdown" } }),
-      makeSkill({ id: "community.humanizer", enabled: false, name: { "zh-CN": "英文润色", "en-US": "Humanizer" } }),
+      makeSkill({ id: "community.scientific-critical-thinking", enabled: false, name: { "zh-CN": "证据审查", "en-US": "Scientific Critical Thinking" } }),
       makeSkill({ id: "community.mermaid", enabled: false, name: { "zh-CN": "Mermaid 图表", "en-US": "Mermaid Diagrams" } }),
       makeSkill({ id: "community.adhd", enabled: false, name: { "zh-CN": "ADHD 结构", "en-US": "ADHD Output" } }),
     ];

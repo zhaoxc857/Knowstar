@@ -1,3 +1,4 @@
+import { DocExcerpt, MathInputPreview } from "@/components/DocExcerpt";
 import { useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,
@@ -378,6 +379,7 @@ export function AnnotationsSidebar({
               onChange={(e) => setDraftQuote(e.target.value)}
               className="text-xs"
             />
+            <MathInputPreview text={draftQuote} />
           </div>
 
           <div className="space-y-1">
@@ -390,6 +392,7 @@ export function AnnotationsSidebar({
               placeholder={t("reader.annotations.notePlaceholder")}
               className="text-xs"
             />
+            <MathInputPreview text={draftNote} />
           </div>
 
           <div className="flex justify-end gap-1.5">
@@ -502,10 +505,10 @@ export function AnnotationsSidebar({
 
                 {ann.quoteText && (
                   <blockquote
-                    className="border-l-2 pl-2 text-[11px] italic text-muted-foreground"
+                    className="overflow-x-auto border-l-2 py-1 pl-2 text-xs text-muted-foreground"
                     style={{ borderLeftColor: annotationInk(color) }}
                   >
-                    {ann.quoteText}
+                    <DocExcerpt text={ann.quoteText} />
                   </blockquote>
                 )}
 
@@ -533,6 +536,7 @@ export function AnnotationsSidebar({
                       placeholder={t("reader.annotations.notePlaceholder")}
                       className="text-xs"
                     />
+                    <MathInputPreview text={editNote} />
                     <div className="flex justify-end gap-1">
                       <Button
                         type="button"
@@ -559,8 +563,8 @@ export function AnnotationsSidebar({
                   </div>
                 ) : (
                   ann.noteText && (
-                    <p className="whitespace-pre-wrap text-xs leading-relaxed text-foreground">
-                      {ann.noteText}
+                    <p className="overflow-x-auto whitespace-pre-wrap py-1 text-xs leading-relaxed text-foreground">
+                      <DocExcerpt text={ann.noteText} />
                     </p>
                   )
                 )}

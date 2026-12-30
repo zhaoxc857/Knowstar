@@ -2,9 +2,65 @@ use crate::export::bibliography::AcademicBibliography;
 
 use super::sanitizers::rescue_standalone_math_citations;
 use super::scanner::{
-    Scanner, count_repeating, escape_md_cell, find_closing_ticks, is_closing_or_punct,
+    Scanner, count_repeating, find_closing_ticks, is_closing_or_punct,
 };
-use super::UsedCitation;
+use super::{PreprocessTarget, UsedCitation};
+
+// The reader uses the Markdown table as a citation index. Printed editions
+// need the full width for an excerpt, kept next to its own source on a page.
+fn print_text(text: &str) -> String {
+    escape_text(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+}
+
+fn escape_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for (at, ch) in text.char_indices() {
+        // Keep underscores within identifiers intact (Markdown and Anki).
+        let infix = ch == '_'
+            && text[..at].ends_with(|c: char| c.is_ascii_alphanumeric())
+            && text[at + 1..].starts_with(|c: char| c.is_ascii_alphanumeric());
+        if !infix && "\\*_`$|[]<>@~^{}#&".contains(ch) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+// Excerpts come directly from the course and may contain arbitrary Markdown.
+// Preserve code, prices and unknown commands as text. Only emit delimited math
+// for recognized formula spans, including the bare notation in PDF text layers.
+fn study_excerpt(text: &str) -> String {
+    use crate::export::latex::{map_notation, permitted};
+    use std::sync::LazyLock;
+    static MARKS: LazyLock<regex::Regex> = LazyLock::new(|| {
+        regex::Regex::new(r"`[^`]*`|\$\$([^$]+)\$\$|\$([^$]+)\$|\\\((.+?)\\\)|\\\[(.+?)\\\]").unwrap()
+    });
+    let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let inline = |expr: &str| {
+        if expr.contains(['|', '`', '<', '>']) {
+            escape_text(expr)
+        } else {
+            format!("${expr}$")
+        }
+    };
+    let bare = |s: &str| map_notation(s, escape_text, inline);
+    let mut out = String::with_capacity(text.len());
+    let mut start = 0;
+    for m in MARKS.captures_iter(&text) {
+        let Some(span) = m.get(0) else { continue };
+        out.push_str(&bare(&text[start..span.start()]));
+        let expr = m.iter().skip(1).flatten().next().map(|v| v.as_str());
+        if let Some(expr) = expr.filter(|s| s.trim() == *s && permitted(s)) {
+            out.push_str(&inline(&crate::export::latex::group_math_primes(expr)));
+        } else {
+            out.push_str(&escape_text(span.as_str()));
+        }
+        start = span.end();
+    }
+    out.push_str(&bare(&text[start..]));
+    out
+}
 
 impl<'a> Scanner<'a> {
     pub(super) fn render_study_references_lines(&self) -> Vec<String> {
@@ -18,11 +74,39 @@ impl<'a> Scanner<'a> {
             "## References".to_string()
         });
         lines.push(String::new());
-        lines.push(if self.is_zh {
-            "| 序号 | 资料 | 章节 | 页码 | 摘录 |".to_string()
-        } else {
-            "| # | Material | Section | Pages | Excerpt |".to_string()
-        });
+        if matches!(self.target, PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst) {
+            for used in &self.used_citations {
+                let c = &used.chunk;
+                let (start, end) = (c.page_start, c.page_end);
+                let pages = match (start > 0, self.is_zh, end > start) {
+                    (false, _, _) => String::new(),
+                    (_, true, true) => format!("第 {start}–{end} 页"),
+                    (_, true, false) => format!("第 {start} 页"),
+                    (_, false, true) => format!("pp. {start}–{end}"),
+                    (_, false, false) => format!("p. {start}"),
+                };
+                let mut label = vec![print_text(&c.material_title)];
+                if c.section_title.trim() != c.material_title.trim() {
+                    label.push(study_excerpt(&c.section_title));
+                }
+                label.push(pages);
+                label.retain(|field| !field.is_empty());
+                let label = label.join(" · ");
+                if self.target == PreprocessTarget::PandocTypst {
+                    lines.push("::: {.ks-source}".into());
+                }
+                lines.push(format!(
+                    "[**[{0}] {label}**]{{#ks_ref{0}}}  {1}",
+                    used.index, study_excerpt(&c.snippet)
+                ));
+                if self.target == PreprocessTarget::PandocTypst {
+                    lines.push(":::".into());
+                }
+                lines.push(String::new());
+            }
+            return lines;
+        }
+        lines.push(super::study_table_header(self.is_zh).to_string());
         lines.push("| --- | --- | --- | --- | --- |".to_string());
 
         for used in &self.used_citations {
@@ -35,10 +119,10 @@ impl<'a> Scanner<'a> {
             lines.push(format!(
                 "| [{}] | {} | {} | {} | {} |",
                 used.index,
-                escape_md_cell(&c.material_title),
-                escape_md_cell(&c.section_title),
+                print_text(&c.material_title),
+                study_excerpt(&c.section_title),
                 pages,
-                escape_md_cell(&c.snippet),
+                study_excerpt(&c.snippet),
             ));
         }
         lines
@@ -97,6 +181,12 @@ impl<'a> Scanner<'a> {
             } else {
                 format!("p.{}", chunk.page_start)
             };
+            if matches!(self.target, PreprocessTarget::PandocDocx | PreprocessTarget::PandocTypst) {
+                // Keep the locator and its number together even in narrow table cells.
+                // The Markdown and HTML readers still use the plain [label][index] syntax.
+                let page = print_text(&display);
+                return format!("[[{page}]\u{2060}[{ref_idx}]](#ks_ref{ref_idx})");
+            }
             format!("[{display}][{ref_idx}]")
         } else {
             if self.pandoc_academic_citations_active()

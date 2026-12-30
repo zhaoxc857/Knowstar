@@ -169,6 +169,8 @@ pub struct EmbedResponse {
     pub dim: usize,
 }
 
+pub(crate) const REVIEW_PAGE_RENDERER: &str = "pdf-page-v1";
+
 pub trait SidecarClient: Send + Sync {
     fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>>;
 
@@ -190,6 +192,20 @@ pub trait SidecarClient: Send + Sync {
                 pending_ocr_pages: Vec::new(),
             })
         })
+    }
+
+    fn render_review_page(
+        &self,
+        _path: PathBuf,
+        _sha256: String,
+        _page: i32,
+        _pages: i32,
+    ) -> BoxFuture<'_, AppResult<Vec<u8>>> {
+        Box::pin(async { Err(AppError::parse_failed("PDF rendering is unavailable")) })
+    }
+
+    fn lexical_only(&self) -> bool {
+        false
     }
 
     fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>>;
@@ -794,8 +810,49 @@ impl SidecarClient for SidecarManager {
         })
     }
 
+    fn render_review_page(
+        &self,
+        path: PathBuf,
+        sha256: String,
+        page: i32,
+        pages: i32,
+    ) -> BoxFuture<'_, AppResult<Vec<u8>>> {
+        Box::pin(async move {
+            use base64::Engine;
+            use base64::engine::general_purpose::STANDARD;
+            let invalid = || AppError::parse_failed("Invalid rendered PDF page");
+            let params = serde_json::json!({
+                "path":path, "sha256":sha256, "page":page, "pages":pages,
+                "renderer":REVIEW_PAGE_RENDERER,
+            });
+            // Rasterization is local, idempotent and precedes the provider send.
+            // A broken worker or transient read can recover once. Never re-send
+            // inference, retry a rejected file, or reuse unverified output.
+            let response = match self.call("render_review_page", params.clone()).await {
+                Err(err) if err.code == "sidecar_unavailable" => {
+                    self.call("render_review_page", params).await?
+                }
+                other => other?,
+            };
+            if response["page"] != page || response["sha256"] != sha256 {
+                return Err(invalid());
+            }
+            let uri = response["png"].as_str().filter(|s| s.len() <= 16*1024*1024).ok_or_else(invalid)?;
+            let bytes = STANDARD.decode(uri).map_err(|_|invalid())?;
+            crate::parsers::source_manifest::bitmap_mime(&bytes,"png")?;
+            Ok(bytes)
+        })
+    }
+
+    fn lexical_only(&self) -> bool {
+        std::env::var("KNOWSTAR_LEXICAL_ONLY").as_deref() == Ok("1")
+    }
+
     fn embed(&self, params: EmbedParams) -> BoxFuture<'_, AppResult<EmbedResponse>> {
         Box::pin(async move {
+            if self.lexical_only() {
+                return Err(AppError::embed_failed("Lexical search only"));
+            }
             let val = serde_json::to_value(params)?;
             let res = self
                 .call_with_options("embed", val, LONG_RPC_IDLE_TIMEOUT, None)
@@ -808,6 +865,12 @@ impl SidecarClient for SidecarManager {
     fn embed_cache_epoch(&self) -> u64 {
         self.state.lock().embed_epoch
     }
+}
+
+pub(crate) fn read_source_manifest(
+    root: &std::path::Path,
+) -> AppResult<crate::parsers::source_manifest::SourceManifest> {
+    crate::parsers::source_manifest::SourceManifest::read(root)
 }
 
 #[cfg(test)]
@@ -832,6 +895,45 @@ mod tests {
         let mut cmd = Command::new(python_executable());
         cmd.arg("-u").arg("-c").arg(script);
         cmd
+    }
+
+    #[tokio::test]
+    async fn retry_only_the_verified_local_page_render_once_for_a_temporary_failure() {
+        let script = r#"
+import json, sys
+calls = {}
+for line in sys.stdin:
+    r = json.loads(line)
+    res = {"jsonrpc":"2.0","id":r["id"]}
+    if r["method"] == "render_review_page":
+        p = r["params"]
+        key = str(p["page"])
+        calls.setdefault(key, []).append(p)
+        if key == "1" and len(calls[key]) == 2:
+            assert calls[key][0] == p
+            res["result"] = dict(page=p["page"],sha256=p["sha256"],png="iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC")
+        elif key == "4":
+            res["result"] = dict(page=p["page"],sha256="different",png="")
+        else:
+            code = "parse_failed" if key == "2" else "sidecar_unavailable"
+            res["error"] = dict(code=-32002,message="cannot render",data={"error_code":code})
+    elif r["method"] == "counts":
+        res["result"] = {k:len(v) for k,v in calls.items()}
+    else:
+        res["result"] = {}
+    print(json.dumps(res), flush=True)
+"#;
+        let mgr = SidecarManager::with_command_builder(Box::new(move || {
+            Ok(python_script_command(script))
+        }));
+        let render = |n| mgr.render_review_page(PathBuf::from("course.pdf"), "a".repeat(64), n, 4);
+        assert!(render(1).await.unwrap().starts_with(b"\x89PNG"));
+        assert_eq!(render(2).await.unwrap_err().code, "parse_failed");
+        assert_eq!(render(3).await.unwrap_err().code, "sidecar_unavailable");
+        assert_eq!(render(4).await.unwrap_err().code, "parse_failed");
+        let counts = mgr.call("counts", serde_json::json!({})).await.unwrap();
+        assert_eq!(counts, serde_json::json!({"1":2,"2":1,"3":2,"4":1}));
+        mgr.shutdown().await.unwrap();
     }
 
     #[tokio::test]

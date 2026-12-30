@@ -1,6 +1,8 @@
 //! Local notes are independent of page annotations, tutoring and retrieval.
 //! Only explicit user selections enter a note. Reading a material never creates a row.
+pub(crate) mod agent;
 mod assets;
+pub(crate) use assets::decode_upload;
 mod export;
 mod repo;
 #[cfg(test)]
@@ -99,6 +101,8 @@ pub struct QuickNoteSummary {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QuickNoteSaveInput {
     material_id: String,
+    #[serde(default)]
+    edit_id: Option<String>,
     expected_revision: i64,
     title: String,
     body_markdown: String,

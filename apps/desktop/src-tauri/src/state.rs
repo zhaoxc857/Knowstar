@@ -303,6 +303,16 @@ impl AppState {
         })
     }
 
+    /// Hand a review job its own lease before spawning. An admission from an
+    /// earlier workspace cannot authorize a job in the replacement database.
+    pub fn begin_review_lease(&self, generation: u64) -> AppResult<WorkspaceLease> {
+        let lease = self.begin_workspace_lease()?;
+        if lease.generation() != generation || lease.is_cancelled() {
+            return Err(AppError::cancelled("Workspace changed before review started"));
+        }
+        Ok(lease)
+    }
+
     /// Short-lived synchronous read lease for custom URI protocols (`ks-material://`, `ks-media://`).
     /// Blocks while a workspace restore is actively draining/swapping so WebView asset reads observe
     /// the post-restore DB + filesystem atomically and never hold open Windows file handles during directory replacement.
@@ -659,5 +669,52 @@ impl Drop for AppState {
         let key = db_pool::state_pool_key(&self.streams, &self.tasks);
         unregister_state_read_pool(key);
         unregister_state_maintenance(key);
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn restore_cancels_review_and_rejects_late_callbacks_on_both_connection_types() {
+        for memory in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let state = crate::backup::tests::make_file_backed_state(dir.path());
+            if memory {
+                unregister_state_read_pool(state_pool_key(&state.streams, &state.tasks));
+                *state.db.lock().unwrap() = crate::db::open_memory().unwrap();
+            }
+            let admitted = state.begin_workspace_lease().unwrap();
+            let generation = admitted.generation();
+            let worker = state.begin_review_lease(generation).unwrap();
+            drop(admitted);
+            let token = worker.cancel_token();
+            let state_for_restore = Arc::clone(&state);
+            let restore = std::thread::spawn(move || {
+                state_for_restore.run_workspace_restore_maintenance(
+                    generation, Duration::from_secs(5), |conn| {
+                        conn.execute_batch("DELETE FROM rs_review_quote")?;
+                        Ok(())
+                    }
+                )
+            });
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !token.is_cancelled() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(token.is_cancelled());
+            assert!(!restore.is_finished());
+            assert!(state.begin_review_lease(generation).is_err());
+            drop(worker);
+            restore.join().unwrap().unwrap();
+            assert!(state.begin_review_lease(generation).is_err());
+            assert!(state.db_write_in_generation(generation).is_err());
+            let next = state.begin_workspace_lease().unwrap();
+            assert_ne!(next.generation(), generation);
+            let n: i32 = next.scope_sync(|| state.db_read().unwrap().query_row(
+                "SELECT count(*) FROM rs_review_quote", [], |row| row.get(0)).unwrap());
+            assert_eq!(n, 0);
+        }
     }
 }

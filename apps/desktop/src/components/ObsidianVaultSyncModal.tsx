@@ -1,3 +1,4 @@
+import { invalidateAfterMaterialOrCourseMutation } from "@/lib/learningCacheSync";
 import { useEffect, useId, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -35,7 +36,6 @@ export function ObsidianVaultSyncModal({
   isOpen,
   onClose,
   courseId = null,
-  enableVision = false,
   onSynced,
 }: ObsidianVaultSyncModalProps) {
   if (!isOpen) return null;
@@ -43,7 +43,6 @@ export function ObsidianVaultSyncModal({
     <ObsidianVaultSyncModalInner
       onClose={onClose}
       courseId={courseId}
-      enableVision={enableVision}
       onSynced={onSynced}
     />
   );
@@ -56,7 +55,6 @@ export function ObsidianVaultSyncModal({
 function ObsidianVaultSyncModalInner({
   onClose,
   courseId,
-  enableVision,
   onSynced,
 }: Omit<ObsidianVaultSyncModalProps, "isOpen">) {
   const { t } = useTranslation();
@@ -122,7 +120,7 @@ function ObsidianVaultSyncModalInner({
         vaultPath: effectiveScanPath || null,
         relativePaths,
         courseId: courseId ?? null,
-        enableVision,
+        enableVision: false,
       }),
     onMutate: () => {
       setErrorMsg(null);
@@ -132,8 +130,7 @@ function ObsidianVaultSyncModalInner({
       setSyncResult(res);
       setSelectedPaths(new Set());
       await Promise.all([
-        qc.invalidateQueries({ queryKey: ["materials"] }),
-        qc.invalidateQueries({ queryKey: ["courses"] }),
+        invalidateAfterMaterialOrCourseMutation(qc),
         qc.invalidateQueries({ queryKey: ["usageSummary"] }),
         qc.invalidateQueries({ queryKey: ["providerBalance"] }),
         qc.invalidateQueries({ queryKey: ["obsidianVaultNotes"] }),

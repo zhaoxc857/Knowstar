@@ -1,20 +1,28 @@
 import { useCallback, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ArrowLeft, BookmarkPlus, CheckCircle2, Download, GraduationCap, Sparkles, Trash2, Wrench, X } from "lucide-react";
+import { AlertTriangle, BookmarkPlus, CheckCircle2, Download, GraduationCap, Sparkles, Trash2, Wrench, X } from "lucide-react";
 import { useLocation, useNavigate, useParams } from "react-router";
+import { useSkillNames } from "@/features/skills/useSkillCatalog";
+import { languageLabel } from "@/i18n";
 import { useTranslation } from "react-i18next";
+import { PageBackButton, PageHeader, PageUnavailable } from "@/components/common";
 import { ConfirmModal } from "@/components/ConfirmModal";
-import { DocRenderer } from "@/components/DocRenderer";
+import { StudyDocument } from "@/components/StudyDocument";
+import { GuidePractice } from "@/components/review/GuideQuestion";
+import { ReviewCoverage } from "@/components/review/ReviewSourceBlock";
+import { useReviewReading } from "@/components/review/reviewMeta";
 import { ExportModal } from "@/components/ExportModal";
 import { SandboxFrame } from "@/components/SandboxFrame";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent } from "@/components/ui/card";
 import { Input, Label } from "@/components/ui/form";
+import { transferExcerpt } from "@/features/practice/transferExcerpt";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import { useErrorText } from "@/lib/errors";
 import { api, type SandboxRuntimeError } from "@/lib/ipc";
 import { invalidateAfterArtifactMutation } from "@/lib/learningCacheSync";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import { GuideInspector } from "./GuideInspector";
 
 const MAX_REPAIR_ROUNDS = 2;
 
@@ -59,6 +67,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
   const location = useLocation();
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const reading = useReviewReading();
   const { t, i18n } = useTranslation();
   const errorText = useErrorText();
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
@@ -96,6 +105,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
     enabled: Boolean(artifactId),
   });
 
+  const skillNames = useSkillNames(!!artifactQuery.data);
   const deleteMutation = useMutation({
     mutationFn: () => api.artifactDelete(artifactId!),
     onMutate: () => setActionError(null),
@@ -166,24 +176,20 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
     );
   }
 
-  if (artifactQuery.error || !artifactQuery.data) {
+  if (artifactQuery.error || !artifactQuery.data || artifactQuery.data.summary.id !== artifactId) {
     return (
-      <div className="space-y-4">
-        <Button type="button" variant="ghost" size="sm" onClick={() => handleBack("/")}>
-          <ArrowLeft className="size-4" />
-          {t("common.back")}
-        </Button>
-        <div
-          role="alert"
-          className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive"
-        >
-          {artifactQuery.error ? errorText(artifactQuery.error) : t("artifacts.notFound")}
-        </div>
-      </div>
+      <PageUnavailable
+        back={<PageBackButton label={t("common.back")} onClick={() => handleBack("/")} />}
+        missingTitle={t("artifacts.notFound")}
+        error={artifactQuery.error ? errorText(artifactQuery.error) : undefined}
+        retrying={artifactQuery.isFetching}
+        onRetry={() => void artifactQuery.refetch()}
+      />
     );
   }
 
   const { summary, contentMd, citations } = artifactQuery.data;
+  const review = reading.context(artifactId, artifactQuery.data);
   const isInteractive = summary.outputType === "interactive_html";
   const isTransferChallenge = summary.skillId === "ks.practice.transfer-challenge";
   const learningScopeKind = summary.planId
@@ -216,77 +222,78 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
   };
 
   return (
-    <div className="min-w-0 space-y-5" data-testid="artifact-detail-page">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <Button type="button" variant="ghost" size="sm" onClick={() => handleBack(fallbackRoute)}>
-          <ArrowLeft className="size-4" />
-          {t("common.back")}
-        </Button>
-        <div className="flex flex-wrap items-center gap-2">
-          {isTransferChallenge && (
+    <div className="@container/document min-w-0 space-y-4" data-testid="artifact-detail-page">
+      <PageHeader
+        title={summary.title}
+        leading={<PageBackButton label={t("common.back")} onClick={() => handleBack(fallbackRoute)} />}
+        actions={
+          <div className="flex flex-wrap items-center gap-2">
+            {isTransferChallenge && (
+              <Button
+                type="button"
+                variant="secondary"
+                size="sm"
+                data-testid="artifact-transfer-defense-btn"
+                onClick={() => setDefenseOpen(true)}
+              >
+                <GraduationCap className="size-3.5 text-primary" />
+                {t("practice.transferChallenge.defendArtifactAction")}
+              </Button>
+            )}
+            {isInteractive && (
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                data-testid="artifact-save-template-btn"
+                onClick={openSaveTemplateModal}
+              >
+                <BookmarkPlus className="size-3.5 text-primary" />
+                {t("interactive.saveAsTemplate")}
+              </Button>
+            )}
             <Button
               type="button"
-              variant="secondary"
               size="sm"
-              data-testid="artifact-transfer-defense-btn"
-              onClick={() => setDefenseOpen(true)}
+              data-testid="artifact-ask-tutor-btn"
+              onClick={() => {
+                openTutor({
+                  scopeType: learningScopeKind,
+                  scopeId: learningScopeId,
+                  materialId: summary.materialId,
+                  artifactId: summary.id,
+                  label: summary.title,
+                });
+              }}
             >
-              <GraduationCap className="size-3.5 text-primary" />
-              {t("practice.transferChallenge.defendArtifactAction")}
+              <Sparkles aria-hidden />
+              {t("tutor.askAction")}
             </Button>
-          )}
-          {isInteractive && (
             <Button
               type="button"
               variant="outline"
               size="sm"
-              data-testid="artifact-save-template-btn"
-              onClick={openSaveTemplateModal}
+              data-testid="artifact-export-btn"
+              onClick={() => setExportOpen(true)}
             >
-              <BookmarkPlus className="size-3.5 text-primary" />
-              {t("interactive.saveAsTemplate")}
+              <Download className="size-3.5" />
+              {t("export.action")}
             </Button>
-          )}
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="artifact-ask-tutor-btn"
-            onClick={() => {
-              openTutor({
-                scopeType: learningScopeKind,
-                scopeId: learningScopeId,
-                materialId: summary.materialId,
-                artifactId: summary.id,
-                label: summary.title,
-              });
-            }}
-          >
-            <Sparkles className="size-3.5 text-primary" />
-            {t("tutor.askAction")}
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            data-testid="artifact-export-btn"
-            onClick={() => setExportOpen(true)}
-          >
-            <Download className="size-3.5" />
-            {t("export.action")}
-          </Button>
-          <Button
-            type="button"
-            variant="outline"
-            size="sm"
-            disabled={deleteMutation.isPending}
-            onClick={() => setConfirmDeleteOpen(true)}
-          >
-            <Trash2 className="size-3.5 text-destructive" />
-            {t("common.delete")}
-          </Button>
-        </div>
-      </div>
+            <Button
+              type="button"
+              variant="destructiveGhost"
+              size="icon"
+              className="size-8"
+              title={t("common.delete")}
+              aria-label={t("common.delete")}
+              disabled={deleteMutation.isPending}
+              onClick={() => setConfirmDeleteOpen(true)}
+            >
+              <Trash2 aria-hidden />
+            </Button>
+          </div>
+        }
+      />
 
       {actionError && (
         <div
@@ -373,36 +380,39 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
         </div>
       )}
 
-      <header className="min-w-0 space-y-2 py-1">
-        <h1 className="text-2xl font-semibold tracking-tight break-words text-foreground">{summary.title}</h1>
-        <div className="flex flex-wrap items-center gap-2">
-          <Badge className="bg-muted">{summary.skillId}</Badge>
-          {isInteractive && (
-            <Badge
-              data-testid="artifact-interactive-badge"
-              className="border-primary/40 bg-primary/10 text-primary"
-            >
-              {t("interactive.badge")}
-            </Badge>
-          )}
-          {summary.detailTier && (
-            <Badge className="border-primary/40 bg-primary/10 text-primary">
-              {t(`generate.detailTiers.${summary.detailTier}`, {
-                defaultValue: summary.detailTier,
-              })}
-            </Badge>
-          )}
-          <Badge className="bg-muted">{summary.outLang}</Badge>
-          <Badge className="bg-muted">
-            {t("artifacts.citationCount", { count: citationCount })}
+      <div className="flex flex-wrap items-center gap-2">
+        <Badge className="max-w-full bg-muted">
+          <span title={summary.skillId} className="truncate">{skillNames.get(summary.skillId) ?? summary.skillId}</span>
+        </Badge>
+        {isInteractive && (
+          <Badge
+            data-testid="artifact-interactive-badge"
+            className="border-primary/40 bg-primary/10 text-primary"
+          >
+            {t("interactive.badge")}
           </Badge>
-          <span className="text-xs text-foreground/75">
-            {dateFmt.format(new Date(summary.createdAt))}
-          </span>
-        </div>
-      </header>
+        )}
+        {summary.detailTier && (
+          <Badge className="border-primary/40 bg-primary/10 text-primary">
+            {t(`generate.detailTiers.${summary.detailTier}`, {
+              defaultValue: summary.detailTier,
+            })}
+          </Badge>
+        )}
+        <Badge className="bg-muted">{languageLabel(summary.outLang)}</Badge>
+        <Badge className="bg-muted">
+          {t("artifacts.citationCount", { count: citationCount })}
+        </Badge>
+        <span className="text-xs text-foreground/75">
+          {dateFmt.format(new Date(summary.createdAt))}
+        </span>
+      </div>
 
-      <Card className="min-w-0 overflow-hidden">
+      {!review && summary.skillId === "ks.review.study-guide" && (
+        <GuideInspector key={summary.id} artifact={artifactQuery.data} />
+      )}
+
+      <Card className="min-w-0 overflow-clip">
         {isInteractive ? (
           <CardContent className="h-[72vh] min-h-[480px] min-w-0 p-3">
             <SandboxFrame
@@ -413,18 +423,15 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
             />
           </CardContent>
         ) : (
-          <CardContent className="min-w-0 p-6">
-            <DocRenderer
+          <CardContent className="min-w-0 p-4 @min-[640px]/document:px-8 @min-[640px]/document:pb-8">
+            <ReviewCoverage review={review} />
+            <StudyDocument
+              summary={summary}
+              review={review}
+              reviewPractice={<GuidePractice summary={summary} />}
               content={contentMd}
               citations={citations}
-              enableSelectionMenu
-              selectionContext={{
-                courseId: summary.courseId,
-                materialId: summary.materialId,
-                planId: summary.planId,
-                artifactId: summary.id,
-                label: summary.title,
-              }}
+              autoResolveCitations={summary.skillId !== "ks.review.study-guide"}
             />
           </CardContent>
         )}
@@ -546,7 +553,7 @@ function ArtifactDetailBody({ artifactId }: { artifactId: string | undefined }) 
           scopeKind={learningScopeKind}
           scopeId={learningScopeId}
           defenseMode
-          transferContext={contentMd.slice(0, 2400)}
+          transferContext={transferExcerpt(contentMd)}
         />
       )}
     </div>

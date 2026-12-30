@@ -191,6 +191,8 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - name: Frontend lint, typecheck, and unit tests
         run: pnpm lint && pnpm typecheck && pnpm test
+      - name: Check production startup imports and frontend rebuilds
+        run: pnpm --dir apps/desktop test:bundle
       - name: Offline desktop workflows
         run: pnpm --dir apps/desktop exec vitest run --config ../../tests/e2e/vitest.config.ts --testTimeout 20000
       - name: Cache embedding model for integration tests

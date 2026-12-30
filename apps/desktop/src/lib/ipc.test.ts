@@ -315,6 +315,9 @@ describe("M1 IPC contract & PDF/error helpers", () => {
           artifactsCount: 5,
           activeTasksCount: 2,
           dueReviewCardsCount: 4,
+          firstDueCourseId: "implicit",
+          firstDueMaterialId: "single-file",
+          firstDueStandalone: true,
           recentMaterials: [],
           recentArtifacts: [],
         };
@@ -327,5 +330,8 @@ describe("M1 IPC contract & PDF/error helpers", () => {
     expect(summary.coursesCount).toBe(3);
     expect(summary.materialsCount).toBe(12);
     expect(summary.dueReviewCardsCount).toBe(4);
+    expect(summary.firstDueCourseId).toBe("implicit");
+    expect(summary.firstDueMaterialId).toBe("single-file");
+    expect(summary.firstDueStandalone).toBe(true);
   });
 });

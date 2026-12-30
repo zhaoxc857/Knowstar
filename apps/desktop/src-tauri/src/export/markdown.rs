@@ -59,6 +59,7 @@ pub fn export_markdown_with_bibliography(
     let bytes_written = atomic_write_bytes(output_path, preprocessed.markdown.as_bytes())?;
 
     Ok(ExportResult {
+        pdf_engine: None,
         output_path: output_path.to_string_lossy().into_owned(),
         format: ExportFormat::Markdown,
         bytes_written,
@@ -170,6 +171,7 @@ pub fn export_markdown_zip_with_bibliography(
     })?;
 
     Ok(ExportResult {
+        pdf_engine: None,
         output_path: output_path.to_string_lossy().into_owned(),
         format: ExportFormat::MarkdownZip,
         bytes_written,

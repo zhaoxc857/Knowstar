@@ -1,0 +1,35 @@
+{
+  "request": {
+    "courseId": "digital",
+    "kpId": "kp1",
+    "count": 3,
+    "existingOnly": false
+  },
+  "quote": {
+    "promptTokens": 50,
+    "completionTokens": 100,
+    "costCny": null,
+    "targets": [
+      {
+        "providerId": "local-mock",
+        "modelId": "model"
+      }
+    ],
+    "quoteId": "rq",
+    "available": 2,
+    "missing": 1
+  },
+  "batch": {
+    "batchId": "b",
+    "ready": 3,
+    "missing": 0,
+    "code": null
+  },
+  "start": {
+    "questionIds": [
+      "r1",
+      "r2",
+      "r3"
+    ]
+  }
+}
