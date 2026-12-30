@@ -69,6 +69,7 @@ export const TAURI_COMMANDS = [
   "material_read_slide_image",
   "material_reindex",
   "material_rename",
+  "material_repair_review_source",
   "material_scan_paths",
   "mistake_classify",
   "mistake_create_from_image",
@@ -1103,6 +1104,7 @@ export interface TauriCommandArgs {
   material_read_slide_image: { materialId: string; page: number; };
   material_reindex: { id: string; enableVision?: boolean | null; onEvent: Channel<import("../ipc").ImportEvent>; };
   material_rename: { materialId: string; title: string; };
+  material_repair_review_source: { id: string; sha256: string; };
   material_scan_paths: { paths: Array<string>; };
   mistake_classify: { mistakeId: string; outLang?: string | null; addonSkillIds?: Array<string> | null; onEvent: Channel<import("../ipc").TaskEvent>; };
   mistake_create_from_image: { req: MistakeCreateFromImageRequest; materialId?: string | null; };

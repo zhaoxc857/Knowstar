@@ -39,6 +39,17 @@ describe("M1 IPC contract & PDF/error helpers", () => {
     });
   });
 
+  it("sends the selected material ID and expected hash when repairing a review source", async () => {
+    const calls: Array<{ cmd: string; payload: unknown }> = [];
+    mockIPC((cmd, payload) => {
+      calls.push({ cmd, payload });
+      return null;
+    });
+    const params = { id: "m1", sha256: "a".repeat(64) };
+    await api.materialRepairReviewSource(params);
+    expect(calls).toEqual([{ cmd: "material_repair_review_source", payload: params }]);
+  });
+
   it("invokes all 16 M1 commands with camelCase payload keys and preserves M0", async () => {
     const calls: Array<{ cmd: string; payload: unknown }> = [];
     const sampleCourse: Course = {

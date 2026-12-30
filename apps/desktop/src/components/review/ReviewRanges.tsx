@@ -1,12 +1,12 @@
 import { useEffect, useState, useCallback } from "react";
 import { DocExcerpt } from "@/components/DocExcerpt";
 import { useTranslation } from "react-i18next";
-import { Link } from "react-router";
 import { useQuery, useQueryClient, type QueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Input, Select } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { PrepareSelection, useSourceWrite } from "./PrepareSelection";
+import { ReviewSourceRepair } from "./ReviewSourceRepair";
 import { api, type Material } from "@/lib/ipc";
 import type { ReviewPart, ReviewStyle, SourceRange, SourceSummary } from "@/lib/reviewIpc";
 import {
@@ -26,7 +26,7 @@ import {
 
 // Only page ranges and styles survive closing the editor. A restored workspace
 // uses a different generation even when all course and material IDs coincide.
-type Selection = { entry: ReviewStyle; defaultStyle: ReviewStyle; parts: ReviewPart[] };
+type Selection = { entry: ReviewStyle; defaultStyle: ReviewStyle; parts: ReviewPart[]; repaired?: string[] };
 const sessions = new WeakMap<QueryClient, Map<string, Selection>>();
 
 export function useReviewSources(generation: number, materialIds: string[]) {
@@ -125,8 +125,15 @@ export function useReviewRanges(
   // so closing a preview before preparing outlines cannot strand the next
   // full-course preview on the previous revisions.
   useEffect(() => {
-    if (!saved && sources.isSuccess && !sources.isFetching && all.length) {
+    if (!sources.isSuccess || sources.isFetching || !all.length) return;
+    if (!saved) {
       setSaved({ entry, defaultStyle, parts: all });
+    } else if (saved.repaired) {
+      // Extend only an untouched full-course preview, never swap the
+      // revisions of files already selected or add unrelated new imports.
+      const added = all.filter(({ range }) => saved.repaired?.includes(range.materialId) &&
+        !saved.parts.some((p) => p.range.materialId === range.materialId));
+      if (added.length) setSaved({ entry, defaultStyle, parts: [...saved.parts, ...added] });
     }
   }, [saved, sources.isSuccess, sources.isFetching, all, entry, defaultStyle]);
   function canKeep(row: SourceSummary) {
@@ -184,6 +191,11 @@ export function useReviewRanges(
     count,
     consent: consent === signature,
     agree: (yes: boolean) => setConsent(yes ? signature : ""),
+    repaired: (ids: string[]) => {
+      if (!consent && !sessions.get(qc)?.has(session)) {
+        setSaved((previous) => previous && { ...previous, repaired: ids });
+      }
+    },
     correcting,
     setCorrecting,
     editing: editing || !full || partial || changed.length > 0,
@@ -260,6 +272,13 @@ export function ReviewRanges({
           </Button>
         )}
       </div>
+      <ReviewSourceRepair
+        skipped={skipped}
+        rows={state.rows}
+        disabled={disabled || state.correcting || sources.isFetching}
+        onRepaired={state.repaired}
+        onNavigateAway={onNavigateAway}
+      />
       {editing && (
         <div className="max-h-80 space-y-2 overflow-auto">
           {available.map((row) => (
@@ -279,24 +298,6 @@ export function ReviewRanges({
               validate={state.validate}
             />
           ))}
-          {skipped.map((m) => {
-            const row = state.rows.find((row) => row.materialId === m.id);
-            return (
-              <p key={m.id} className="rounded-md border px-3 py-2 text-muted-foreground">
-                {m.title} · {row?.revision ? t("review.v1.unreadable") : t("review.v1.notReady")}{" "}
-                {m.parseStatus === "ready" && (
-                  <Link
-                    to={"/reader/" + encodeURIComponent(m.id)}
-                    onClick={state.correcting ? (e) => e.preventDefault() : onNavigateAway}
-                    className="text-primary hover:underline"
-                    data-testid={"review-rebuild-" + m.id}
-                  >
-                    {t("review.v1.rebuild")}
-                  </Link>
-                )}
-              </p>
-            );
-          })}
           {state.removed.length > 0 && <p role="status">{t("review.v1.changed")}</p>}
         </div>
       )}

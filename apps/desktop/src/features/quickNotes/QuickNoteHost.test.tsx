@@ -109,6 +109,98 @@ describe("Quick notes in the reader", () => {
     fireEvent.click(part("paper-yellow"));
   });
 
+  it("applies exact paper colors, restores presets and dismisses only the palette on Escape", () => {
+    const { minimize } = setup();
+    toggle();
+    const field = screen.getByLabelText("editor") as HTMLTextAreaElement;
+    fireEvent.change(field, { target: { value: "保持选区" } });
+    field.setSelectionRange(1, 3);
+    fireEvent.click(part("paper-mint"));
+    fireEvent.click(part("paper-custom"));
+    fireEvent.change(part("paper-hex"), { target: { value: "162C41" } });
+    const paper = part("window").style;
+    expect(paper.getPropertyValue("--sheet")).toBe("#162c41");
+    expect(paper.getPropertyValue("--ink")).toBe("#ffffff");
+    fireEvent.change(part("paper-hex"), { target: { value: "#fffzzz" } });
+    expect(part("paper-hex")).toHaveAttribute("aria-invalid", "true");
+    expect(paper.getPropertyValue("--sheet")).toBe("#162c41");
+    fireEvent.click(screen.getByRole("button", { name: "还原" }));
+    expect(part("window")).toHaveAttribute("data-paper", "mint");
+    expect(paper.getPropertyValue("--sheet")).toBe("");
+    fireEvent.change(part("paper-hex"), { target: { value: "#ffddcc" } });
+    expect(paper.getPropertyValue("--ink")).toBe("#000000");
+    fireEvent.keyDown(part("paper-hex"), escape);
+    expect(screen.queryByTestId("quick-note-paper-hex")).toBeNull();
+    expect(part("paper-custom")).toHaveFocus();
+    expect(minimize).not.toHaveBeenCalled();
+    expect(JSON.parse(localStorage.getItem("knowstar.quickNotePapers")!)).toMatchObject({ lecture: "#ffddcc" });
+    fireEvent.click(part("dock"));
+    expect(part("window")).toHaveAttribute("data-paper", "#ffddcc");
+    expect(screen.getByLabelText("editor")).toBe(field);
+    expect([field.selectionStart, field.selectionEnd]).toEqual([1, 3]);
+    fireEvent.click(part("paper-yellow"));
+  });
+
+  it("remembers only background opacity per material, including zero, independently of ink and color", () => {
+    const { rerender } = setup();
+    toggle();
+    const opacity = () => part("window").style.getPropertyValue("--paper-opacity");
+    const slider = () => screen.getByRole("slider", { name: "背景不透明度" });
+    expect(opacity()).toBe("100%");
+    fireEvent.click(part("paper-custom"));
+    fireEvent.change(part("paper-hex"), { target: { value: "#28304b" } });
+    fireEvent.change(slider(), { target: { value: "45" } });
+    expect(slider()).toHaveAttribute("aria-valuetext", "45%");
+    expect(opacity()).toBe("45%");
+    expect(part("window").style.getPropertyValue("--ink")).toBe("#ffffff");
+    expect(part("window").style.opacity).toBe("");
+    fireEvent.click(part("paper-done"));
+    fireEvent.click(part("paper-mint"));
+    fireEvent.click(part("paper-custom"));
+    expect(slider()).toHaveValue("45");
+    fireEvent.change(slider(), { target: { value: "0" } });
+    fireEvent.change(part("paper-hex"), { target: { value: "#abcdef" } });
+    expect(opacity()).toBe("0%");
+    fireEvent.click(screen.getByRole("button", { name: "还原" }));
+    expect(opacity()).toBe("45%");
+    expect(part("window")).toHaveAttribute("data-paper", "mint");
+    fireEvent.change(slider(), { target: { value: "0" } });
+    fireEvent.keyDown(slider(), escape);
+    expect(JSON.parse(localStorage.getItem("knowstar.quickNotePaperOpacity")!)).toMatchObject({ lecture: 0 });
+    fireEvent.click(part("dock"));
+    expect(opacity()).toBe("0%");
+    rerender(<QuickNoteHost materialId="other"><textarea /></QuickNoteHost>);
+    expect(opacity()).toBe("100%");
+    rerender(<QuickNoteHost materialId="lecture"><textarea /></QuickNoteHost>);
+    expect(opacity()).toBe("0%");
+    fireEvent.click(part("paper-custom"));
+    fireEvent.change(slider(), { target: { value: "100" } });
+    expect(JSON.parse(localStorage.getItem("knowstar.quickNotePaperOpacity")!)).not.toHaveProperty("lecture");
+    fireEvent.click(part("paper-done"));
+    fireEvent.click(part("paper-yellow"));
+  });
+
+  it("supports hue and shade keyboard controls, shorthand hex and outside dismissal", () => {
+    const { reader } = setup();
+    toggle();
+    fireEvent.click(part("paper-custom"));
+    const input = part("paper-hex");
+    fireEvent.change(input, { target: { value: "#f00" } });
+    fireEvent.blur(input);
+    expect(input).toHaveValue("#FF0000");
+    fireEvent.change(part("paper-hue"), { target: { value: "120" } });
+    expect(input).toHaveValue("#00FF00");
+    fireEvent.keyDown(part("paper-sv"), { key: "ArrowDown", shiftKey: true });
+    expect(input).toHaveValue("#00E600");
+    fireEvent.pointerDown(reader);
+    expect(part("paper-custom")).toHaveAttribute("aria-expanded", "false");
+    expect(part("window")).toHaveAttribute("data-paper", "#00e600");
+    fireEvent.click(part("paper-custom"));
+    expect(part("paper-hex")).toHaveValue("#00E600");
+    fireEvent.click(part("paper-done"));
+    fireEvent.click(part("paper-yellow"));
+  });
+
   it("shares the tutor's rail without interrupting its composer or routing note keys to the reader", async () => {
     vi.spyOn(api, "settingsGet").mockResolvedValue({
       uiLang: "zh-CN", outputLang: null, theme: "system", roles: { main: { model: "test-model", providerId: "test" } },

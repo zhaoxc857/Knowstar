@@ -17,7 +17,7 @@ import { MaterialReaderPage } from "./MaterialReaderPage";
 import { api } from "@/lib/ipc";
 import source from "@/lib/review-fixtures/source.json";
 import prepare from "@/lib/review-fixtures/prepare.json";
-import { decodeApplyResult, decodePrepareQuote } from "@/lib/reviewIpc";
+import { decodeApplyResult, decodePrepareQuote, decodeSourceList } from "@/lib/reviewIpc";
 
 const mockRender = vi.fn(() => ({
   promise: Promise.resolve(),
@@ -115,7 +115,7 @@ describe("MaterialReaderPage", () => {
     apply.mockImplementation(() => new Promise((resolve) => (finish = resolve)));
     fireEvent.click(await screen.findByTestId("ai-outline-button"));
     const sidebar = within(screen.getByTestId("outline-sidebar"));
-    expect(sidebar.getByTestId("review-model-select")).toBeInTheDocument();
+    expect(await sidebar.findByTestId("review-model-select")).toBeInTheDocument();
     expect(screen.queryByTestId("review-prepare-all-pages")).toBeNull();
     expect(screen.queryByTestId("review-prepare-outline-alpha")).toBeNull();
     const confirm = sidebar.getByTestId("outline-confirm");
@@ -128,6 +128,8 @@ describe("MaterialReaderPage", () => {
     fireEvent.click(confirm);
     await waitFor(() => expect(apply).toHaveBeenCalledOnce());
     expect(apply).toHaveBeenCalledWith(prepare.apply);
+    expect(sidebar.getByTestId("ai-outline-button")).toBeDisabled();
+    expect(sidebar.getByTestId("ai-outline-button")).toHaveTextContent(i18n.t("reader.aiOutlineGenerating"));
     const reindex = screen.getByRole("button", { name: i18n.t("reader.reindex") });
     expect(reindex).toBeDisabled();
     fireEvent.click(reindex);
@@ -158,6 +160,30 @@ describe("MaterialReaderPage", () => {
     fireEvent.click(visible);
     expect(useTutorDrawerStore.getState().readerContext?.page).toBe(2);
     expect(estimate).not.toHaveBeenCalled();
+  });
+
+  it("retries only the read if refreshing an already generated outline failed", async () => {
+    const original = { ...source[0].chapters[0], origin: "ai", title: "First outline" };
+    const existing = { ...source[0], chapters: [original] };
+    const refreshed = { ...existing, revision: "a2", chapters: [{ ...original, title: "Updated outline" }] };
+    vi.spyOn(api, "reviewSourceList")
+      .mockResolvedValueOnce(decodeSourceList([existing]))
+      .mockRejectedValueOnce({ code: "unknown", message: "" })
+      .mockResolvedValue(decodeSourceList([refreshed]));
+    const { estimate, apply } = renderOutlineReader();
+    const sidebar = within(await screen.findByTestId("outline-sidebar"));
+    await sidebar.findByText("First outline");
+    fireEvent.click(sidebar.getByTestId("ai-outline-button"));
+    await waitFor(() => expect(sidebar.getByTestId("outline-confirm")).toBeEnabled());
+    fireEvent.click(sidebar.getByTestId("outline-confirm"));
+    await sidebar.findByText(i18n.t("reader.aiOutlineRefresh"));
+    expect(sidebar.getByText("First outline")).toBeVisible();
+    fireEvent.click(sidebar.getByTestId("ai-outline-button"));
+    fireEvent.click(sidebar.getByRole("button", { name: i18n.t("common.retry") }));
+    await sidebar.findByText("Updated outline");
+    expect(sidebar.queryByTestId("outline-confirm")).toBeNull();
+    expect(apply).toHaveBeenCalledOnce();
+    expect(estimate).toHaveBeenCalledOnce();
   });
 
   it("discards a cancelled quote, re-estimates the chosen model and rejects a different target", async () => {
@@ -206,7 +232,7 @@ describe("MaterialReaderPage", () => {
     const { apply } = renderOutlineReader();
     apply.mockResolvedValue(decodeApplyResult({ items: [item] }));
     fireEvent.click(await screen.findByTestId("ai-outline-button"));
-    const confirm = screen.getByTestId("outline-confirm");
+    const confirm = await screen.findByTestId("outline-confirm");
     await waitFor(() => expect(confirm).toBeEnabled());
     fireEvent.click(confirm);
     await screen.findByText(i18n.t("errors." + error));
@@ -214,18 +240,97 @@ describe("MaterialReaderPage", () => {
     expect(apply).toHaveBeenCalledOnce();
   });
 
-  it("keeps local reindex available on ready legacy files without a direct AI outline action", async () => {
-    const calls:unknown[]=[];
-    mockIPC((cmd, args)=>{
-      if(cmd==="material_get")return {material:makeMaterial({kind:"txt"}),sections:[],slideImages:[],textContent:"sample"};
-      if(cmd==="material_reindex")calls.push(args);
+  it("offers a separate local index repair on a legacy PDF without changing its existing outline or starting AI", async () => {
+    const calls: string[] = [];
+    const original = { id: "s", materialId: "alpha", title: "Original section", parentId: null, ord: 0,
+      level: 1, pageStart: 1, pageEnd: 5 };
+    const material = makeMaterial({ id: "alpha", sha256: "f".repeat(64) });
+    const legacy = { materialId: "alpha", title: material.title, revision: "", pageCount: 0, pages: [], chapters: [] };
+    const indexed = { ...source[0], pageCount: 5, pages: source[0].pages.slice(0, 5), chapters: [] };
+    let current: unknown = legacy;
+    mockIPC((cmd) => {
+      calls.push(cmd);
+      if (cmd === "material_get") return { material, sections: [original], slideImages: [] };
+      if (cmd === "material_read_bytes") return [37, 80, 68, 70];
+      if (cmd === "review_source_list") return [current];
       return [];
     });
-    renderWithProviders(<MaterialReaderPage/>, {route:"/reader/m1",path:"/reader/:materialId"});
-    await screen.findByTestId("outline-sidebar");
-    expect(screen.queryByTestId("ai-outline-button")).toBeNull();
-    fireEvent.click(screen.getByRole("button",{name:i18n.t("reader.reindex")}));
-    await waitFor(()=>expect(calls).toEqual([expect.objectContaining({id:"m1",enableVision:false})]));
+    const repair = vi.spyOn(api, "materialRepairReviewSource")
+      .mockRejectedValueOnce({ code: "file_not_found", message: "" })
+      .mockImplementationOnce(async () => { current = indexed; });
+    const estimate = vi.spyOn(api, "reviewPrepareEstimate").mockResolvedValue(quote);
+    const apply = vi.spyOn(api, "reviewPrepareApply").mockResolvedValue(response);
+    renderWithProviders(<MaterialReaderPage />, { route: "/reader/alpha", path: "/reader/:materialId" });
+
+    const sidebar = within(await screen.findByTestId("outline-sidebar"));
+    fireEvent.click(sidebar.getByRole("button", { name: i18n.t("reader.aiOutlineGenerate") }));
+    const index = await sidebar.findByTestId("outline-repair");
+    expect(repair).not.toHaveBeenCalled();
+    expect(estimate).not.toHaveBeenCalled();
+    fireEvent.click(index);
+    await sidebar.findByText(i18n.t("errors.file_not_found"));
+    expect(repair).toHaveBeenCalledWith({ id: material.id, sha256: material.sha256 });
+    expect(sidebar.getByText(original.title)).toBeVisible();
+    fireEvent.click(sidebar.getByTestId("outline-repair"));
+    await waitFor(() => expect(sidebar.getByTestId("outline-confirm")).toBeEnabled());
+    expect(estimate).toHaveBeenCalledWith(request);
+    expect(apply).not.toHaveBeenCalled();
+    expect(calls).not.toContain("material_reindex");
+    expect(calls).not.toContain("material_generate_outline");
+    expect(sidebar.getByText(original.title)).toBeVisible();
+    current = {
+      ...indexed, revision: "a2",
+      chapters: [{ id: "ai1", origin: "ai", title: "Generated chapter", startPage: 1, endPage: 5 }],
+    };
+    fireEvent.click(sidebar.getByTestId("outline-confirm"));
+    expect(await sidebar.findByText("Generated chapter")).toBeVisible();
+    expect(apply).toHaveBeenCalledOnce();
+    fireEvent.click(sidebar.getByRole("button", { name: i18n.t("reader.aiOutlineOriginal") }));
+    expect(sidebar.getByText(original.title)).toBeVisible();
+  });
+
+  it("keeps a retryable AI action on a failed source read and lets the reader switch between AI and hand-written chapters", async () => {
+    const row = {
+      ...source[0],
+      chapters: [
+        { ...source[0].chapters[0], origin: "ai", title: "Existing AI" },
+        { ...source[0].chapters[0], id: "manual", origin: "manual", title: "Hand-written" },
+      ],
+    };
+    vi.spyOn(api, "reviewSourceList").mockRejectedValueOnce({ code: "review_source_stale", message: "" })
+      .mockImplementation(async () => decodeSourceList([row]));
+    const { estimate, apply } = renderOutlineReader(() => row);
+    const sidebar = within(await screen.findByTestId("outline-sidebar"));
+    fireEvent.click(sidebar.getByTestId("ai-outline-button"));
+    await sidebar.findByText(i18n.t("errors.review_source_stale"));
+    expect(estimate).not.toHaveBeenCalled();
+    fireEvent.click(sidebar.getByRole("button", { name: i18n.t("common.retry") }));
+    await sidebar.findByText("Existing AI");
+    expect(sidebar.getByTestId("ai-outline-button")).toHaveTextContent(i18n.t("reader.aiOutlineRegenerate"));
+    expect(sidebar.getByText(i18n.t("reader.aiOutlineReplace"))).toBeVisible();
+    fireEvent.click(sidebar.getByRole("button", { name: i18n.t("common.cancel") }));
+    fireEvent.click(sidebar.getByRole("button", { name: i18n.t("reader.aiOutlineManual") }));
+    fireEvent.click(sidebar.getByText("Hand-written"));
+    expect(useTutorDrawerStore.getState().readerContext?.sectionTitle).toBe("Hand-written");
+    expect(apply).not.toHaveBeenCalled();
+  });
+
+  it("explains a missing page index on unsupported legacy text without starting a futile rebuild", async () => {
+    const calls: string[] = [];
+    mockIPC(cmd => {
+      calls.push(cmd);
+      if (cmd === "material_get") return { material: makeMaterial({ kind: "txt" }), sections: [], slideImages: [], textContent: "sample" };
+      if (cmd === "review_source_list") return [{ materialId: "m1", title: "Old", revision: "", pageCount: 0, pages: [], chapters: [] }];
+      return [];
+    });
+    renderWithProviders(<MaterialReaderPage />, { route: "/reader/m1", path: "/reader/:materialId" });
+    fireEvent.click(await screen.findByTestId("ai-outline-button"));
+    await screen.findByText(i18n.t("reader.aiOutlineUnsupported"));
+    expect(screen.queryByTestId("outline-repair")).toBeNull();
+    expect(screen.queryByTestId("outline-confirm")).toBeNull();
+    expect(calls).not.toContain("review_prepare_estimate");
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("reader.reindex") }));
+    await waitFor(() => expect(calls).toContain("material_reindex"));
   });
 
   it("reserves space for text and switches between docked and temporary panels as the reader resizes", async () => {

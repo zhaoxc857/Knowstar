@@ -7,7 +7,7 @@ import { cn } from "@/lib/utils";
 import { MIN_DOCK_HEIGHT, useNoteWorkspace } from "./quickNoteLayout";
 import { useQuickNoteWindow } from "./quickNoteWindow";
 import { useQuickNoteGestures } from "./useQuickNoteGestures";
-import { PaperColors, useNotePaper } from "./NotePaper";
+import { PaperColors, paperStyle, useNotePaper } from "./NotePaper";
 
 export function QuickNoteToggle({ dirty }: { dirty: boolean }) {
   const { t } = useTranslation();
@@ -155,11 +155,11 @@ export function QuickNoteHost({ materialId, children, onMinimize }: HostProps) {
           data-testid="quick-note-window"
           data-quick-note-window
           data-mode={mode}
-          data-paper={paper}
+          data-paper={paper.color}
           aria-label={title}
           hidden={!visible}
           inert={!visible}
-          style={rect}
+          style={{ ...rect, ...paperStyle(paper) }}
           onKeyDown={event => {
             // Do not send editor movements or find commands to the PDF/slide viewer.
             if (event.key.startsWith("Arrow") || ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "f")) {
@@ -212,7 +212,7 @@ export function QuickNoteHost({ materialId, children, onMinimize }: HostProps) {
                 </span>
               )}
             </div>
-            <PaperColors materialId={materialId} />
+            <PaperColors key={materialId} materialId={materialId} />
             <Button
               type="button" variant="ghost" size="icon" className="size-7 shrink-0"
               title={switchLabel} aria-label={switchLabel}
@@ -230,7 +230,7 @@ export function QuickNoteHost({ materialId, children, onMinimize }: HostProps) {
               <Minus />
             </Button>
           </header>
-          <div key={materialId} className="min-h-0 flex-1">{children}</div>
+          <div key={materialId} className="ks-paper-body min-h-0 flex-1">{children}</div>
           {!docked && (
             <div
               tabIndex={0}

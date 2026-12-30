@@ -1478,7 +1478,7 @@ where
         enable_vision,
         None,
         None,
-        false,
+        None,
         Arc::clone(&emit),
     )
     .await;
@@ -1500,6 +1500,30 @@ pub async fn reindex_material<F>(
 where
     F: Fn(ImportEvent) + Send + Sync + 'static,
 {
+    reparse_existing(state, material_id, enable_vision, None, on_event).await
+}
+
+/// Older imports may have searchable text but no physical pages for review.
+/// Do not replace their sections, vectors, file or existing source versions.
+pub async fn repair_review_source(
+    state: &Arc<AppState>,
+    id: String,
+    sha256: String,
+) -> AppResult<()> {
+    reparse_existing(state, id, Some(false), Some(sha256), |_| {}).await?;
+    Ok(())
+}
+
+async fn reparse_existing<F>(
+    state: &Arc<AppState>,
+    material_id: String,
+    enable_vision: Option<bool>,
+    repair_sha: Option<String>,
+    on_event: F,
+) -> AppResult<Material>
+where
+    F: Fn(ImportEvent) + Send + Sync + 'static,
+{
     let emit = Arc::new(on_event);
     let (existing, path) = {
         let conn = state.db_read()?;
@@ -1515,7 +1539,7 @@ where
         enable_vision,
         Some(existing.id),
         None,
-        true,
+        repair_sha,
         Arc::clone(&emit),
     )
     .await;
@@ -1553,7 +1577,7 @@ where
         enable_vision,
         Some(existing.id),
         Some((new_source_path, title_override)),
-        true,
+        None,
         Arc::clone(&emit),
     )
     .await;
@@ -1589,7 +1613,7 @@ async fn import_material_inner<F>(
     enable_vision: Option<bool>,
     force_existing_id: Option<String>,
     external_source_override: Option<(String, Option<String>)>,
-    bypass_cache: bool,
+    repair_sha: Option<String>,
     emit: Arc<F>,
 ) -> AppResult<Material>
 where
@@ -1609,7 +1633,7 @@ where
                 enable_vision,
                 force_existing_id,
                 external_source_override,
-                bypass_cache,
+                repair_sha,
                 emit,
             )
             .await
@@ -1627,7 +1651,7 @@ async fn import_material_leased<F>(
     _enable_vision: Option<bool>,
     force_existing_id: Option<String>,
     external_source_override: Option<(String, Option<String>)>,
-    bypass_cache: bool,
+    repair_sha: Option<String>,
     emit: Arc<F>,
 ) -> AppResult<Material>
 where
@@ -1686,6 +1710,16 @@ where
         let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, existing_id)?;
         base_revision = source_store::current(&conn, existing_id)?;
+        if let Some(expected) = &repair_sha {
+            check_source_sha(&mat.sha256, expected)?;
+            if mat.parse_status != ParseStatus::Ready
+                || !matches!(mat.kind, MaterialKind::Pdf | MaterialKind::Ppt | MaterialKind::Pptx)
+                || base_revision.is_some()
+            {
+                return Err(AppError::new("review_source_stale", "Expected an unindexed source"));
+            }
+            super::resolve_material_file_path(&conn, &state.data_dir, existing_id)?;
+        }
         Some(mat)
     } else {
         None
@@ -1742,6 +1776,9 @@ where
         Some(sha) => sha,
         None => source_sha256(&src_path).await?,
     };
+    if let Some(expected) = &repair_sha {
+        check_source_sha(&sha256, expected)?;
+    }
 
     let mut upgrading_existing: Option<Material> = force_existing;
 
@@ -1791,7 +1828,8 @@ where
     // A text-only run must not inherit cached OCR or vectors, or overwrite
     // another course's complete cache with an incomplete embedding blob.
     let lexical_only = state.sidecar.lexical_only();
-    let cached = if !lexical_only && !bypass_cache && upgrading_existing.is_none() {
+    // Both full reindex and review-only repair target an existing material.
+    let cached = if !lexical_only && upgrading_existing.is_none() {
         let conn = state.db_read()?;
         load_material_cache(&conn, &sha256).ok().flatten().filter(|c| c.kind == kind.as_str())
     } else {
@@ -1965,7 +2003,8 @@ where
         path: dest_file.to_string_lossy().into_owned(),
         kind: Some(kind.as_str().to_string()),
         ocr: Some(if lexical_only { "off" } else { "auto" }.to_string()),
-        render_slides: Some(is_slides_kind),
+        // A repair extracts physical pages, leaving the reader's slide previews alone.
+        render_slides: Some(is_slides_kind && repair_sha.is_none()),
         slides_out_dir: if is_slides_kind {
             Some(slides_out_dir.to_string_lossy().into_owned())
         } else {
@@ -2147,6 +2186,32 @@ where
         }
     }
     drop(ocr_staging_temp);
+
+    if repair_sha.is_some() {
+        // Only the new figures and the rs_* rows belong to this repair.
+        // Reuse the reader's section and chunk IDs when linking the pages.
+        let result = (|| {
+            let mut conn = state.db_write_in_generation(generation)?;
+            let tx = conn.transaction()?;
+            source_store::verify_base(&tx, &target_material_id, &target_course_id, &None)?;
+            let (mat, _) = get_material(&tx, &target_material_id)?;
+            check_source_sha(&mat.sha256, &sha256)?;
+            let manifest = source.as_ref().filter(|_| {
+                mat.parse_status == ParseStatus::Ready && mat.kind == kind
+                    && mat.page_count > 0 && mat.page_count == doctree.page_count
+            }).ok_or_else(|| AppError::new("review_index_mismatch", "Page mapping changed"))?;
+            source_store::publish_local(&tx, &target_material_id, &sha256, manifest)?;
+            tx.commit()?;
+            Ok(mat)
+        })();
+        if result.is_ok() {
+            remove_import_files(Some(&dest_file), Some(&slides_out_dir));
+            let _ = std::fs::remove_dir(&asset_dir);
+        } else {
+            remove_import_files(Some(&dest_file), Some(&asset_dir));
+        }
+        return result;
+    }
 
     let warnings = doctree.warnings.clone();
 
@@ -2702,6 +2767,63 @@ mod tests {
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn review_repair_links_existing_pptx_sections_without_replacing_reader_data() {
+        let dir = tempdir().unwrap();
+        let pptx = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../sidecar/tests/fixtures/sample.pptx");
+        let mock = Arc::new(MockSidecar::new(false));
+        let state = make_test_state(dir.path(), mock.clone());
+        let mat = import_material(&state, pptx.to_string_lossy().into_owned(), None, None, |_| {})
+            .await.unwrap();
+        let before = {
+            let db = state.db.lock().unwrap();
+            db.execute("DELETE FROM rs_source WHERE material_id=?1", [&mat.id]).unwrap();
+            db.execute("UPDATE section SET title='Saved' WHERE material_id=?1", [&mat.id]).unwrap();
+            db.execute("INSERT INTO material_annotation(id,material_id,page,kind,note_text,created_at,updated_at)
+                VALUES('note',?1,1,'note','keep',0,0)", [&mat.id]).unwrap();
+            material_get(&db, &mat.id).unwrap()
+        };
+        let embeddings = mock.embed_calls.load(Ordering::SeqCst);
+        let repair = || repair_review_source(&state, mat.id.clone(), mat.sha256.clone());
+        repair().await.unwrap();
+        assert_eq!(repair().await.unwrap_err().code, "review_source_stale");
+        assert_eq!(mock.embed_calls.load(Ordering::SeqCst), embeddings);
+        let db = state.db_read().unwrap();
+        assert_eq!(material_get(&db, &mat.id).unwrap(), before);
+        assert!(Path::new(&mat.file_path).is_file());
+        assert!(before.slide_images.iter().all(|s| Path::new(&s.image_path).is_file()));
+        assert!(db.query_row("SELECT EXISTS (SELECT 1 FROM rs_chapter c JOIN section s USING(material_id,id)
+            JOIN material_annotation a USING(material_id) WHERE c.title='Saved' AND a.note_text='keep')",
+            [], |r| r.get::<_, bool>(0)).unwrap());
+    }
+
+    #[tokio::test]
+    async fn review_repair_rejects_changed_file_incompatible_pages_and_partial_writes() {
+        let dir = tempdir().unwrap();
+        let pdf = dir.path().join("unit.pdf");
+        std::fs::write(&pdf, b"unit").unwrap();
+        let state = make_test_state(dir.path(), Arc::new(MockSidecar::new(false)));
+        let mat = import_material(&state, pdf.to_string_lossy().into_owned(), None, None, |_| {})
+            .await.unwrap();
+        let repair = || repair_review_source(&state, mat.id.clone(), mat.sha256.clone());
+        let file_count = || std::fs::read_dir(dir.path().join("materials")).unwrap().count();
+        let before = file_count();
+        state.db.lock().unwrap().execute_batch("DELETE FROM rs_source; UPDATE material SET page_count=8;").unwrap();
+        assert_eq!(repair().await.unwrap_err().code, "review_index_mismatch");
+        state.db.lock().unwrap().execute_batch("UPDATE material SET page_count=3;
+            CREATE TRIGGER fail_publish BEFORE INSERT ON rs_page WHEN NEW.page=2
+            BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+        assert!(repair().await.is_err());
+        assert!(source_store::current(&state.db_read().unwrap(), &mat.id).unwrap().is_none());
+        assert_eq!(file_count(), before);
+        state.db.lock().unwrap().execute_batch("DROP TRIGGER fail_publish").unwrap();
+        std::fs::write(&mat.file_path, b"changed").unwrap();
+        assert_eq!(repair().await.unwrap_err().code, "review_source_stale");
+        std::fs::write(&mat.file_path, b"unit").unwrap();
+        repair().await.unwrap();
+        assert!(dir.path().join(page_snapshot(&state, &mat.id, 3).2.unwrap()).is_file());
     }
 
     #[tokio::test]

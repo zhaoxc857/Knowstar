@@ -101,4 +101,20 @@ describe("Home desktop controls", () => {
     expect(screen.queryByText("Timer")).toBeNull();
     expect(localStorage.getItem("knowstar.panel.home.overview")).toBe("0");
   });
+
+  it("auto-arranges without resetting opacity and undoes only the layout change", () => {
+    const layout = {
+      placements: [{ id: "todayPulse", left: 0.2, top: 300, width: 0.3, height: 80 }],
+      opacity: { todayPulse: 25 },
+    };
+    localStorage.setItem(HOME_LAYOUT_KEY, JSON.stringify(layout));
+    renderDesktop();
+    expect(item("desktop").parentElement).toHaveClass("isolate");
+    fireEvent.click(item("edit"));
+    fireEvent.click(screen.getByRole("button", { name: "自动排列" }));
+    expect(readHomeLayout()).toEqual({ placements: [], opacity: layout.opacity });
+    fireEvent.click(screen.getByRole("button", { name: "撤销移动或缩放" }));
+    expect(readHomeLayout()).toEqual(layout);
+    expect(item("todayPulse")).toHaveStyle({ top: "300px" });
+  });
 });

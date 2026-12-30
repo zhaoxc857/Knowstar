@@ -7,6 +7,7 @@ import { buildCitationReaderUrl } from "@/components/CitationLink";
 import { SessionSidebar } from "./SessionSidebar";
 import { ConfirmModal } from "@/components/ConfirmModal";
 import { Button } from "@/components/ui/button";
+import { Select } from "@/components/ui/form";
 import { useSettings } from "@/app/useSettings";
 import { TutorCoach } from "@/features/tutor/TutorCoach";
 import { TutorChatPane, type TutorResendContext } from "@/features/tutor/TutorChatPane";
@@ -46,7 +47,7 @@ function isDraftableScope(
   return sc === "global" || sc === "course" || sc === "plan" || sc === "material";
 }
 
-const selectClass = "h-8 min-w-0 max-w-full cursor-pointer rounded-lg bg-transparent px-1.5 text-[13px] hover:bg-foreground/5 focus-visible:outline-2 focus-visible:outline-ring [field-sizing:content]";
+const selectClass = "h-8 min-w-0 max-w-full cursor-pointer rounded-lg bg-transparent px-2 text-[13px] hover:bg-foreground/5 focus:ring-2 focus:ring-ring focus:outline-none [field-sizing:content]";
 
 export function PlaygroundPage() {
   const { t } = useTranslation();
@@ -81,6 +82,7 @@ export function PlaygroundPage() {
   const [activeCoach, setActiveCoach] = useState<LearningAgentId | null>(null);
 
   const workspace = useRef<HTMLDivElement>(null);
+  const scopeTarget = useRef<HTMLSelectElement>(null);
   const [compact, setCompact] = useState(false);
   const [showHistory, setShowHistory] = useState(true);
   const [overlayOpen, setOverlayOpen] = useState(false);
@@ -187,17 +189,19 @@ export function PlaygroundPage() {
     ? activeSession.scopeType
     : draftScopeType;
 
+  const targetQuery = displayedScopeType === "course" ? coursesQuery :
+    displayedScopeType === "plan" ? plansQuery : materialsQuery;
   const targetOptions = useMemo(() => {
-    if (displayedScopeType === "course") {
-      return (coursesQuery.data ?? []).map((c) => ({ id: c.id, label: c.title }));
-    }
-    if (displayedScopeType === "plan") {
-      return (plansQuery.data ?? []).map((p) => ({ id: p.id, label: p.title }));
-    }
-    if (displayedScopeType === "material") {
-      return (materialsQuery.data ?? []).map((m) => ({ id: m.id, label: m.title }));
-    }
-    return [];
+    const items = displayedScopeType === "course"
+      ? coursesQuery.data?.filter(c => !c.isImplicit && c.id !== "__research_library__")
+      : displayedScopeType === "plan" ? plansQuery.data
+      : displayedScopeType === "material" ? materialsQuery.data : null;
+    if (!items) return [];
+    const counts = new Map<string, number>();
+    for (const { title } of items) counts.set(title, (counts.get(title) ?? 0) + 1);
+    return items.map(({ id, title }) => ({
+      id, label: title, option: counts.get(title) === 1 ? title : title + " · " + id,
+    }));
   }, [coursesQuery.data, displayedScopeType, materialsQuery.data, plansQuery.data]);
 
   const effectiveTargetId = useMemo(() => {
@@ -422,7 +426,8 @@ export function PlaygroundPage() {
           </Button>
           <AgentMode active={agent} onChange={changeMode} />
           <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1">
-            <select
+            <Select
+              variant="inline"
               aria-label={t("playground.scopeLabel")}
               data-testid="playground-scope-type"
               title={t("playground.scopeLabel")}
@@ -450,10 +455,12 @@ export function PlaygroundPage() {
                   {t(`playground.scopes.${sc}`)}
                 </option>
               ))}
-            </select>
+            </Select>
 
             {isDraftableScope(displayedScopeType) && displayedScopeType !== "global" && (
-              <select
+              <Select
+                ref={scopeTarget}
+                variant="inline"
                 aria-label={t("playground.scopeTargetPlaceholder")}
                 data-testid="playground-scope-target"
                 className={cn(selectClass, "max-w-52 truncate")}
@@ -468,18 +475,18 @@ export function PlaygroundPage() {
                     </option>
                   )}
                 {agent && !effectiveTargetId && !!targetOptions.length && (
-                  <option value="">{t("playground.scopeTargetPlaceholder")}</option>
+                  <option value="" disabled>{t("playground.scopeTargetPlaceholder")}</option>
                 )}
                 {targetOptions.length === 0 && !effectiveTargetId ? (
-                  <option value="">{t("playground.scopeTargetPlaceholder")}</option>
+                  <option value="" disabled>{targetQuery.isLoading ? t("common.loading") :
+                    targetQuery.isError ? t("common.loadFailed") :
+                      t(displayedScopeType === "course" ? "courses.empty" : displayedScopeType === "plan" ? "plans.empty" : "files.empty")}</option>
                 ) : (
                   targetOptions.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}{agent && targetOptions.some(other => other.id !== opt.id && other.label === opt.label) ? " · " + opt.id : ""}
-                    </option>
+                    <option key={opt.id} value={opt.id}>{opt.option}</option>
                   ))
                 )}
-              </select>
+              </Select>
             )}
 
             {!isDraftableScope(displayedScopeType) && activeScopeDetailLabel && (
@@ -493,7 +500,8 @@ export function PlaygroundPage() {
             )}
 
             {!agent && <><span className="ml-1 h-4 w-px bg-border" aria-hidden />
-            <select
+            <Select
+              variant="inline"
               aria-label={t("playground.role")}
               className={selectClass}
               title={t("playground.role")}
@@ -508,7 +516,7 @@ export function PlaygroundPage() {
                   {t(`settings.models.role.${r}`)}
                 </option>
               ))}
-            </select></>}
+            </Select></>}
           </div>
           <Button
             type="button"
@@ -541,6 +549,14 @@ export function PlaygroundPage() {
               label: coachContextLabel,
             }}
             disabled={!!sessionIdParam && !activeSession}
+            onChooseTarget={() => {
+              const picker = scopeTarget.current;
+              if (!picker) return;
+              picker.focus();
+              if (targetQuery.isError) void targetQuery.refetch();
+              // Some WebViews only permit showPicker during direct user activation.
+              try { picker.showPicker?.(); } catch { /* Leave the focused select keyboard-accessible. */ }
+            }}
             onCreated={(id) => {
               selection.onCreated(id);
               setSearchParams({ sessionId: id, agent: "1" }, { replace: true });

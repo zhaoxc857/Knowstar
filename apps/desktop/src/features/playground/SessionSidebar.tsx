@@ -3,6 +3,7 @@ import { Search, SquarePen, Trash2, X } from "lucide-react";
 import { COACH_LAUNCHERS } from "@/features/tutor/tutorCommands";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
+import { Select } from "@/components/ui/form";
 import { TutorSessionRename } from "@/features/tutor/TutorSessionRename";
 import type { LearningAgentId } from "@/lib/agentIpc";
 import type { TutorSession } from "@/lib/ipc";
@@ -75,18 +76,18 @@ export function SessionSidebar({
       </label>
       {(agents.size > 0 || mode || scope) && (
         <div className="flex gap-1 px-2 text-xs text-muted-foreground">
-          <select aria-label={t("workspaceAgent.mode")} className="min-w-0 flex-1 rounded-lg bg-muted/60 p-1.5"
+          <Select variant="inline" aria-label={t("workspaceAgent.mode")} className="min-w-0 flex-1 rounded-lg bg-muted/60 p-1.5"
             value={mode} onChange={event => setMode(event.target.value)}>
             <option value="">{t("workspaceAgent.anyMode")}</option>
             <option value="qa">{t("workspaceAgent.qa")}</option>
             <option value="agent">Agent</option>
-          </select>
-          <select aria-label={t("workspaceAgent.filterScope")} className="min-w-0 flex-1 rounded-lg bg-muted/60 p-1.5"
+          </Select>
+          <Select variant="inline" aria-label={t("workspaceAgent.filterScope")} className="min-w-0 flex-1 rounded-lg bg-muted/60 p-1.5"
             value={scope} onChange={event => setScope(event.target.value)}>
             <option value="">{t("workspaceAgent.anyScope")}</option>
             {[...new Set(sessions.map(s => s.scopeType))].map(kind =>
               <option key={kind} value={kind}>{t("playground.scopes." + kind)}</option>)}
-          </select>
+          </Select>
         </div>
       )}
       <h2 className="mt-4 px-2.5 text-xs font-medium text-muted-foreground">{t("playground.sessionsTitle")}</h2>

@@ -578,7 +578,15 @@ function ReviewEditor({
         }}
       >
         {!base && composeFields()}
-        {sources.error && <p className="text-xs text-destructive">{errorText(sources.error)}</p>}
+        {sources.error && (
+          <div role="alert" className="flex flex-wrap items-center gap-2 text-xs text-destructive">
+            {errorText(sources.error)}
+            <Button variant="outline" size="sm" type="button" disabled={sources.isFetching}
+              onClick={() => void sources.refetch()}>
+              {t("common.retry")}
+            </Button>
+          </div>
+        )}
         {base && currentSources && (
           <>
             {modelSelect}

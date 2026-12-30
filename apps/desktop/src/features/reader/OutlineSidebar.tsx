@@ -11,6 +11,9 @@ interface OutlineSidebarProps {
   activeSectionId?: string | null;
   onSelectSection: (section: SectionNode) => void;
   renderConfirmation?: (close: () => void) => ReactNode;
+  sourcePicker?: ReactNode;
+  hasAiOutline?: boolean;
+  busy?: boolean;
   generatingOutline?: boolean;
   outlineError?: string | null;
 }
@@ -43,6 +46,9 @@ export function OutlineSidebar({
   activeSectionId,
   onSelectSection,
   renderConfirmation,
+  sourcePicker,
+  hasAiOutline = false,
+  busy = false,
   generatingOutline = false,
   outlineError = null,
 }: OutlineSidebarProps) {
@@ -59,7 +65,7 @@ export function OutlineSidebar({
       data-testid="outline-sidebar"
       className="flex h-full flex-col overflow-hidden border-r border-foreground/8 bg-sidebar/90"
     >
-      <div className="flex h-11 shrink-0 items-center justify-between gap-2 px-3">
+      <div className="flex min-h-11 shrink-0 flex-wrap items-center justify-between gap-1 px-3">
         <span className="text-[13px] font-medium text-muted-foreground">
           {t("reader.outline")}
         </span>
@@ -67,20 +73,22 @@ export function OutlineSidebar({
           <button
             type="button"
             data-testid="ai-outline-button"
-            disabled={generatingOutline}
+            disabled={generatingOutline || (busy && !showConfirmation)}
             aria-expanded={showConfirmation}
             onClick={() => setConfirming(!confirming)}
             title={t("reader.aiOutlineTitle")}
-            className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/6 hover:text-foreground disabled:opacity-50"
+            className="inline-flex items-center gap-1 rounded-md px-2 py-1.5 text-xs font-medium text-primary-text transition-colors hover:bg-primary/10 disabled:opacity-60"
           >
             <Sparkles className={cn("size-3 text-primary", generatingOutline && "animate-pulse")} />
-            <span>{generatingOutline ? t("reader.aiOutlineGenerating") : t("reader.aiOutline")}</span>
+            <span aria-live="polite">{generatingOutline ? t("reader.aiOutlineGenerating") :
+              t(hasAiOutline ? "reader.aiOutlineRegenerate" : "reader.aiOutlineGenerate")}</span>
           </button>
         )}
       </div>
 
+      {sourcePicker}
       {showConfirmation && (
-        <div className="mx-2 mb-2 max-h-[75%] shrink-0 overflow-y-auto">
+        <div className="mx-2 mb-2 max-h-[60%] shrink-0 space-y-2 overflow-y-auto text-xs leading-5 [overflow-wrap:anywhere]">
           {renderConfirmation(() => setConfirming(false))}
         </div>
       )}

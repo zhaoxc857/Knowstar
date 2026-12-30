@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent, type RefObject } from "react";
 import { useTranslation } from "react-i18next";
 import type { BentoWidgetId } from "@/stores/uiStyleStore";
-import { adjustPlacement, type Frame, type Gesture, type HomeLayout } from "./homeWidgetLayout";
+import { adjustPlacement, alignGesture, type Frame, type Gesture, type HomeLayout, type Tile } from "./homeWidgetLayout";
 
 interface Drag {
   pointer: number;
   start: Frame;
+  neighbours: Tile[];
   x: number;
   y: number;
   frame?: number;
@@ -41,7 +42,7 @@ export function useWidgetGestures(
     };
   }, []);
 
-  function handlers(id: BentoWidgetId, start: Frame, gesture: Gesture, label: string) {
+  function handlers(id: BentoWidgetId, start: Frame, gesture: Gesture, label: string, tiles: Tile[]) {
     const name = t(gesture === "move" ? "home.bento.move" : "home.bento.resize", { name: label });
     function update(event: PointerEvent<HTMLButtonElement>, finish: boolean) {
       const origin = drag.current;
@@ -63,8 +64,11 @@ export function useWidgetGestures(
         }
       }
       const bounds = desktop.getBoundingClientRect();
-      const dx = Math.round(event.clientX - bounds.left - origin.x);
-      const dy = Math.round(event.clientY - bounds.top - origin.y);
+      const x = Math.round(event.clientX - bounds.left - origin.x);
+      const y = Math.round(event.clientY - bounds.top - origin.y);
+      const { dx, dy } = event.altKey
+        ? { dx: x, dy: y }
+        : alignGesture(width, origin.start, origin.neighbours, gesture, x, y);
       const next = dx || dy ? adjustPlacement(layout, width, id, origin.start, gesture, dx, dy) : null;
       if (finish) {
         if (next) commit(id, next);
@@ -80,6 +84,7 @@ export function useWidgetGestures(
         event.currentTarget.setPointerCapture(event.pointerId);
         drag.current = {
           start, pointer: event.pointerId,
+          neighbours: tiles.filter(tile => tile.id !== id),
           x: event.clientX - bounds.left, y: event.clientY - bounds.top,
         };
       },

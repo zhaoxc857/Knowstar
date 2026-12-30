@@ -366,6 +366,8 @@ export const api = {
       onEvent: channel,
     });
   },
+  materialRepairReviewSource: (params: { id: string; sha256: string }) =>
+    invoke<void>("material_repair_review_source", { id: params.id, sha256: params.sha256 }),
   materialGenerateOutline: (id: string) =>
     invoke<SectionNode[]>("material_generate_outline", { id }),
 

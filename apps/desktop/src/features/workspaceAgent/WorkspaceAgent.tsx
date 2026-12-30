@@ -1,6 +1,6 @@
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { PanelRight, ShieldCheck } from "lucide-react";
+import { ArrowRight, PanelRight, ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
 import { ConfirmModal } from "@/components/ConfirmModal";
@@ -31,6 +31,7 @@ interface AgentProps {
   taskId?: string | null;
   disabled?: boolean;
   onCreated: (id: string) => void;
+  onChooseTarget?: () => void;
 }
 
 export function WorkspaceAgent(props: AgentProps) {
@@ -40,7 +41,7 @@ export function WorkspaceAgent(props: AgentProps) {
 
 const roles: ModelRole[] = ["main", "reasoner", "vision", "fast"];
 
-function AgentPanel({ context, sessionId, taskId, drawer, disabled, onCreated, generation }: AgentProps & { generation: number }) {
+function AgentPanel({ context, sessionId, taskId, drawer, disabled, onCreated, onChooseTarget, generation }: AgentProps & { generation: number }) {
   const qc = useQueryClient();
   const { t } = useTranslation();
   const errorText = useErrorText();
@@ -58,6 +59,7 @@ function AgentPanel({ context, sessionId, taskId, drawer, disabled, onCreated, g
   const panel = useRef<HTMLDivElement>(null);
   const toggle = useRef<HTMLButtonElement>(null);
   const aside = useRef<HTMLElement>(null);
+  const courseSearch = useRef<HTMLInputElement>(null);
   const [compact, setCompact] = useState(!!drawer);
   const [pinned, setPinned] = useState(true);
   const [overlay, setOverlay] = useState(false);
@@ -105,6 +107,20 @@ function AgentPanel({ context, sessionId, taskId, drawer, disabled, onCreated, g
   const settings = useQuery({ queryKey: ["settings"], queryFn: api.settingsGet });
   const { scopeType, scopeId } = context;
   const global = scopeType === "global";
+  const chooseLabel = t(global ? "workspaceAgent.choose" : "playground.scopeTargetPlaceholder");
+  function chooseScope() {
+    if (!global && onChooseTarget) return onChooseTarget();
+    revealContext(true);
+    // The panel can already be pinned or scrolled down. Focus the actual picker
+    // after the compact overlay has mounted and moved focus into the panel.
+    requestAnimationFrame(() => {
+      const input = courseSearch.current;
+      if (!input) return;
+      input.scrollIntoView?.({ block: "center" });
+      input.focus({ preventScroll: true });
+      input.select();
+    });
+  }
   const supported = global || scopeType === "course" || scopeType === "material" || scopeType === "plan";
   const reader = !drawer && value.reader?.materialId === context.materialId && value.reader ? value.reader : context;
   const courseIds = global ? value.courseIds : scopeType === "course" && scopeId ? [scopeId] : [];
@@ -194,8 +210,8 @@ function AgentPanel({ context, sessionId, taskId, drawer, disabled, onCreated, g
   async function send(text: string, intent: AgentIntent | null, direct = false) {
     if (busy || disabled || !text.trim() || review || !current()) return;
     if (!selected) {
-      setError(t("workspaceAgent.choose"));
-      revealContext(true);
+      setError(chooseLabel);
+      chooseScope();
       return;
     }
     if (records.isError) return;
@@ -245,12 +261,12 @@ function AgentPanel({ context, sessionId, taskId, drawer, disabled, onCreated, g
   }
 
   return (
-    <div className="relative flex min-h-0 min-w-0 flex-1 overflow-hidden" ref={panel}>
+    <div className="group/workspace-agent relative flex min-h-0 min-w-0 flex-1 overflow-hidden" ref={panel}>
       <div className="@container/agent flex min-h-0 min-w-0 flex-1 flex-col" inert={overlay}>
         <div className="flex min-w-0 items-center gap-2 border-b border-border/50 px-3 py-2">
           <Badge className="text-primary-text"><ShieldCheck className="mr-1 size-3.5" />{role ? t("workspaceAgent.model") : t("workspaceAgent.offline")}</Badge>
           <span className="min-w-0 flex-1 truncate text-xs text-muted-foreground" title={scopeName.join(" · ")}>
-            {[...new Set(scopeName)].join(" · ") || t("workspaceAgent.choose")}
+            {[...new Set(scopeName)].join(" · ") || chooseLabel}
           </span>
           {jumpButton && <span className="flex shrink-0 [&>button]:static [&>button]:mb-0 [&>button]:size-7 [&>button]:translate-x-0">
             {jumpButton}
@@ -272,9 +288,12 @@ function AgentPanel({ context, sessionId, taskId, drawer, disabled, onCreated, g
                 <p className="text-sm leading-relaxed text-muted-foreground">{t("workspaceAgent.intro")}</p>
               </>}
               {!supported ? <p className="text-sm">{t("workspaceAgent.unsupported")}</p> :
-                !selected ? <Button size="sm" variant="subtle" onClick={() => revealContext(true)}>
-                  {t(global ? "workspaceAgent.choose" : "playground.scopeTargetPlaceholder")}
-                </Button> : records.isError ? <div role="alert" className="text-sm text-destructive">
+                !selected ? <div className="flex flex-wrap items-center gap-3">
+                  <Button size="sm" variant="subtle" onClick={chooseScope}>{chooseLabel}</Button>
+                  {global && !compact && <span className="hidden items-center gap-1.5 text-sm text-primary-text group-has-[aside_input[type=search]:focus]/workspace-agent:inline-flex">
+                    {t("workspaceAgent.pickInPanel")}<ArrowRight className="size-4" aria-hidden />
+                  </span>}
+                </div> : records.isError ? <div role="alert" className="text-sm text-destructive">
                   {errorText(records.error)}
                   <Button size="sm" variant="ghost" onClick={() => void records.refetch()}>{t("workspaceAgent.refresh")}</Button>
                 </div> : data ? (
@@ -330,6 +349,7 @@ function AgentPanel({ context, sessionId, taskId, drawer, disabled, onCreated, g
           }
         }}>
         <AgentContextPanel global={global} drawer={drawer} selector={{ ...selector, selection }} data={data}
+          courseSearch={courseSearch} overlay={overlay}
           canChooseMaterial={courseIds.length === 1 && (global || scopeType === "course")}
           onClose={() => revealContext(false)}
           onRefresh={() => {

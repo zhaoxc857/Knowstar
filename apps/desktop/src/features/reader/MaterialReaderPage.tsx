@@ -171,10 +171,10 @@ type ReaderLayout = "wide" | "split" | "overlay";
 
 // Chapters use physical page numbers. Hidden slides and unmapped pages have
 // no reader position, so navigate only to mapped pages within each chapter.
-function refinedSections(row: SourceSummary | undefined): SectionNode[] {
+function refinedSections(row: SourceSummary | undefined, source: "ai" | "manual"): SectionNode[] {
   if (!row) return [];
   return row.chapters.flatMap(({ id, title, startPage, endPage, origin }, ord) => {
-    if (origin !== "ai") return [];
+    if (origin !== source) return [];
     const pages = row.pages.slice(startPage - 1, endPage).filter((p) => p.readerPage !== null);
     const pageStart = pages[0]?.readerPage;
     const pageEnd = pages.at(-1)?.readerPage;
@@ -342,18 +342,28 @@ function ReaderBody({
     enabled: !restoring && !!materialId && original?.material.parseStatus === "ready",
     retry: false,
   });
-  const row = !restoring && !source.isError && original?.material.parseStatus === "ready"
+  // A failed refresh may still have a usable outline. Only a fresh source can be quoted.
+  const row = !restoring && original?.material.parseStatus === "ready"
     ? source.data?.[0] : undefined;
-  const detail = useMemo(() => {
-    const sections = refinedSections(row);
-    return original && sections.length ? { ...original, sections } : original;
-  }, [original, row]);
+  const outlines = useMemo(() => ({
+    ai: refinedSections(row, "ai"),
+    local: original?.sections ?? [],
+    manual: refinedSections(row, "manual"),
+  }), [original, row]);
+  const [choice, setChoice] = useState<{ revision: string; origin: keyof typeof outlines } | null>(null);
+  const origins = (["ai", "local", "manual"] as const).filter(origin => outlines[origin].length);
+  const selected = choice && choice.revision === row?.revision && outlines[choice.origin].length
+    ? choice.origin : origins[0] ?? "local";
+  const detail = useMemo(() => original && { ...original, sections: outlines[selected] },
+    [original, outlines, selected]);
+  const repair = useSourceWrite(api.materialRepairReviewSource);
   const applyOutline = useSourceWrite(async (request: ApplyReq) => {
     const { items } = await api.reviewPrepareApply(request);
     const result = items[0];
     if (items.length !== 1 || result.materialId !== materialId || result.kind !== "outline" || result.page !== null)
       throw { code: "review_output_invalid", message: "" };
     if (result.status !== "done") throw { code: result.code, message: "" };
+    return row?.revision;
   }, true);
   useLayoutEffect(() => {
     if (detail) {
@@ -830,6 +840,58 @@ function ReaderBody({
     ),
   );
 
+  const hasAiOutline = !!row?.chapters.some(chapter => chapter.origin === "ai");
+  // A successful apply publishes a new revision. A failed refresh must not
+  // turn a retry of that read into a second model request.
+  const awaitingOutline = applyOutline.isSuccess && row?.revision === applyOutline.data;
+  const labels = {
+    ai: t("reader.aiOutlineView"),
+    local: t("reader.aiOutlineOriginal"),
+    manual: t("reader.aiOutlineManual"),
+  };
+  const renderOutlineConfirmation = (close: () => void) => {
+    if (material.parseStatus !== "ready")
+      return <p role="status">{t(material.parseStatus === "failed" ? "reader.parseFailedBanner" : "reader.reindexing")}</p>;
+    if (repair.isPending || reindexing) return <p role="status">{t("reader.reindexing")}</p>;
+    if (source.isError || awaitingOutline) return (
+      <>
+        <p role="alert" className="text-destructive">
+          {awaitingOutline ? t("reader.aiOutlineRefresh") : errorText(source.error)}
+        </p>
+        <Button type="button" size="sm" variant="outline" disabled={source.isFetching || writing}
+          onClick={async () => {
+            const next = await source.refetch();
+            if (awaitingOutline && next.isSuccess && next.data[0]?.revision !== row?.revision) close();
+          }}>{t("common.retry")}</Button>
+      </>
+    );
+    if (!row) return <p role="status">{t("common.loading")}</p>;
+    if (!row.revision) {
+      if (material.kind !== "pdf" && material.kind !== "ppt" && material.kind !== "pptx")
+        return <p role="status">{t("reader.aiOutlineUnsupported")}</p>;
+      return (
+        <>
+          <p className="text-muted-foreground">{t("reader.aiOutlineNeedsIndex")}</p>
+          {repair.error && <p role="alert" className="text-destructive">{errorText(repair.error)}</p>}
+          <Button type="button" size="sm" variant="outline" data-testid="outline-repair"
+            disabled={source.isFetching || writing}
+            onClick={() => repair.run({ id: material.id, sha256: material.sha256 })}>
+            {t("reader.aiOutlineIndex")}
+          </Button>
+        </>
+      );
+    }
+    if (!row.pages.some(p => p.state !== "hidden" && p.readerPage !== null))
+      return <p role="status">{t("reader.aiOutlineNoPages")}</p>;
+    return (
+      <>
+        {hasAiOutline && <p className="text-muted-foreground">{t("reader.aiOutlineReplace")}</p>}
+        <OutlineConfirmation rows={[row]} refreshing={source.isFetching || writing}
+          onConfirm={applyOutline.run} onClose={close} />
+      </>
+    );
+  };
+
   return (
     <div className="flex h-full flex-col overflow-hidden" data-testid="material-reader-page" data-layout={layout}>
       <header className="relative flex shrink-0 items-center justify-between gap-1 border-b border-foreground/8 bg-background/90 px-2 py-1.5 @min-[480px]/reader:gap-2 @min-[480px]/reader:px-3 [&>div>button]:px-2">
@@ -1082,12 +1144,23 @@ function ReaderBody({
           )}>
             <OutlineSidebar
               key={generation}
-              renderConfirmation={row?.revision && row.pages.some((p) => p.state !== "hidden")
-                ? (close) => <OutlineConfirmation rows={[row]} refreshing={source.isFetching}
-                    onConfirm={applyOutline.run} onClose={close} />
-                : undefined}
-              generatingOutline={writing}
-              outlineError={applyOutline.error ? errorText(applyOutline.error) : null}
+              renderConfirmation={renderOutlineConfirmation}
+              sourcePicker={row && origins.length > 1 && (
+                <div className="mx-2 mb-2 flex shrink-0 gap-0.5 rounded-lg bg-foreground/5 p-0.5">
+                  {origins.map(origin => (
+                    <button key={origin} type="button" aria-pressed={selected === origin}
+                      className="flex-1 rounded-md py-1.5 text-xs text-muted-foreground hover:text-foreground aria-pressed:bg-background aria-pressed:text-primary-text aria-pressed:shadow-xs"
+                      onClick={() => setChoice({ revision: row.revision, origin })}>
+                      {labels[origin]}
+                    </button>
+                  ))}
+                </div>
+              )}
+              hasAiOutline={hasAiOutline}
+              busy={writing}
+              generatingOutline={applyOutline.isPending}
+              outlineError={applyOutline.error ? errorText(applyOutline.error) :
+                awaitingOutline ? t("reader.aiOutlineRefresh") : null}
               sections={sections}
               currentPage={currentPage}
               activeSectionId={activeSectionId}

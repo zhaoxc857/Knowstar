@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it } from "vitest";
 import { BENTO_WIDGET_IDS } from "@/stores/uiStyleStore";
 import {
-  adjustPlacement, arrangeHome, HOME_LAYOUT_KEY, readHomeLayout,
+  adjustPlacement, alignGesture, arrangeHome, HOME_LAYOUT_KEY, readHomeLayout,
   type HomeLayout, type TileId,
 } from "./homeWidgetLayout";
 
@@ -10,6 +10,14 @@ const all: TileId[] = ["hero", ...BENTO_WIDGET_IDS];
 const start = { left: 100, top: 120, width: 320, height: 200 };
 
 describe("home widget layout", () => {
+  it("balances the two columns on a new workspace with no usage or plans", () => {
+    const tiles = arrangeHome(1100, ["hero", "todayTasks", "pomodoro", "activePipeline"], {}, empty);
+    const tasks = tiles.find(x => x.id === "todayTasks")!;
+    const tools = tiles.find(x => x.id === "activePipeline")!;
+    expect(tools.left).toBe(tasks.left);
+    expect(tools.top).toBeGreaterThan(tasks.top);
+  });
+
   afterEach(() => localStorage.removeItem(HOME_LAYOUT_KEY));
 
   it("recovers damaged preferences and keeps only valid, bounded entries", () => {
@@ -50,11 +58,35 @@ describe("home widget layout", () => {
     expect(saved.placements).toHaveLength(1);
     expect(arrangeHome(1000, [], {}, saved)).toEqual([]);
     expect(arrangeHome(1000, ["todayTasks"], { todayTasks: 350 }, saved)[0])
+      .toMatchObject({ left: 728, top: 0, width: 272, height: 350 });
+    expect(arrangeHome(1000, ["todayTasks"], { todayTasks: 70 }, saved)[0])
       .toMatchObject({ left: 728, top: 0, width: 272, height: 80 });
 
     const large = adjustPlacement(empty, 1000, "pomodoro", start, "resize", 2000, 2000);
     expect(arrangeHome(1000, ["pomodoro"], {}, large)[0])
       .toMatchObject({ left: 100, top: 120, width: 900, height: 1200 });
+  });
+
+  it("keeps manually shortened cards readable and shifts neighbours when the timer expands", () => {
+    const saved: HomeLayout = { placements: [
+      { id: "todayPulse", left: 0, top: 0, width: 0.25, height: 80 },
+      { id: "pomodoro", left: 0.75, top: 0, width: 0.25, height: 134 },
+    ], opacity: {} };
+    const tiles = arrangeHome(1358, all, { todayPulse: 108, pomodoro: 275, hero: 228 }, saved);
+    const card = (id: TileId) => tiles.find(x => x.id === id)!;
+    expect(card("todayPulse").height).toBe(108);
+    expect(card("pomodoro").height).toBe(275);
+    expect(card("studyPlans").top).toBeGreaterThanOrEqual(275);
+    expect(card("hero")).toMatchObject({ left: 344, top: 0, width: 670 });
+    expect(saved.placements[1].height).toBe(134);
+  });
+
+  it("snaps to nearby edges without quantizing the whole canvas or locking height on width-only resizes", () => {
+    const other = { ...start, left: 500, top: 20 };
+    expect(alignGesture(1120, start, [other], "move", 61, -97)).toEqual({ dx: 64, dy: -100 });
+    expect(alignGesture(1120, start, [other], "move", 49, -85)).toEqual({ dx: 49, dy: -85 });
+    const resized = adjustPlacement(empty, 1120, "todayPulse", start, "resize", 68, 0);
+    expect(resized.placements[0].height).toBeUndefined();
   });
 
   it("keeps a custom width and horizontal position after a vertical nudge in a narrow workspace", () => {

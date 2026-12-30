@@ -109,6 +109,7 @@ export function QuickAppearancePopover() {
           role="dialog"
           aria-label={t("quickAppearance.title")}
           data-testid="quick-appearance-popover"
+          style={{ backgroundColor: "var(--background)" }}
           className="ks-glass-dense ks-scroll-stable absolute right-0 z-50 mt-2 max-h-[calc(100vh-4.5rem)] w-80 space-y-3.5 overflow-y-auto rounded-2xl border p-4 text-xs"
         >
           <div className="flex items-center justify-between gap-2">

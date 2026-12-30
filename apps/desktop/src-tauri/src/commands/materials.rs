@@ -212,6 +212,16 @@ pub async fn material_reindex(
 }
 
 #[tauri::command]
+pub async fn material_repair_review_source(
+    state: State<'_, Arc<AppState>>,
+    id: String,
+    sha256: String,
+) -> AppResult<()> {
+    let _lease = state.begin_workspace_lease()?;
+    materials::import::repair_review_source(state.inner(), id, sha256).await
+}
+
+#[tauri::command]
 pub async fn material_generate_outline(id: String) -> AppResult<Vec<SectionNode>> {
     let _ = id;
     Err(confirmation_required())

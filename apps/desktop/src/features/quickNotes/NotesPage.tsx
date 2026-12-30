@@ -18,7 +18,7 @@ import { cn } from "@/lib/utils";
 import { useNoteSession } from "./noteSession";
 import { useNoteNavigation } from "./useNoteNavigation";
 import { QuickNoteEditor } from "./QuickNoteEditor";
-import { PaperColors, useNotePaper } from "./NotePaper";
+import { PaperColors, paperStyle, useNotePaper } from "./NotePaper";
 
 const limit = 50;
 const action = "inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1.5 text-xs hover:bg-muted disabled:opacity-50 [&_svg]:size-3.5";
@@ -43,7 +43,7 @@ function NoteItem({ note, selected, onOpen }: {
   onOpen: () => void;
 }) {
   const { t, i18n } = useTranslation();
-  const color = useNotePaper(note.materialId);
+  const paper = useNotePaper(note.materialId);
   const current = selected === note.materialId;
   const source = [note.courseTitle, !note.title.includes(note.materialTitleSnapshot) && note.materialTitleSnapshot]
     .filter(Boolean).join(" · ");
@@ -52,7 +52,7 @@ function NoteItem({ note, selected, onOpen }: {
   const excerpt = excerptText(note.excerpt);
 
   if (selected) return (
-    <button type="button" data-paper={color} aria-current={current} onClick={onOpen}
+    <button type="button" data-paper={paper.color} style={paperStyle(paper)} aria-current={current} onClick={onOpen}
       className={cn("block w-full rounded-lg p-3 text-left text-xs text-muted-foreground hover:bg-foreground/5",
         current && "bg-foreground/7 hover:bg-foreground/7")}>
       <span className="flex items-center gap-2">
@@ -67,15 +67,17 @@ function NoteItem({ note, selected, onOpen }: {
   );
 
   return (
-    <button type="button" data-paper={color} onClick={onOpen}
-      className="ks-note-paper ks-paper-preview relative flex min-h-56 min-w-0 flex-col overflow-hidden pb-2 text-left">
+    <button type="button" data-paper={paper.color} style={paperStyle(paper)} onClick={onOpen}
+      className="ks-note-paper ks-paper-preview relative flex min-h-56 min-w-0 flex-col overflow-hidden text-left">
       <span className="ks-paper-band flex w-full items-center gap-2 px-4 py-2 text-xs text-muted-foreground">
         <span className="flex-1 truncate">{source || note.materialTitleSnapshot}</span>
         {date}
       </span>
-      <span className="mx-4 mt-3 line-clamp-2 shrink-0 text-[15px] font-semibold leading-snug [overflow-wrap:anywhere]">{note.title}</span>
-      <span className="mx-4 my-2 line-clamp-5 whitespace-pre-line text-sm leading-6 [overflow-wrap:anywhere]">{excerpt}</span>
-      {status && <span className="mt-auto px-4 pb-3">{status}</span>}
+      <span className="ks-paper-body flex flex-1 flex-col pb-2">
+        <span className="mx-4 mt-3 line-clamp-2 shrink-0 text-[15px] font-semibold leading-snug [overflow-wrap:anywhere]">{note.title}</span>
+        <span className="mx-4 my-2 line-clamp-5 whitespace-pre-line text-sm leading-6 [overflow-wrap:anywhere]">{excerpt}</span>
+        {status && <span className="mt-auto px-4 pb-3">{status}</span>}
+      </span>
       <span aria-hidden className="ks-paper-fold pointer-events-none absolute bottom-0 right-0 size-5" />
     </button>
   );
@@ -119,10 +121,10 @@ function Detail({ id, path, refId, onMoved }: { id: string; path?: string; refId
   if (!note && status === "idle" && !backups.length) {
     return <p className="p-4 text-sm text-muted-foreground">{t("quickNotes.empty")}</p>;
   }
-  return <section data-paper={paper} className="ks-note-paper flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
+  return <section data-paper={paper.color} style={paperStyle(paper)} className="ks-note-paper flex h-full min-h-0 min-w-0 flex-col overflow-hidden">
     {note && <div className="ks-paper-band flex flex-wrap items-center gap-1 px-2 py-1">
       <span className="min-w-0 flex-1 truncate px-1 text-xs text-muted-foreground" title={note.materialTitleSnapshot}>{note.materialTitleSnapshot}</span>
-      {!note.deletedAt && <PaperColors materialId={id} />}
+      {!note.deletedAt && <PaperColors key={id} materialId={id} />}
       {note.sourceStatus !== "missing" && <button className={action} disabled={busy}
         onClick={() => void openAfterSave("/reader/" + encodeURIComponent(id))}><BookOpen />{t("quickNotes.source")}</button>}
       {!note.deletedAt && <>
@@ -145,9 +147,11 @@ function Detail({ id, path, refId, onMoved }: { id: string; path?: string; refId
           title={t("common.delete")} onClick={() => setConfirm(true)}><Trash2 /></button>
       </>}
     </div>}
-    {message && <p role="status" className="break-all px-3 py-2 text-xs">{message}</p>}
-    <QuickNoteEditor session={session} defaultTitle={t("common.untitled")} onRefresh={() => onMoved(false)}
-      focusRef={focusRef} onFocused={() => setFocusRef(undefined)} />
+    <div className="ks-paper-body flex min-h-0 flex-1 flex-col">
+      {message && <p role="status" className="break-all px-3 py-2 text-xs">{message}</p>}
+      <QuickNoteEditor session={session} defaultTitle={t("common.untitled")} onRefresh={() => onMoved(false)}
+        focusRef={focusRef} onFocused={() => setFocusRef(undefined)} />
+    </div>
     <ConfirmModal isOpen={confirm} title={t("quickNotes.confirmDelete")} description={t("quickNotes.deleteInfo")}
       onCancel={() => setConfirm(false)} isPending={busy} onConfirm={() => void run("delete")} />
   </section>;

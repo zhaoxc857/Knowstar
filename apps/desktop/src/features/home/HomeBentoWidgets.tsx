@@ -270,7 +270,7 @@ export function HomeBentoWidgets({
         todayPulse: (
           <div
             data-testid="bento-widget-todayPulse"
-            className="flex min-h-20 min-w-0 flex-col justify-between gap-2"
+            className="flex min-w-0 flex-col gap-2"
           >
             <div className={widgetTitle}>
               <Activity className="size-4 shrink-0 text-muted-foreground" />
@@ -315,7 +315,7 @@ export function HomeBentoWidgets({
             ref={pomodoroRef}
             tabIndex={-1}
             data-testid="bento-widget-pomodoro"
-            className="@container/timer flex min-w-0 flex-col gap-5 py-1"
+            className="ks-home-timer @container/timer flex min-w-0 flex-col gap-5 py-1"
           >
             <div className="flex h-5 items-center justify-between gap-2">
               <div className={widgetTitle}>
@@ -382,7 +382,7 @@ export function HomeBentoWidgets({
                 {t("home.bento.pomodoroWindowError")}
               </p>
             )}
-            <div>
+            <div className={cn(pomodoro.status !== "completed" && !todayCompletedSessions && !todayFocusMinutes && !focusStreakDays && "hidden")}>
               <div
                 data-testid="pomodoro-sessions-today"
                 className="flex flex-wrap gap-x-2 text-xs leading-5 text-muted-foreground tabular-nums"

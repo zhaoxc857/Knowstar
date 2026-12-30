@@ -1,9 +1,9 @@
 import {
-  useEffect, useLayoutEffect, useRef, useState,
+  useCallback, useEffect, useLayoutEffect, useRef, useState,
   type CSSProperties, type ReactNode,
 } from "react";
 import { useTranslation } from "react-i18next";
-import { Check, ChevronDown, GripHorizontal, LayoutGrid, Minus, Pencil, RotateCcw, Scaling, SlidersHorizontal } from "lucide-react";
+import { Check, ChevronDown, GripHorizontal, LayoutGrid, Minus, Pencil, RotateCcw, Scaling, SlidersHorizontal, Undo2 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { usePanelOpen } from "@/lib/usePanelOpen";
 import {
@@ -121,29 +121,36 @@ function isOverviewWidget(id: BentoWidgetId) {
   return id !== "todayTasks" && id !== "studyPlans";
 }
 
-function useDesktopSize(visible: string) {
+function useDesktopSize(visible: string, content: DesktopProps["content"]) {
   const ref = useRef<HTMLDivElement>(null);
-  const [width, setWidth] = useState(1120);
-  const [heights, setHeights] = useState<Partial<Record<TileId, number>>>({});
+  const [size, setSize] = useState<{ width: number; heights: Partial<Record<TileId, number>> }>(
+    { width: 1120, heights: {} },
+  );
+  const measure = useCallback(() => {
+    const root = ref.current;
+    if (!root?.clientWidth) return;
+    const width = root.clientWidth;
+    const heights: Partial<Record<TileId, number>> = {};
+    root.querySelectorAll<HTMLElement>("[data-measure]").forEach(node => {
+      const height = Math.ceil(node.getBoundingClientRect().height);
+      if (height) heights[node.dataset.measure as TileId] = height;
+    });
+    setSize(prev => prev.width === width &&
+      (Object.keys(heights) as TileId[]).every(id => heights[id] === prev.heights[id])
+      ? prev : { width, heights });
+  }, []);
+
+  // Task and plan data arrive after the first render. Fit the cards before
+  // paint, then observe font, sidebar and nested content changes as well.
+  useLayoutEffect(measure, [measure, visible, content, size.width]);
   useLayoutEffect(() => {
     const root = ref.current!;
-    const observer = new ResizeObserver(entries => {
-      const next: Partial<Record<TileId, number>> = {};
-      for (const entry of entries) {
-        const node = entry.target as HTMLElement;
-        if (node === root) {
-          if (node.clientWidth) setWidth(node.clientWidth);
-        } else if (node.offsetHeight) {
-          next[node.dataset.measure as TileId] = node.offsetHeight;
-        }
-      }
-      if (Object.keys(next).length) setHeights(prev => ({ ...prev, ...next }));
-    });
+    const observer = new ResizeObserver(measure);
     observer.observe(root);
     root.querySelectorAll("[data-measure]").forEach(node => observer.observe(node, { box: "border-box" }));
     return () => observer.disconnect();
-  }, [visible]);
-  return { ref, width, heights };
+  }, [visible, measure]);
+  return { ref, ...size };
 }
 
 export function HomeWidgetDesktop({
@@ -157,6 +164,7 @@ export function HomeWidgetDesktop({
   const classic = usePanelOpen("home.classicOverview");
   const [overview, setOverview] = widgetStyle === "classic" ? classic : bento;
   const [layout, setLayout] = useState(readHomeLayout);
+  const [undo, setUndo] = useState<HomeLayout["placements"][]>([]);
   const [compact, setCompact] = usePanelOpen("home.hideEmpty", true);
   const [layoutEditing, setEditing] = useState(false);
   const editing = layoutEditing && !simple;
@@ -173,7 +181,7 @@ export function HomeWidgetDesktop({
       (id === "pomodoro" && (pomodoro.status !== "idle" || showCompletion)))
     : available.filter(id => !collapsed.includes(id) && (expanded || !isOverviewWidget(id)));
   if (content.hero) visible.unshift("hero");
-  const { ref, width, heights } = useDesktopSize(visible.join(","));
+  const { ref, width, heights } = useDesktopSize(visible.join(","), content);
   const { preview, handlers } = useWidgetGestures(ref, width, layout, (id, next) => {
     save(next);
     if (!overview && isOverviewWidget(id)) setOverview(true);
@@ -185,6 +193,13 @@ export function HomeWidgetDesktop({
   const order = editing || simple ? visible : tiles.sort((a, b) => a.top - b.top || a.left - b.left).map(tile => tile.id);
 
   function save(next: HomeLayout) {
+    if (editing && layout.placements !== next.placements) {
+      setUndo(history => [...history.slice(-19), layout.placements]);
+    }
+    persist(next);
+  }
+
+  function persist(next: HomeLayout) {
     setLayout(next);
     try {
       localStorage.setItem(HOME_LAYOUT_KEY, JSON.stringify(next));
@@ -214,10 +229,23 @@ export function HomeWidgetDesktop({
   }, [editing, menu]);
 
   return (
-    <div className={cn("@container/widgets min-w-0 space-y-4", simple && "mx-auto max-w-3xl")}>
+    <div className={cn("@container/widgets isolate min-w-0 space-y-4", simple && "mx-auto max-w-3xl")}>
       <div className={cn("z-30 flex flex-wrap items-center gap-1", editing ? "ks-glass-dense sticky top-1 rounded-2xl border p-1" : "relative")}>
         {editing ? (
-          <span className="px-2 text-xs text-muted-foreground">{t("home.bento.editHint")}</span>
+          <div className="flex flex-wrap items-center gap-1">
+            <button type="button" className={cn(tool, "disabled:opacity-45")} disabled={!undo.length}
+              onClick={() => {
+                persist({ ...layout, placements: undo[undo.length - 1] });
+                setUndo(history => history.slice(0, -1));
+              }}>
+              <Undo2 className="size-3.5" />{t("home.bento.undo")}
+            </button>
+            <button type="button" className={cn(tool, "disabled:opacity-45")} disabled={!layout.placements.length}
+              onClick={() => save({ ...layout, placements: [] })}>
+              <LayoutGrid className="size-3.5" />{t("home.bento.arrange")}
+            </button>
+            <span className="hidden px-2 text-xs text-muted-foreground @min-[860px]/widgets:inline">{t("home.bento.editHint")}</span>
+          </div>
         ) : !simple && hasOverview && (
           <>
             <button type="button" data-testid="home-overview-toggle" className={tool}
@@ -259,6 +287,7 @@ export function HomeWidgetDesktop({
               className={cn(tool, editing && "rounded-full bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground")}
               onClick={() => {
                 setMenu(false);
+                setUndo([]);
                 setEditing(!editing);
               }}>
               {editing ? <Check className="size-3.5" /> : <Pencil className="size-3.5" />}
@@ -276,30 +305,34 @@ export function HomeWidgetDesktop({
           const tile = tiles.find(item => item.id === id)!;
           const { left, top, width, height } = tile;
           if (id === "hero") return (
-            <div key={id} data-measure={id} inert={editing} className={simple ? "relative z-20 min-w-0" : "absolute z-20"}
+            <div key={id} data-measure={id} inert={editing} className={simple ? "relative z-20 min-w-0" : "ks-home-tile absolute z-20"}
               style={simple ? undefined : { left, top, width }}>
               {content.hero}
             </div>
           );
+          const preferred = active.placements.find(item => item.id === id)?.height;
+          const dense = !simple && preferred != null && preferred < (id === "pomodoro" ? 190 : 105);
           return (
             <div key={id} data-testid={`home-widget-${id}`}
-              className={cn("min-w-0 rounded-[20px]", !simple && "absolute", editing && "outline outline-primary/35",
-                preview?.placements[0]?.id === id && "z-10 ring-2 ring-primary")}
+              className={cn("ks-home-tile min-w-0 rounded-[20px]", !simple && "absolute", editing && "outline outline-primary/35",
+                preview?.placements[0]?.id === id && "ks-home-moving z-20 ring-2 ring-primary")}
               style={{
                 ...(!simple && { left, top, width, height }),
                 "--widget-background": (layout.opacity[id] ?? DEFAULT_OPACITY) / 100,
                 "--widget-opacity": (layout.widgetOpacity?.[id] ?? 100) / 100,
               } as CSSProperties}>
-              <div className="ks-home-widget h-full rounded-[inherit]" inert={editing}>
-                <div className="h-full overflow-x-hidden overflow-y-auto rounded-[inherit]">
-                  <div data-measure={id} className="px-4 py-3.5">{content[id]}</div>
+              <div className={cn("ks-home-widget flex h-full rounded-[inherit]", dense && "ks-home-compact")} inert={editing}>
+                <div data-measure={id} className={cn("w-full min-w-0 self-center px-4 py-3.5",
+                  (id === "todayTasks" || id === "studyPlans") && "self-start",
+                  dense && "px-3 py-2.5")}>
+                  {content[id]}
                 </div>
               </div>
               {editing && (
                 <>
                   <button type="button" data-testid={`home-widget-move-${id}`}
                     className="absolute inset-0 flex touch-none cursor-grab items-start justify-center rounded-[inherit] focus-visible:outline-2 focus-visible:outline-ring active:cursor-grabbing"
-                    {...handlers(id, tile, "move", label(id))}>
+                    {...handlers(id, tile, "move", label(id), tiles)}>
                     <GripHorizontal className="-mt-2.5 h-5 w-11 rounded-full border border-primary/25 bg-background text-primary-text shadow-sm" />
                   </button>
                   <button type="button" aria-label={t("home.bento.hide", { name: label(id) })}
@@ -310,7 +343,7 @@ export function HomeWidgetDesktop({
                   </button>
                   <button type="button" data-testid={`home-widget-resize-${id}`}
                     className={cn(handle, "-right-1 -bottom-1 size-8 cursor-nwse-resize")}
-                    {...handlers(id, tile, "resize", label(id))}>
+                    {...handlers(id, tile, "resize", label(id), tiles)}>
                     <Scaling className="size-4" />
                   </button>
                 </>

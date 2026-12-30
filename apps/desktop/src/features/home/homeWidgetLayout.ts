@@ -62,7 +62,8 @@ function clamp(value: number, min: number, max: number) {
 }
 
 function minWidth(id: BentoWidgetId) {
-  return id === "studyPlans" || id === "todayTasks" ? 272 : 204;
+  if (id === "studyPlans" || id === "todayTasks") return 272;
+  return id === "pomodoro" ? 228 : 204;
 }
 
 export function adjustPlacement(
@@ -80,13 +81,41 @@ export function adjustPlacement(
       : (resize ? start.left : clamp(start.left + dx, 0, area - width)) / (area + GAP),
     top: resize ? start.top : clamp(start.top + dy, 0, MAX_TOP),
     width: (!resize || !dx) && previous ? previous.width : (width + GAP) / (area + GAP),
-    height: resize ? clamp(start.height + dy, 80, MAX_HEIGHT) : previous?.height,
+    height: resize && dy !== 0 ? clamp(start.height + dy, 80, MAX_HEIGHT) : previous?.height,
   };
   return { ...layout, placements: [item, ...layout.placements.filter(p => p.id !== id)] };
 }
 
 const right = (r: Frame) => r.left + r.width + GAP;
 const below = (r: Frame) => r.top + r.height + GAP;
+
+// Only snap to nearby edges. Keep the targets from the start of the drag so
+// neighbours moving out of the way cannot pull the pointer back and forth.
+export function alignGesture(
+  area: number, start: Frame, neighbours: Frame[], gesture: Gesture, dx: number, dy: number,
+) {
+  const move = gesture === "move";
+  function snap(delta: number, offsets: number[]) {
+    if (!delta) return 0;
+    const nearest = offsets.reduce((a, b) => Math.abs(a - delta) <= Math.abs(b - delta) ? a : b);
+    return Math.abs(nearest - delta) <= 7 ? nearest : delta;
+  }
+  const x = [area - start.left - start.width];
+  const y: number[] = [];
+  if (move) {
+    x.push(-start.left, Math.round((area - start.width) / 2) - start.left);
+    y.push(-start.top);
+  }
+  for (const other of neighbours) {
+    x.push(right(other) - right(start), other.left - right(start));
+    y.push(below(other) - below(start), other.top - below(start));
+    if (move) {
+      x.push(other.left - start.left, right(other) - start.left);
+      y.push(other.top - start.top, below(other) - start.top);
+    }
+  }
+  return { dx: snap(dx, x), dy: y.length ? snap(dy, y) : dy };
+}
 
 // Prefer a nearby free edge over covering another card or the search box.
 // Only the user's own placements are persisted, never temporary displacement.
@@ -129,7 +158,9 @@ export function arrangeHome(
     if (!automatic.delete(p.id)) continue;
     const width = clamp(Math.round(p.width * (area + GAP)) - GAP, minWidth(p.id), area);
     const left = Math.min(area - width, Math.round(p.left * (area + GAP)));
-    const height = p.height ?? naturalHeight(p.id);
+    // Stored heights are user-preferred minima, never clipping boundaries.
+    // Only live measurements override them, not the first-render estimates.
+    const height = Math.max(p.height ?? naturalHeight(p.id), heights[p.id] ?? 0);
     tiles.push(fit({ id: p.id, left, top: p.top, width, height }, tiles, area));
   }
 
@@ -148,20 +179,35 @@ export function arrangeHome(
   const split = Math.floor((area - GAP) / 2);
   let top: number;
   // Without the progress stack, keep the composer centred and give tasks the first row.
-  if (area >= 600 && !automatic.has("todayPulse") && !automatic.has("modelQuota") && automatic.has("hero")) {
+  if (area >= 600 && !visible.includes("todayPulse") && !visible.includes("modelQuota") && automatic.has("hero")) {
     top = stack(["hero"], 0, 0, area);
-    const left = stack(["todayTasks", "studyPlans", "libraryTelemetry"], 0, top, split);
-    const right = stack(["pomodoro"], split + GAP, top, area - split - GAP);
-    stack(["activePipeline"], left < right ? 0 : split + GAP, Math.min(left, right), left < right ? split : area - split - GAP);
+    let left = stack(["todayTasks"], 0, top, split);
+    let right = stack(["pomodoro"], split + GAP, top, area - split - GAP);
+    for (const id of ["studyPlans", "libraryTelemetry", "activePipeline"] as const) {
+      if (left <= right) left = stack([id], 0, left, split);
+      else right = stack([id], split + GAP, right, area - split - GAP);
+    }
     return tiles;
   }
   if (area >= 980) {
     const side = Math.round(area * 0.24);
     const flank = side + GAP;
     const centered = visible.some(id => id === "todayPulse" || id === "modelQuota" || id === "pomodoro");
-    const inset = centered ? flank : 0;
+    // Let the search area give up a little width before moving an entire row
+    // when a side widget grows, or fractions round differently after a resize.
+    let left = centered ? flank : 0;
+    let end = area - left;
+    for (const tile of tiles) {
+      if (tile.top >= naturalHeight("hero") + GAP) continue;
+      if (tile.left < area / 2) left = Math.max(left, right(tile));
+      else end = Math.min(end, tile.left - GAP);
+    }
+    if (end - left < 440) {
+      left = centered ? flank : 0;
+      end = area - left;
+    }
     top = Math.max(
-      stack(["hero"], inset, 0, area - 2 * inset),
+      stack(["hero"], left, 0, end - left),
       stack(["todayPulse", "modelQuota"], 0, 0, side),
       stack(["pomodoro"], area - side, 0, side),
     );

@@ -92,6 +92,24 @@ describe("My Notes", () => {
     expect(save).not.toHaveBeenCalled();
   });
 
+  it("shares the detail background opacity with the board without saving or remounting the editor", async () => {
+    const save = vi.spyOn(quickNotesApi, "save");
+    openNotes(true);
+    const editor = await screen.findByTestId("quick-note-editor");
+    fireEvent.click(screen.getByTestId("quick-note-paper-custom"));
+    fireEvent.change(screen.getByTestId("quick-note-paper-opacity"), { target: { value: "36" } });
+    fireEvent.click(screen.getByTestId("quick-note-paper-done"));
+    expect(screen.getByTestId("quick-note-editor")).toBe(editor);
+    fireEvent.click(screen.getByRole("button", { name: "返回便签列表" }));
+    const card = await screen.findByRole("button", { name: /复习提纲/ });
+    expect(card.style.getPropertyValue("--paper-opacity")).toBe("36%");
+    expect(card.style.opacity).toBe("");
+    fireEvent.click(card);
+    fireEvent.click(await screen.findByTestId("quick-note-paper-custom"));
+    fireEvent.change(screen.getByTestId("quick-note-paper-opacity"), { target: { value: "100" } });
+    expect(save).not.toHaveBeenCalled();
+  });
+
   it("shows readable source labels even when the excerpt ends inside a reference", async () => {
     vi.mocked(quickNotesApi.list).mockResolvedValue([{
       ...summary(note), excerpt: "**复习**\n\n![第 4 页](ks-note-ref:3fea-2)\n\n> [AI 助教回答](ks-no",

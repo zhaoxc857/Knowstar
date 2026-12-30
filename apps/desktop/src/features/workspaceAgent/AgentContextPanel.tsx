@@ -1,9 +1,10 @@
+import { useState, type RefObject } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { BookOpen, PanelRightClose, RefreshCw, ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { DocExcerpt } from "@/components/DocExcerpt";
 import { Button } from "@/components/ui/button";
-import { Select } from "@/components/ui/form";
+import { Input, Select } from "@/components/ui/form";
 import { api } from "@/lib/ipc";
 import { useErrorText } from "@/lib/errors";
 import type { AgentContext, AgentSelector } from "@/lib/workspaceAgentIpc";
@@ -14,13 +15,15 @@ interface ContextProps {
   data?: AgentContext;
   global: boolean;
   drawer?: boolean;
+  overlay: boolean;
+  courseSearch: RefObject<HTMLInputElement | null>;
   canChooseMaterial: boolean;
   onClose: () => void;
   onRefresh: () => void;
   onSelect: (courseIds: string[], materialId: string) => void;
 }
 
-export function AgentContextPanel({ selector, data, global, drawer, canChooseMaterial, onClose, onRefresh, onSelect }: ContextProps) {
+export function AgentContextPanel({ selector, data, global, drawer, overlay, courseSearch, canChooseMaterial, onClose, onRefresh, onSelect }: ContextProps) {
   const { t } = useTranslation();
   const errorText = useErrorText();
   const courses = useQuery({
@@ -28,6 +31,9 @@ export function AgentContextPanel({ selector, data, global, drawer, canChooseMat
     enabled: global, retry: false,
   });
   const visible = (courses.data ?? []).filter(c => c.id !== "__research_library__" && !c.isImplicit);
+  const [filter, setFilter] = useState("");
+  const term = filter.trim().toLowerCase();
+  const matches = visible.filter(c => !term || [c.title, c.description, c.id].some(text => text?.toLowerCase().includes(term)));
   const { courseIds, materialId, selection, page } = selector;
   return <div className="space-y-4 p-4 text-xs [overflow-wrap:anywhere]">
     <div className="flex items-center gap-1">
@@ -35,20 +41,35 @@ export function AgentContextPanel({ selector, data, global, drawer, canChooseMat
       <Button size="icon" variant="ghost" className="size-7" aria-label={t("workspaceAgent.refresh")} onClick={onRefresh}><RefreshCw /></Button>
       <Button size="icon" variant="ghost" className="size-7" aria-label={t("common.close")} onClick={onClose}><PanelRightClose /></Button>
     </div>
-    {global && <fieldset className="space-y-2">
-      <legend className="font-medium">{t("workspaceAgent.choose")}</legend>
-      <div className="max-h-52 space-y-1.5 overflow-auto py-1">
-        {visible.map(c => <label key={c.id} className="flex items-start gap-2 rounded-md p-1 hover:bg-muted">
-          <input className="mt-0.5" type="checkbox" checked={courseIds.includes(c.id)}
+    {global && <div role="group" aria-label={t("workspaceAgent.choose")}
+      className="-mx-2 space-y-2 rounded-xl p-2 focus-within:bg-primary/5 focus-within:ring-2 focus-within:ring-primary/50">
+      <p className="font-medium">{t("workspaceAgent.choose")}</p>
+      <Input ref={courseSearch} type="search" value={filter} className="h-8 px-2 text-xs"
+        placeholder={t("courses.filters.searchPlaceholder")} aria-label={t("courses.filters.searchPlaceholder")}
+        onChange={event => setFilter(event.target.value)}
+        onKeyDown={event => {
+          if (event.key !== "Escape" || !filter || event.nativeEvent.isComposing) return;
+          event.preventDefault();
+          event.stopPropagation();
+          setFilter("");
+        }} />
+      <div className="max-h-52 space-y-1 overflow-auto">
+        {matches.map(c => <label key={c.id} className="flex min-h-8 cursor-pointer items-start gap-2 rounded-lg p-2 hover:bg-muted has-checked:bg-primary/10 has-checked:text-primary-text">
+          <input className="mt-0.5 accent-primary" type="checkbox" checked={courseIds.includes(c.id)}
             disabled={!courseIds.includes(c.id) && courseIds.length >= 12} onChange={e =>
             onSelect(e.target.checked ? [...courseIds, c.id] : courseIds.filter(id => id !== c.id), "")} />
           <span><DocExcerpt text={c.title} />{visible.some(x => x.title === c.title && x.id !== c.id) &&
             <small className="block text-muted-foreground">{c.id}</small>}</span>
         </label>)}
-        {courses.isError && <p role="alert">{errorText(courses.error)}</p>}
-        {!visible.length && courses.isSuccess && <p>{t("workspaceAgent.noCourses")}</p>}
+        {courses.isLoading && <p role="status">{t("common.loading")}</p>}
+        {courses.isError && <p role="alert">{errorText(courses.error)} <Button size="sm" variant="ghost" onClick={onRefresh}>{t("common.retry")}</Button></p>}
+        {!matches.length && courses.isSuccess && <p role="status">{t(visible.length ? "courses.filters.noMatches" : "workspaceAgent.noCourses")}</p>}
       </div>
-    </fieldset>}
+      {!!visible.length && <div className="flex items-center justify-between gap-1">
+        <span role="status" className="text-muted-foreground">{t("workspaceAgent.courseCount", { count: courseIds.length })}</span>
+        {overlay && courseIds.length > 0 && <Button size="sm" onClick={onClose}>{t("common.confirm")}</Button>}
+      </div>}
+    </div>}
     {data && canChooseMaterial && <label className="block">
       {t("playground.scopes.material")}
       <Select className="mt-1 h-8 text-xs" value={materialId ?? ""} onChange={event => onSelect(courseIds, event.target.value)}>

@@ -322,6 +322,7 @@ pub fn run() {
             commands::usage_summary,
             commands::provider_balance,
             commands::material_reindex,
+            commands::material_repair_review_source,
             commands::material_generate_outline,
             commands::skill_list,
             commands::skill_get,

@@ -3,9 +3,11 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { api, type Course, type TutorSession } from "@/lib/ipc";
 import { workspaceAgent, type AgentContext, type AgentRun } from "@/lib/workspaceAgentIpc";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
+import i18n from "@/i18n";
 import { renderWithProviders } from "@/test/testUtils";
 import { TutorDrawer } from "../tutor/TutorDrawer";
 import { PlaygroundPage } from "../playground/PlaygroundPage";
+import { WorkspaceAgent } from "./WorkspaceAgent";
 
 vi.mock("@/lib/workspaceAgentIpc", () => ({
   workspaceAgent: {
@@ -87,6 +89,59 @@ describe("workspace Agent UI", () => {
       sessionId: "s", courseIds: ["same-title"], modelRole: null, intent: null, userText: "计划三天，每天60分钟",
     })));
     expect(api.tutorSessionCreate).toHaveBeenCalledTimes(1);
+  });
+
+  it("focuses the pinned course chooser, reopens it when closed and applies the checked course", async () => {
+    renderWithProviders(<PlaygroundPage />, { route: "/playground?agent=1" });
+    const choose = screen.getByRole("button", { name: i18n.t("workspaceAgent.choose") });
+    const search = () => screen.getByRole("searchbox", { name: i18n.t("courses.filters.searchPlaceholder") });
+    fireEvent.click(choose);
+    await waitFor(() => expect(search()).toHaveFocus());
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("workspaceAgent.context") }));
+    expect(screen.queryByRole("complementary", { name: i18n.t("workspaceAgent.context") })).toBeNull();
+    fireEvent.click(choose);
+    await waitFor(() => expect(search()).toHaveFocus());
+    fireEvent.change(search(), { target: { value: "same-title" } });
+    const matching = await screen.findByRole("checkbox", { name: /Calculus/ });
+    fireEvent.click(matching);
+    expect(matching).toBeChecked();
+    await waitFor(() => expect(workspaceAgent.context).toHaveBeenCalledWith(expect.objectContaining({ courseIds: ["same-title"] })));
+    expect(choose).not.toBeInTheDocument();
+    expect(workspaceAgent.start).not.toHaveBeenCalled();
+  });
+
+  it("keeps the compact course chooser open while filtering and returns to the selected workspace", async () => {
+    renderWithProviders(<WorkspaceAgent drawer context={{ scopeType: "global" }} sessionId={null} onCreated={vi.fn()} />);
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("workspaceAgent.choose") }));
+    const overlay = screen.getByRole("dialog");
+    const input = within(overlay).getByRole("searchbox");
+    await waitFor(() => expect(input).toHaveFocus());
+    fireEvent.change(input, { target: { value: "missing" } });
+    expect(await within(overlay).findByText(i18n.t("courses.filters.noMatches"))).toBeVisible();
+    fireEvent.keyDown(input, { key: "Escape" });
+    expect(input).toHaveValue("");
+    fireEvent.click(within(overlay).getAllByRole("checkbox")[0]);
+    fireEvent.click(within(overlay).getByRole("button", { name: i18n.t("common.confirm") }));
+    expect(overlay).not.toBeInTheDocument();
+    expect(await screen.findByText("Calculus")).toBeVisible();
+    expect(workspaceAgent.context).toHaveBeenCalledWith(expect.objectContaining({ courseIds: ["c"] }));
+  });
+
+  it("opens the actual scope target picker for a course instead of an empty context panel", async () => {
+    renderWithProviders(<PlaygroundPage />, { route: "/playground?agent=1" });
+    fireEvent.change(screen.getByTestId("playground-scope-type"), { target: { value: "course" } });
+    const picker = await screen.findByTestId("playground-scope-target");
+    const showPicker = vi.fn();
+    Object.defineProperty(picker, "showPicker", { value: showPicker });
+    await within(picker).findByRole("option", { name: /same-title/ });
+    expect(picker).toHaveValue("");
+    fireEvent.click(screen.getByRole("button", { name: i18n.t("playground.scopeTargetPlaceholder") }));
+    expect(picker).toHaveFocus();
+    expect(showPicker).toHaveBeenCalledOnce();
+    fireEvent.change(picker, { target: { value: "c" } });
+    await waitFor(() => expect(workspaceAgent.context).toHaveBeenCalledWith(expect.objectContaining({ courseIds: ["c"] })));
+    fireEvent.click(screen.getByTestId("agent-qa"));
+    expect(screen.getByTestId("playground-scope-target")).toHaveValue("c");
   });
 
   it("reopens the server proposal, blocks conflicts and never takes approval from text", async () => {

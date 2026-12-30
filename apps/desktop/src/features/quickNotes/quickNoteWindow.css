@@ -1,11 +1,5 @@
-[data-paper="yellow"] { --paper-color: #ffda61; }
-[data-paper="mint"] { --paper-color: #79deb6; }
-[data-paper="blue"] { --paper-color: #8bcafa; }
-[data-paper="rose"] { --paper-color: #ffa8b8; }
-[data-paper="lilac"] { --paper-color: #c7acfc; }
-
 .ks-note-paper {
-  --sheet: color-mix(in srgb, var(--paper-color) 31%, white);
+  --sheet: var(--sheet-light);
   --ink: color-mix(in srgb, var(--paper-color) 14%, #1e1c17);
   --foreground: var(--ink);
   --muted-foreground: color-mix(in srgb, var(--ink) 76%, var(--sheet));
@@ -17,15 +11,25 @@
   --ring: var(--ink);
   --destructive: #a12b25;
   color: var(--ink);
-  background: var(--sheet);
+  background: transparent;
   border-radius: 8px;
   box-shadow: 0 0 0 1px rgb(0 0 0 / 6%), 0 2px 5px rgb(0 0 0 / 5%);
 }
 
 .dark .ks-note-paper {
-  --sheet: color-mix(in srgb, var(--paper-color) 18%, #201f1e);
+  --sheet: var(--sheet-dark);
   --ink: color-mix(in srgb, var(--paper-color) 18%, white);
   --destructive: #ffb6aa;
+}
+
+.ks-note-paper[data-paper^="#"] {
+  --muted-foreground: color-mix(in srgb, var(--ink) 90%, var(--sheet));
+  --primary-text: var(--ink);
+  --destructive: var(--ink);
+}
+
+.ks-note-paper[data-paper^="#"] .ks-paper-band {
+  --band: color-mix(in srgb, var(--ink) 6%, var(--sheet));
 }
 
 [data-high-contrast="true"] .ks-note-paper {
@@ -46,11 +50,18 @@
   box-shadow: 0 1px 4px rgb(0 0 0 / 12%), 0 12px 34px -6px rgb(0 0 0 / 24%);
 }
 
-.ks-paper-band {
-  background: color-mix(in srgb, var(--paper-color) 38%, var(--sheet));
+/* Adjacent fills keep the header and body at the same alpha without
+   compositing one over the other or fading text, icons and attachments. */
+.ks-paper-body {
+  background: color-mix(in srgb, var(--sheet) var(--paper-opacity, 100%), transparent);
 }
 
-.dark .ks-paper-band { background: color-mix(in srgb, var(--paper-color) 15%, var(--sheet)); }
+.ks-paper-band {
+  --band: color-mix(in srgb, var(--paper-color) 38%, var(--sheet));
+  background: color-mix(in srgb, var(--band) var(--paper-opacity, 100%), transparent);
+}
+
+.dark .ks-paper-band { --band: color-mix(in srgb, var(--paper-color) 15%, var(--sheet)); }
 
 .ks-note-editor .cm-editor {
   height: 100%;
@@ -151,6 +162,49 @@
 .ks-paper-colors button:is(:hover, [aria-pressed="true"]) span {
   outline: 1.5px solid var(--ink);
   outline-offset: 1px;
+}
+
+.ks-paper-colors button .ks-paper-spectrum {
+  width: 18px;
+  height: 18px;
+  background: conic-gradient(#f43f5e, #ffb703, #4cc963, #19b9cf, #6366f1, #c85ccc, #f43f5e);
+}
+
+.ks-paper-spectrum i {
+  width: 12px;
+  height: 12px;
+  border-radius: 50%;
+  border: 1px solid white;
+}
+
+.ks-paper-sv {
+  background-image: linear-gradient(transparent, black), linear-gradient(to right, white, transparent);
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 8%);
+}
+
+.ks-paper-hue, .ks-paper-opacity {
+  appearance: none;
+  height: 14px;
+  border-radius: 999px;
+}
+
+.ks-paper-hue {
+  background: linear-gradient(to right, red, yellow, lime, cyan, blue, magenta, red);
+}
+
+.ks-paper-opacity {
+  --checks: repeating-conic-gradient(#d2d5dc 0 25%, #fff 0 50%);
+  background-size: 100% 100%, 10px 10px;
+  box-shadow: inset 0 0 0 1px rgb(0 0 0 / 12%);
+}
+
+.ks-paper-thumb, .ks-paper-hue::-webkit-slider-thumb, .ks-paper-opacity::-webkit-slider-thumb {
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border: 2px solid white;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 24%), 0 1px 4px rgb(0 0 0 / 25%);
+  border-radius: 50%;
 }
 
 .ks-paper-mark { width: 10px; height: 10px; border-radius: 3px; }

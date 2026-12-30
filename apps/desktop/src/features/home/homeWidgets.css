@@ -17,6 +17,17 @@
   backdrop-filter: blur(calc(var(--ks-glass-blur) * var(--widget-background) * 0.6));
 }
 
+.ks-home-compact .ks-home-timer {
+  gap: 0.5rem;
+  padding-block: 0;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ks-widget-editing .ks-home-tile:not(.ks-home-moving) {
+    transition: left 160ms ease-out, top 160ms ease-out;
+  }
+}
+
 .ks-widget-editing {
   background-image: radial-gradient(circle, color-mix(in srgb, var(--primary) 18%, transparent) 1px, transparent 1px);
   background-size: 16px 16px;
