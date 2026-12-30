@@ -5,214 +5,230 @@
 
 <p align="center">
   <strong>A local-first AI study app for your desktop.</strong><br>
-  Keep readings, notes and exams together. Trace answers to the source, find gaps through practice and plan what to review next.
+  Ask questions as you read, build a study guide and plan your review around the topics you miss.
 </p>
 
 <p align="center">
-  <a href="https://github.com/zhaoxc857/Knowstar/releases/latest"><strong>Download</strong></a>&ensp;·&ensp;<a href="docs/examples/conditional-probability-en.pdf">Sample PDF</a>&ensp;·&ensp;<a href="#get-started">Get started</a>&ensp;·&ensp;<a href="README.md">简体中文</a>
+  <a href="https://github.com/zhaoxc857/Knowstar/releases/latest"><strong>Download</strong></a>&ensp;·&ensp;<a href="#get-started">Setup</a>&ensp;·&ensp;<a href="docs/examples/conditional-probability-en.pdf">Sample</a>&ensp;·&ensp;<a href="README.md">简体中文</a>
 </p>
 
-## Explore KnowStar
-
-Start with a single file, work through a course chapter by chapter, or combine several courses in one study plan. In the **Learning Hub**, all three share seven tools. After reading a guide, open Practice to generate questions for the same material.
-
-**Preview → Generate → Concepts → Artifacts → Practice → Mistakes → Review**
-
-| I want to… | What I can do |
-| --- | --- |
-| [Plan my day](#home-and-study-plans) | Resume reading or a quiz, prioritize weak topics before an exam and start a focus timer |
-| [Organize my materials](#import-and-search) | Import folders, clip web pages, sync Obsidian notes and find source pages by keyword or meaning |
-| [Take notes as I read](#reader-and-quick-notes) | Annotate, pin diagrams, mask answers and collect excerpts, screenshots and tutor replies in one note |
-| [Learn a chapter](#preview-and-concepts) | Check prerequisites, generate notes, follow concept dependencies and practice recall |
-| [Get help from AI](#ai-tutor-and-workspace-agent) | Check sources, try a learning coach or review changes before an agent applies them |
-| [Prepare for an exam](#review-studio-and-interactive-content) | Combine chapters and page ranges into four styles of study guide, personalize a copy or build an interactive exercise |
-| [Build a quiz](#question-bank-and-practice) | Import exams, adjust question types, answer with diagrams, request grading and try transfer challenges |
-| [Revisit mistakes](#mistakes-and-spaced-review) | Capture problems from photos, diagnose errors, try variants, review FSRS cards and explore the mastery graph |
-| [Track my progress](#progress-and-personalization) | Explore activity by course, compare reports and customize reminders, widgets and wallpapers |
-| [Configure AI](#models-and-skills) | Connect ChatGPT, APIs or local models, assign roles, combine skills and set budgets |
-| [Take my work with me](#export-and-backup) | Export guides, cards and maps, use Anki and Obsidian, or move an entire workspace |
-
-## Home and study plans
-
-**Home** remembers your last page or scroll position, along with your quiz order and current question. Before an exam, a recommendation can point to a specific mistake or topic to revisit and explain how your recent answers affected its priority.
-
-In **Learning Hub → Study plans**, select materials across courses, add a goal and set a deadline. Start with a **7-Day Exam Sprint**, choose the 14-day **Chapter-by-Chapter Mastery** template or set your own schedule. KnowStar considers prerequisites and mastery when assigning reading, practice, corrections and reviews to each day. Open a task to start working and check it off when you finish.
-
-Two controls in **Schedule** let you adjust the plan.
-
-- **Course study mode.** Use **Follow class** to track the current chapter or physical page. Switch to **Free exploration** or **Goal-based study** to study independently or set an exam date and target.
-- **Daily budget and exam goals.** Divide your available minutes among courses, lock allocations and drag an activity to another day. Check for overlaps and time conflicts before publishing.
-
-The **Pomodoro timer** supports focus sessions and short breaks. Pause or resume it, or keep the countdown visible in a floating window while you read.
-
-## Import and search
-
-- **Courses and standalone files.** Drop in PDFs, PPTX, DOCX, EPUB, Markdown, TXT or a whole folder. Read and practice from a single file, then turn it into a course or move it to an existing one. LibreOffice can convert legacy PPT and DOC files.
-- **Batch processing.** KnowStar extracts text and outlines and builds a local index. Switch screens while the queue runs and retry individual failures. Use system OCR for scans, opt into a vision model for diagrams and formulas, or ask AI to organize the outline after import.
-- **Quick clips.** Paste Markdown, class notes or a public HTTPS link. Select notes in a local Obsidian vault and sync only changed files to refresh the existing index.
-- **Global search.** Press <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>K</kbd> to find passages, notes, mistakes, generated documents, skills and commands. Open matching passages at their source page. The reader can sort results by page or relevance.
-
-## Reader and quick notes
-
-**Keep the diagram in view.** In a PDF, switch between scrolling and single pages, fit to width, search the text or add bookmarks. Highlight, draw arrows and shapes, write comments, search annotations by page and restore drafts. Pin a region of a PDF or slide to keep a formula, circuit or table visible across pages. Cover the answers, reveal them one by one and make an image card for each mask.
-
-**Keep the source with the note.** Press <kbd>Ctrl</kbd> / <kbd>⌘</kbd> + <kbd>Shift</kbd> + <kbd>N</kbd> in the reader to open [Quick Notes](docs/quick-notes.md). Float or dock the editor and collect selected passages, page references, cropped figures and tutor replies. Edit Markdown and equations, then mask bold text, highlights and formulas in the preview for a self-test.
-
-- Open the current page’s links to revisit related notes, cards and mistakes.
-- In **Learning Hub → My Notes**, search across files, filter notes, follow citations back to the page or recover a deleted note from the trash.
-
-<details>
-<summary>Try pinning, masking and asking a question with the two-page sample</summary>
+<p align="center">
+  <a href="#reader-and-quick-notes">Read</a>&ensp; <a href="#home-and-study-plans">Plan</a>&ensp; <a href="#ai-tutor-and-workspace-agent">Tutor</a>&ensp; <a href="#review-studio-and-interactive-content">Guides</a>&ensp; <a href="#practice-and-spaced-review">Practice</a>&ensp; <a href="#progress-and-tools">Tools</a>
+</p>
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/brand/assets/reader-en-dark.png">
   <img src="docs/brand/assets/reader-en.png" width="100%" alt="A probability lesson alongside a tutor explaining how the denominator changes when you switch clubs. The answer cites page 1.">
 </picture>
 
-Drop the [probability lesson](docs/examples/conditional-probability-en.pdf) into **Standalone files**. Pin the two circles on page 1 and compare the denominators on [page 2](docs/examples/conditional-probability-en.pdf#page=2). Pin the table, hide its answers and work one out. With a model connected, select the reasoning and ask `/quiz Give me a new scenario where I have to choose the denominator`. The conversation shown above is illustrative.
+<p align="center"><sub>Reader and Contextual AI Tutor · In this example, the citation links back to the source page.</sub></p>
+
+## Reader and quick notes
+
+**Keep a figure in view while you turn the page.** Pin a formula, circuit diagram or table from a PDF or slide. Cover the answers, reveal them one at a time and turn each mask into an image card.
+
+<details>
+<summary><strong>Import and search</strong> · OCR, web clips and Obsidian</summary>
+
+- Drop PDFs, PPTX, DOCX, EPUB, Markdown, TXT or a whole folder into the Learning Hub. LibreOffice can convert older PPT and DOC files. Turn a standalone file into a course or move it into one. Within a course, narrow the scope to a single file or switch back to the full course.
+- KnowStar extracts text and outlines and builds a local index. It reuses duplicate materials within a course and checks for cached results across courses. Follow the queue while working elsewhere and retry individual files. Use system OCR for scans, optional vision for figures or AI to organize an outline.
+- Clip notes, Markdown or public HTTPS pages. Sync changed notes from a local Obsidian vault to update the index.
+- Press <kbd>Ctrl / ⌘</kbd> + <kbd>K</kbd> to search passages by text or meaning, notes, mistakes, documents and skills. Jump to a source page, paste a URL to clip it, open the task queue or switch themes, layouts and navigation.
 
 </details>
 
-## Preview and concepts
+<details>
+<summary><strong>Reading and annotations</strong> · Speaker notes, page links and self-tests</summary>
 
-1. **Preview** generates a reading guide with objectives, an outline and page references. Take a diagnostic quiz. Once you extract concepts and dependencies in **Generate**, Prerequisite Readiness distinguishes untested concepts from ones that need work. Request a review of missing prerequisites or an explanation of a specific point.
-2. **Generate** lets you search for chapters by title and select several at once. Generate lecture notes or extract concepts and dependencies. Set the language, level of detail, title and extra instructions, such as which derivation to expand.
-3. **Concepts** lets you search by title, summary or tag. Check difficulty, importance, prerequisites and source passages before practicing a specific concept.
-4. **Artifacts** includes outlines and local checklists. In **Recall**, state a conclusion, its conditions and the key steps from memory. Check the text, then mark it as recalled or try again later. Self-assessment leaves your grades unchanged.
+- Scroll through a PDF or view one page at a time. Find text, highlight and bookmark pages. For PPTX, use slide thumbnails and read speaker notes. Draw, add arrows, shapes and comments, search annotations by page or recover drafts.
+- Press <kbd>Ctrl / ⌘</kbd> + <kbd>Shift</kbd> + <kbd>N</kbd> for [Quick Notes](docs/quick-notes.md). Float or dock the editor. Insert excerpts, page references, cropped images and tutor replies. Notes autosave and support Markdown and equations. Mask bold text, highlights and formulas in the preview.
+- Revisit notes, cards and mistakes linked to the current page. In **My Notes**, search and filter across materials or recover a deleted note. Export a note as Markdown or as a ZIP with its screenshots.
+
+</details>
+
+## Home and study plans
+
+Return to your last page, scroll position or unfinished question. When an exam is approaching, Home uses recent answers and open mistakes to suggest a topic to revisit and explains why.
+
+<img src="docs/brand/assets/modes-en.webp" width="100%" alt="Follow class by chapter or page, choose what to learn in Free exploration, or plan around an exam date with Goal-based study.">
+
+<details>
+<summary><strong>Plan across courses</strong> · Study modes, time budgets and conflicts</summary>
+
+- In **Learning Hub → Study plans**, select materials across courses. Start a 7-Day Exam Sprint, try the 14-day Chapter-by-Chapter Mastery template or set a deadline. The standard scheduler defaults to seven days and covers up to 90. It uses prerequisites and mastery when available and can schedule directly from materials.
+- In **Schedule → Course study mode**, follow the current chapter or page, or set an exam date and aim for coverage, a pass or a high score. Free exploration pauses automatic scheduling and reminders for that course while keeping tasks and progress.
+- In **Daily budget and exam goals**, allocate minutes across courses, lock time, drag an activity to a different day and inspect conflicts before publishing. Open tasks from the daily list and check them off as you finish.
+
+</details>
+
+<details>
+<summary><strong>From preview to recall</strong> · Prerequisites, concepts and lecture notes</summary>
+
+Files, courses and plans share seven tools. Preview, Generate, Concepts and Artifacts sit alongside Practice, Mistakes and Review.
+
+1. **Preview.** Read a guide with page references and take a diagnostic quiz. After extracting concepts and dependencies, check prerequisite readiness. Separate untested concepts from ones needing work and request a report or a focused explanation.
+2. **Generate.** Search and select chapters. Extract concepts or generate lecture notes. Set language, depth, title and extra instructions, such as a derivation to expand.
+3. **Concepts.** Search titles, summaries and tags. Check difficulty, importance, prerequisites and original passages. Find notes from the same page or start a Feynman teach-back or transfer discussion.
+4. **Artifacts.** Navigate an outline and tick off checklist items. In Recall, state the conclusion, conditions and steps from memory. Check the text and mark the section as recalled or try again later. Self-ratings leave grades unchanged.
+
+</details>
 
 ## AI tutor and workspace agent
 
-Ask the **Contextual AI Tutor** about a passage in the reader or start a chat in **AI Assistant**. Set the scope to the whole workspace, a course, a study plan or a single file. Follow citations in a reply to check the original passage and page.
+Select a passage and use `/hint` for just the next step or `/check` for the first gap in your reasoning. To add a plan to your schedule, switch to **Agent** in AI Assistant. Review the proposal before applying it.
 
-| Command | What to ask for |
+<details>
+<summary><strong>Commands and coaches</strong> · Guided questions, teach-back and diagnosis</summary>
+
+| Command | What it does |
 | --- | --- |
-| `/hint` · `/check` | Get just the next step or find the first problem in your reasoning |
-| `/quiz` · `/plan` | Try a question or get study advice. A suggested plan leaves your schedule unchanged |
-| `/socratic` | Work through a derivation with guided questions, increasingly specific hints and help with a single step |
-| `/teach` | Explain a concept in your own words, give an example and let the Feynman coach check for gaps against the textbook |
-| `/diagnose` | Trace a mistake to the rule you misapplied and test your correction on a related problem |
-| `/model` · `/smart` | Change the model for this conversation or toggle automatic skill selection |
+| `/quiz` · `/plan` | Ask for one question or study advice. A suggestion leaves your calendar unchanged |
+| `/socratic` | Get increasingly specific hints and ask for help on just the step where you got stuck |
+| `/teach` | Explain a concept and give an example. The coach checks your explanation against the textbook |
+| `/diagnose` | Identify a misapplied rule and pass a related variant to complete the diagnosis |
+| `/model` · `/smart` | Change models for this conversation or toggle automatic skill selection |
 
-Coaches can stick to source material or explore analogies. Review, edit, pin or clear agent memories for a course or the whole workspace. Press Enter while a reply is streaming to queue a follow-up. You can pause and edit the queue. It clears when the app closes. [Tutor and coach guide](docs/tutor-iteration.md)
+- Choose the entire workspace, a course, a plan or a single file. In regular Q&A, press ↑ in an empty input to recall a question. While a reply streams, press Enter to queue another question or Esc to stop. You can pause and edit the queue. It clears on exit.
+- Search and rename conversations or filter by scope and mode. Coaches can stick to the source or explore analogies. Inspect, edit, pin or clear global and course memories. [Coach guide](docs/tutor-iteration.md)
 
-### Let the agent update your workspace
+</details>
 
-Choose a course in **AI Assistant** and switch to **Agent**. Local rules handle common scheduling requests, and a form lets you adjust individual entries. For model-assisted tasks, check the scope and estimated usage before sending.
+<details>
+<summary><strong>Workspace agent</strong> · Scheduling, note revisions, questions, cards and undo</summary>
 
-- **Schedule study time.** Ask for three days starting tomorrow with up to two hours each. Reduce the second day by 30 minutes on the same proposal. Refresh the preview, review daily totals and conflicts, then apply it.
-- **Create notes, questions and flashcards.** Add a single item or compare revisions paragraph by paragraph. Apply selected changes while keeping note citations. You can also inspect study records, link a mistake or start a study guide.
-- **Track changes.** Find pending approvals in the task center and open results from receipts. Preview undo when available. Existing answers or version conflicts can prevent a rollback. [Workspace agent guide](docs/workspace-agent/README.md)
+- **Plan.** Choose a course and keep Local rules selected. Schedule up to two hours a day for three days starting tomorrow. Reduce day two by 30 minutes on the proposal and refresh the preview to check conflicts. Use the form for precise edits or reply with daily availability when asked. With the same conversation, scope, role and model, a request may include up to three eligible rounds of requests, clarifications and pending plan summaries from the last 24 hours.
+- **Edit.** Compare notes paragraph by paragraph and accept selected edits while keeping citations. Add individual notes, questions or flashcards, link mistakes, inspect study records or start a guide.
+- **Check results.** Find pending approvals in the task center and open results from receipts. Preview undo when available. Saved answers or conflicting versions can block a rollback. Deleting a conversation keeps its outputs and receipts. [Workspace agent guide](docs/workspace-agent/README.md)
+
+</details>
 
 ## Review Studio and interactive content
 
-In **Learning Hub → Review Studio**, start a new workspace or choose an existing course. Combine a textbook and several slide decks into one guide with links to their source pages.
+**Mix four styles in one guide.** In **Learning Hub → Review Studio**, choose a course or start a new workspace. Get worked examples for unfamiliar chapters and a quick formula reference for familiar ones. You can assign a different style to any selected page range.
 
-| Guide style | When to use it |
+<img src="docs/brand/assets/styles-en.webp" width="100%" alt="Beginner’s crash course for examples, Layered study guide for theory, Exam question strategies for solution steps and Exam cram guide for formulas and pitfalls.">
+
+<details>
+<summary><strong>Build a guide</strong> · Manual chapters, page corrections, personal editions and revisions</summary>
+
+- **Pages & styles.** Choose files, chapters or physical page ranges. Create a chapter from a title and a first and last page. Review gaps, model, usage and cost. Reuse analysis or recognize selected pages. For previewable PDF pages, high-detail recognition sends a full page and four close-ups, increasing usage.
+- **Chapters & skills.** Select recommended skills based on weak topics and mistakes. Focus on derivations, pitfalls or Obsidian notes. Compare recognized text, formulas and tables with page images. Local corrections affect future guides only.
+- **General and personal editions.** General guides use the materials alone. For a personal edition, grant access separately to mistakes, notes, mastery and answers. Only records tied to fully selected chapters qualify. Where supported, append a personal edition with the original ranges and styles while keeping the general one.
+- **Read and revise.** Follow citations, answer embedded questions and inspect hints or grading criteria. Resume eligible tasks or rewrite a single unit as a new revision. **Review → Cram Sheet** gives you a separate quick reference.
+
+</details>
+
+<details>
+<summary><strong>Interactive Studio</strong> · Eight templates, custom HTML and sandbox previews</summary>
+
+Open **Artifacts** to build flashcards, quizzes, concept maps, timelines, step-by-step derivations, parameter explorers, comparison matrices or mind maps. Write your own HTML, preview it, request AI help with runtime errors and save a reusable template. Export each interactive item as its own HTML file. Combined exports and direct Obsidian push support regular documents only.
+
+</details>
+
+## Practice and spaced review
+
+**Practice → Study strategy** compares first attempts with recent results. Start matching questions immediately or carry the suggested concepts, difficulty and count into the generator. Check the answers behind a mastery stage to see the questions, timestamps and scores.
+
+<img src="docs/brand/assets/stages-en.webp" width="100%" alt="Suggested next steps after reading, answering with help, solving independently, transferring across formats and passing a spaced retest.">
+
+<details>
+<summary><strong>Question bank and grading</strong> · Import exams, adjust difficulty and test transfer</summary>
+
+- **Import exams.** Use existing materials or, within a course, a PDF, DOCX, PPTX, Markdown or TXT file. KnowStar looks for original answers and grading criteria first. Check any missing answers or scoring points that the model infers.
+- **Build a set.** Filter by difficulty, question type, source or concept. Generate three difficulty levels across single choice, multi-select, fill-in, short answer, calculation and proof. Let KnowStar detect the subject or choose math and science, engineering, humanities, social science or medicine and life sciences. Adjust the mix of formats and skills tested.
+- **Answer.** Work with figures, jump through the answer sheet and resume drafts. Use numbers or A–F for choices, arrows to navigate and Ctrl / ⌘ + Enter to submit a written answer with formula preview. Request Socratic hints. Opening a linked source before answering a supported AI question counts as help.
+- **Grade and transfer.** Use automatic scoring, self-assessment or a cost estimate for AI grading of selected responses. Transfer challenges cover cases spanning chapters, flawed derivations and Feynman-style defenses of a solution.
+
+</details>
+
+<details>
+<summary><strong>Mistakes and retests</strong> · Photo capture, diagnosis, variants and the mastery graph</summary>
+
+- Incorrect answers enter **Mistakes** automatically. You can also import a photo with OCR, link a concept and record a reflection. Analyze one mistake or a batch for conceptual errors, misreading, calculation slips, unfamiliar methods and missing knowledge. Test your correction with a variant.
+- Start a **Spaced retest** from a concept in the question bank or a linked mistake. Use 1–20 questions per batch, stick to existing questions, estimate the cost of filling any gaps or resume an unfinished batch. The current mastery rule requires another independent success on a new question at least 72 hours after the first.
+- The **Mastery Knowledge Graph** under **Review → Knowledge Graph** colors nodes by accuracy, memory stability and recent mistakes. Inspect prerequisites, dependent concepts and counts of attempts, due cards and open mistakes, then start focused practice.
+
+</details>
+
+<details>
+<summary><strong>FSRS Flashcards and review sprints</strong> · Text cards, image masks and timed sessions</summary>
+
+- Create cards from selected text or generate review sets. On text cards, press Space to flip and 1–4 to rate. On image cards, write your answer before revealing the mask. Compare it with the stored text, check the first attempt and independent match count or return to the source.
+- Choose 15 or 30 minutes or set a duration from 1 to 180 minutes. Mix due cards, open mistakes and existing auto-gradable variants. Check priorities, estimated times and deferred items. Skipping or revealing an answer leaves the schedule unchanged. [Review rules](docs/learning-tools.md)
+
+</details>
+
+## Progress and tools
+
+Open **Me → Profile** to explore the activity heatmap by year or course. Pick a day to revisit its records. Compare a week, month, year or custom period with the previous period and track goals and achievements.
+
+<details>
+<summary><strong>Focus and personalization</strong> · Timer, activity tracking, reminders and wallpapers</summary>
+
+- **Pomodoro.** Choose 15, 25 or 45 minutes. Pause, take a short break or open a floating timer. Check off a task after a session and see daily focus time and streaks.
+- **Activity.** Log time manually, set a reporting time zone and idle timeout or disable collection. Overlapping time counts once. Import time-stamped historical activities without duplicating entries or guessing missing durations. [Study reports](docs/personal-profile.md)
+- **Reminders.** Set a daily limit for morning, evening, due review and upcoming exam reminders. These are off by default and checked while the app window is visible.
+- **Appearance.** Choose a simple home screen or customize widgets and navigation. Adjust themes, accent color, blur, transparency and contrast. Use local images or videos or scan Wallpaper Engine assets. Web and scene wallpapers use covers.
+
+</details>
+
+<details>
+<summary><strong>Models and skills</strong> · Role assignment, budgets, fallback models and Skills Manager</summary>
+
+- **Models.** Choose models for general, reasoning, vision and fast tasks. Set interface and output languages independently. Access ChatGPT plan usage, DeepSeek balance, daily cost estimates, the local ONNX backend and reranker status.
+- **Costs and retries.** Stop new requests at an estimated monthly limit. Models served on loopback addresses are exempt. Agent tasks also support per-request cost and token caps and a daily token limit. Approve, cancel, resume or retry eligible steps in the task center. Resending can incur another charge.
+- **Fallback models.** Task agents may switch before the first output on rate limits, network failures or server errors. Regular chats, direct generation and ChatGPT plans are excluded.
+- **Extensions → Skills.** Inspect prompts, steps and `skill.yaml` for [14 built-in skills](skills/builtin) or enable [5 optional community skills](skills/community) in bulk. Create, copy, export and back up skills. Import `SKILL.md`, `.ksskill` or folders. Recognized scripts are skipped. Supported forms can combine up to four add-ons, such as Mermaid diagrams and Obsidian formatting.
+
+</details>
+
+<details>
+<summary><strong>Export and backup</strong> · PDF, Word, offline HTML, Anki, Obsidian and encrypted snapshots</summary>
+
+| Work | Formats and limits |
 | --- | --- |
-| Beginner’s crash course | Start with prerequisites and examples, then work through derivations |
-| Layered study guide | Read the main result first, then explore the reasoning, conditions and extensions |
-| Exam question strategies | Recognize problem types, follow solution steps and identify where marks are awarded |
-| Exam cram guide | Look up formulas, their conditions and common pitfalls before the exam |
-
-- **Pages & styles.** Select files, chapters or physical page ranges. Check missing text, flagged figures, the model and estimated cost. Reuse previous analysis, recognize selected pages or organize the outline. For PDF pages with a preview, high-detail recognition sends the full page and four close-ups. This helps with dense tables and circuits and uses more tokens.
-- **Page corrections.** Compare recognized equations, tables and uncertain text with the original image. Save corrections locally for future guides. The source file and existing guides stay unchanged.
-- **Chapters & skills.** Review skill recommendations based on weak topics and mistakes. Focus on derivations, common errors or organizing notes for Obsidian.
-- **General and personal versions.** The general guide uses only the selected materials. For a separate personal edition, choose whether to include mistakes, notes, mastery and past answers. Only records attributable to fully selected chapters are eligible. The general edition stays available.
-- **Practice as you read.** Answer embedded questions, check hints and grading criteria, then return for a retest. For supported guides, resume generation from the task center or rewrite one unit as a new revision. **Review → Cram Sheet** creates a separate quick reference for key points and formulas.
-
-Open **Interactive Studio** from **Artifacts**. Choose from eight templates covering flashcards, quizzes, concept relationships, timelines, step-by-step derivations, parameter exploration, comparison matrices and mind maps. You can also write HTML, preview it in a sandbox, save a reusable template and ask AI to fix runtime errors.
-
-## Question bank and practice
-
-- **Build a set.** Use the question bank, import an exam or generate questions for selected concepts. Within a course, choose existing materials or a local PDF, DOCX, PPTX, Markdown or TXT exam. Filter by difficulty, type, source and concept.
-- **Tune the questions.** Choose from three difficulty levels and six formats covering single choice, multiple selections, fill-in, short answer, calculation and proof. Let KnowStar detect the subject or select a preset for math and science, engineering, humanities, social sciences or medicine and life sciences. Adjust type weights and the skills being tested.
-- **Answer and grade.** Work with diagrams, jump through the answer sheet and resume saved drafts. Use automatic scoring, self-assessment or request an estimate for AI grading of selected responses. **Study strategy** compares first attempts with recent answers and can fill in suggested topics and question counts.
-- **Transfer challenge.** Apply weak concepts to a case spanning chapters, find a flaw in a derivation or defend why a method works under new conditions in a Feynman-style discussion.
-
-## Mistakes and spaced review
-
-**Mistakes** collects missed questions and accepts photos with OCR. Link a concept and add a reflection. Analyze one mistake or a batch for gaps in understanding, misreading, calculation slips, unfamiliar methods or missing knowledge. In the in-depth diagnosis workflow, state the underlying rule and pass a related variant to resolve the mistake. Spaced retests use existing questions first and estimate the cost of new ones separately.
-
-**Mastery stages** distinguish reading, a correct answer with help, first independent success, transfer across question types and a successful spaced retest. Inspect the attempts behind a stage to choose what to practice next.
-
-**FSRS Flashcards** can come from selected text, masked images or generated review sets. Press Space to flip and 1–4 to rate recall. Start a **Review sprint** for 15 or 30 minutes, or set your own duration from 1 to 180 minutes. The queue combines due cards, open mistakes and available auto-gradable variants. See why each item was chosen, how long it may take and what was deferred. Skipping or revealing an answer leaves the card schedule unchanged. [Review sessions and image cards](docs/learning-tools.md)
-
-The **Mastery Knowledge Graph** colors nodes using accuracy, memory stability and recent mistakes. Open a node to see its prerequisites, dependent concepts, due cards and unresolved mistakes, then start focused practice.
-
-## Progress and personalization
-
-- **Me → Profile.** Filter time and activity by year or course. Select a day on the heatmap to reopen its records. Log time manually, pause tracking or turn it off. Overlapping time counts once.
-- **Study reports.** Compare a week, month, year or custom period with the preceding period and track weekly goals and achievements. [Activity and reports](docs/personal-profile.md)
-- **Reminders.** Set a daily cap and enable morning, evening, due review or upcoming exam reminders. These are off by default and checked while the app window is visible.
-- **Appearance and layout.** Use a simple home screen or arrange your own widgets. Customize navigation, light and dark themes, accents, blur and transparency. Options include high contrast, reduced transparency, local images and video wallpapers. KnowStar can also scan local Wallpaper Engine assets and use covers for scenes and web wallpapers.
-
-## Models and skills
-
-In **Settings → Models**, assign separate models for general use, reasoning, vision and fast tasks. Set interface and output languages independently. Monthly budget protection can stop new requests at an estimated limit. Agent tasks also support per-request cost and token caps and a daily token limit. In the task center, check progress, approve or cancel work and retry failed steps. Resending a request may incur another charge.
-
-Open the **Skills Manager** in **Extensions → Skills**. Inspect prompts, steps and supported workflows for [14 built-in skills](skills/builtin) and [5 optional community skills](skills/community), which start disabled. Built-in skills use `skill.yaml` and prompt templates. Duplicate and edit a skill, create one, import `SKILL.md`, a `.ksskill` package or a folder, or export and back up skills in bulk. Supported generation forms can combine up to four add-ons, such as Mermaid diagrams and Obsidian formatting.
-
-## Export and backup
-
-| Work | Export options |
-| --- | --- |
-| Study guides and lecture notes | Export the current guide or combine all general and personal editions in Review Studio. Choose Markdown, a ZIP with images, Word, PDF or standalone HTML. Question cards travel with the document. Answer progress stays in the app |
+| Guides | Export the current guide or combine all general and personal editions. Choose Markdown, ZIP with images, Word, PDF or standalone HTML. Regular offline guides keep the outline, search, themes and image zoom. Answer progress stays in the app |
 | Obsidian | Push to a local vault with YAML, image attachments and embedded wiki links. Update existing documents on a later push |
-| Mistakes and flashcards | Export filtered problems with explanations and references. Anki accepts text cards in APKG or UTF-8 CSV. Review image cards inside KnowStar |
+| Mistakes and flashcards | Export filtered problems with explanations and citations. Anki supports text cards in APKG and UTF-8 CSV. Review image cards in KnowStar |
 | Knowledge graph | Markmap HTML, XMind or OPML |
 | Reports and records | Reports as HTML or PNG, activity records as CSV or JSON |
 
-Use **Settings → Backup & Sync** to export an encrypted `.ksbackup` snapshot, optionally including wallpapers. Manually upload or pull snapshots over WebDAV or S3-compatible storage. Snapshots cover the entire workspace. Changes from two devices cannot merge in real time. Decrypt and verify a snapshot before restoring it. The app saves a safety copy before replacing the workspace.
+In **Settings → Backup & Sync**, export an encrypted `.ksbackup` snapshot, optionally including wallpapers. Manually upload or pull whole snapshots via WebDAV or S3-compatible storage. Changes cannot merge in real time. Decrypt and verify before restoring. The app saves a safety copy before replacing the workspace.
 
-Word export requires Pandoc. PDF export also needs Typst or XeLaTeX. Check or download export tools in **Settings → General**. Install XeLaTeX separately if you want to use it.
+</details>
 
 ## Get started
 
-[Download KnowStar](https://github.com/zhaoxc857/Knowstar/releases/latest) for Windows x64, macOS (Apple Silicon or Intel) or Debian / Ubuntu x64.
+[Download KnowStar](https://github.com/zhaoxc857/Knowstar/releases/latest) · Windows x64 / macOS (Apple Silicon or Intel) / Debian or Ubuntu x64
 
-1. **Set up search.** On Lite, download bge-m3 (about 580 MB) during onboarding or in **Settings → General** for indexing and offline search. You can skip the chat model.
-2. **Import a file.** Drag the [sample lesson](docs/examples/conditional-probability-en.pdf) into **Learning Hub → Standalone files**. Once processed, you can read, annotate, make image cards and run timed reviews locally.
-3. **Enable AI when you need it.** Set a main model in **Settings → Models**. Select text to ask a question. For a guide to that standalone file, open its **Review → Cram Sheet → Generate Study Guide**.
-
-**Before upgrading**, [export an encrypted snapshot](docs/releases/v0.9.0.md) and keep the passphrase. Never open an upgraded database in an older version.
+1. Try two built-in questions during onboarding. In Lite, download bge-m3 (about 580 MB) there or under **Settings → General** for indexing and offline search.
+2. Drag the [sample lesson](docs/examples/conditional-probability-en.pdf) into **Learning Hub → Standalone files**. Pin the diagram on page 1 and hide the answers on [page 2](docs/examples/conditional-probability-en.pdf#page=2) to try it yourself. Reading, annotations and image cards work locally.
+3. Connect a main model for chat and guide generation. For one file, open **Review → Cram Sheet → Generate Study Guide**.
 
 <details>
-<summary><strong>Choose an installer and back up your workspace</strong></summary>
+<summary><strong>Connect ChatGPT, a cloud API or a local model</strong></summary>
 
-| System | File on the release page |
-| --- | --- |
-| Windows x64 | Installer ending in `-setup.exe` |
-| macOS | `.dmg` with `aarch64` for Apple Silicon or `x64` for Intel |
-| Debian / Ubuntu x64 | `.deb` with `amd64` |
+Choose a connection in **Settings → Models** and check the main model under **Role assignment**.
 
-Use `SHA256SUMS.txt` on the release page to verify the download. Lite lets you download Pandoc and Typst when you need them for export. Full, when available, includes both tools and bge-m3. Look for `-full` in the filename.
-
-In the old app, go to **Settings → Backup & Sync → Export Encrypted Snapshot**. Save the file and passphrase, then quit. On first launch, v0.9 upgrades supported databases in place to schema v26. Legacy research projects are hidden and do not transfer automatically to another app.
-
-Check for updates in **Settings → About**. Builds with signed in-app updates can install them there. Other builds link to the release page for a manual download.
+- **ChatGPT plan.** Click **Continue with ChatGPT**, authorize in your browser and set a model as the main one. Eligible requests use plan allowances or credits.
+- **API.** Add a provider such as DeepSeek, Anthropic or Gemini and enter an API key, or use an OpenAI-compatible endpoint. Provider rates apply.
+- **Local model.** Start Ollama, LM Studio or another local server. Add a local provider and select a running model.
 
 </details>
 
 <details>
-<summary><strong>Connect ChatGPT, DeepSeek or a local model</strong></summary>
+<summary><strong>Installers, export dependencies and backups before updates</strong></summary>
 
-Chat and study guide generation require a separate model. Choose a connection in **Settings → Models**.
-
-| Connection | Setup |
-| --- | --- |
-| ChatGPT plan | Select **Continue with ChatGPT**, authorize in your browser, choose a model and click **Set as main model**. Eligible requests use your plan allowance or credits. |
-| API | Select **Add provider** and enter an API key for a provider such as DeepSeek, Anthropic or Gemini, or configure an OpenAI-compatible endpoint. Your provider's rates apply. |
-| Local model | Start a server such as Ollama or LM Studio. Add a **Local model** provider and select the model you are serving. |
-
-Check the main model under **Role assignment**. Return to the reader, select a passage and click **Ask AI Assistant**.
+- On Windows, choose `-setup.exe`. For macOS, choose an `aarch64` or `x64` DMG. For Debian or Ubuntu, use the `amd64` DEB. Verify downloads with `SHA256SUMS.txt`.
+- Word export requires Pandoc. PDF also needs Typst or XeLaTeX. On Lite, download Pandoc and Typst in **Settings → General**. Full packages, when available, include both and bge-m3. Install XeLaTeX separately.
+- Export diagnostics from **Settings → General**. In **Settings → About**, test the parsing engine or check for updates. When an update is available, you can create and verify a snapshot. Builds with signed in-app updates support installation there. Other builds link to the release page.
+- [Upgrading to v0.9](docs/releases/v0.9.0.md) migrates supported older databases to schema v26. Legacy research projects are hidden and do not transfer automatically. Keep the old installer and your passphrase. Never open the upgraded database in an older build.
 
 </details>
 
-## Data and privacy
+**Data and privacy.** Materials, indexes, notes and activity stay local by default. A cloud provider may receive chat history, excerpts, page images or selected records. Optional recognition sends only the page images you choose. Optional outline organization uses titles and summaries from every visible page of selected files. Check scope and cost first. Charges may apply even without an estimate.
 
-KnowStar stores materials, indexes, notes and study records on your computer by default. **When you use a cloud model**, the provider may receive questions, chat history, excerpts, page images or study records. Check the model, scope and estimated cost before sending. Charges may apply even when no estimate is available.
-
-In Review Studio, image recognition sends only the page images you select. **Organize outline** uses titles and text summaries from every non-hidden page of the selected files. Both steps are optional. Check generated formulas, diagram interpretations and answers against the source.
+Verify AI-generated formulas and answers against the source. **Before upgrading, save an encrypted snapshot and its passphrase.**
 
 ## Development
 
