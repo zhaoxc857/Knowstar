@@ -1347,10 +1347,14 @@ mod tests {
 
         let release_yml = include_str!("../../../../.github/workflows/release.yml");
         assert!(release_yml.contains(
-            r#"if [ "$BUNDLE_VARIANT" = "lite" ] && [ -n "${RAW_TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then"#
+            r#"if [ "$BUNDLE_VARIANT" = "lite" ] && [ "$HAS_UPDATER_KEY" = true ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then"#
         ));
-        assert!(release_yml.contains(
-            "uploadUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && (secrets.TAURI_SIGNING_PUBLIC_KEY != '' || vars.TAURI_UPDATER_PUBKEY != '') }}"
-        ));
+        assert!(
+            release_yml.contains("uploadUpdaterJson: false")
+                && release_yml.contains("uploadUpdaterSignatures: true")
+                && release_yml.contains(r#"if [[ "$BUNDLE_MODE" != full && "$SIGNED_UPDATER" == true ]]; then"#)
+                && release_yml.contains("python3 scripts/build_update_manifest.py")
+                && release_yml.contains(r#"gh release upload "$TAG_NAME" "$ASSETS_DIR/latest.json""#)
+        );
     }
 }
