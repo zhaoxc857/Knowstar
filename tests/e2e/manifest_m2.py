@@ -213,7 +213,7 @@ M2_TESTS: List[TestEntry] = [
     TestEntry("T1-M2-14-4", "M2-14", 1, "full", "rust_e2e/tests/m2_export_e2e.rs", "t1_m2_14_4_pdf_export_cjk_and_noto_fonts_configured", "PDF export configures Noto CJK fonts cleanly", "m2d"),
     TestEntry("T1-M2-14-5", "M2-14", 1, "full", "rust_e2e/tests/m2_export_e2e.rs", "t1_m2_14_5_pdf_export_math_equations_and_callouts_compile", "PDF export compiles math equations and callouts", "m2d"),
     TestEntry("T2-M2-14-1", "M2-14", 2, "full", "rust_e2e/tests/m2_export_e2e.rs", "t2_m2_14_1_pdf_export_cjk_mixed_with_latex_math_boundary", "CJK mixed with LaTeX math and tables compiles cleanly", "m2d"),
-    TestEntry("T2-M2-14-2", "M2-14", 2, "full", "rust_e2e/tests/m2_export_e2e.rs", "t2_m2_14_2_pdf_export_missing_typst_yields_export_tool_missing", "Missing typst yields export_tool_missing", "m2d"),
+    TestEntry("T2-M2-14-2", "M2-14", 2, "full", "rust_e2e/tests/m2_export_e2e.rs", "t2_m2_14_2_pdf_export_missing_typst_preserves_output_when_fallback_is_required", "When XeLaTeX needs a fallback and Typst is missing, return export_tool_missing and preserve the previous PDF", "m2d"),
     TestEntry("T2-M2-14-3", "M2-14", 2, "full", "rust_e2e/tests/m2_export_e2e.rs", "t2_m2_14_3_pdf_export_special_typst_characters_escaped", "Special Typst characters escaped safely", "m2d"),
     TestEntry("T2-M2-14-4", "M2-14", 2, "full", "rust_e2e/tests/m2_export_e2e.rs", "t2_m2_14_4_pdf_export_empty_document_compiles_cleanly", "Empty Typst document compiles to valid PDF", "m2d"),
     TestEntry("T2-M2-14-5", "M2-14", 2, "full", "rust_e2e/tests/m2_export_e2e.rs", "t2_m2_14_5_pdf_export_missing_pandoc_prevents_typ_generation", "Missing pandoc fails cleanly before Typst compile", "m2d"),
