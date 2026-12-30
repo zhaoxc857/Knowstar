@@ -241,11 +241,12 @@ fn allocate(
     if let Some((total, entries)) = stored {
         input.total_minutes = input.total_minutes.min(*total);
         for (course, a) in entries {
-            usage.entry(course.clone()).or_default().frozen = Some(
-                a.locked_minutes
-                    .or(a.requested_minutes)
-                    .unwrap_or(a.minutes),
-            );
+            // Sprints persist zero on unused days. Only an explicit zero
+            // (locked or requested) forbids new work in the remaining time.
+            usage.entry(course.clone()).or_default().frozen = a
+                .locked_minutes
+                .or(a.requested_minutes)
+                .or((a.minutes != 0).then_some(a.minutes));
         }
     }
     for item in rows {

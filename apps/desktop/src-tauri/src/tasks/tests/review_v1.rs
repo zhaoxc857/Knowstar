@@ -1239,22 +1239,25 @@ async fn b5_direct_source_batches_824_pages_without_page_requests() {
 #[tokio::test]
 async fn b3_tariff_change_stops_before_next_affected_request() {
     use std::sync::atomic::AtomicI64;
-    for (switch_after, allowed, stopped, stable_main) in [
-        (1, 1, "analysis-1", false),
-        (2, 2, "overview", false),
-        (3, 3, "compose", false),
-        (4, 4, "compose", false),
-        (1, 4, "compose", true),
+    // Thursday, Beijing time. A quote can expire on a price drop as well.
+    let morning = 3_600_000;
+    let noon = 14_400_000;
+    for (switch_after, allowed, stopped, stable_main, boundary) in [
+        (1, 1, "analysis-1", false, morning),
+        (2, 2, "overview", false, morning),
+        (3, 3, "compose", false, morning),
+        (4, 4, "compose", false, morning),
+        (1, 4, "compose", true, morning),
+        (1, 1, "analysis-1", false, noon),
     ] {
         let server = MockServer::start().await;
-        // Thursday 08:59:59.999 -> 09:00 Beijing during an allowed request.
-        let clock = Arc::new(AtomicI64::new(3_599_999));
+        let clock = Arc::new(AtomicI64::new(boundary - 1));
         let next = clock.clone();
         let calls = AtomicUsize::new(0);
         Mock::given(method("POST"))
             .respond_with(move |req: &Request| {
                 if calls.fetch_add(1, Ordering::SeqCst) + 1 == switch_after {
-                    next.store(3_600_000, Ordering::SeqCst);
+                    next.store(boundary, Ordering::SeqCst);
                 }
                 Reply("success").respond(req)
             })
@@ -1341,7 +1344,8 @@ async fn b3_tariff_change_stops_before_next_affected_request() {
                 assert_eq!(count(&state, "rs_review_analysis"), pages as i64);
                 let fresh = estimate_real(&state, &draft);
                 check_reuse(&fresh, pages as u64, pages == 2);
-                for (quote, rate) in [(&initial, 2), (&fresh, 4)] {
+                let (before, after) = if boundary == noon { (4, 2) } else { (2, 4) };
+                for (quote, rate) in [(&initial, before), (&fresh, after)] {
                     let line = quote.lines.last().unwrap();
                     let expected = (line.prompt_tokens + 4 * line.completion_tokens) * rate;
                     assert_eq!(line.cost_cny, Some(expected as f64 / 1_000_000.0));
@@ -1510,7 +1514,7 @@ async fn b7_page_isolation_budgets_each_wire_batch() {
             "deepseek-chat",
             input,
             line.completion_tokens,
-            now_millis(),
+            quote::pricing_now(),
         );
         assert!((line.cost_cny.unwrap() - cost).abs() < 1e-9);
     }
@@ -2722,7 +2726,7 @@ async fn b5_integrates_real_sources_once_within_confirmed_budget() {
                     payload["model"].as_str().unwrap(),
                     prompt,
                     output,
-                    now_millis(),
+                    quote::pricing_now(),
                 );
                 pt += prompt;
                 ct += output;

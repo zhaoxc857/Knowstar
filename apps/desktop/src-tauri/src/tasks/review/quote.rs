@@ -616,12 +616,19 @@ tokio::task_local! {
     pub(in crate::tasks) static PRICE_CLOCK: std::sync::Arc<std::sync::atomic::AtomicI64>;
 }
 
+#[cfg(not(test))]
 fn pricing_now() -> i64 {
-    #[cfg(test)]
-    if let Ok(now) = PRICE_CLOCK.try_with(|clock| clock.load(std::sync::atomic::Ordering::SeqCst)) {
-        return now;
-    }
     now_millis()
+}
+
+// Keep ordinary mock requests and spawned workers on the same tariff even
+// if the host crosses a pricing boundary mid-test. Dedicated transition
+// tests advance their task-local clock. Quote expiry still uses real time.
+#[cfg(test)]
+pub(in crate::tasks) fn pricing_now() -> i64 {
+    PRICE_CLOCK
+        .try_with(|clock| clock.load(std::sync::atomic::Ordering::SeqCst))
+        .unwrap_or(352_800_000) // Monday 10:00 Beijing
 }
 
 pub(super) fn build_with(

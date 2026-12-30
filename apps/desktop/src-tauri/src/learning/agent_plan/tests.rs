@@ -197,6 +197,48 @@ fn other_course(db: &Connection) -> AppResult<()> {
 }
 
 #[test]
+fn unused_sprint_days_can_host_agent_plans_but_explicit_zero_is_binding() -> AppResult<()> {
+    let mut db = fixture()?;
+    other_course(&db)?;
+    db.execute_batch(
+        r#"INSERT INTO study_plan(id,course_id,title,created_at,updated_at)
+        VALUES ('sprint','c','Existing sprint',1,1);
+        UPDATE rs_day_budget SET allocations_json = json_set(allocations_json, '$.c',
+            json('{"minutes":0,"lockedMinutes":null,"requestedMinutes":null,"planIds":["sprint"]}'))
+        WHERE day='2032-02-29';"#,
+    )?;
+    let stored = "SELECT allocations_json FROM rs_day_budget WHERE day='2032-02-29'";
+    let original: String = db.query_row(stored, [], |r| r.get(0))?;
+    let p = preview(&db, &scope(), &intent(), now())?;
+    assert_eq!(p["conflicts"], json!([]));
+    // 100 total, 40 reserved by the other course even though only 30 are in use.
+    assert_eq!(
+        p["days"][1],
+        json!({"day":"2032-02-29","budget":100,"occupied":30,"minutes":60})
+    );
+    let receipt = publish(&mut db, &scope(), &p)?;
+    reverse(&mut db, &scope(), &receipt, true)?;
+    assert_eq!(
+        db.query_row(stored, [], |r| r.get::<_, String>(0))?,
+        original
+    );
+
+    for field in ["lockedMinutes", "requestedMinutes"] {
+        db.execute(
+            "UPDATE rs_day_budget SET allocations_json=json_set(?1,?2,0) WHERE day='2032-02-29'",
+            params![original, format!("$.c.{field}")],
+        )?;
+        let blocked = preview(&db, &scope(), &intent(), now())?;
+        assert!(
+            !blocked["conflicts"].as_array().unwrap().is_empty(),
+            "{field}"
+        );
+        assert!(publish(&mut db, &scope(), &blocked).is_err());
+    }
+    Ok(())
+}
+
+#[test]
 fn shared_budget_pins_completed_time_and_other_courses_survive() -> AppResult<()> {
     let mut db = fixture()?;
     other_course(&db)?;
