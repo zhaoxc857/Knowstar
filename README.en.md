@@ -13,7 +13,7 @@
 </p>
 
 <p align="center">
-  <a href="#reader-and-quick-notes">Read</a>&ensp; <a href="#home-and-study-plans">Plan</a>&ensp; <a href="#ai-tutor-and-workspace-agent">Tutor</a>&ensp; <a href="#review-studio-and-interactive-content">Guides</a>&ensp; <a href="#practice-and-spaced-review">Practice</a>&ensp; <a href="#progress-and-tools">Tools</a>
+  <a href="#reader-and-quick-notes">Read</a>&ensp;<a href="#home-and-study-plans">Plan</a>&ensp;<a href="#ai-tutor-and-workspace-agent">Tutor</a>&ensp;<a href="#review-studio-and-interactive-content">Guides</a>&ensp;<a href="#practice-and-spaced-review">Practice</a>&ensp;<a href="#mastery-knowledge-graph">Graph</a>&ensp;<a href="#progress-and-tools">Tools</a>
 </p>
 
 <picture>
@@ -21,7 +21,7 @@
   <img src="docs/brand/assets/reader-en.png" width="100%" alt="A probability lesson alongside a tutor explaining how the denominator changes when you switch clubs. The answer cites page 1.">
 </picture>
 
-<p align="center"><sub>Reader and Contextual AI Tutor · In this example, the citation links back to the source page.</sub></p>
+<p align="center"><sub>Reader and Contextual AI Tutor · KnowStar screenshots use sample course material, conversations, answers and mastery scores.</sub></p>
 
 ## Reader and quick notes
 
@@ -106,10 +106,12 @@ Select a passage and use `/hint` for just the next step or `/check` for the firs
 
 **Mix four styles in one guide.** In **Learning Hub → Review Studio**, choose a course or start a new workspace. Get worked examples for unfamiliar chapters and a quick formula reference for familiar ones. You can assign a different style to any selected page range.
 
-<img src="docs/brand/assets/styles-en.webp" width="100%" alt="Beginner’s crash course for examples, Layered study guide for theory, Exam question strategies for solution steps and Exam cram guide for formulas and pitfalls.">
+<a href="docs/brand/assets/review-studio-en.webp"><img src="docs/brand/assets/review-studio-en.webp" width="100%" alt="A conditional probability guide in Review Studio compares three sample spaces and includes page citations, a recall prompt and a checklist."></a>
 
 <details>
-<summary><strong>Build a guide</strong> · Manual chapters, page corrections, personal editions and revisions</summary>
+<summary><strong>Guide styles and generation</strong> · Manual chapters, page corrections, personal editions and revisions</summary>
+
+<img src="docs/brand/assets/styles-en.webp" width="100%" alt="Beginner’s crash course for examples, Layered study guide for theory, Exam question strategies for solution steps and Exam cram guide for formulas and pitfalls.">
 
 - **Pages & styles.** Choose files, chapters or physical page ranges. Create a chapter from a title and a first and last page. Review gaps, model, usage and cost. Reuse analysis or recognize selected pages. For previewable PDF pages, high-detail recognition sends a full page and four close-ups, increasing usage.
 - **Chapters & skills.** Select recommended skills based on weak topics and mistakes. Focus on derivations, pitfalls or Obsidian notes. Compare recognized text, formulas and tables with page images. Local corrections affect future guides only.
@@ -127,14 +129,15 @@ Open **Artifacts** to build flashcards, quizzes, concept maps, timelines, step-b
 
 ## Practice and spaced review
 
-**Practice → Study strategy** compares first attempts with recent results. Start matching questions immediately or carry the suggested concepts, difficulty and count into the generator. Check the answers behind a mastery stage to see the questions, timestamps and scores.
+In **Practice**, use the answer sheet to jump between questions. Drafts save locally. Here the example from the study guide becomes a multiple-choice question. Select **Socratic Hint** if you get stuck.
 
-<img src="docs/brand/assets/stages-en.webp" width="100%" alt="Suggested next steps after reading, answering with help, solving independently, transferring across formats and passing a spaced retest.">
+<a href="docs/brand/assets/practice-en.webp"><img src="docs/brand/assets/practice-en.webp" width="100%" alt="The Practice answer sheet shows question 7 with option B selected, a locally saved draft and the Socratic Hint button."></a>
 
 <details>
 <summary><strong>Question bank and grading</strong> · Import exams, adjust difficulty and test transfer</summary>
 
 - **Import exams.** Use existing materials or, within a course, a PDF, DOCX, PPTX, Markdown or TXT file. KnowStar looks for original answers and grading criteria first. Check any missing answers or scoring points that the model infers.
+- **Study strategy.** Compare first attempts with recent results. Start matching questions immediately or carry the suggested concepts, difficulty and count into the generator.
 - **Build a set.** Filter by difficulty, question type, source or concept. Generate three difficulty levels across single choice, multi-select, fill-in, short answer, calculation and proof. Let KnowStar detect the subject or choose math and science, engineering, humanities, social science or medicine and life sciences. Adjust the mix of formats and skills tested.
 - **Answer.** Work with figures, jump through the answer sheet and resume drafts. Use numbers or A–F for choices, arrows to navigate and Ctrl / ⌘ + Enter to submit a written answer with formula preview. Request Socratic hints. Opening a linked source before answering a supported AI question counts as help.
 - **Grade and transfer.** Use automatic scoring, self-assessment or a cost estimate for AI grading of selected responses. Transfer challenges cover cases spanning chapters, flawed derivations and Feynman-style defenses of a solution.
@@ -142,11 +145,13 @@ Open **Artifacts** to build flashcards, quizzes, concept maps, timelines, step-b
 </details>
 
 <details>
-<summary><strong>Mistakes and retests</strong> · Photo capture, diagnosis, variants and the mastery graph</summary>
+<summary><strong>Mistakes and retests</strong> · Photo capture, diagnosis, variants and mastery stages</summary>
+
+<img src="docs/brand/assets/stages-en.webp" width="100%" alt="Suggested next steps after reading, answering with help, solving independently, transferring across formats and passing a spaced retest.">
 
 - Incorrect answers enter **Mistakes** automatically. You can also import a photo with OCR, link a concept and record a reflection. Analyze one mistake or a batch for conceptual errors, misreading, calculation slips, unfamiliar methods and missing knowledge. Test your correction with a variant.
 - Start a **Spaced retest** from a concept in the question bank or a linked mistake. Use 1–20 questions per batch, stick to existing questions, estimate the cost of filling any gaps or resume an unfinished batch. The current mastery rule requires another independent success on a new question at least 72 hours after the first.
-- The **Mastery Knowledge Graph** under **Review → Knowledge Graph** colors nodes by accuracy, memory stability and recent mistakes. Inspect prerequisites, dependent concepts and counts of attempts, due cards and open mistakes, then start focused practice.
+- Select **View answers** under a mastery stage to see the original questions, answers, timestamps and scores.
 
 </details>
 
@@ -157,6 +162,12 @@ Open **Artifacts** to build flashcards, quizzes, concept maps, timelines, step-b
 - Choose 15 or 30 minutes or set a duration from 1 to 180 minutes. Mix due cards, open mistakes and existing auto-gradable variants. Check priorities, estimated times and deferred items. Skipping or revealing an answer leaves the schedule unchanged. [Review rules](docs/learning-tools.md)
 
 </details>
+
+## Mastery Knowledge Graph
+
+In **Review → Knowledge Graph**, select a concept to see its prerequisites, related topics and counts of attempts, mistakes and due cards. Here, conditional probability leads to Bayes’ rule and total probability. Node colors reflect accuracy, memory stability and recent mistakes. Choose **Practice this topic** to start a focused set.
+
+<a href="docs/brand/assets/knowledge-graph-en.webp"><img src="docs/brand/assets/knowledge-graph-en.webp" width="100%" alt="The dark Knowledge Graph highlights the prerequisites and dependent concepts for conditional probability, with attempts, mistakes, due cards and focused practice in the sidebar."></a>
 
 ## Progress and tools
 
