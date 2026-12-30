@@ -360,8 +360,7 @@ For code trace what changes, what is read, reevaluation triggers, immediate valu
 For each standalone problem, hide the lesson and solution. List the givens privately, then solve using only the stem and standard subject knowledge. Include every local assumption used. Give a symbol one meaning throughout. Never use one symbol for two roles. Define component labels and reference directions. To ask about an internal node, state its position or input relationship so its polarity follows. Identify the exact device if its conventions matter, or supply the relevant rule. Include necessary connections, thresholds, table entries, code, encoding, initial state, timing or tie rules in the stem. A reference to a figure, example or module name cannot replace these givens. If defining them would reveal the answer, choose a different problem.
 Try a counterexample at boundary values. If a different configuration fits an unstated assumption and changes the answer, fix the stem. Test every distractor under the same constraints. Exclude equivalent options under different labels, no-ops when a change is required, and giveaways by repeated wording. Explain the strongest distractor. Avoid near-duplicates by varying the skill and solution path. Keep rubric totals consistent. Prefer fewer complete problems to unsuitable ones."#;
 
-// New publications use this last pass. Older checked quotes retain the
-// precise system text included in their writing digest.
+// Earlier quotes retain the precise system text included in their writing digest.
 const APPLICATION_CHECKS: &str = r#"
 Explain when a method works and how it can fail. Trace any relevant input-to-output path, bit order, connections, enable state, active polarity and load or bias. For timing hazards explain the effect of unequal delays and a remedy. For code relate assignment choice to combinational or clocked behavior. Label a standard prerequisite or conditional deduction as reasoning, never as an unseen part of the source. Do not invent ratings or wiring.
 Spread questions over distinct facts before reusing a fact. For up to three substantive facts include one problem for each if supported. Make the learner infer a result or diagnose a cause. If the givens already state the result, replace the problem. Do not manufacture questions for unsupported fragments."#;
@@ -370,6 +369,29 @@ Spread questions over distinct facts before reusing a fact. For up to three subs
 const PRACTICE_CHECKS: &str = r#"
 Explain the preconditions and failure modes of both methods in a comparison. Trace connections, bit order, enables, polarity and load or bias. Label a standard prerequisite or conditional deduction as reasoning. Never invent wiring or ratings. Work through a deferred example if the givens suffice. For a hazard show a triggering input, delay effect and concrete remedy. For code explain which assignment to prefer in each of combinational and clocked blocks and why.
 Spread problems over distinct facts first (one per supported fact up to three). Require inference. If givens already state the result, replace the problem. For single choice substitute all fixed values and test every option on the allowed domain. Reject equivalent behavior even if redundant or less elegant. No restriction may appear only in the explanation. Include any required representation, permitted variables, model-specific thresholds and component roles in the stem. Prefer a fresh distractor over a second defensible answer. Skip unsupported problems."#;
+
+// Check a question as it will appear in the independent question bank.
+const TRANSFER_CHECKS: &str = r#"
+In the lesson itself, explain prerequisites and failure modes of both methods. Trace connections, bit order, enables, polarity and load or bias. For an open-collector or open-drain stage explain what sets the inactive level and permissible voltage. Label a standard prerequisite or conditional deduction as reasoning. Never invent wiring or ratings. Complete deferred examples if possible. For hazards show a trigger, delay effect and remedy. Explain assignment choice in combinational vs clocked code.
+Spread problems over distinct facts first (one per supported fact up to three). If givens already state the result, replace the problem. Supply actual transition rows, code or pin mapping. For curve segments define labels and numerical boundaries including equality. If unavailable test a different inference. No assumption can appear only in the explanation. For single choice substitute all fixed values, test each option on the allowed domain and compare every pair, including distractors. Replace logical duplicates and no-ops. State required forms and allowed variables. Skip problems with missing evidence."#;
+
+const KEY_CHECKS: &str = " Re-solve. Match answer_key and explanation to the final option order.";
+
+const STUDY_SEQUENCE: &str = r#"
+Begin substantive explanations with a bold retrieval cue, then give the rule, scope and reason for the deciding step. Connect worked givens to substitutions, units and a result check. Contrast confusable cases only when supported. Never invent missing steps or repeat a slide heading. Explain the deciding evidence without leaking the answer in the stem."#;
+
+// Keep the subscription prompt within the earlier input allowance.
+const FOCUSED_LESSON: &str = r#"
+Check facts, exceptions and worked results. Explain prerequisites, reading order, steps, stopping rule and checks. Trace diagram connections, component roles and operating conditions. Preserve logical scope of signs and bars. Check by substitution or truth table. Distinguish source conflicts from unclear notation, necessary from sufficient conditions, examples from rules. Label deductions.
+Trace code changes, reads, triggers, immediate values and stored state. Verify intermediate widths and signs. For combinational code compare the sensitivity list with all reads, explain stale results and contrast clocked updates. Never infer missing code.
+Solve each standalone problem privately from the stem and standard knowledge. State all local assumptions. Never use one symbol for two roles. Define component labels and directions. Specify internal node position or inputs to determine polarity. Identify the exact device or give its conventions. Supply needed connections, thresholds, table entries, code, encoding, initial state, timing and tie rules. Never substitute a reference for givens. Change problems if the givens reveal the answer.
+Try a counterexample at boundary values. Repair unstated assumptions that change the answer. Test every distractor under identical constraints. Exclude equivalents under different labels, no-ops and wording giveaways. Explain the strongest distractor. Avoid near-duplicates by varying skills and solution paths. Check rubric totals. Prefer fewer complete problems."#;
+
+// Retain the syllabus in the lesson. Spend the practice budget on applying
+// subject matter when the user did not request a specific quiz focus.
+const COURSE_CHECKS: &str = r#"
+Explain both methods, prerequisites and failure modes. Trace bit order, signals, enables, polarity and load or bias. For open drain/collector explain inactive level and voltage limits. Label a conditional deduction as reasoning. Never invent wiring or ratings. Finish deferred examples. For hazards show trigger, delay and remedy. Explain assignment choice in combinational vs clocked code.
+Quiz distinct facts, one problem per supported concept before repeats. Skip objectives and assessment mappings in questions. Prefer tracing an input or a boundary case on each technical page. Put all givens in the stem on one line, including relevant table rows as compact transitions, component roles and numerical boundaries including equality. No assumptions only in the explanation. If givens already state the result, replace the task. Include a nonempty explanation. For single choice give four labels A. through D. on separate single-line strings, substitute all fixed inputs and compare every pair on the allowed domain. Remove logical duplicates and no-ops. State required forms and variables. Skip unsupported items."#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Writer {
@@ -777,8 +799,17 @@ fn build_on_clock(
             writing.system = format!("{COMPOSE}{ORDERED_WRITING}{LESSON_CHECKS}");
             let lesson_length = writing.system.len();
             if let Some(digest) = approved {
-                for checks in ["", APPLICATION_CHECKS] {
+                for (checks, key) in [
+                    ("", ""),
+                    (APPLICATION_CHECKS, ""),
+                    (PRACTICE_CHECKS, ""),
+                    (TRANSFER_CHECKS, ""),
+                    (TRANSFER_CHECKS, KEY_CHECKS),
+                    (COURSE_CHECKS, KEY_CHECKS),
+                ] {
+                    writing.system.truncate(lesson_length);
                     writing.system.push_str(checks);
+                    writing.system.push_str(key);
                     if fingerprint(&compose_messages(&writing, &json!([])))? == digest {
                         legacy = true;
                         break;
@@ -786,10 +817,22 @@ fn build_on_clock(
                 }
             }
             if !legacy {
-                writing.system.truncate(lesson_length);
-                writing.system.push_str(PRACTICE_CHECKS);
+                writing.system = format!("{COMPOSE}{ORDERED_WRITING}{FOCUSED_LESSON}");
+                let checks = if cards::general_review(&draft, selected.units.len()) {
+                    COURSE_CHECKS
+                } else {
+                    TRANSFER_CHECKS
+                };
+                writing.system.push_str(checks);
+                writing.system.push_str(KEY_CHECKS);
             }
         }
+    }
+    // Resumed work must use the exact prompt that was priced and approved.
+    if !append && writing.writer != Writer::Constrained
+        && approved != Some(fingerprint(&compose_messages(&writing, &json!([])))?.as_str())
+    {
+        writing.system.push_str(STUDY_SEQUENCE);
     }
     let verifier = reasoner.as_ref().map(Engine::resolve).transpose()?;
     let engine_digest = fingerprint(&(&engine, ANALYSIS, "source-v1", "split-v1", "analysis-v1"))?;
@@ -1184,11 +1227,11 @@ mod tests {
         let mut deck = cards::Deck::default();
         let original = value.clone();
         assert!(deck.compose(&plan, batch, &original).is_err());
-        assert!(cards::filter_optional_questions(batch, &mut value));
+        assert!(cards::filter_optional_questions(&plan, batch, &mut value));
         assert_eq!(value["questions"], json!([q, subjective]));
         assert_eq!(value["blocks"], original["blocks"]);
         assert_eq!(deck.compose(&plan, batch, &value).unwrap().len(), 1);
-        assert!(!cards::filter_optional_questions(batch, &mut value));
+        assert!(!cards::filter_optional_questions(&plan, batch, &mut value));
         // No state table or earlier worked example is attached in the
         // question bank. A new table given directly remains valid.
         for stem in [
@@ -1198,16 +1241,16 @@ mod tests {
         ] {
             let mut bare = json!({"questions":[q]});
             bare["questions"][0]["stem"] = json!(stem);
-            assert!(cards::filter_optional_questions(batch, &mut bare), "{stem}");
+            assert!(cards::filter_optional_questions(&plan, batch, &mut bare), "{stem}");
             assert_eq!(bare["questions"], json!([]));
         }
         let mut explicit = json!({"questions":[q]});
         explicit["questions"][0]["stem"] = json!("某状态表中，A 在输入 1 时转到 B。A 接收 1 后进入哪一状态？");
-        assert!(!cards::filter_optional_questions(batch, &mut explicit));
+        assert!(!cards::filter_optional_questions(&plan, batch, &mut explicit));
         // Validation of mandatory prose and page IDs must still fail closed.
         value["blocks"][0]["factIds"] = json!(["other"]);
         value["questions"] = json!({"invalid":"discard"});
-        assert!(cards::filter_optional_questions(batch, &mut value));
+        assert!(cards::filter_optional_questions(&plan, batch, &mut value));
         assert_eq!(value["questions"], json!([]));
         assert!(deck.compose(&plan, batch, &value).is_err());
         value["blocks"][0]["factIds"] = json!([id]);

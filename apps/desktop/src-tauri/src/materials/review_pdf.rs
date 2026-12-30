@@ -3,6 +3,7 @@
 //! The renderer, PDF digest and physical page are bound by the quote. No
 //! rendered bytes or local paths are serialized into it or kept in the library.
 use crate::error::{AppError, AppResult};
+use crate::sidecar::ReviewRender;
 use crate::state::AppState;
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
@@ -20,6 +21,7 @@ pub(crate) struct Pdf {
     name: String,
     sha: String,
     count: i32,
+    pub(super) mode: ReviewRender,
 }
 
 impl Pdf {
@@ -68,16 +70,12 @@ impl Pdf {
             name: format!("{stem}.pdf"),
             sha,
             count,
+            mode: ReviewRender::Page,
         }))
     }
 
     pub(super) fn identity(&self, page: i32) -> (&'static str, &str, i32, i32) {
-        (
-            crate::sidecar::REVIEW_PAGE_RENDERER,
-            &self.sha,
-            page,
-            self.count,
-        )
+        (self.mode.renderer(), &self.sha, page, self.count)
     }
 
     fn path(&self, root: &Path) -> AppResult<PathBuf> {
@@ -103,11 +101,23 @@ impl Pdf {
     }
 
     pub(crate) async fn render(&self, state: &AppState, page: i32) -> AppResult<Vec<u8>> {
+        self.views(state, page)
+            .await?
+            .into_iter()
+            .next()
+            .ok_or_else(unavailable)
+    }
+
+    pub(super) async fn views(&self, state: &AppState, page: i32) -> AppResult<Vec<Vec<u8>>> {
         let path = self.path(&state.data_dir).map_err(|_| unavailable())?;
-        state
+        let views = state
             .sidecar
-            .render_review_page(path, self.sha.clone(), page, self.count)
+            .render_review_page(path, self.sha.clone(), page, self.count, self.mode)
             .await
-            .map_err(|_| unavailable())
+            .map_err(|_| unavailable())?;
+        if views.len() != self.mode.image_count() {
+            return Err(unavailable());
+        }
+        Ok(views)
     }
 }

@@ -295,6 +295,26 @@ pub(super) fn save_personal(
     Ok(aid)
 }
 
+// Deduplicate only consecutive, identical source explanations in one
+// topic/style/condition group. Retain every original page anchor and leave
+// supplements, omissions and the approval journal untouched.
+fn fold_repeats<'a>(content: Vec<&'a Block>, omitted: &str) -> Vec<(&'a Block, Vec<&'a String>)> {
+    let mut merged: Vec<(&Block, Vec<&String>)> = Vec::new();
+    for block in content {
+        if block.origin == Origin::Source
+            && block.body.trim() != omitted
+            && let Some((prev, ids)) = merged.last_mut()
+            && prev.origin == Origin::Source
+            && prev.body.trim() == block.body.trim()
+        {
+            ids.extend(&block.fact_ids);
+        } else {
+            merged.push((block, block.fact_ids.iter().collect()));
+        }
+    }
+    merged
+}
+
 fn render(
     groups: &[Group],
     blocks: &[Block],
@@ -332,9 +352,28 @@ fn render(
         .collect::<HashSet<_>>();
     let mut previous = None;
     let mut previous_style = None;
-    for (group, content) in groups.iter().zip(grouped) {
+    // Ordered writers send one group per page. Fold across that boundary
+    // only when no exercise separates two identical explanations.
+    let mut sections = groups.iter().zip(grouped).peekable();
+    while let Some((mut group, mut content)) = sections.next() {
         if content.is_empty() {
             return Err(manifest::incomplete());
+        }
+        while let Some((next, following)) = sections.peek() {
+            if group.topic_index != next.topic_index || group.style != next.style
+                || group.condition != next.condition || group.topic != next.topic
+                || questions.has_questions(group)
+                || !content.last().zip(following.first()).is_some_and(|(a, b)| {
+                    a.origin == Origin::Source && b.origin == Origin::Source
+                        && a.body.trim() != super::local::omitted(en)
+                        && a.body.trim() == b.body.trim()
+                })
+            {
+                break;
+            }
+            let (next, following) = sections.next().ok_or_else(invalid)?;
+            content.extend(following);
+            group = next;
         }
         if previous != Some(group.topic_index) {
             paragraphs.push(format!("## {}", group.topic));
@@ -352,7 +391,7 @@ fn render(
                 group.condition
             ));
         }
-        for block in content {
+        for (block, fact_ids) in fold_repeats(content, super::local::omitted(en)) {
             if block.origin == Origin::Supplement {
                 paragraphs.push(
                     if en {
@@ -368,7 +407,7 @@ fn render(
                 let mut keys = Vec::new();
                 let mut cites = Vec::new();
                 let mut seen = std::collections::BTreeSet::new();
-                for id in &block.fact_ids {
+                for id in &fact_ids {
                     let (_, fact) = *by_id.get(id).ok_or_else(invalid)?;
                     seen.insert(fact.page);
                     seen.extend(fact.also_on.iter().copied());
@@ -383,7 +422,7 @@ fn render(
                 paragraphs.push(source_block(&keys)?);
                 mapping.push(
                     json!({"topic":group.topic,"condition":group.condition,"style":group.style,
-                    "factIds":block.fact_ids,"keys":keys}),
+                    "factIds":fact_ids,"keys":keys}),
                 );
             }
         }

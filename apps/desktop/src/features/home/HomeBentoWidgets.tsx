@@ -1,3 +1,4 @@
+import { StudyLabel } from "@/components/StudyLabel";
 import { useRef, useState, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
@@ -37,7 +38,11 @@ import { PomodoroControls } from "@/features/pomodoro/PomodoroMini";
 import { showPomodoroWindow } from "@/features/pomodoro/pomodoroWindow";
 
 export interface HomeBentoWidgetsProps {
+  simple?: boolean;
+  onToggleSimple?: () => void;
   hero?: ReactNode;
+  resume?: ReactNode;
+  idle?: Partial<Record<BentoWidgetId, boolean>>;
   todayTasks?: ReactNode;
   studyPlans?: ReactNode;
   completedTodayCount: number;
@@ -64,7 +69,11 @@ const shortcutStyle = "inline-flex items-center gap-1.5 py-1 text-xs text-muted-
 const presetStyle = "inline-flex h-6 flex-1 items-center justify-center rounded-full text-muted-foreground transition-colors enabled:hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring disabled:cursor-default";
 
 export function HomeBentoWidgets({
+  simple,
+  onToggleSimple,
   hero,
+  resume,
+  idle,
   todayTasks,
   studyPlans,
   completedTodayCount,
@@ -201,6 +210,11 @@ export function HomeBentoWidgets({
 
   return (
     <HomeWidgetDesktop
+      simple={simple}
+      onToggleSimple={onToggleSimple}
+      hasTasks={totalTodayCount > 0}
+      resume={resume}
+      idle={idle}
       label={getWidgetLabel}
       showCompletion={pendingCompletionMinutes !== null || Boolean(checkoffFeedback)}
       dueReviews={dueReviewCardsCount > 0 && (
@@ -440,7 +454,7 @@ export function HomeBentoWidgets({
                   >
                     <CheckCircle2 className="size-3 shrink-0" />
                     <span className="truncate">
-                      {nextIncompleteTask
+                      <StudyLabel text={nextIncompleteTask
                         ? t("home.bento.focusStreakCheckOffSpecific", {
                             title: [
                               nextIncompleteTask.title,
@@ -454,7 +468,7 @@ export function HomeBentoWidgets({
                           })
                         : t("home.bento.focusStreakCheckOffBtn", {
                             defaultValue: "记录并勾选今日任务",
-                          })}
+                          })} />
                     </span>
                   </button>
                 </div>

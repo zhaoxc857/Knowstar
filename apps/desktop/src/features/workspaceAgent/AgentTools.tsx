@@ -2,8 +2,10 @@ import { lazy, Suspense, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { BookOpenCheck, CalendarDays, FilePlus2, Layers, ListChecks, NotebookPen, ScanText, X } from "lucide-react";
 import { Button } from "@/components/ui/button";
+import { MathInputPreview } from "@/components/DocExcerpt";
 import { Card } from "@/components/ui/card";
-import { Select, Textarea } from "@/components/ui/form";
+import { StudySelect } from "@/components/StudySelect";
+import { Textarea } from "@/components/ui/form";
 import { api, type Material } from "@/lib/ipc";
 import { useErrorText } from "@/lib/errors";
 import type { AgentContext, AgentIntent, AgentKind, AgentSelector } from "@/lib/workspaceAgentIpc";
@@ -140,16 +142,23 @@ export function AgentTools({ value, update, selector, planTitle, data, busy, sen
       </>}
       {canAdd && <>
         {editing !== "addNote" && !!data.mistakes.length && <label className="block">{t("workspaceAgent.mistake")}
-          <Select className="mt-1" value={mistakeId} onChange={event => update({ mistakeId: event.target.value })}>
-            <option value="">{t("workspaceAgent.noMistake")}</option>
-            {data.mistakes.map(item => <option key={item.id} value={item.id}>{item.title}</option>)}
-          </Select>
+          <StudySelect
+            className="mt-1"
+            value={mistakeId}
+            onChange={event => update({ mistakeId: event.target.value })}
+            items={data.mistakes}
+            emptyLabel={t("workspaceAgent.noMistake")}
+          />
         </label>}
         <Textarea aria-label={t(editing === "addNote" ? "workspaceAgent.body" : "workspaceAgent.front")}
           placeholder={t(editing === "addNote" ? "workspaceAgent.body" : "workspaceAgent.front")}
           required value={front} onChange={e => update({ front: e.target.value })} />
-        {editing !== "addNote" && <Textarea aria-label={t("workspaceAgent.back")} placeholder={t("workspaceAgent.back")}
-          required value={back} onChange={e => update({ back: e.target.value })} />}
+        <MathInputPreview text={front} />
+        {editing !== "addNote" && <>
+          <Textarea aria-label={t("workspaceAgent.back")} placeholder={t("workspaceAgent.back")}
+            required value={back} onChange={e => update({ back: e.target.value })} />
+          <MathInputPreview text={back} />
+        </>}
       </>}
       <div className="flex flex-wrap gap-2">
         <Button type="submit" size="sm" disabled={busy || !buildIntent()}>{t("workspaceAgent.preview")}</Button>

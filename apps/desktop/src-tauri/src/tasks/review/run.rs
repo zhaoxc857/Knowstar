@@ -1278,7 +1278,8 @@ impl Worker<'_> {
             if plan.writing.writer == quote::Writer::Subscription
                 && step.journal.sending.as_ref() == Some(&hash)
             {
-                step.journal.questions_skipped |= cards::filter_optional_questions(batch, &mut value);
+                step.journal.questions_skipped |=
+                    cards::filter_optional_questions(plan, batch, &mut value);
             }
             deck.shortage |= step.journal.questions_skipped;
             let blocks = deck.compose(plan, batch, &value)?;

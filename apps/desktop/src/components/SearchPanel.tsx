@@ -36,12 +36,14 @@ export function SearchPanel({
   const [error, setError] = useState<string | null>(null);
   const requestSeqRef = useRef(0);
 
-  useEffect(() => {
+  function resetSearch() {
     requestSeqRef.current += 1;
     setHits(null);
     setError(null);
     setLoading(false);
-  }, [courseId, materialId, planId]);
+  }
+
+  useEffect(resetSearch, [courseId, materialId, planId, disabledReason]);
 
   const sortedHits = useMemo(() => {
     if (!hits) return null;
@@ -61,9 +63,10 @@ export function SearchPanel({
   const handleSubmit = async (e: FormEvent) => {
     e.preventDefault();
     const trimmed = query.trim();
-    if (!trimmed) return;
+    if (!trimmed || disabledReason || loading) return;
 
     const reqSeq = ++requestSeqRef.current;
+    setHits(null);
     setLoading(true);
     setError(null);
     try {
@@ -130,7 +133,10 @@ export function SearchPanel({
         <Input
           className="min-w-0 flex-1"
           value={query}
-          onChange={(e) => setQuery(e.target.value)}
+          onChange={(e) => {
+            if (query.trim() !== e.target.value.trim()) resetSearch();
+            setQuery(e.target.value);
+          }}
           placeholder={t("search.placeholder")}
           aria-label={t("search.title")}
           disabled={Boolean(disabledReason)}
@@ -156,7 +162,7 @@ export function SearchPanel({
       )}
 
       <div className="flex-1 space-y-2 overflow-y-auto">
-        {sortedHits === null && !error && (
+        {sortedHits === null && !error && !loading && (
           <p className="ks-hint text-[13px]">{t("search.idle")}</p>
         )}
 

@@ -1,7 +1,7 @@
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import * as tauriWebview from "@tauri-apps/api/webview";
 import { open } from "@tauri-apps/plugin-dialog";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@tauri-apps/api/webview", () => ({
   getCurrentWebview: vi.fn(),
@@ -57,6 +57,10 @@ function mockOutlineImport(files: unknown) {
 }
 
 describe("MaterialImportPanel", () => {
+  beforeEach(() => {
+    vi.spyOn(api, "materialScanPaths").mockImplementation(async (paths) => paths);
+  });
+
   afterEach(async () => {
     useTaskDrawerStore.getState().closeDrawer();
     vi.restoreAllMocks();
@@ -80,7 +84,8 @@ describe("MaterialImportPanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "导入" }));
     expect(await screen.findByTestId("import-error")).toHaveTextContent("Original import failed");
     act(() => useTaskDrawerStore.getState().openDrawer());
-    fireEvent.click(await screen.findByRole("button", { name: /重试失败文件/ }));
+    const tasks = within(await screen.findByTestId("import-task-list"));
+    fireEvent.click(await tasks.findByRole("button", { name: /重试失败文件/ }));
     expect(await screen.findByTestId("import-ready")).toHaveTextContent(SAMPLE_MAT.title);
     expect(screen.queryByTestId("import-error")).toBeNull();
     expect(screen.getByLabelText("文件路径")).toHaveValue("");

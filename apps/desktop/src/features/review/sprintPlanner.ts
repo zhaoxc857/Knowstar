@@ -2,6 +2,9 @@ import type { MistakeView, QuestionView, ReviewCardView } from "@/lib/ipc";
 
 export const SPRINT_CARD_LIMIT = 1000;
 const DEFAULT_SECONDS = { card: 30, mistake: 120, practice: 90 };
+// A tap can be a valid rating without measuring a full study task. These
+// cutoffs affect estimates only, never the saved rating or elapsed time.
+const MIN_PACE_SECONDS = { card: 3, mistake: 10, practice: 10 };
 type Kind = keyof typeof DEFAULT_SECONDS;
 type Pace = Partial<Record<Kind, number>>;
 
@@ -26,13 +29,14 @@ interface SprintInput {
   now: number;
 }
 
-function validSeconds(value: unknown): value is number {
-  // Match the elapsed_seconds range accepted by review_submit_rating.
-  return typeof value === "number" && value >= 1 && value <= 7200;
+function usableForPace(kind: Kind, value: unknown): value is number {
+  return typeof value === "number" && value >= MIN_PACE_SECONDS[kind] && value <= 7200;
 }
 
 function median(samples: number[]) {
-  if (!samples.length) return undefined;
+  // A single unusually fast answer or long pause should not set the pace
+  // for every unseen problem. Three samples can outvote one outlier.
+  if (samples.length < 3) return undefined;
   samples.sort((a, b) => a - b);
   const middle = Math.floor(samples.length / 2);
   return (samples[middle] + samples[Math.ceil(samples.length / 2) - 1]) / 2;
@@ -43,14 +47,14 @@ function samplesFor(kind: Kind) {
   const key = `knowstar.review.seconds.${kind}`;
   try {
     const parsed: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
-    return { key, samples: Array.isArray(parsed) ? parsed.filter(validSeconds).slice(-20) : [] };
+    return { key, samples: Array.isArray(parsed) ? parsed.filter(v => usableForPace(kind, v)).slice(-20) : [] };
   } catch {
     return { key, samples: [] };
   }
 }
 
 export function recordPace(kind: Kind, seconds?: number) {
-  if (!validSeconds(seconds)) return;
+  if (!usableForPace(kind, seconds)) return;
   const { key, samples } = samplesFor(kind);
   try {
     localStorage.setItem(key, JSON.stringify([...samples.slice(-19), seconds]));
@@ -77,10 +81,11 @@ export function buildReviewSprint({
 }: SprintInput) {
   const daysSince = (time: number) => Math.max(0, Math.floor((now - time) / 86_400_000));
   const due = cards.filter((card) => card.dueAt <= now);
-  const typicalCard = pace.card ?? median(due.map((card) => card.meanSeconds).filter(validSeconds));
+  const typicalCard = usableForPace("card", pace.card) ? pace.card :
+    median(due.map(card => card.meanSeconds).filter(value => usableForPace("card", value)));
   const timing = (kind: Kind, mean?: number | null) => {
-    const history = validSeconds(mean) ? mean : kind === "card" ? typicalCard : pace[kind];
-    const fromHistory = validSeconds(history);
+    const history = usableForPace(kind, mean) ? mean : kind === "card" ? typicalCard : pace[kind];
+    const fromHistory = usableForPace(kind, history);
     return { seconds: fromHistory ? Math.ceil(history) : DEFAULT_SECONDS[kind], fromHistory };
   };
 

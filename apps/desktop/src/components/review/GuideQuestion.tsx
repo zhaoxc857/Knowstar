@@ -410,6 +410,13 @@ function Attempt({
                 <div className="whitespace-pre-wrap break-words"><DocExcerpt text={card.answerKey} /></div>
               </>
             )}
+            {card.answerKey && card.explanation && (
+              <div className="space-y-1 rounded-md bg-muted/40 p-3 [overflow-wrap:anywhere]"
+                data-testid={"guide-explanation-" + n}>
+                <strong>{t("practice.runner.explanation")}</strong>
+                <div><DocExcerpt text={card.explanation} /></div>
+              </div>
+            )}
             {card.rubric && (
               <>
                 <strong>{t("review.v1.guideRubric")}</strong>
@@ -455,7 +462,7 @@ function Attempt({
                 {t("practice.review." + card.source)} {card.score}
               </span>
             </div>
-            {card.feedback && (
+            {card.feedback && card.feedback !== card.explanation && (
               <div className="whitespace-pre-wrap break-words"><DocExcerpt text={card.feedback} /></div>
             )}
             <Button

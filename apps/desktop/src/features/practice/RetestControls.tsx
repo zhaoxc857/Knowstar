@@ -73,7 +73,7 @@ function ScopedControls({ scope, kpById, unfinished = [] }: Props) {
   const [quote, setQuote] = useState<RetestQuote>();
   const [batch, setBatch] = useState<RetestBatch>();
   const groups = batch?.ready ? [batch.batchId, ...unfinished.filter((id) => id !== batch.batchId)] : unfinished;
-  const [active, setActive] = useState<string[]>();
+  const [active, setActive] = useState<{ batchId: string; questionIds: string[] }>();
   const quantity = Number(count);
   const valid = Number.isSafeInteger(quantity) && quantity > 0 && quantity <= MAX_BATCH_SIZE;
 
@@ -128,12 +128,13 @@ function ScopedControls({ scope, kpById, unfinished = [] }: Props) {
       const result = await api.reviewRetestStart({ batchId });
       await refresh();
       setBatch(undefined);
-      setActive(result.questionIds);
+      setActive({ batchId, questionIds: result.questionIds });
     });
   }
 
   if (active) {
-    return <QuizRunner questionIds={active} kpById={kpById} onBackToBank={() => setActive(undefined)} />;
+    return <QuizRunner practiceScope={{ ...scope, retestBatchId: active.batchId }}
+      questionIds={active.questionIds} kpById={kpById} onBackToBank={() => setActive(undefined)} />;
   }
 
   return (

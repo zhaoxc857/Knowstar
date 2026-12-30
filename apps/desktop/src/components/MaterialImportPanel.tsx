@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useId, useRef, useState, type FormEvent } from "react";
 import { useStore } from "zustand";
-import { materialImportQueue } from "@/lib/materialImportQueue";
+import { importFileName, materialImportQueue } from "@/lib/materialImportQueue";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import { useQueryClient } from "@tanstack/react-query";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
@@ -69,24 +69,34 @@ function ImportPanelContents({
 
   const [filePath, setFilePath] = useState("");
   const [dragging, setDragging] = useState(false);
+  const [scans, setScans] = useState(0);
   const queue = materialImportQueue(qc);
   const openTasks = useTaskDrawerStore((state) => state.openDrawer);
-  const active = useStore(queue.batches, (batches) =>
+  // A new topic doesn't have its course id yet. Standalone files also use
+  // null, but belong exclusively to the single-file workspace.
+  const awaitingCourse = courseId === null && Boolean(onBeforeBatchImport);
+  const active = useStore(queue.batches, (batches) => awaitingCourse ? undefined :
     batches.find((b) => b.courseId === courseId && b.state === "running")
       ?? batches.find((b) => b.courseId === courseId && b.state === "queued"),
   );
   const restoring = useStore(queue.workspace, (state) => state.restoring);
-  const importing = restoring || Boolean(active);
+  const importing = restoring || Boolean(active) || scans > 0;
   const progress = active?.progress;
-  const batch = useStore(queue.batches, (batches) => batches.find((b) => b.courseId === courseId));
+  const batch = useStore(queue.batches, (batches) =>
+    awaitingCourse ? undefined : batches.find((b) => b.courseId === courseId),
+  );
   const completed =
     !importing && batch?.state === "completed" && !batch.bundling && batch.ready.length
       ? batch
       : null;
   const [warnings, setWarnings] = useState<{ code: string; message: string }[]>([]);
+  const [eventBatchId, setEventBatchId] = useState<number | null>(null);
   const [dedupId, setDedupId] = useState<string | null>(null);
   const [readyMaterial, setReadyMaterial] = useState<Material | null>(null);
-  const latest = completed?.ready.at(-1) ?? readyMaterial;
+  const receivingEvents = active?.state === "running" && active.id === eventBatchId;
+  const latest = completed?.ready.at(-1) ?? (receivingEvents ? readyMaterial : null);
+  const showDedup = dedupId && (receivingEvents ||
+    (completed?.id === eventBatchId && completed.ready.some((m) => m.id === dedupId)));
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [legacyErrorDetail, setLegacyErrorDetail] = useState<string | null>(null);
   const [obsidianSyncOpen, setObsidianSyncOpen] = useState(false);
@@ -117,13 +127,22 @@ function ImportPanelContents({
 
       let resolvedPaths = normalizedPaths;
       if (options?.expandDirectories) {
+        setScans((count) => count + 1);
+        setErrorMsg(null);
         try {
           const scanned = await api.materialScanPaths(normalizedPaths);
           if (Array.isArray(scanned)) {
             resolvedPaths = scanned;
           }
-        } catch {
-          // Fallback to raw paths when scan IPC is unavailable (e.g. unit tests)
+        } catch (err) {
+          // A directory is not a file. Preserve the scan error instead of
+          // creating an empty course and sending the folder to the parser.
+          if (mountedRef.current && request.courseId === latestContextRef.current.courseId) {
+            setErrorMsg(errorText(err));
+          }
+          return;
+        } finally {
+          if (mountedRef.current) setScans((count) => count - 1);
         }
       }
 
@@ -159,8 +178,9 @@ function ImportPanelContents({
         paths: resolvedPaths,
         courseId: destination,
         enableVision: false,
-        onStart(path) {
+        onStart(path, batchId) {
           if (!visible()) return;
+          setEventBatchId(batchId);
           setFilePath(path);
           setWarnings([]);
           setDedupId(null);
@@ -295,6 +315,8 @@ function ImportPanelContents({
     progress && progress.total > 0
       ? Math.min(100, Math.round((progress.done / progress.total) * 100))
       : 0;
+  const pendingStage = progress && progress.total <= 0;
+  const stageLabel = progress && t(`import.stages.${progress.stage}`, { defaultValue: progress.stage });
 
   return (
     <div
@@ -395,6 +417,13 @@ function ImportPanelContents({
         </div>
       </form>
 
+      {scans > 0 && (
+        <p role="status" data-testid="import-scanning" className="mt-3 flex items-center gap-2 text-xs text-primary">
+          <RefreshCw className="size-3.5 motion-safe:animate-spin" aria-hidden="true" />
+          {t("import.scanning")}
+        </p>
+      )}
+
       {active && (
         <div
           data-testid="import-batch-progress"
@@ -414,28 +443,29 @@ function ImportPanelContents({
         </div>
       )}
 
-      {importing && progress && (
+      {progress && (
         <div className="mt-3 space-y-1.5" data-testid="import-progress">
           <div className="flex items-center justify-between text-xs text-muted-foreground">
             <span>
-              {t("import.progress", {
-                stage: t(`import.stages.${progress.stage}`, { defaultValue: progress.stage }),
+              {pendingStage ? stageLabel : t("import.progress", {
+                stage: stageLabel,
                 done: progress.done,
                 total: progress.total,
               })}
             </span>
-            <span>{pct}%</span>
+            {!pendingStage && <span>{pct}%</span>}
           </div>
-          <div className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
+          <div role="progressbar" aria-label={stageLabel ?? undefined} aria-valuenow={pendingStage ? undefined : pct}
+            className="h-1.5 w-full overflow-hidden rounded-full bg-muted">
             <div
-              className="h-full bg-primary transition-all duration-200"
-              style={{ width: `${pct}%` }}
+              className={cn("h-full bg-primary transition-all duration-200", pendingStage && "motion-safe:animate-pulse")}
+              style={{ width: pendingStage ? "100%" : `${pct}%` }}
             />
           </div>
         </div>
       )}
 
-      {dedupId && (
+      {showDedup && (
         <div
           data-testid="import-deduplicated"
           className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-sky-500/40 bg-sky-500/10 px-3 py-2 text-xs text-sky-900 dark:text-sky-200"
@@ -509,6 +539,21 @@ function ImportPanelContents({
       {legacyErrorDetail !== null && (
         <div className="mt-3">
           <LegacyFormatBanner detail={legacyErrorDetail} />
+        </div>
+      )}
+
+      {!importing && batch?.state === "completed" && batch.failures.length > 0 && (
+        <div data-testid="import-batch-failures" className="mt-3 flex min-w-0 flex-wrap items-center gap-2 text-xs">
+          <span role="status" className="min-w-0 truncate text-destructive">
+            {t("import.queueResult", { success: batch.total - batch.failures.length, failed: batch.failures.length })}
+            {" · "}{importFileName(batch.failures[0].path)}
+          </span>
+          <button type="button" className="underline underline-offset-4" onClick={() => openTasks(null)}>
+            {t("import.failureDetails")}
+          </button>
+          <Button type="button" size="sm" variant="outline" disabled={batch.bundling} onClick={() => queue.retry(batch.id)}>
+            <RefreshCw />{t("import.retryFailed")}
+          </Button>
         </div>
       )}
 

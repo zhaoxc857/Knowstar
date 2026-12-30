@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent } from "react";
+import { useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, FileText, FolderPlus, Plus, Search } from "lucide-react";
 import { Link } from "react-router";
@@ -16,6 +16,15 @@ import { api, type Course } from "@/lib/ipc";
 
 type CourseFilterMode = "all" | "withMaterials" | "emptyOnly";
 
+function matchesFilter(course: Course, mode: CourseFilterMode) {
+  return mode === "all" || (mode === "withMaterials" ? course.materialCount > 0 : course.materialCount <= 0);
+}
+
+function matchesSearch(course: Course, query: string) {
+  return !query || course.title.toLowerCase().includes(query) ||
+    (course.description ?? "").toLowerCase().includes(query);
+}
+
 export function CoursesPage() {
   const { t } = useTranslation();
   const qc = useQueryClient();
@@ -25,9 +34,10 @@ export function CoursesPage() {
   const [editing, setEditing] = useState<Course | "new" | null>(null);
   const [courseFilter, setCourseFilter] = useState<CourseFilterMode>("all");
   const [searchQuery, setSearchQuery] = useState("");
+  const search = searchQuery.trim().toLowerCase();
   const [title, setTitle] = useState("");
   const [description, setDescription] = useState("");
-  const [formError, setFormError] = useState<string | null>(null);
+  const titleInput = useRef<HTMLInputElement>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [confirmDeleteCourse, setConfirmDeleteCourse] = useState<Course | null>(null);
 
@@ -37,23 +47,9 @@ export function CoursesPage() {
   });
 
   const saveMutation = useMutation({
-    mutationFn: async () => {
-      if (editing === "new") {
-        return api.courseCreate(title.trim(), description.trim() || null);
-      }
-      if (editing) {
-        return api.courseUpdate(editing.id, title.trim(), description.trim() || null);
-      }
-      throw new Error("No active course form");
-    },
-    onSuccess: async () => {
-      setEditing(null);
-      setTitle("");
-      setDescription("");
-      setFormError(null);
-      await qc.invalidateQueries({ queryKey: ["courses"] });
-    },
-    onError: (err) => setFormError(errorText(err)),
+    mutationFn: ({ id, title, description }: { id: string | null; title: string; description: string | null }) =>
+      id ? api.courseUpdate(id, title, description) : api.courseCreate(title, description),
+    onSuccess: () => qc.invalidateQueries({ queryKey: ["courses"] }),
   });
 
   const deleteMutation = useMutation({
@@ -66,24 +62,32 @@ export function CoursesPage() {
     onError: (err) => setActionError(errorText(err)),
   });
 
-  const startNew = () => {
-    setEditing("new");
-    setTitle("");
-    setDescription("");
-    setFormError(null);
-  };
-
-  const startEdit = (course: Course) => {
+  const openEditor = (course: Course | "new") => {
+    if (course === "new" ? editing === "new" : editing && editing !== "new" && course.id === editing.id) {
+      titleInput.current?.focus();
+      return;
+    }
+    // Stop observing the earlier form without cancelling its database write.
+    saveMutation.reset();
     setEditing(course);
-    setTitle(course.title);
-    setDescription(course.description ?? "");
-    setFormError(null);
+    setTitle(course === "new" ? "" : course.title);
+    setDescription(course === "new" ? "" : course.description ?? "");
   };
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
-    saveMutation.mutate();
+    if (!editing || !title.trim() || saveMutation.isPending) return;
+    saveMutation.mutate({
+      id: editing === "new" ? null : editing.id,
+      title: title.trim(),
+      description: description.trim() || null,
+    }, {
+      onSuccess: (saved) => {
+        if (!matchesFilter(saved, courseFilter)) setCourseFilter("all");
+        if (!matchesSearch(saved, search)) setSearchQuery("");
+        setEditing(null);
+      },
+    });
   };
 
   const courses = useMemo(() => coursesQuery.data ?? [], [coursesQuery.data]);
@@ -91,19 +95,10 @@ export function CoursesPage() {
     () => courses.reduce((sum, c) => sum + (c.materialCount || 0), 0),
     [courses],
   );
-  const filteredCourses = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    return courses.filter((course) => {
-      if (courseFilter === "withMaterials" && course.materialCount <= 0) return false;
-      if (courseFilter === "emptyOnly" && course.materialCount > 0) return false;
-      if (q) {
-        const inTitle = course.title.toLowerCase().includes(q);
-        const inDesc = (course.description ?? "").toLowerCase().includes(q);
-        if (!inTitle && !inDesc) return false;
-      }
-      return true;
-    });
-  }, [courseFilter, courses, searchQuery]);
+  const filteredCourses = useMemo(
+    () => courses.filter((course) => matchesFilter(course, courseFilter) && matchesSearch(course, search)),
+    [courseFilter, courses, search],
+  );
 
   return (
     <div className="@container/courses min-w-0 space-y-4">
@@ -128,7 +123,7 @@ export function CoursesPage() {
         }
         actions={
           courses.length > 0 && (
-            <Button type="button" size="sm" onClick={startNew}>
+            <Button type="button" size="sm" onClick={() => openEditor("new")}>
               <Plus className="size-4" />
               {t("courses.create")}
             </Button>
@@ -147,7 +142,7 @@ export function CoursesPage() {
       )}
 
       {editing && (
-        <Card data-testid="course-form-card">
+        <Card key={editing === "new" ? "new" : editing.id} data-testid="course-form-card">
           <CardHeader>
             <CardTitle className="flex items-center gap-2 text-base">
               <FolderPlus className="size-4 text-primary-text" />
@@ -160,6 +155,9 @@ export function CoursesPage() {
                 <Label htmlFor="course-title">{t("courses.courseTitle")}</Label>
                 <Input
                   id="course-title"
+                  ref={titleInput}
+                  autoFocus
+                  disabled={saveMutation.isPending}
                   value={title}
                   onChange={(e) => setTitle(e.target.value)}
                   placeholder={t("courses.courseTitlePlaceholder")}
@@ -170,18 +168,19 @@ export function CoursesPage() {
                 <Label htmlFor="course-desc">{t("courses.courseDesc")}</Label>
                 <Textarea
                   id="course-desc"
+                  disabled={saveMutation.isPending}
                   rows={2}
                   value={description}
                   onChange={(e) => setDescription(e.target.value)}
                   placeholder={t("courses.courseDescPlaceholder")}
                 />
               </div>
-              {formError && <p className="text-xs text-destructive">{formError}</p>}
+              {saveMutation.isError && <p role="alert" className="text-xs text-destructive">{errorText(saveMutation.error)}</p>}
               <div className="flex items-center gap-2">
                 <Button type="submit" size="sm" disabled={saveMutation.isPending || !title.trim()}>
                   {t("common.save")}
                 </Button>
-                <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(null)}>
+                <Button type="button" variant="ghost" size="sm" disabled={saveMutation.isPending} onClick={() => setEditing(null)}>
                   {t("common.cancel")}
                 </Button>
               </div>
@@ -193,8 +192,11 @@ export function CoursesPage() {
       {coursesQuery.isLoading ? (
         <div className="py-12 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
       ) : coursesQuery.error ? (
-        <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
-          {errorText(coursesQuery.error)}
+        <div role="alert" className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+          <span className="min-w-0 [overflow-wrap:anywhere]">{errorText(coursesQuery.error)}</span>
+          <Button type="button" size="sm" variant="outline" disabled={coursesQuery.isFetching} onClick={() => void coursesQuery.refetch()}>
+            {t("common.retry")}
+          </Button>
         </div>
       ) : courses.length === 0 ? (
         !editing && (
@@ -203,7 +205,7 @@ export function CoursesPage() {
             title={t("courses.empty")}
             description={t("courses.emptyDesc")}
             action={
-              <Button type="button" size="sm" onClick={startNew}>
+              <Button type="button" size="sm" onClick={() => openEditor("new")}>
                 <Plus className="size-4" />
                 {t("courses.create")}
               </Button>
@@ -311,7 +313,7 @@ export function CoursesPage() {
                     </Link>
                     <CardActions
                       title={course.title}
-                      onEdit={() => startEdit(course)}
+                      onEdit={() => openEditor(course)}
                       onRequestDelete={() => setConfirmDeleteCourse(course)}
                       deleting={deleteMutation.isPending}
                     />

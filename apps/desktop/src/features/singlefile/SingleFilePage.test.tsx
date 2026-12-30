@@ -11,6 +11,7 @@ import { SingleFilePage } from "./SingleFilePage";
 describe("SingleFilePage & HomePage Quick Import", () => {
   afterEach(() => {
     clearMocks();
+    window.localStorage.removeItem("knowstar.panel.home.hideEmpty");
     vi.restoreAllMocks();
   });
 
@@ -188,6 +189,7 @@ describe("SingleFilePage & HomePage Quick Import", () => {
       return undefined;
     });
 
+    window.localStorage.setItem("knowstar.panel.home.hideEmpty", "0");
     const homeView = renderWithProviders(<HomePage />, { route: "/", path: "/" });
     await screen.findByTestId("home-study-plans-card");
     expect(screen.queryByTestId("home-quick-import-card")).not.toBeInTheDocument();

@@ -134,6 +134,11 @@ export function TranscriptCheck({ req, draft, onEdit, onSave, error }: CheckProp
           </>
         )}
       </div>
+      {unclear > 0 && (
+        <p className="text-muted-foreground" data-testid="review-transcript-uncertainty">
+          {t("review.v1.transcriptUncertainty")}
+        </p>
+      )}
       {draft !== undefined && (
         <>
           <p className="text-muted-foreground">{t("review.v1.transcriptHint")}</p>

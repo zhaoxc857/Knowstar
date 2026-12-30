@@ -611,7 +611,7 @@ pub(super) fn escape(s: &str) -> String {
                 }
             }
             '①'..='⑳' => {
-                out.push_str(r"\textcircled{\scriptsize ");
+                out.push_str(r"\KScircled{");
                 out.push_str(&(c as u32 - '①' as u32 + 1).to_string());
                 out.push('}');
             }

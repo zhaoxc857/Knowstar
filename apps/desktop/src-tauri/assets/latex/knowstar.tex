@@ -41,6 +41,16 @@
 }{
   \newcommand{\KSsymbol}[1]{\ensuremath{#1}}
 }
+% Prefer the original Unicode number so it survives copy and search.
+% If the font lacks it, draw the enclosing ring with the OMS symbol face.
+\newcommand{\KScircled}[1]{\begingroup\normalfont
+  \ifdefined\KSsymbols\KSsymbols\fi
+  \iffontchar\font\numexpr"245F+#1\relax
+    \char\numexpr"245F+#1\relax
+  \else
+    \fontencoding{OMS}\fontfamily{cmsy}\fontseries{m}\fontshape{n}\selectfont
+    \textcircled{{\normalfont\scriptsize #1}}%
+  \fi\endgroup}
 \IfFontExistsTF{Segoe UI Emoji}{
   \newfontfamily\KSpictograms{Segoe UI Emoji}
   \newcommand{\KSpictogram}[1]{{\normalfont\KSpictograms #1}}
@@ -58,7 +68,11 @@
 % A formula is one unbreakable box. Leave room for lines to end early
 % before a long expression, without stretching the Chinese text to fill them.
 \setlength{\emergencystretch}{12em}
-\setlength{\rightskip}{0pt plus 3em}
+% Lists reset paragraph settings. Restore the same small amount of flexible
+% space after each item label, including exercise and note wrappers.
+\newcommand{\KSprose}{\setlength{\rightskip}{0pt plus 6em}}
+\newcommand{\KSitem}{\item\relax\KSprose}
+\KSprose
 \setlength{\tabcolsep}{5pt}
 \setlength{\LTpre}{.5em}
 \setlength{\LTpost}{.5em}
@@ -76,8 +90,10 @@
 \renewcommand{\headrule}{\hbox to\headwidth{\color{ksrule}\leaders\hrule height .5pt\hfill}}
 \newcommand{\KStitle}[1]{\par\begingroup\sffamily\bfseries\color{ksink}\fontsize{21pt}{30pt}\selectfont\raggedright #1\par\endgroup
   {\color{ksblue}\rule{28mm}{1.5pt}}\par\smallskip}
+% Attach the bookmark just above the first line so the page builder moves
+% both together when an exercise pushes the heading onto the next page.
 \newcommand{\KSheading}[3]{\par\Needspace{5\baselineskip}\addvspace{.65em}\begingroup
-  \KSoutline{#1}{#3}%
+  \leavevmode\vadjust pre{\KSoutline{#1}{#3}}%
   \sffamily\bfseries\raggedright
   \ifnum#1<3\color{ksblue}\Large\else\color{ksink}\large\fi #2\par\endgroup\nobreak}
 \newcommand{\KSrule}{\par{\color{ksrule}\hrule height .6pt}\smallskip}
@@ -85,18 +101,21 @@
 \newcommand{\KSfit}[2]{\begingroup\sbox{\KSbox}{\(#1 #2\)}%
   \ifdim\wd\KSbox>\linewidth\resizebox{\linewidth}{!}{\usebox{\KSbox}}\else\usebox{\KSbox}\fi\endgroup}
 \newcommand{\KSmath}[1]{\KSfit{\textstyle}{#1}}
+% Let TeX break long state transitions at relation signs, keeping each
+% state at body size. Narrow table cells still need the width limit.
+\newcommand{\KSsequence}[1]{\ifdim\linewidth<10em\KSmath{#1}\else\(#1\)\fi}
 \newcommand{\KSdisplay}[1]{\par\begingroup\centering\addvspace{.2em}\KSfit{\displaystyle}{#1}\par\endgroup}
 \newcommand{\KSimg}[1]{\begingroup\sbox{\KSbox}{\includegraphics{#1}}%
   \ifdim\wd\KSbox>\linewidth\includegraphics[width=\linewidth,height=.62\textheight,keepaspectratio]{#1}%
   \else\ifdim\ht\KSbox>.62\textheight\includegraphics[height=.62\textheight,keepaspectratio]{#1}%
   \else\usebox{\KSbox}\fi\fi\endgroup}
-\newenvironment{KSnote}{\par\Needspace{4\baselineskip}\begin{list}{}{\setlength\leftmargin{1em}\setlength\rightmargin{.55em}}\item\relax\color{ksink}}{\end{list}}
+\newenvironment{KSnote}{\par\Needspace{4\baselineskip}\begin{list}{}{\setlength\leftmargin{1em}\setlength\rightmargin{.55em}}\KSitem\color{ksink}}{\end{list}}
 % Keep the prompt and choices together. An unusually long question can
 % still break across pages and must never be shrunk or clipped.
 \newbox\KScardbox
 \newenvironment{KSexercise}{%
   \par\addvspace{.65em}\setbox\KScardbox=\vbox\bgroup\hsize=\linewidth
-  \begin{list}{}{\setlength\leftmargin{1em}\setlength\rightmargin{.55em}}\item\relax\color{ksink}%
+  \begin{list}{}{\setlength\leftmargin{1em}\setlength\rightmargin{.55em}}\KSitem\color{ksink}%
 }{%
   \end{list}\egroup
   \ifdim\dimexpr\ht\KScardbox+\dp\KScardbox\relax>.90\textheight

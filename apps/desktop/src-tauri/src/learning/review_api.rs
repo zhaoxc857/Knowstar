@@ -59,6 +59,8 @@ pub struct GuideCardState {
     pub rubric: Option<String>,
     #[serde(deserialize_with = "required_nullable")]
     pub answer_key: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
 }
 
 pub fn review_guide_state(

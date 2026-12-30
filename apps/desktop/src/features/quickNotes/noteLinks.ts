@@ -1,3 +1,21 @@
+import type { NoteState } from "./noteSession";
+
+export type NoteAnchor = { kind: "note"; id: string; page: number; end: number; title: string; image: boolean };
+
+export function noteAnchors({ note, bodyMarkdown, pending }: Pick<NoteState, "note" | "bodyMarkdown" | "pending">, materialId: string) {
+  if (note && (note.materialId !== materialId || note.deletedAt != null || note.sourceStatus !== "available")) return [];
+  const active = activeReferenceIds(bodyMarkdown);
+  const anchors: NoteAnchor[] = [];
+  for (const item of [...note?.refs ?? [], ...pending]) {
+    if (item.sourceMaterialId !== materialId || !item.pageStart ||
+        item.kind === "tutor" || (item.sourceStatus && item.sourceStatus !== "available")) continue;
+    if (!active.delete(item.id)) continue;
+    anchors.push({ kind: "note", id: item.id, page: item.pageStart, end: item.pageEnd ?? item.pageStart,
+      title: item.quoteSnapshot?.trim() || "", image: item.kind === "image" });
+  }
+  return anchors;
+}
+
 // Keep the editor and its undo stack in display coordinates. The
 // autosave queue, preview, recovery drafts and exports always see real URLs.
 // Aliases live as long as the session, even after cutting or undoing a link.

@@ -121,7 +121,7 @@ describe("Review sprint", () => {
     fireEvent.click(preview.getByText("查看顺序和理由"));
     expect(preview.getAllByRole("listitem")[0]).toHaveTextContent("Harder prompt");
     expect(preview.getAllByRole("listitem")[0]).toHaveTextContent("曾遗忘 3 次 · 逾期 1 天 · 同一知识点有 1 道待复盘错题");
-    expect(preview.getByText("预计 4 分 42 秒")).toBeVisible();
+    expect(preview.getByText("预计 4 分 36 秒")).toBeVisible();
     const session = within(await start());
     expect(session.getByTestId("review-card-priority")).toBeVisible();
     expect(session.getByText(/36 秒.*按你的用时估算/)).toBeVisible();
@@ -187,6 +187,8 @@ describe("Review sprint", () => {
   });
 
   it("sends measured card time only when the learner rates and uses it on subsequent cards", async () => {
+    // The rated card supplies the third timing needed for the median pace.
+    localStorage.setItem("knowstar.review.seconds.card", "[4,9]");
     const clock = vi.spyOn(performance, "now").mockReturnValue(1000);
     const writes: unknown[] = [];
     mockIPC((cmd, args) => {

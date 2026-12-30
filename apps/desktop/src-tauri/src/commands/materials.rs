@@ -84,8 +84,11 @@ pub async fn material_import(
 }
 
 #[tauri::command]
-pub fn material_scan_paths(paths: Vec<String>) -> AppResult<Vec<String>> {
-    materials::material_scan_paths(&paths)
+pub async fn material_scan_paths(paths: Vec<String>) -> AppResult<Vec<String>> {
+    // Network folders and chapter sorting must not block the webview thread.
+    tokio::task::spawn_blocking(move || materials::material_scan_paths(&paths))
+        .await
+        .map_err(|e| AppError::unknown(format!("Material scan task failed: {e}")))?
 }
 
 #[tauri::command]

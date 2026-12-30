@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useRef, useState, useSyncExternalStore } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import {
   ArrowUpCircle,
   BookOpen,
@@ -160,6 +160,11 @@ const viewportWidth = () => window.innerWidth;
 export function AppShell() {
   const { t } = useTranslation();
   const location = useLocation();
+  const mainRef = useRef<HTMLElement>(null);
+  // The shell stays mounted across routes. Leave in-page filters and reader jumps alone.
+  useLayoutEffect(() => {
+    if (mainRef.current) mainRef.current.scrollTop = 0;
+  }, [location.pathname]);
   const { settings, update, resolvedTheme } = useSettings();
   const { appearance, updateAppearance } = useAppearance();
   const uiStyle = useUiStyleStore();
@@ -214,6 +219,8 @@ export function AppShell() {
     queryKey: ["appUpdateCheck"],
     queryFn: async () => sanitizeCachedUpdateResult(await api.appCheckUpdate()),
     staleTime: 60 * 60 * 1000,
+    refetchInterval: 6 * 60 * 60 * 1000,
+    refetchIntervalInBackground: false,
     retry: false,
     refetchOnWindowFocus: false,
   });
@@ -791,6 +798,7 @@ export function AppShell() {
         </header>
 
         <main
+          ref={mainRef}
           data-testid="app-main"
           data-quick-note-workspace
           className={cn(

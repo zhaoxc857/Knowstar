@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import { useLocation, useNavigate, useParams, useSearchParams } from "react-router";
+import { studyPath, useStudyBack } from "@/components/learning/StudyNavigation";
 import { useTranslation } from "react-i18next";
 import { PageBackButton, PageUnavailable } from "@/components/common";
 import { FlashcardQuickModal } from "@/components/FlashcardQuickModal";
@@ -41,7 +42,11 @@ import {
 import { cn } from "@/lib/utils";
 import { useTutorDrawerStore, type TutorContext } from "@/stores/tutorDrawerStore";
 import { usePanelOpen } from "@/lib/usePanelOpen";
+import { useWorkspaceKey } from "@/lib/studyResume";
+import { useReadingProgress } from "./useReadingProgress";
 import { AnnotationsSidebar } from "./AnnotationsSidebar";
+import { sameOriginal } from "./annotationDrafts";
+import { readerOwnsKey } from "./readerShortcuts";
 import { findDeepestSection, OutlineSidebar } from "./OutlineSidebar";
 import { PdfViewer, type PdfHighlightCreatePayload } from "./PdfViewer";
 import { SlideViewer } from "./SlideViewer";
@@ -213,8 +218,7 @@ export function MaterialReaderPage() {
   useEffect(() => {
     if (!overlay) return;
     const onEscape = (event: KeyboardEvent) => {
-      if (event.target instanceof Element && event.target.closest("[data-quick-note-window],[data-pinned-figure]")) return;
-      if (event.key !== "Escape" || event.defaultPrevented || document.querySelector('[role="dialog"],[data-quick-note-capture]')) return;
+      if (event.key !== "Escape" || !readerOwnsKey(event)) return;
       event.preventDefault();
       setOverlay(null);
     };
@@ -272,6 +276,7 @@ function ReaderBody({
 }: ReaderBodyProps) {
   const [searchParams, setSearchParams] = useSearchParams();
   const location = useLocation();
+  const back = useStudyBack();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const { t, i18n } = useTranslation();
@@ -285,6 +290,9 @@ function ReaderBody({
     front: string; back: string; materialId: string; sourceHash: string; page?: number;
   } | null>(null);
   const [rightTab, setRightTab] = useState<"search" | "annotations">("search");
+  const [recoverableCount, setRecoverableCount] = useState(0);
+  const [resumeDismissed, setResumeDismissed] = useState(false);
+  const workspace = useWorkspaceKey();
   const [focusedAnnotationId, setFocusedAnnotationId] = useState<string | null>(null);
 
   const canGoBack =
@@ -477,6 +485,7 @@ function ReaderBody({
   );
 
   const handleBack = () => {
+    if (back) return back.go();
     if (canGoBack) {
       navigate(-1);
       return;
@@ -554,6 +563,17 @@ function ReaderBody({
     pdfNumPages === null &&
     !pdfLoadFailed;
 
+  const readable = detail && !restoring && !detailQuery.error && (
+    detail.material.kind === "pdf" && detail.material.parseStatus !== "failed"
+      ? pdfNumPages && !pdfLoadFailed
+      : detail.slideImages.length > 0 || !!detail.textContent?.trim()
+  );
+  const { resume, failed: resumeFailed, onTextScroll } = useReadingProgress({
+    workspace, material: detail?.material, currentPage, totalPages: knownTotalPages, sectionId: activeSectionId,
+    explicitPage: initialParsed.hasParam ? initialParsed.page : null,
+    citation: !!chunkIdParam, readable: !!readable,
+  });
+
   // Sync page/section when `?chunkId=` resolves
   useEffect(() => {
     if (!resolvedChunk || !chunkIdParam) return;
@@ -576,13 +596,14 @@ function ReaderBody({
           next.set("page", String(safeTarget));
           return next;
         },
-        { replace: true },
+        { replace: true, state: location.state },
       );
     }
   }, [
     chunkIdParam,
     isPdfWaitingForDoc,
     knownTotalPages,
+    location.state,
     resolvedChunk,
     searchParams,
     setSearchParams,
@@ -607,7 +628,7 @@ function ReaderBody({
             next.set("page", "1");
             return next;
           },
-          { replace: true },
+          { replace: true, state: location.state },
         );
       }
       return;
@@ -617,7 +638,9 @@ function ReaderBody({
       if (resolvedChunk && syncedChunkRef.current === chunkIdParam) {
         return;
       }
-      setCurrentPage(1);
+      const page = resume?.page ?? 1;
+      setCurrentPage(knownTotalPages && !isPdfWaitingForDoc ? Math.min(page, knownTotalPages) : page);
+      setActiveSectionId(resume?.sectionId ?? null);
       return;
     }
 
@@ -631,7 +654,7 @@ function ReaderBody({
             next.set("page", String(clamped));
             return next;
           },
-          { replace: true },
+          { replace: true, state: location.state },
         );
       }
       return;
@@ -642,7 +665,9 @@ function ReaderBody({
     chunkIdParam,
     isPdfWaitingForDoc,
     knownTotalPages,
+    location.state,
     resolvedChunk,
+    resume,
     searchParams,
     setSearchParams,
   ]);
@@ -657,7 +682,7 @@ function ReaderBody({
           next.delete("chunkId");
           return next;
         },
-        { replace: true },
+        { replace: true, state: location.state },
       );
     }
   };
@@ -685,7 +710,7 @@ function ReaderBody({
         }
         return next;
       },
-      { replace: true },
+      { replace: true, state: location.state },
     );
   };
 
@@ -743,11 +768,6 @@ function ReaderBody({
     [currentPage, detail, i18n.language, openTutor],
   );
 
-  const readable = detail && !restoring && !detailQuery.error && (
-    detail.material.kind === "pdf" && detail.material.parseStatus !== "failed"
-      ? pdfNumPages && !pdfLoadFailed
-      : detail.slideImages.length > 0 || !!detail.textContent?.trim()
-  );
   const studyArea = useStudyArea(readable ? {
     kind: "read", materialId: detail.material.id, entityId: detail.material.id, courseId: detail.material.courseId,
   } : null);
@@ -764,7 +784,7 @@ function ReaderBody({
     return (
       <div className="p-4 @min-[480px]/reader:p-6">
         <PageUnavailable
-          back={<PageBackButton label={t("reader.back")} onClick={handleBack} />}
+          back={<PageBackButton label={back?.label ?? t("reader.back")} onClick={handleBack} />}
           missingTitle={t("reader.notFound")}
           error={detailQuery.error ? errorText(detailQuery.error) : undefined}
           retrying={detailQuery.isFetching}
@@ -776,6 +796,8 @@ function ReaderBody({
 
   const { material, sections, slideImages, textContent } = detail;
   const totalPages = Math.max(1, pdfNumPages ?? material.pageCount, slideImages.length);
+  const showResume = !resumeDismissed && readable && resume && (resume.page > 1 || !!resume.scrollRatio);
+  const showDrafts = recoverableCount > 0 && (!showSearch || rightTab !== "annotations");
 
   const hasVisionFailureWarning = material.warnings.some((w) =>
     isVisionFailureWarning(w),
@@ -812,7 +834,7 @@ function ReaderBody({
     <div className="flex h-full flex-col overflow-hidden" data-testid="material-reader-page" data-layout={layout}>
       <header className="relative flex shrink-0 items-center justify-between gap-1 border-b border-foreground/8 bg-background/90 px-2 py-1.5 @min-[480px]/reader:gap-2 @min-[480px]/reader:px-3 [&>div>button]:px-2">
         <div className="flex min-w-0 items-center gap-2">
-          <PageBackButton label={t("reader.back")} onClick={handleBack} />
+          <PageBackButton label={back?.label ?? t("reader.back")} onClick={handleBack} />
           <h1 title={material.title} className="truncate text-base font-semibold tracking-tight">{material.title}</h1>
           <span className="hidden shrink-0 items-center gap-1.5 text-xs text-muted-foreground @min-[720px]/reader:inline-flex">
             <span className="uppercase">{material.kind}</span>
@@ -879,6 +901,9 @@ function ReaderBody({
             key={material.id + ":" + material.sha256}
             sourceHash={material.sha256}
             reader={{ materialId: material.id, title: material.title, page: currentPage, pageCount: totalPages,
+              study: material.parseStatus === "ready" && coursesQuery.data ? {
+                courseId: material.courseId, path: studyPath(material.courseId, !coursesQuery.data.some(c => c.id === material.courseId)),
+              } : undefined,
               slides: material.kind === "pptx" || material.kind === "ppt", jump: jumpToPage }}
             region={readerRegionRef}
             addQuote={addQuote}
@@ -886,6 +911,26 @@ function ReaderBody({
           />
         </div>
       </header>
+
+      {(showResume || showDrafts || resumeFailed) && (
+        <div className="flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b bg-muted/40 px-3 py-1.5 text-xs">
+          {showResume && <>
+            <span role="status" className="text-muted-foreground">{resume.scrollRatio
+              ? t("reader.resumeText", { percent: Math.round(resume.scrollRatio * 100) })
+              : t("reader.resumePage", { page: Math.min(resume.page, totalPages) })}</span>
+            <button type="button" className="text-primary-text" data-testid="reader-start-over"
+              onClick={() => jumpToPage(1)}>{t("reader.startOver")}</button>
+            <button type="button" aria-label={t("common.close")} onClick={() => setResumeDismissed(true)}>
+              <X className="size-3.5" />
+            </button>
+          </>}
+          {resumeFailed && <span role="alert" className="text-destructive">{t("reader.resumeFailed")}</span>}
+          {showDrafts && <button type="button" className="text-primary-text" data-testid="reader-recover-annotations"
+            onClick={() => { setRightTab("annotations"); onOpenSidebar(); }}>
+            {t("reader.annotations.recover", { count: recoverableCount })}
+          </button>}
+        </div>
+      )}
 
       {(hasVisionWarning ||
         hasLegacyFormat ||
@@ -1073,6 +1118,8 @@ function ReaderBody({
               textContent?.trim() ? (
                 <TextReader
                   key={material.id}
+                  restoreRatio={resume?.scrollRatio}
+                  onScrollRatio={onTextScroll}
                   kind={material.kind}
                   textContent={textContent}
                   sections={original.sections}
@@ -1116,6 +1163,8 @@ function ReaderBody({
             ) : (
               <TextReader
                 key={material.id}
+                restoreRatio={resume?.scrollRatio}
+                onScrollRatio={onTextScroll}
                 kind={material.kind}
                 textContent={textContent}
                 sections={original.sections}
@@ -1206,25 +1255,32 @@ function ReaderBody({
             </button>
           </div>
           <div className="min-h-0 min-w-0 flex-1 overflow-hidden">
-            {rightTab === "annotations" && (
-              <AnnotationsSidebar
-                materialId={material.id}
-                currentPage={currentPage}
-                annotations={annotations}
-                isLoading={annotationsQuery.isLoading}
-                focusedAnnotationId={focusedAnnotationId}
-                onJumpToPage={(page) => {
-                  onDismissOverlay();
-                  jumpToPage(page);
-                }}
-                onCreateAnnotation={(input) => createAnnotationMutation.mutateAsync(input)}
-                onUpdateAnnotation={(input) => updateAnnotationMutation.mutateAsync(input)}
-                onDeleteAnnotation={(id) => deleteAnnotationMutation.mutateAsync(id)}
-                onToggleBookmark={handleToggleBookmark}
-                onTurnIntoFlashcard={handleAnnotationToFlashcard}
-                onSendToTutor={handleAnnotationToTutor}
-              />
-            )}
+            <AnnotationsSidebar
+              key={JSON.stringify([generation, material.id, material.sha256])}
+              draftKey={workspace && material.sha256 ? JSON.stringify([workspace, material.id, material.sha256]) : undefined}
+              onRecoverableChange={setRecoverableCount}
+              onCheckOriginal={async draft => {
+                const latest = await annotationsQuery.refetch({ throwOnError: true });
+                return sameOriginal(draft, latest.data?.find(item => item.id === draft.original?.id));
+              }}
+              active={rightTab === "annotations"}
+              materialId={material.id}
+              currentPage={currentPage}
+              totalPages={totalPages}
+              annotations={annotations}
+              isLoading={annotationsQuery.isLoading}
+              focusedAnnotationId={focusedAnnotationId}
+              onJumpToPage={(page) => {
+                onDismissOverlay();
+                jumpToPage(page);
+              }}
+              onCreateAnnotation={(input) => createAnnotationMutation.mutateAsync(input)}
+              onUpdateAnnotation={(input) => updateAnnotationMutation.mutateAsync(input)}
+              onDeleteAnnotation={(id) => deleteAnnotationMutation.mutateAsync(id)}
+              onToggleBookmark={handleToggleBookmark}
+              onTurnIntoFlashcard={handleAnnotationToFlashcard}
+              onSendToTutor={handleAnnotationToTutor}
+            />
             <div hidden={rightTab !== "search"} className="h-full">
               <SearchPanel
                 materialId={material.id}

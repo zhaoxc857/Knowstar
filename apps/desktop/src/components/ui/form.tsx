@@ -27,7 +27,7 @@ Textarea.displayName = "Textarea";
 
 type SelectProps = SelectHTMLAttributes<HTMLSelectElement> & { variant?: "field" | "inline" };
 
-const supportsPicker = "HTMLSelectedContentElement" in globalThis &&
+export const supportsPicker = "HTMLSelectedContentElement" in globalThis &&
   CSS.supports("appearance", "base-select") && CSS.supports("selector(select:open)");
 
 export const Select = forwardRef<HTMLSelectElement, SelectProps>(
@@ -53,7 +53,16 @@ export const Select = forwardRef<HTMLSelectElement, SelectProps>(
               // WebView2 copies on selection, but not when the same option is renamed or translated.
               ref: (label: HTMLElement | null) => {
                 const option = label?.closest("select")?.selectedOptions[0];
-                if (label && option && label.textContent !== option.textContent) {
+                if (!label || !option) return;
+                if (option.childElementCount || label.childElementCount) {
+                  // Preserve typeset labels. textContent merges the accessible
+                  // MathML, its TeX source and the visual glyphs into one string.
+                  const nodes = Array.from(option.childNodes);
+                  if (label.childNodes.length !== nodes.length ||
+                    nodes.some((node, i) => !node.isEqualNode(label.childNodes[i]))) {
+                    label.replaceChildren(...nodes.map(node => node.cloneNode(true)));
+                  }
+                } else if (label.textContent !== option.textContent) {
                   label.textContent = option.textContent;
                 }
               },

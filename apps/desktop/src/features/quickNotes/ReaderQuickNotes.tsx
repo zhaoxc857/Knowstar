@@ -144,7 +144,7 @@ export function ReaderQuickNotes({ reader, region, canCapture, addQuote, sourceH
       onClick={() => { setPinError(false); setCapture({ page: reader.page, kind: "pin" }); }}>
       <Pin /><span className="hidden @min-[760px]/reader:inline">{zh ? "钉图" : "Pin"}</span>
     </Button>}
-    {sourceHash && <PageConnections session={session} page={reader.page} sourceHash={sourceHash} defaultTitle={defaultTitle}
+    {sourceHash && <PageConnections session={session} page={reader.page} study={reader.study} sourceHash={sourceHash} defaultTitle={defaultTitle}
       openNote={id => { setFocusRef({ id }); useQuickNoteWindow.getState().open(); }} />}
     <QuickNoteToggle dirty={dirty} />
     <AnswerSelection add={insert} />

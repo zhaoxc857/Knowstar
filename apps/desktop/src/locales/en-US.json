@@ -65,6 +65,8 @@
     "keepResults": "Deleting a chat keeps its study plans and other results.",
     "selectBlocks": "Select all · {{checked}} of {{total}} blocks",
     "original": "Original block {{index}}",
+    "showSource": "Show source",
+    "showPreview": "Show preview",
     "replacement": "Replacement for block {{index}}",
     "receipt": "Receipt",
     "undoReceipt": "Undo receipt",
@@ -202,6 +204,9 @@
   },
   "quickNotes": {
     "defaultTitle": "{{title}} · Quick notes",
+    "titleDraft": "Title saved locally. Add text to list it in My Notes.",
+    "titleTemporary": "Could not store the title. Add text before leaving.",
+    "discardTitle": "Reset title",
     "title": "Note title",
     "body": "Note body",
     "placeholder": "Jot something down…",
@@ -505,6 +510,33 @@
     "notFoundDesc": "The requested route does not exist or may have been moved."
   },
   "home": {
+    "focus": {
+      "today": "Exam today",
+      "exam": "Exam in {{days}} days",
+      "tomorrow": "Exam tomorrow",
+      "task": "Start an exam prep task",
+      "plan": "Check your exam plan",
+      "practice": "Practise this topic",
+      "correct": "Correct a mistake",
+      "verify": "Recheck a reviewed mistake",
+      "weak": "Low recent practice accuracy",
+      "accuracy": "{{correct}} of {{total}} recent questions correct",
+      "open": "A mistake still needs correction",
+      "reviewed": "Reviewed and awaiting verification"
+    },
+    "resume": {
+      "simple": "Simple home",
+      "restoreLayout": "Restore layout",
+      "title": "Continue studying",
+      "reading": "Continue reading",
+      "practice": "Continue practice",
+      "page": "Page {{page}} of {{total}}",
+      "question": "Question {{index}} of {{total}}",
+      "percent": "{{value}}% read",
+      "next": "Up next",
+      "hideEmpty": "Automatically hide empty widgets",
+      "hidden": "Hidden"
+    },
     "welcome": "Welcome to KnowStar",
     "stages": {
       "preview": {
@@ -557,7 +589,7 @@
       "contextToday": "Today {{done}}/{{total}}",
       "contextModelReady": "Model: {{model}}",
       "contextModelUnset": "Set up AI",
-      "composerPlaceholder": "Search courses, files or plans, or paste a link",
+      "composerPlaceholder": "Search courses, passages, notes, mistakes or plans, or paste a link",
       "composerUrlDetected": "Web URL detected · Press Enter to clip",
       "composerSubmitLabel": "Run or jump",
       "composerAllCourses": "All courses",
@@ -566,6 +598,9 @@
       "resultKindMaterial": "Material",
       "resultKindPlan": "Plan",
       "resultKindArtifact": "Artifact",
+      "resultKindNote": "Note",
+      "resultKindPassage": "Passage",
+      "resultKindMistake": "Mistake",
       "quickTabs": {
         "practice": "Practice",
         "mistakes": "Mistakes",
@@ -775,6 +810,8 @@
     "dropping": "Drop file to import",
     "browse": "Choose file",
     "browseFolder": "Choose folder",
+    "scanning": "Scanning and sorting files…",
+    "failureDetails": "View failure details",
     "folderEmpty": "No supported textbook or courseware files were found in the selected folder (PDF / PPTX / DOCX / EPUB / MD / TXT).",
     "fileFilterName": "Study materials",
     "pathLabel": "File path",
@@ -803,6 +840,8 @@
     "openMaterial": "Open in reader",
     "stages": {
       "hashing": "Checking file hash",
+      "images": "Verifying and saving original images…",
+      "saving": "Saving material and search index…",
       "parse": "Parsing document",
       "parsing": "Parsing document",
       "ocr": "Running OCR",
@@ -878,6 +917,10 @@
   },
   "reader": {
     "back": "Back",
+    "resumePage": "Resumed on page {{page}}",
+    "resumeText": "Resumed at {{percent}}%",
+    "startOver": "Start from the beginning",
+    "resumeFailed": "Could not save the reading position on this device.",
     "outline": "Outline",
     "aiOutline": "AI Outline",
     "aiOutlineGenerating": "Refining…",
@@ -995,6 +1038,15 @@
     },
     "annotations": {
       "tab": "Annotations",
+      "recover": "View annotation drafts ({{count}})",
+      "pendingDraft": "Page {{page}} · Annotation draft",
+      "draftStored": "Draft stored on this device. Choose Save to add it to the material.",
+      "draftFailed": "Draft storage unavailable. Save this annotation before leaving.",
+      "restore": "Restore draft",
+      "restoreCopy": "Restore as a new annotation",
+      "discard": "Discard draft",
+      "changedDraft": "The original changed or was removed. You can save a new annotation.",
+      "finishDraft": "Save or cancel the open edit first.",
       "highlightToolbarLabel": "PDF highlight colors",
       "highlightAction": "Highlight",
       "addNoteAction": "Note",
@@ -1403,6 +1455,14 @@
     "globalDesc": "Try asking “Can you explain this concept with an example?”"
   },
   "settings": {
+    "recovery": {
+      "hint": "Save a snapshot before upgrading. Keep the passphrase and previous installer. After rolling back, restore the snapshot under Settings → Backup & sync.",
+      "prepare": "Back up before updating",
+      "save": "Save and verify",
+      "busy": "Backing up and verifying…",
+      "failed": "The saved snapshot did not match. Make a new backup.",
+      "verified": "Verified snapshot {{path}}"
+    },
     "title": "Settings",
     "tabs": {
       "general": "General",
@@ -1809,6 +1869,7 @@
     "approval_required": "Open the matching action card to review changes.",
     "proposal_stale": "The source or schedule changed. Preview again.",
     "proposal_invalid": "Specify the number of days and daily duration, or use the editor.",
+    "workspace_plan_invalid": "The proposed plan failed validation. Your schedule is unchanged. Check the start date, daily minutes and course selection before trying again.",
     "tool_access_denied": "This action is outside the allowed tools.",
     "agent_scope_denied": "Choose items within this learning scope.",
     "workspace_timeout": "Model request stopped after 90 seconds. Check usage before retrying.",
@@ -2040,6 +2101,18 @@
     },
     "checkpointHint": "Review the details below before allowing the task to continue."
   },
+  "studyLinks": {
+    "reader": "Back to page {{page}}",
+    "point": "Back to concept",
+    "question": "Back to question",
+    "note": "Back to note",
+    "all": "Show all concepts",
+    "missing": "This concept is no longer available in the current scope.",
+    "practice": "Practice this concept",
+    "related": "Related practice",
+    "openPage": "Open source page {{page}}",
+    "openNote": "Open note on page {{page}}"
+  },
   "kp": {
     "searchPlaceholder": "Filter knowledge points by title, summary, or tag…",
     "totalCount": "{{count}} knowledge points",
@@ -2053,6 +2126,16 @@
     "sourcesMissing": "Source passages are no longer available."
   },
   "artifacts": {
+    "recall": {
+      "open": "Recall",
+      "cue": "Recall the idea, its assumptions and the key step before checking the text.",
+      "excerpt": "Opening paragraph for comparison",
+      "show": "Check the text",
+      "known": "Recalled",
+      "again": "Try again later",
+      "locate": "Go to section",
+      "finished": "Round complete. Self-assessments do not affect your grades."
+    },
     "navigation": "Document navigation",
     "outline": "Contents",
     "checklist": "Checklist {{done}}/{{total}} checked",
@@ -2381,6 +2464,21 @@
         "manual": "Manual"
       }
     },
+    "sheet": {
+      "title": "Answer sheet",
+      "untouched": "Unanswered",
+      "draft": "Draft",
+      "pending": "Awaiting self-grade",
+      "correct": "Correct",
+      "incorrect": "Incorrect",
+      "question": "Question {{number}}, {{state}}",
+      "saved": "Draft saved on this device",
+      "restored": "Local draft restored",
+      "failed": "Couldn’t save the draft on this device. Copy your answer before leaving.",
+      "discard": "Discard this draft",
+      "discardFailed": "Couldn’t delete the local draft. It may reappear when you return.",
+      "unavailable": "This practice set has changed or ended. Choose another from the question bank."
+    },
     "runner": {
       "backToBank": "Back to Bank",
       "progress": "Question {{current}} / {{total}}",
@@ -2453,6 +2551,7 @@
     "title": "Mistake Notebook",
     "desc": "Review wrong attempts, capture problems from photos, classify root causes, and practice targeted variants.",
     "empty": "No mistakes recorded yet",
+    "searchTargetMissing": "This mistake is no longer available in the current scope.",
     "emptyDesc": "Wrong practice attempts are captured automatically, or upload a problem photo above.",
     "classifyAll": "AI Diagnose All",
     "classifying": "Diagnosing…",
@@ -2568,6 +2667,8 @@
       "transcript": "Check recognized text",
       "transcriptPage": "Jump to a recognized page",
       "transcriptNextCheck": "Check page {{n}}",
+      "transcriptPartial": "Transcribed, needs review",
+      "transcriptUncertainty": "Check each [unclear] against the original. Keep the marker if the source is blurry, obscured or cut off.",
       "transcriptFind": "Find unclear text ({{n}})",
       "transcriptEdited": "Corrected",
       "transcriptEdit": "Edit recognized text",
@@ -2596,6 +2697,15 @@
       "checkPages": "Enter eligible page numbers or ranges, separated by commas.",
       "unreadableOnly": "Select pages without text ({{n}})",
       "selectedPages": "{{n}} pages selected",
+      "detailPages": "High detail for selected PDF pages ({{n}})",
+      "detailHint": "For circuits, dense tables and small print. Sends each page with four close-ups in one request and uses more tokens. Reselect after changing pages.",
+      "detailLine": "High detail · full page and 4 close-ups",
+      "localZoom": "Local zoom",
+      "fullPage": "Full page",
+      "upperLeft": "Top left",
+      "upperRight": "Top right",
+      "lowerLeft": "Bottom left",
+      "lowerRight": "Bottom right",
       "estimate": "Estimate cost",
       "apply": "Confirm processing",
       "skip": "Skip",
@@ -2621,6 +2731,8 @@
       "reloadModels": "Reload models",
       "more": "More options",
       "unknownPrice": "Some costs are unknown or use plan credits",
+      "subscription": "ChatGPT subscription",
+      "subscriptionUsage": "Uses your ChatGPT subscription. Actual usage is reported by the provider.",
       "partialCount": "{{n}} pages with text, figures or formulas to check",
       "missingCount": "{{n}} unreadable pages",
       "breakdown": "Cost and page details",
@@ -2847,8 +2959,23 @@
     "badge": "Interactive HTML"
   },
   "onboarding": {
-    "title": "Quick Initial Setup",
-    "subtitle": "Configure language & theme, model API connectivity, and your first study material in 3 steps.",
+    "lesson": {
+      "title": "One minute on conditional probability",
+      "intro": "Try two questions with hints. No sign-in or saved activity.",
+      "try": "Try a lesson",
+      "own": "Import my material",
+      "facts": "Of 100 students, 40 play ball, 20 swim and 12 do both.",
+      "first": "Pick a ball player at random. How likely are they to swim?",
+      "firstRight": "Correct! Of the 40 ball players, 12 swim. That gives 12 ÷ 40 = 30%.",
+      "firstHint": "Try again. We already know they play ball, so use 40 as the denominator.",
+      "transfer": "Reverse the condition",
+      "second": "Pick a swimmer at random. How likely are they to play ball?",
+      "secondRight": "Correct! 12 ÷ 20 = 60%. The overlap stayed the same, but the condition changed the denominator.",
+      "secondHint": "Try again with the 20 swimmers. There are still 12 who do both.",
+      "open": "Start reading"
+    },
+    "title": "Get started with KnowStar",
+    "subtitle": "Start studying or set up a model first. Reopen this guide anytime in Settings.",
     "stepIndicator": "Step {{current}} of {{total}}",
     "step1Title": "Language & Theme",
     "step1Desc": "Choose your preferred interface language and appearance theme.",
@@ -2981,20 +3108,23 @@
   "spotlight": {
     "triggerLabel": "Search & commands",
     "dialogLabel": "Global Spotlight Command Palette",
-    "inputPlaceholder": "Jump to pages, search courses & materials, clip a URL, or toggle UI styles…",
+    "inputPlaceholder": "Search passages, notes, mistakes or commands, or paste a link…",
     "empty": "No matching commands or study materials found",
+    "partialError": "Some results could not be loaded. Other matches are still available.",
     "groups": {
       "actions": "Quick Actions & Appearance",
       "navigation": "Navigation",
       "courses": "Courses",
       "materials": "Materials (Open in Reader)",
+      "plans": "Study plans",
+      "notes": "My notes",
       "rag": "Passages & Semantic Hits (Jump to Page)",
-      "artifacts": "Artifacts & Notes",
+      "artifacts": "Generated documents",
       "mistakes": "Mistakes Notebook",
       "skills": "Skills & Workflows"
     },
     "rag": {
-      "searching": "Searching full library…",
+      "searching": "Searching study content…",
       "pageBadge": "p. {{page}}",
       "pageRangeBadge": "pp. {{start}}-{{end}}",
       "hint": "Enter at least 2 characters to search study materials, notes, and mistakes."
@@ -3089,7 +3219,9 @@
     "step3Title": "Generated Review Documents",
     "step3Desc": "Follow citations to the source or export your guide as PDF, Word or Markdown.",
     "noArtifactsYet": "Your guides from step 2 will appear here.",
-    "exportDoc": "Export",
+    "exportDoc": "Export current document",
+    "exportAllDocs": "Export all ({{count}})",
+    "exportAllHint": "Includes all general and personal review documents in this course.",
     "capsule": {
       "readySummary": "{{ready}} / {{total}} review material(s) ready · {{pages}} pages",
       "expandImport": "Expand import & files",

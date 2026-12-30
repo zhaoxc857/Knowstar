@@ -50,6 +50,8 @@ interface TextReaderProps {
   activeSectionId?: string | null;
   activeCitation?: TextCitationHighlight | null;
   scrollNonce?: number;
+  restoreRatio?: number;
+  onScrollRatio?: (ratio: number) => void;
   onSelectSection?: (section: SectionNode) => void;
   enableSelectionMenu?: boolean;
   scopeKind?: string | null;
@@ -138,6 +140,8 @@ export function TextReader({
   activeSectionId,
   activeCitation = null,
   scrollNonce = 0,
+  restoreRatio,
+  onScrollRatio,
   onSelectSection,
   enableSelectionMenu = false,
   scopeKind,
@@ -160,6 +164,10 @@ export function TextReader({
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
+    if (restoreRatio !== undefined) {
+      root.scrollTop = restoreRatio * Math.max(0, root.scrollHeight - root.clientHeight);
+      return;
+    }
 
     let target: Element | null = null;
     if (activeSection) {
@@ -173,10 +181,12 @@ export function TextReader({
     if (!target && activeCitation) {
       target = citationHighlightRef.current;
     }
-    if (target && typeof target.scrollIntoView === "function") {
+    if (currentPage === 1 && !activeSectionId && !activeCitation && scrollNonce) {
+      root.scrollTop = 0;
+    } else if (target && typeof target.scrollIntoView === "function") {
       target.scrollIntoView({ behavior: "smooth", block: kind === "txt" ? "nearest" : "start" });
     }
-  }, [activeCitation, activeSection, currentPage, kind, scrollNonce]);
+  }, [activeCitation, activeSection, activeSectionId, currentPage, kind, restoreRatio, scrollNonce]);
 
   const sectionByTitle = useMemo(() => {
     const map = new Map<string, SectionNode>();
@@ -224,6 +234,11 @@ export function TextReader({
   return (
     <div
       ref={containerRef}
+      onScroll={event => {
+        const root = event.currentTarget;
+        const extent = root.scrollHeight - root.clientHeight;
+        if (extent > 0) onScrollRatio?.(Math.max(0, Math.min(1, root.scrollTop / extent)));
+      }}
       className="ks-scroll-stable h-full overflow-y-auto p-3 @min-[620px]/document:p-6"
       data-testid="text-reader"
     >

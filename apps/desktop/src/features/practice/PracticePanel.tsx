@@ -2,7 +2,10 @@ import { Compass, FileUp, Sparkles } from "lucide-react";
 import { useEffect, useMemo, useState } from "react";
 import { useQueries, useQuery } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { useInRouterContext, useLocation } from "react-router";
+import { readPractice, useWorkspaceInfo, type PracticePosition } from "@/lib/studyResume";
 import { Button } from "@/components/ui/button";
+import { StudyBackButton } from "@/components/learning/StudyNavigation";
 import { QuestionBank } from "@/features/practice/QuestionBank";
 import { QuestionGeneratorCard } from "@/features/practice/QuestionGeneratorCard";
 import { QuizRunner } from "@/features/practice/QuizRunner";
@@ -37,7 +40,41 @@ export interface PracticePanelProps {
 }
 
 export function PracticePanel(props: PracticePanelProps) {
-  return <ScopedPracticePanel key={`${props.scopeKind}:${props.scopeId}`} {...props} />;
+  const routed = useInRouterContext();
+  const key = `${props.scopeKind}:${props.scopeId}`;
+  return routed ? <RoutedPanel key={key} {...props} /> : <ScopedPracticePanel key={key} {...props} />;
+}
+
+function RoutedPanel(props: PracticePanelProps) {
+  const { search, state } = useLocation();
+  const group = state?.studyQuestionIds;
+  const initialGroup = props.initialQuestionId && Array.isArray(group) && group.includes(props.initialQuestionId)
+    && group.every(id => typeof id === "string") && new Set(group).size === group.length ? group : undefined;
+  return <>
+    <StudyBackButton />
+    {new URLSearchParams(search).get("resume") === "1" && props.initialQuestionId
+      ? <ResumePanel key={search} {...props} />
+      : <ScopedPracticePanel {...props} initialGroup={initialGroup} />}
+  </>;
+}
+
+function ResumePanel(props: PracticePanelProps) {
+  const { t } = useTranslation();
+  const info = useWorkspaceInfo();
+  const workspace = info.data?.dataDir || null;
+  // Keep the original group when the learner moves to another question and the
+  // dashboard's latest position changes underneath this route.
+  const saved = useMemo(() => readPractice(workspace), [workspace]);
+  const { search, pathname } = useLocation();
+  const batch = new URLSearchParams(search).get("retestBatchId");
+  if (info.isPending) return <p role="status">{t("common.loading")}</p>;
+  if (!saved || saved.scopeKind !== props.scopeKind || saved.scopeId !== props.scopeId ||
+      saved.questionId !== props.initialQuestionId || saved.href.split("?")[0] !== pathname ||
+      (saved.retestBatchId ?? null) !== batch || (saved.kpId ?? null) !== (props.initialKpId ?? null) ||
+      !!batch !== !!saved.kpId || new Set(saved.questionIds).size !== saved.questionIds.length) {
+    return <ScopedPracticePanel {...props} initialQuestionId={null} />;
+  }
+  return <ScopedPracticePanel key={workspace} {...props} resume={saved} />;
 }
 
 function ScopedPracticePanel({
@@ -51,7 +88,9 @@ function ScopedPracticePanel({
   initialSource,
   initialQuestionId: initialQuestionIdProp,
   initialKpId,
-}: PracticePanelProps) {
+  initialGroup,
+  resume,
+}: PracticePanelProps & { resume?: PracticePosition; initialGroup?: string[] }) {
   const { t } = useTranslation();
 
   const [tool, setTool] = useState<PracticeTool | null>(null);
@@ -61,7 +100,7 @@ function ScopedPracticePanel({
   const [sourceFilter, setSourceFilter] = useState<QuestionSource | "">(initialSource ?? "");
   const [kpFilter, setKpFilter] = useState<string>(initialKpId ?? "");
   const [activeQuizIds, setActiveQuizIds] = useState<string[]>(
-    initialQuestionIdProp ? [initialQuestionIdProp] : [],
+    resume?.questionIds ?? initialGroup ?? (initialQuestionIdProp ? [initialQuestionIdProp] : []),
   );
   const [initialQuestionId, setInitialQuestionId] = useState<string | null>(
     initialQuestionIdProp ?? null,
@@ -87,11 +126,11 @@ function ScopedPracticePanel({
       if (initialSource) {
         setSourceFilter(initialSource);
       }
-      setActiveQuizIds([initialQuestionIdProp]);
+      setActiveQuizIds(resume?.questionIds ?? initialGroup ?? [initialQuestionIdProp]);
       setInitialQuestionId(initialQuestionIdProp);
       setMode("quiz");
     }
-  }, [initialQuestionIdProp, initialSource]);
+  }, [initialQuestionIdProp, initialSource, resume, initialGroup]);
 
   const effectiveCourseId = planId ? null : (courseId ?? null);
 
@@ -181,14 +220,31 @@ function ScopedPracticePanel({
   );
   // A deep link can outlive the material it refers to. Resolve it against this
   // scope's question bank before mounting QuizRunner, which loads by ID alone.
-  const quizQuestionIds = activeQuizIds.length > 0 ? validActiveQuizIds : liveQuestionIds;
-  const validInitialQuestionId = useMemo(
-    () =>
-      initialQuestionId && quizQuestionIds.includes(initialQuestionId)
-        ? initialQuestionId
-        : null,
-    [initialQuestionId, quizQuestionIds],
-  );
+  // Retest questions can be hidden from the ordinary bank. Re-authorize the
+  // batch with reviewStages and use only IDs returned by reviewRetestStart.
+  const batchId = activeQuizIds === resume?.questionIds ? resume.retestBatchId : null;
+  const topic = batchId && resume?.kpId ? kpById.get(resume.kpId) : null;
+  const reopened = useQuery({
+    queryKey: ["resumeRetest", scopeKind, scopeId, batchId, topic?.id, resume?.updatedAt],
+    enabled: Boolean(batchId && topic),
+    retry: false, staleTime: Infinity, gcTime: 0,
+    queryFn: async () => {
+      if (!batchId || !topic || !resume) return [];
+      const stages = await api.reviewStages({
+        courseId: topic.courseId, kpIds: [topic.id],
+        ...(planId ? { planId } : {}), ...(materialId ? { materialId } : {}),
+      });
+      if (!stages.some(row => row.kpId === topic.id && row.retestBatchIds?.includes(batchId))) return [];
+      const { questionIds } = await api.reviewRetestStart({ batchId });
+      const allowed = new Set(questionIds);
+      return questionIds.length === resume.questionIds.length && resume.questionIds.every(id => allowed.has(id))
+        ? resume.questionIds : [];
+    },
+  });
+  const bankIds = activeQuizIds.length > 0 ? validActiveQuizIds : liveQuestionIds;
+  const quizQuestionIds = batchId ? reopened.data ?? [] : bankIds;
+  const validInitialQuestionId = initialQuestionId && quizQuestionIds.includes(initialQuestionId)
+    ? initialQuestionId : null;
 
   const handleStartQuiz = (ids: string[], focusId?: string) => {
     if (ids.length === 0) return;
@@ -204,9 +260,12 @@ function ScopedPracticePanel({
     setActiveQuizIds([]);
   };
 
-  const showBank = mode === "bank" || quizQuestionIds.length === 0;
+  const invalidTarget = !!initialQuestionId && !validInitialQuestionId;
+  const showBank = mode === "bank" || quizQuestionIds.length === 0 || invalidTarget;
   return (
     <div className="@container/practice min-w-0 space-y-4" data-testid="practice-panel">
+      {invalidTarget && (batchId ? !reopened.isPending : questionsQuery.isSuccess) &&
+        <p role="status" className="text-sm text-muted-foreground">{t("practice.sheet.unavailable")}</p>}
       {showBank && (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <h2 className="text-lg font-semibold">{t("practice.tools.bank")}</h2>
@@ -276,6 +335,8 @@ function ScopedPracticePanel({
         </>
       ) : (
         <QuizRunner
+          practiceScope={{ courseId, materialId, planId,
+            ...(batchId ? { kpId: resume?.kpId, retestBatchId: batchId } : {}) }}
           questionIds={quizQuestionIds}
           initialQuestionId={validInitialQuestionId}
           kpById={kpById}

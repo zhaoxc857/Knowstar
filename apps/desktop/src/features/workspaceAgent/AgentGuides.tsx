@@ -1,6 +1,7 @@
 import { Link } from "react-router";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { Button, buttonVariants } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
 import { useErrorText } from "@/lib/errors";
@@ -22,7 +23,7 @@ export function AgentGuides({ sessionId }: { sessionId: string }) {
   });
   return <>
     {guides.data?.map(task => <Card className="space-y-2 p-3 text-sm" variant="flat" key={task.id}>
-      <p className="font-medium">{task.title}</p>
+      <p className="font-medium"><DocExcerpt text={task.title} /></p>
       <p className="text-xs tabular-nums text-muted-foreground">
         {t("tasks.status."+task.status)} · {task.completedSteps} / {task.totalSteps}
       </p>

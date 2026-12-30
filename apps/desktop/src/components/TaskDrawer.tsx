@@ -350,6 +350,8 @@ function ImportTaskList({ standalone }: { standalone: boolean }) {
           const finished = batch.state === "completed";
           const failed = batch.failures.length;
           const stage = batch.progress;
+          const stageLabel = stage && t("import.stages." + stage.stage, { defaultValue: stage.stage });
+          const measured = stage && stage.total > 0 ? stage : null;
           const course = courses.data?.find((item) => item.id === batch.courseId);
           return (
             <li key={batch.id} className="space-y-2 py-3 text-xs first:pt-0 last:pb-0">
@@ -374,13 +376,11 @@ function ImportTaskList({ standalone }: { standalone: boolean }) {
               </div>
               {!finished && (
                 <div className="space-y-1 pl-6 text-muted-foreground">
-                  {stage && <div>{t("import.progress", {
-                    stage: t("import.stages." + stage.stage, { defaultValue: stage.stage }),
-                    done: stage.done, total: stage.total,
-                  })}</div>}
+                  {stage && <div>{measured ? t("import.progress", {
+                    stage: stageLabel, done: measured.done, total: measured.total,
+                  }) : stageLabel}</div>}
                   <progress className={progressClass} aria-label={batch.fileName}
-                    max={batch.total} value={Math.max(0, batch.current - 1) +
-                      (stage && stage.total > 0 ? Math.min(1, stage.done / stage.total) : 0)} />
+                    max={measured?.total} value={measured?.done} />
                 </div>
               )}
               {failed > 0 && (

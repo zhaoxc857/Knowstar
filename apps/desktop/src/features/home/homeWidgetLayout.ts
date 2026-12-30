@@ -147,6 +147,14 @@ export function arrangeHome(
 
   const split = Math.floor((area - GAP) / 2);
   let top: number;
+  // Without the progress stack, keep the composer centred and give tasks the first row.
+  if (area >= 600 && !automatic.has("todayPulse") && !automatic.has("modelQuota") && automatic.has("hero")) {
+    top = stack(["hero"], 0, 0, area);
+    const left = stack(["todayTasks", "studyPlans", "libraryTelemetry"], 0, top, split);
+    const right = stack(["pomodoro"], split + GAP, top, area - split - GAP);
+    stack(["activePipeline"], left < right ? 0 : split + GAP, Math.min(left, right), left < right ? split : area - split - GAP);
+    return tiles;
+  }
   if (area >= 980) {
     const side = Math.round(area * 0.24);
     const flank = side + GAP;

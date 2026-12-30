@@ -629,6 +629,7 @@ type PrepareItem = {
   revision: string;
   outline: boolean;
   pages: Array<number>;
+  detailPages?: Array<number>;
 };
 
 type PrepareReq = {

@@ -1,6 +1,7 @@
 import { useQuery } from "@tanstack/react-query";
 import { BookOpen, PanelRightClose, RefreshCw, ShieldCheck } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { Button } from "@/components/ui/button";
 import { Select } from "@/components/ui/form";
 import { api } from "@/lib/ipc";
@@ -41,7 +42,7 @@ export function AgentContextPanel({ selector, data, global, drawer, canChooseMat
           <input className="mt-0.5" type="checkbox" checked={courseIds.includes(c.id)}
             disabled={!courseIds.includes(c.id) && courseIds.length >= 12} onChange={e =>
             onSelect(e.target.checked ? [...courseIds, c.id] : courseIds.filter(id => id !== c.id), "")} />
-          <span>{c.title}{visible.some(x => x.title === c.title && x.id !== c.id) &&
+          <span><DocExcerpt text={c.title} />{visible.some(x => x.title === c.title && x.id !== c.id) &&
             <small className="block text-muted-foreground">{c.id}</small>}</span>
         </label>)}
         {courses.isError && <p role="alert">{errorText(courses.error)}</p>}
@@ -57,9 +58,9 @@ export function AgentContextPanel({ selector, data, global, drawer, canChooseMat
       </Select>
     </label>}
     {materialId && <div className="space-y-1.5 border-t border-border/60 pt-3">
-      <p className="font-medium">{data?.materials.find(m => m.id === materialId)?.title || materialId} {page && t("tutor.pageBadge", { page })}</p>
+      <p className="font-medium"><DocExcerpt text={data?.materials.find(m => m.id === materialId)?.title || materialId} /> {page && t("tutor.pageBadge", { page })}</p>
       {data?.materialRevision && <p className="text-muted-foreground" title={data.materialRevision}>SHA-256 · {data.materialRevision.slice(0, 16)}</p>}
-      {selection && <blockquote className="max-h-24 overflow-auto border-l-2 pl-2 text-muted-foreground">{selection.text}</blockquote>}
+      {selection && <blockquote className="max-h-24 overflow-auto border-l-2 pl-2 text-muted-foreground"><DocExcerpt text={selection.text} /></blockquote>}
       {!!data?.note?.revision && <p>{t("workspaceAgent.noteVersion", { revision: data.note.revision })}</p>}
       {data?.note?.sourceStatus && data.note.sourceStatus !== "available" && <p className="text-destructive">{t("quickNotes." + data.note.sourceStatus)}</p>}
     </div>}
@@ -67,12 +68,12 @@ export function AgentContextPanel({ selector, data, global, drawer, canChooseMat
       <h4 className="flex items-center gap-2 font-medium"><BookOpen className="size-4 text-primary" />{t("workspaceAgent.evidence")}</h4>
       {data.courses.map(c => (
         <div key={c.id} className="space-y-1.5 rounded-xl bg-muted/50 p-3">
-          <p className="font-medium">{c.title}</p>
+          <p className="font-medium"><DocExcerpt text={c.title} /></p>
           <p className="text-muted-foreground">{t("workspaceAgent.counts", { plans: c.plans, tasks: c.tasks, evidence: c.evidence })}</p>
           {!c.evidence && <p className="text-muted-foreground">{t("workspaceAgent.noEvidence")}</p>}
           {!!c.weakKps?.length && <details>
             <summary className="cursor-pointer">{t("workspaceAgent.weak")}</summary>
-            {c.weakKps.map(kp => <p className="mt-1" key={kp.id}>{kp.title} · {kp.score.toFixed(2)}</p>)}
+            {c.weakKps.map(kp => <p className="mt-1" key={kp.id}><DocExcerpt text={kp.title} /> · {kp.score.toFixed(2)}</p>)}
           </details>}
         </div>
       ))}
@@ -80,7 +81,7 @@ export function AgentContextPanel({ selector, data, global, drawer, canChooseMat
         <details key={key} className="rounded-lg bg-muted/40 p-2">
           <summary className="cursor-pointer font-medium">{t("workspaceAgent." + key)} · {data[key].length}</summary>
           <ul className="max-h-48 space-y-1.5 overflow-auto py-2 text-muted-foreground">
-            {data[key].map(item => <li key={item.id}>{item.title}</li>)}
+            {data[key].map(item => <li key={item.id}><DocExcerpt text={item.title} /></li>)}
           </ul>
         </details>
       ) : null)}

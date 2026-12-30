@@ -2,6 +2,7 @@ import type { QuickNoteRef, QuickNoteRect } from "@/lib/quickNotesIpc";
 import { escapeNoteLabels } from "./noteLinks";
 
 export interface ReaderSource {
+  study?: { courseId: string; path: string };
   materialId: string;
   title: string;
   page: number;

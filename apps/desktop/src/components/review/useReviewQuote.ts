@@ -25,6 +25,14 @@ export function configuration(qc: QueryClient) {
   const settings = qc.getQueryData<AppSettings>(["settings"]);
   return JSON.stringify([settings?.roles, settings?.roleFallbacks, qc.getQueryData(["providers"])]);
 }
+
+// Use the same provider identity as the quote. Never infer subscription
+// billing from a model name, a missing price or the currently selected role.
+export function usePlanTarget() {
+  const { data } = useQuery({ queryKey: ["providers"], queryFn: api.providersList, enabled: false });
+  const ids = new Set(data?.filter(provider => provider.kind === "chatgpt").map(provider => provider.id));
+  return (target: { providerId: string }) => ids.has(target.providerId);
+}
 async function withTimeout<T>(work: Promise<T>) {
   let timer = 0;
   try {

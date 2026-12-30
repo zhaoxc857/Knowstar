@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { useQueryClient } from "@tanstack/react-query";
+import { useIsMutating, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowUpCircle,
   CheckCircle2,
@@ -25,6 +25,7 @@ import { useErrorText } from "@/lib/errors";
 import { openExternalGitHubUrl } from "@/lib/external";
 import { api, type UpdateCheckResult, type UpdateProgressEvent } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { UpdateRecovery, updateSnapshotKey } from "./UpdateRecovery";
 
 export const KNOWSTAR_RELEASES_URL = "https://github.com/zhaoxc857/Knowstar/releases";
 
@@ -35,6 +36,8 @@ const VALID_UPDATE_STATUSES = new Set([
   "installed",
   "error",
 ]);
+
+const installKey = ["update", "installing"] as const;
 
 export function sanitizeCachedUpdateResult(
   raw: UpdateCheckResult | null | undefined,
@@ -83,8 +86,14 @@ export function AppUpdateCard({
   const rawCachedUpdate = qc.getQueryData<UpdateCheckResult | null>(["appUpdateCheck"]);
   const cachedUpdate = sanitizeCachedUpdateResult(rawCachedUpdate);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
-  const [installingUpdate, setInstallingUpdate] = useState(false);
+  // A user may switch between the sidebar modal and Settings mid-download.
+  const { data: installingUpdate } = useQuery({
+    queryKey: installKey, enabled: false, queryFn: () => false, initialData: false, gcTime: Infinity,
+  });
   const [restarting, setRestarting] = useState(false);
+  const [snapshotOpen, setPreparing] = useState(false);
+  const backingUp = useIsMutating({ mutationKey: updateSnapshotKey }) > 0;
+  const preparing = backingUp || snapshotOpen;
   const [updateResult, setUpdateResult] = useState<UpdateCheckResult | null>(() => {
     if (initialResult !== undefined) return sanitizeCachedUpdateResult(initialResult);
     if (cachedUpdate?.status === "available" || cachedUpdate?.status === "installed") return cachedUpdate;
@@ -102,6 +111,7 @@ export function AppUpdateCard({
   useEffect(() => {
     if (initialResult !== undefined) {
       setUpdateResult(sanitizeCachedUpdateResult(initialResult));
+      if (initialResult?.status !== "available") setPreparing(false);
     }
   }, [initialResult]);
 
@@ -113,7 +123,7 @@ export function AppUpdateCard({
   };
 
   const handleCheckUpdates = async () => {
-    if (checkingUpdates || installingUpdate) return;
+    if (preparing || checkingUpdates || installingUpdate) return;
     setCheckingUpdates(true);
     setUpdateResult(null);
     setUpdateErrorMsg(null);
@@ -135,8 +145,8 @@ export function AppUpdateCard({
     updateResult?.status === "available" && updateResult?.updateMode !== "tauri_updater";
 
   const handleInstallUpdate = async () => {
-    if (installingUpdate || !canInstallInApp) return;
-    setInstallingUpdate(true);
+    if (preparing || qc.getQueryData(installKey) || qc.isMutating({ mutationKey: updateSnapshotKey }) || !canInstallInApp) return;
+    qc.setQueryData(installKey, true);
     setUpdateErrorMsg(null);
     setProgress({
       stage: "checking",
@@ -153,12 +163,12 @@ export function AppUpdateCard({
       syncResult(null);
       setUpdateErrorMsg(t("settings.updateError", { message: errorText(err) }));
     } finally {
-      setInstallingUpdate(false);
+      qc.setQueryData(installKey, false);
     }
   };
 
   const handleRestart = async () => {
-    if (restarting) return;
+    if (restarting || backingUp) return;
     setRestarting(true);
     setUpdateErrorMsg(null);
     try {
@@ -216,7 +226,7 @@ export function AppUpdateCard({
           type="button"
           size="sm"
           data-testid={`${testIdPrefix}-install-update`}
-          disabled={installingUpdate || checkingUpdates}
+          disabled={preparing || installingUpdate || checkingUpdates}
           onClick={() => void handleInstallUpdate()}
         >
           {installingUpdate ? (
@@ -232,7 +242,7 @@ export function AppUpdateCard({
           type="button"
           size="sm"
           data-testid={`${testIdPrefix}-restart-update`}
-          disabled={restarting}
+          disabled={restarting || backingUp}
           onClick={() => void handleRestart()}
         >
           {restarting ? (
@@ -249,6 +259,7 @@ export function AppUpdateCard({
           variant="outline"
           size="sm"
           data-testid={`${testIdPrefix}-open-release`}
+          disabled={preparing}
           onClick={handleOpenRelease}
         >
           <ExternalLink className="size-3.5" />
@@ -260,7 +271,7 @@ export function AppUpdateCard({
         variant="outline"
         size="sm"
         data-testid={`${testIdPrefix}-check-updates`}
-        disabled={checkingUpdates || installingUpdate}
+        disabled={preparing || checkingUpdates || installingUpdate}
         onClick={() => void handleCheckUpdates()}
       >
         {checkingUpdates ? (
@@ -361,6 +372,11 @@ export function AppUpdateCard({
                 <span>({formatUpdateBytes(updateResult.assetSize)})</span>
               )}
             </div>
+          )}
+
+          {updateResult?.status === "available" && (
+            <UpdateRecovery version={updateResult.currentVersion} disabled={checkingUpdates || installingUpdate || backingUp}
+              onLock={setPreparing} />
           )}
 
           {isManualUpdateAvailable && (

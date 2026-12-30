@@ -375,6 +375,16 @@ body {
     overflow-wrap: anywhere;
   }
 
+  .ks-select:has(selectedcontent .ks-excerpt) {
+    height: auto;
+    min-height: 2.25rem;
+    padding-block: 0.35rem;
+  }
+
+  .ks-select :is(button, option, .ks-excerpt) {
+    min-width: 0;
+  }
+
   .ks-select option + option {
     margin-block-start: 0.125rem;
   }
@@ -944,8 +954,15 @@ html[data-reduced-transparency="true"] .ks-ambient-pulse {
   min-height: 3.5em;
   text-align: center;
 }
+/* Keep the final punctuation with its formula. Excerpts are inline, so
+   the surrounding paragraph controls how the last line wraps. */
+.ks-prose,
+:is(div, p, li, td, label, button):has(> .ks-excerpt) {
+  text-wrap-style: pretty;
+}
 .ks-excerpt { overflow-wrap: anywhere; }
 .ks-excerpt > span + span::before { content: " "; }
+.ks-agent-change .ks-excerpt > span + span::before { content: "\A"; white-space: pre; }
 .ks-excerpt .katex,
 .ks-prose .katex {
   font-size: 1.06em;

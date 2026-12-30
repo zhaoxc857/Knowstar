@@ -1,3 +1,4 @@
+import { StudyLabel } from "@/components/StudyLabel";
 import { useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useQuery } from "@tanstack/react-query";
@@ -120,7 +121,7 @@ function CoachTargetPicker({ topic, scopeKind, scopeId, title, onSelect, onClose
         </h2>
         <Button variant="ghost" size="icon" className="size-7" aria-label={t("common.close")} onClick={onClose}><X /></Button>
       </div>
-      <p className="mt-1 truncate text-xs text-muted-foreground">{title || t("playground.scopes.global")}</p>
+      <p className="mt-1 truncate text-xs text-muted-foreground"><StudyLabel text={title || t("playground.scopes.global")} /></p>
       <label className="my-3 flex items-center gap-2 rounded-lg border px-3 py-2 focus-within:ring-2 focus-within:ring-ring">
         <Search className="size-4 text-muted-foreground" />
         <input type="search" value={query} onChange={e => setQuery(e.target.value)}
@@ -140,8 +141,8 @@ function CoachTargetPicker({ topic, scopeKind, scopeId, title, onSelect, onClose
               <button type="button" key={item.id} onClick={() => onSelect(item)}
                 className="flex w-full items-center gap-2 rounded-lg p-2.5 text-left hover:bg-accent focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring">
                 <span className="min-w-0 flex-1">
-                  <span className="line-clamp-2 break-words text-sm font-medium">{item.title}</span>
-                  {item.detail && <span className="mt-1 block truncate text-xs text-muted-foreground">{item.detail}</span>}
+                  <span className="line-clamp-2 break-words text-sm font-medium"><StudyLabel text={item.title} /></span>
+                  {item.detail && <span className="mt-1 block truncate text-xs text-muted-foreground"><StudyLabel text={item.detail} /></span>}
                 </span>
                 <ArrowUpRight className="size-4 shrink-0 text-muted-foreground" />
               </button>

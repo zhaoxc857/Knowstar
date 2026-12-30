@@ -1,5 +1,7 @@
 //! Only fact IDs cross the model boundary. Resolve them to verified page
 //! anchors locally, and bind the resulting questions in the artifact transaction.
+mod choice_quality;
+
 use super::{
     manifest::readable,
     quote::{self, Plan, fingerprint},
@@ -12,6 +14,7 @@ use crate::{
     review_contract::{ReviewDraft, SourceUnit},
     skills::executor::{
         estimate_messages_tokens, normalize_question_difficulty, normalize_question_kind,
+        question_quality::conflicting_choice,
         review::{
             compose::{self, Block, Group, Summary, safe},
             invalid,
@@ -124,10 +127,20 @@ struct Item {
     explanation: Option<String>,
 }
 
+// Do not override a focused page, a custom teaching request or a selected skill.
+pub(super) fn general_review(draft: &ReviewDraft, pages: usize) -> bool {
+    pages > 1
+        && draft
+            .custom_prompt
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && draft.addon_skill_ids.is_empty()
+}
+
 // The exercises in a subscription lesson are optional. Keep the exact validated
 // values only. Neither a dropped question nor its unsafe bytes enter the journal.
 // The caller still validates all blocks and all retained items before saving.
-pub(super) fn filter_optional_questions(groups: &[Group], value: &mut Value) -> bool {
+pub(super) fn filter_optional_questions(plan: &Plan, groups: &[Group], value: &mut Value) -> bool {
     let Some(items) = value.get_mut("questions") else {
         return false;
     };
@@ -135,19 +148,51 @@ pub(super) fn filter_optional_questions(groups: &[Group], value: &mut Value) -> 
         *items = json!([]);
         return true;
     };
-    let allowed: HashSet<_> = groups.iter().flat_map(|g| &g.facts)
-        .map(|fact| fact.fact_id.as_str()).collect();
+    let general_review = general_review(&plan.manifest.draft, plan.pages.len());
+    let topics: HashMap<_, _> = groups
+        .iter()
+        .flat_map(|g| &g.facts)
+        .map(|fact| (fact.fact_id.as_str(), fact.topic.as_str()))
+        .collect();
     let before = items.len();
     let mut stems = HashSet::new();
     items.retain(|raw| {
         let Some(q) = parse(json!([raw])).ok().and_then(|mut qs| qs.pop()) else {
             return false;
         };
-        allowed.contains(q.fact_id.as_str())
+        let Some(topic) = topics.get(q.fact_id.as_str()) else {
+            return false;
+        };
+        !(general_review && choice_quality::outcome_mapping(topic, &q.stem))
             && standalone(&q)
             && stems.insert(q.stem.split_whitespace().collect::<String>())
     });
     items.len() != before
+}
+
+// Compare complete answers only. Keep operators, case, and internal whitespace
+// in formulas significant, including in a worked solution after a short key.
+fn has_solution_issue(q: &Item) -> bool {
+    let trim = |s: &str| s.trim().trim_end_matches(['。', '.', '!', '！']).trim().to_owned();
+    let key = trim(&q.answer_key);
+    let stem = trim(&q.stem);
+    if key.is_empty() || ["答案：", "答案:", "Answer:", "answer:", "ANSWER:"].iter().any(|marker| {
+        stem.rsplit_once(marker).is_some_and(|(_, answer)| answer.trim() == key)
+    }) {
+        return true;
+    }
+    let Some(explanation) = &q.explanation else { return false };
+    let reason = trim(explanation);
+    if reason == key || reason == stem {
+        return true;
+    }
+    if matches!(q.kind.as_str(), "single_choice" | "mcq") {
+        let compact = reason.split_whitespace().collect::<String>().to_ascii_lowercase();
+        return ["正确答案是", "正确答案为", "答案为", "答案是", "故选", "选", "答案：", "答案:",
+            "answer:", "theansweris", "thecorrectansweris", "correctanswer:"]
+            .iter().any(|prefix| compact.strip_prefix(prefix).is_some_and(|s| s.eq_ignore_ascii_case(&key)));
+    }
+    false
 }
 
 fn standalone(q: &Item) -> bool {
@@ -160,6 +205,8 @@ fn standalone(q: &Item) -> bool {
         "as shown in the diagram", "in the table above", "in the table below",
         "in the preceding example", "as in the previous example", "from the previous table"]
         .iter().any(|needle| stem.contains(needle))
+        || has_solution_issue(q)
+        || choice_quality::missing_context(&q.stem)
         || q.explanation.as_deref().is_none_or(|s| s.trim().is_empty())
     {
         return false;
@@ -170,8 +217,8 @@ fn standalone(q: &Item) -> bool {
             if q.options.len() != 4 || !matches!(q.answer_key.trim(), "A" | "B" | "C" | "D") {
                 return false;
             }
-            let mut seen = HashSet::new();
-            q.options.iter().zip('A'..='D').all(|(opt, expected)| {
+            let mut choices = Vec::with_capacity(4);
+            for (opt, expected) in q.options.iter().zip('A'..='D') {
                 let mut chars = opt.trim().chars();
                 let body = match (chars.next(), chars.next()) {
                     (Some(c), Some('.' | '．' | ')' | '、' | ':' | '：')) if c.is_ascii_alphabetic() => {
@@ -182,9 +229,14 @@ fn standalone(q: &Item) -> bool {
                     }
                     _ => opt.trim(),
                 };
-                // Preserve case, signs and internal spacing in formulas and code.
-                !body.is_empty() && seen.insert(body)
-            })
+                choices.push(body);
+            }
+            choice_quality::distinct(&q.stem, &choices)
+                && !conflicting_choice(
+                    q.answer_key.trim(),
+                    q.explanation.as_deref().unwrap_or_default(),
+                    |idx| choices.get(idx).copied(),
+                )
         }
         _ => false,
     }
@@ -411,7 +463,9 @@ impl Deck {
         for (i, c) in self.cards.iter().enumerate() {
             let visible = visible(c.purpose)?;
             let q = &c.item;
-            if duplicates.contains(&normalized(&q.stem)) {
+            // Preserve the original avoidStems and request keys for resumed
+            // retests. Only filter previously journaled cards at publication.
+            if duplicates.contains(&normalized(&q.stem)) || has_solution_issue(q) {
                 out.shortage = true;
                 continue;
             }
@@ -504,6 +558,10 @@ pub(super) struct Bound {
     pub shortage: bool,
 }
 impl Bound {
+    pub fn has_questions(&self, group: &Group) -> bool {
+        group.facts.iter().any(|f| self.by_fact.contains_key(&f.fact_id))
+    }
+
     pub fn render(&self, group: &Group, paragraphs: &mut Vec<String>) {
         for fact in &group.facts {
             if let Some(text) = self.by_fact.get(&fact.fact_id) {

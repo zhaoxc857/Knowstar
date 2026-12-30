@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useState, type FormEvent } from "react";
+import { StudyLabel } from "@/components/StudyLabel";
+import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   CalendarCheck,
@@ -51,6 +52,7 @@ export function PlansPage() {
   const widgetStyle = useWidgetStyleMode();
 
   const [editing, setEditing] = useState<StudyPlan | "new" | null>(null);
+  const titleInput = useRef<HTMLInputElement>(null);
   const [planFilter, setPlanFilter] = useState<PlanFilterMode>("all");
   const [title, setTitle] = useState("");
   const [goal, setGoal] = useState("");
@@ -138,7 +140,15 @@ export function PlansPage() {
     setCourseId((prev) => (prev && !courseMap.has(prev) ? "" : prev));
   }, [courseMap, coursesQuery.data, editing]);
 
+  useEffect(() => {
+    if (editing) titleInput.current?.focus();
+  }, [editing]);
+
   const startNew = () => {
+    if (editing === "new") {
+      titleInput.current?.focus();
+      return;
+    }
     setEditing("new");
     setTitle("");
     setGoal("");
@@ -181,6 +191,10 @@ export function PlansPage() {
   };
 
   const startEdit = (plan: StudyPlan) => {
+    if (editing && editing !== "new" && editing.id === plan.id) {
+      titleInput.current?.focus();
+      return;
+    }
     setEditing(plan);
     setTitle(plan.title);
     setGoal(plan.goal ?? "");
@@ -204,7 +218,8 @@ export function PlansPage() {
 
   const handleSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!title.trim()) return;
+    if (!title.trim() || saveMutation.isPending) return;
+    setFormError(null);
     saveMutation.mutate();
   };
 
@@ -274,7 +289,7 @@ export function PlansPage() {
         }
         actions={
           plans.length > 0 && (
-            <Button type="button" size="sm" onClick={startNew}>
+            <Button type="button" size="sm" disabled={saveMutation.isPending} onClick={startNew}>
               <Plus className="size-4" />
               {t("plans.createTitle")}
             </Button>
@@ -300,12 +315,14 @@ export function PlansPage() {
             </CardTitle>
           </CardHeader>
           <CardContent>
-            <form onSubmit={handleSubmit} className="space-y-4">
+            <form onSubmit={handleSubmit} aria-busy={saveMutation.isPending} className="space-y-4">
               <div className="grid gap-4 @min-[680px]/plans:grid-cols-2">
                 <div className="space-y-1.5">
                   <Label htmlFor="plan-title">{t("plans.planTitle")}</Label>
                   <Input
                     id="plan-title"
+                    ref={titleInput}
+                    disabled={saveMutation.isPending}
                     value={title}
                     onChange={(e) => setTitle(e.target.value)}
                     placeholder={t("plans.planTitlePlaceholder")}
@@ -316,6 +333,7 @@ export function PlansPage() {
                   <Label htmlFor="plan-deadline">{t("plans.deadline")}</Label>
                   <Input
                     id="plan-deadline"
+                    disabled={saveMutation.isPending}
                     type="date"
                     value={deadline}
                     onChange={(e) => setDeadline(e.target.value)}
@@ -327,6 +345,7 @@ export function PlansPage() {
                 <Label htmlFor="plan-goal">{t("plans.goal")}</Label>
                 <Textarea
                   id="plan-goal"
+                  disabled={saveMutation.isPending}
                   rows={2}
                   value={goal}
                   onChange={(e) => setGoal(e.target.value)}
@@ -338,6 +357,7 @@ export function PlansPage() {
                 <Label htmlFor="plan-course">{t("plans.linkedCourse")}</Label>
                 <Select
                   id="plan-course"
+                  disabled={saveMutation.isPending}
                   value={courseId}
                   onChange={(e) => setCourseId(e.target.value)}
                 >
@@ -372,6 +392,7 @@ export function PlansPage() {
                             >
                               <input
                                 type="checkbox"
+                                disabled={saveMutation.isPending}
                                 checked={selectedIds.includes(m.id)}
                                 onChange={() => toggleMaterial(m.id)}
                                 className="size-3.5 accent-primary"
@@ -389,13 +410,13 @@ export function PlansPage() {
                 )}
               </div>
 
-              {formError && <p className="text-xs text-destructive">{formError}</p>}
+              {formError && <p role="alert" className="text-xs text-destructive">{formError}</p>}
 
               <div className="flex items-center gap-2">
                 <Button type="submit" size="sm" disabled={saveMutation.isPending || !title.trim()}>
                   {t("common.save")}
                 </Button>
-                <Button type="button" variant="ghost" size="sm" onClick={() => setEditing(null)}>
+                <Button type="button" variant="ghost" size="sm" disabled={saveMutation.isPending} onClick={() => setEditing(null)}>
                   {t("common.cancel")}
                 </Button>
               </div>
@@ -531,13 +552,13 @@ export function PlansPage() {
                     <CardHeader className="flex-1">
                       <div className="flex items-start justify-between gap-2">
                         <Link to={`/plans/${plan.id}`} className="min-w-0 flex-1 hover:text-primary-text">
-                          <CardTitle title={plan.title} className="line-clamp-2 text-base [overflow-wrap:anywhere]">{plan.title}</CardTitle>
+                          <CardTitle title={plan.title} className="line-clamp-2 text-base [overflow-wrap:anywhere]"><StudyLabel text={plan.title} /></CardTitle>
                         </Link>
                         <span className="shrink-0 text-xs text-muted-foreground">
                           {t("plans.materialCount", { count: plan.materialIds.length })}
                         </span>
                       </div>
-                      {plan.goal && <CardDescription className="line-clamp-2 [overflow-wrap:anywhere]">{plan.goal}</CardDescription>}
+                      {plan.goal && <CardDescription className="line-clamp-2 [overflow-wrap:anywhere]"><StudyLabel text={plan.goal} /></CardDescription>}
                       <div className="flex flex-wrap gap-x-4 gap-y-1 pt-1 text-xs text-muted-foreground [overflow-wrap:anywhere]">
                         {plan.deadline && (
                           <span>
@@ -556,12 +577,14 @@ export function PlansPage() {
                       >
                         {t("common.open")}
                       </Link>
-                      <CardActions
-                        title={plan.title}
-                        onEdit={() => startEdit(plan)}
-                        onRequestDelete={() => setConfirmDeletePlan(plan)}
-                        deleting={deleteMutation.isPending}
-                      />
+                      <fieldset disabled={saveMutation.isPending} className="min-w-0">
+                        <CardActions
+                          title={plan.title}
+                          onEdit={() => startEdit(plan)}
+                          onRequestDelete={() => setConfirmDeletePlan(plan)}
+                          deleting={deleteMutation.isPending}
+                        />
+                      </fieldset>
                     </CardContent>
                   </Card>
                 );

@@ -2,13 +2,13 @@ import { useStudyArea } from "@/features/studyCapture/areas";
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
 import { ArchiveRestore, Bold, Camera, Check, Copy, Eye, List, NotebookPen, PenLine, Plus, Sigma } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { useNavigate } from "react-router";
 import { useStore } from "zustand";
 import { useErrorText } from "@/lib/errors";
 import type { QuickNoteRef } from "@/lib/quickNotesIpc";
 import type { PaperEditor } from "./LiveNoteEditor";
 import { NotePreview } from "./NotePreview";
 import type { NoteSession, NoteState } from "./noteSession";
+import { useNoteNavigation } from "./useNoteNavigation";
 import type { ReaderSource } from "./noteSources";
 import { cn } from "@/lib/utils";
 
@@ -62,7 +62,7 @@ export function QuickNoteEditor(props: Props) {
 function NoteContent({ session, editorRef, reader, onCapture, onReference, focusRef, onFocused, message, onRefresh, state }: Props & { state: NoteState }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
-  const navigate = useNavigate();
+  const openAfterSave = useNoteNavigation(session);
   const { note, status, pending, title, bodyMarkdown, backups } = state;
   const [preview, setPreview] = useState(false);
   const studyArea = useStudyArea(!preview && !note?.deletedAt && status !== "conflict" ? {
@@ -88,7 +88,8 @@ function NoteContent({ session, editorRef, reader, onCapture, onReference, focus
       return;
     }
     if (reader && reader.materialId === id) reader.jump(page);
-    else if (await session.flush()) navigate(`/reader/${encodeURIComponent(id)}?page=${page}`);
+    else await openAfterSave(`/reader/${encodeURIComponent(id)}?page=${page}`,
+      reader ? { kind: "reader", page: reader.page } : { kind: "note", refId: ref.id });
   }
 
   const copy = async (text: string) => {
@@ -160,6 +161,12 @@ function NoteContent({ session, editorRef, reader, onCapture, onReference, focus
       {sourceStatus && sourceStatus !== "available" && (
         <p className="px-3 pt-1 text-xs text-amber-700 dark:text-amber-300">{t(`quickNotes.${sourceStatus}`)}</p>
       )}
+      {state.titleDraft && <div className="flex items-center gap-2 px-4 py-1 text-xs text-muted-foreground">
+        <span role="status">{t(state.recoveryFailed ? "quickNotes.titleTemporary" : "quickNotes.titleDraft")}</span>
+        <button type="button" className="shrink-0 text-primary-text" onClick={() => session.discardTitle()}>
+          {t("quickNotes.discardTitle")}
+        </button>
+      </div>}
       {drafts}
       <div className="min-h-0 flex-1">
         <div hidden={preview} className="h-full">
@@ -175,9 +182,9 @@ function NoteContent({ session, editorRef, reader, onCapture, onReference, focus
       {actions}
       <div className={cn("ks-note-footer flex h-9 shrink-0 items-center gap-0.5 px-2", reader && "pr-5")}>
         {onCapture && <Tool title={t("quickNotes.capture")} id="quick-note-capture" onClick={onCapture}><Camera /></Tool>}
-        {reader && <Tool title={t("learningSpace.tabs.notes")} onClick={() => void session.flush().then(ok => {
-          if (ok) navigate("/notes?material=" + encodeURIComponent(reader.materialId));
-        })}><NotebookPen /></Tool>}
+        {reader && <Tool title={t("learningSpace.tabs.notes")}
+          onClick={() => void openAfterSave("/notes?material=" + encodeURIComponent(reader.materialId),
+            { kind: "reader", page: reader.page })}><NotebookPen /></Tool>}
         {!preview && <div className="ks-note-format flex items-center gap-0.5">
           <Tool title={t("quickNotes.bold")} onClick={() => control.current?.format("bold")}><Bold /></Tool>
           <Tool title={t("quickNotes.list")} onClick={() => control.current?.format("list")}><List /></Tool>

@@ -34,6 +34,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     window.localStorage.removeItem(UI_STYLE_STORAGE_KEY);
     window.localStorage.removeItem("knowstar.panel.home.overview");
     window.localStorage.removeItem("knowstar.panel.home.classicOverview");
+    window.localStorage.removeItem("knowstar.panel.home.hideEmpty");
     window.localStorage.removeItem(POMODORO_STORAGE_KEY);
     delete document.documentElement.dataset.widgetStyle;
     delete document.documentElement.dataset.chromeLayout;
@@ -188,6 +189,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
   });
 
   it("renders only Study Plans and Today's Tasks without extra clutter cards", async () => {
+    window.localStorage.setItem("knowstar.panel.home.hideEmpty", "0");
     const plan: StudyPlan = {
       id: "plan-finals",
       title: "Calculus & Linear Algebra Finals",
@@ -477,6 +479,7 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
 
   it("recovers from corrupt localStorage JSON, toggles Bento <-> Classic modes, and toggles/resets individual Bento widgets", async () => {
     window.localStorage.setItem(UI_STYLE_STORAGE_KEY, "{corrupt-json!!!");
+    window.localStorage.setItem("knowstar.panel.home.hideEmpty", "0");
 
     const tasks: PlanDailyTaskView[] = [
       {
@@ -538,9 +541,10 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     expect(screen.queryByTestId("bento-widget-todayPulse")).not.toBeInTheDocument();
     expect(screen.queryByTestId("bento-widget-libraryTelemetry")).not.toBeInTheDocument();
 
-    // Reset restores all seven widgets
+    // Reset restores all seven widgets and auto-hides empty ones.
     fireEvent.click(screen.getByTestId("home-bento-reset-btn"));
     expect(screen.getByTestId("bento-widget-todayPulse")).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("home-auto-hide-empty"));
     expect(screen.getByTestId("bento-widget-libraryTelemetry")).toBeInTheDocument();
 
     // Changing the global style through Appearance preserves both primary dashboard cards.
@@ -904,10 +908,12 @@ describe("HomePage Study Plans & Today's Tasks view", () => {
     });
 
     // 1. Hidden when dueReviewCardsCount === 0
+    window.localStorage.setItem("knowstar.panel.home.hideEmpty", "0");
     const zeroRender = renderWithProviders(<HomePage />);
     await screen.findByTestId("bento-widget-todayPulse");
     expect(screen.queryByTestId("bento-due-reviews-btn")).not.toBeInTheDocument();
     zeroRender.unmount();
+    window.localStorage.removeItem("knowstar.panel.home.hideEmpty");
 
     // 2. When dueReviewCardsCount > 0 and course exists -> jumps to /courses/:id?tab=review
     dueCount = 7;

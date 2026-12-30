@@ -22,6 +22,7 @@ import { Badge, Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Label, Select } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import { api, type Material } from "@/lib/ipc";
+import { materialImportQueue } from "@/lib/materialImportQueue";
 import { duplicateMaterialNumbers, materialLabel } from "@/lib/materialLabels";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 
@@ -33,6 +34,7 @@ export function CourseDetailPage() {
   const [searchParams, setSearchParams] = useSearchParams();
   const navigate = useNavigate();
   const qc = useQueryClient();
+  const queue = materialImportQueue(qc);
   const { t } = useTranslation();
   const errorText = useErrorText();
   const openTutor = useTutorDrawerStore((s) => s.openTutor);
@@ -73,7 +75,8 @@ export function CourseDetailPage() {
     mutationFn: ({ materialId, targetCourseId }: { materialId: string; targetCourseId: string }) =>
       api.materialMoveToCourse(materialId, targetCourseId),
     onMutate: () => setActionError(null),
-    onSuccess: async () => {
+    onSuccess: async (_, { materialId }) => {
+      queue.forgetMaterial(materialId);
       setActionError(null);
       await invalidateMaterialScopeQueries(qc);
     },
@@ -83,7 +86,8 @@ export function CourseDetailPage() {
   const deleteMutation = useMutation({
     mutationFn: (id: string) => api.materialDelete(id),
     onMutate: () => setActionError(null),
-    onSuccess: async () => {
+    onSuccess: async (_, materialId) => {
+      queue.forgetMaterial(materialId);
       setActionError(null);
       await invalidateMaterialScopeQueries(qc);
     },

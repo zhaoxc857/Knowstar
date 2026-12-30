@@ -11,6 +11,7 @@ use crate::{
     parsers::source_manifest::SourceFigure,
     providers::{self, ProviderKind},
     review_contract::REVIEW_QUOTE_TTL_MS,
+    sidecar::ReviewRender,
     skills::executor::{ResolvedRoleTarget, compute_prompt_token_budget, estimate_messages_tokens},
     state::AppState,
 };
@@ -39,6 +40,8 @@ pub struct PrepareItem {
     pub revision: String,
     pub outline: bool,
     pub pages: Vec<i32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_pages: Vec<i32>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -55,6 +58,8 @@ pub struct PrepareLine {
     pub material_id: String,
     pub kind: String,
     pub page: Option<i32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub detail: bool,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub cost_cny: Option<f64>,
@@ -90,11 +95,18 @@ fn hash(value: &impl Serialize) -> AppResult<String> {
 
 fn normalize(req: PrepareReq) -> AppResult<PrepareReq> {
     let mut items = Vec::<PrepareItem>::new();
-    for item in req.items {
+    for mut item in req.items {
+        item.pages.sort_unstable();
+        item.detail_pages.sort_unstable();
         if item.material_id.trim().is_empty()
             || item.revision.trim().is_empty()
             || (!item.outline && item.pages.is_empty())
             || item.pages.iter().any(|p| *p < 1)
+            || item.detail_pages.windows(2).any(|w| w[0] == w[1])
+            || item
+                .detail_pages
+                .iter()
+                .any(|page| item.pages.binary_search(page).is_err())
         {
             return Err(invalid());
         }
@@ -103,6 +115,7 @@ fn normalize(req: PrepareReq) -> AppResult<PrepareReq> {
             Some(old) => {
                 old.outline |= item.outline;
                 old.pages.extend(item.pages);
+                old.detail_pages.extend(item.detail_pages);
             }
             None => items.push(item),
         }
@@ -113,6 +126,8 @@ fn normalize(req: PrepareReq) -> AppResult<PrepareReq> {
     for i in &mut items {
         i.pages.sort_unstable();
         i.pages.dedup();
+        i.detail_pages.sort_unstable();
+        i.detail_pages.dedup();
     }
     Ok(PrepareReq {
         items,
@@ -240,12 +255,17 @@ impl Call {
     ) -> AppResult<Self> {
         let mut prompt = estimate_messages_tokens(&messages);
         if image.is_some() || pdf.is_some() {
-            // Reserve one image per call. The gateway only reports the actual
-            // image token count after completion.
-            prompt += match engine.target.config.kind {
-                ProviderKind::Gemini => 3072,
-                _ => 2048,
-            };
+            // A detailed PDF still uses one completion. Reserve its overview
+            // and all four regions before presenting the quote.
+            let views = pdf.as_ref().map_or(1, |p| p.mode.image_count());
+            prompt += views
+                * match engine.target.config.kind {
+                    ProviderKind::Gemini => 3072,
+                    // Account for high-resolution PDF views on the subscription
+                    // path. This is a budgeting estimate, not metered usage.
+                    ProviderKind::Chatgpt if pdf.is_some() => 2304,
+                    _ => 2048,
+                };
         }
         if prompt > engine.prompt_budget {
             return Err(unavailable());
@@ -289,6 +309,8 @@ struct Plan {
     revision: String,
     course_id: String,
     page: Option<i32>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    detail: bool,
     // Old quotes and vision calls have no per-run text model selection.
     #[serde(skip_serializing_if = "Option::is_none")]
     model_override: Option<crate::settings::ModelRef>,
@@ -328,6 +350,7 @@ impl Plan {
             material_id: self.material_id.clone(),
             kind: self.kind().into(),
             page: self.page,
+            detail: self.detail,
             prompt_tokens,
             completion_tokens,
             cost_cny: known.then_some(price),
@@ -513,9 +536,10 @@ fn page_calls(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let full = images.iter().any(|(_, f)| f.role == "page_render");
-    if full {
+    let detail = item.detail_pages.binary_search(&page).is_ok();
+    if full && !detail {
         images.retain(|(_, f)| f.role == "page_render");
-    } else if let Some(pdf) = Pdf::lookup(db, &item.material_id, &item.revision)? {
+    } else if let Some(mut pdf) = Pdf::lookup(db, &item.material_id, &item.revision)? {
         // PDF pages have no hidden slides. Do not guess the page from a
         // heading, a printed slide number, or the order of embedded rasters.
         let physical: bool = db.query_row(
@@ -525,7 +549,12 @@ fn page_calls(
         if !physical {
             return Err(no_image());
         }
-        let prompt = vision_bridge::review_vision_prompt(page, true);
+        let prompt = if detail {
+            pdf.mode = ReviewRender::Detail;
+            vision_bridge::detail_vision_prompt(page)
+        } else {
+            vision_bridge::review_vision_prompt(page, true)
+        };
         return Ok(vec![Call::build(
             engine,
             [page, page],
@@ -534,7 +563,7 @@ fn page_calls(
             Some(pdf),
         )?]);
     }
-    if images.is_empty() {
+    if images.is_empty() || detail {
         return Err(no_image());
     }
     let prompt = vision_bridge::review_vision_prompt(page, full);
@@ -715,6 +744,7 @@ fn build(
                 revision: item.revision.clone(),
                 course_id: course_id.clone(),
                 page,
+                detail: page.is_some_and(|p| item.detail_pages.binary_search(&p).is_ok()),
                 model_override: model_override.cloned(),
                 config_digest: engine.config_digest.clone(),
                 retry_digest,
@@ -920,7 +950,8 @@ fn reconstruct(
 ) -> AppResult<QuotePlan> {
     let mut stmt = db.prepare(
         "SELECT ord,material_id,revision,kind,page,plan_json,state,result_json IS NULL,
-            CASE WHEN kind='outline' THEN json_extract(plan_json,'$.modelOverride') END
+            CASE WHEN kind='outline' THEN json_extract(plan_json,'$.modelOverride') END,
+            CASE WHEN json_extract(plan_json,'$.detail')=1 THEN page END
         FROM rs_prepare_item WHERE quote_id=?1 ORDER BY ord",
     )?;
     let mut rows = stmt.query([&req.quote_id])?;
@@ -942,6 +973,7 @@ fn reconstruct(
             revision: r.get(2)?,
             outline: r.get::<_, String>(3)? == "outline",
             pages: r.get::<_, Option<i32>>(4)?.into_iter().collect(),
+            detail_pages: r.get::<_, Option<i32>>(9)?.into_iter().collect(),
         });
         saved.push(r.get::<_, String>(5)?);
     }
@@ -1072,7 +1104,7 @@ impl Output {
             return Err(bad_response());
         }
         if page.is_some() {
-            if text.eq_ignore_ascii_case("[unclear]") {
+            if !source_store::has_transcription(text) {
                 return Err(bad_response());
             }
             self.recognition.push(text.to_owned());
@@ -1165,12 +1197,12 @@ impl Run<'_> {
                 continue;
             }
             let image = if let Some(pdf) = &c.input.pdf {
-                let bytes = pdf.render(self.state, c.page_bounds[0]).await?;
+                let images = pdf.views(self.state, c.page_bounds[0]).await?;
                 Some(vision_bridge::review_vision_request(
                     &c.model,
                     &c.input.messages[0].content,
                     "image/png",
-                    &bytes,
+                    &images,
                     c.completion_tokens,
                 ))
             } else if let Some(f) = &c.input.figure {
@@ -1180,7 +1212,7 @@ impl Run<'_> {
                     &c.model,
                     &c.input.messages[0].content,
                     &f.mime,
-                    &bytes,
+                    &[bytes],
                     c.completion_tokens,
                 ))
             } else {
@@ -1587,6 +1619,7 @@ mod tests {
                 revision: "v".into(),
                 outline: false,
                 pages,
+                detail_pages: vec![],
             }],
             model_override: None,
         };
@@ -1907,6 +1940,7 @@ mod tests {
                 revision: "v".into(),
                 outline: false,
                 pages,
+                detail_pages: vec![],
             }],
         }
     }

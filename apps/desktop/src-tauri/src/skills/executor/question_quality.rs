@@ -1,7 +1,9 @@
 //! Extra checks for newly generated practice sets only. Saved questions and
 //! imported exams keep the grading and option formats in the original file.
+mod choice;
 pub(super) mod local;
 mod signed;
+pub(crate) use choice::conflicting_choice;
 use serde_json::{Value, json};
 use signed::binary_mismatch;
 
@@ -77,6 +79,10 @@ pub(super) fn suspect_answer(q: &Value) -> bool {
         .trim();
     let selected = match kind(q) {
         Some("single_choice") if key.len() == 1 && key.as_bytes()[0].is_ascii_alphabetic() => {
+            let reason = q["explanation"].as_str().unwrap_or_default();
+            if conflicting_choice(key, reason, |i| q["options"][i].as_str()) {
+                return true;
+            }
             let idx = (key.as_bytes()[0].to_ascii_uppercase() - b'A') as usize;
             q["options"][idx].as_str().unwrap_or_default()
         }

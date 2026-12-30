@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "knowstar"
-version = "0.9.0"
+version = "0.9.1"
 dependencies = [
  "aes-gcm",
  "async-trait",

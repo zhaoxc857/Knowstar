@@ -169,7 +169,54 @@ pub struct EmbedResponse {
     pub dim: usize,
 }
 
-pub(crate) const REVIEW_PAGE_RENDERER: &str = "pdf-page-v1";
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum ReviewRender {
+    #[default]
+    Page,
+    Detail,
+}
+
+impl ReviewRender {
+    pub(crate) fn renderer(self) -> &'static str {
+        match self {
+            Self::Page => "pdf-page-v1",
+            Self::Detail => "pdf-detail-v1",
+        }
+    }
+
+    pub(crate) fn image_count(self) -> usize {
+        match self {
+            Self::Page => 1,
+            Self::Detail => 5,
+        }
+    }
+
+    fn decode(self, response: &serde_json::Value) -> AppResult<Vec<Vec<u8>>> {
+        use base64::Engine;
+        use base64::engine::general_purpose::STANDARD;
+        let invalid = || AppError::parse_failed("Invalid rendered PDF page");
+        let tiles: &[serde_json::Value] = match (self, response.get("tiles")) {
+            (Self::Page, None) => &[],
+            (Self::Detail, Some(serde_json::Value::Array(t)))
+                if t.len() + 1 == self.image_count() =>
+            {
+                t
+            }
+            _ => return Err(invalid()),
+        };
+        let mut remaining = 16_usize * 1024 * 1024;
+        std::iter::once(&response["png"])
+            .chain(tiles)
+            .map(|image| {
+                let uri = image.as_str().ok_or_else(invalid)?;
+                remaining = remaining.checked_sub(uri.len()).ok_or_else(invalid)?;
+                let bytes = STANDARD.decode(uri).map_err(|_| invalid())?;
+                crate::parsers::source_manifest::bitmap_mime(&bytes, "png")?;
+                Ok(bytes)
+            })
+            .collect()
+    }
+}
 
 pub trait SidecarClient: Send + Sync {
     fn ping(&self) -> BoxFuture<'_, AppResult<SidecarInfo>>;
@@ -200,7 +247,8 @@ pub trait SidecarClient: Send + Sync {
         _sha256: String,
         _page: i32,
         _pages: i32,
-    ) -> BoxFuture<'_, AppResult<Vec<u8>>> {
+        _mode: ReviewRender,
+    ) -> BoxFuture<'_, AppResult<Vec<Vec<u8>>>> {
         Box::pin(async { Err(AppError::parse_failed("PDF rendering is unavailable")) })
     }
 
@@ -816,14 +864,12 @@ impl SidecarClient for SidecarManager {
         sha256: String,
         page: i32,
         pages: i32,
-    ) -> BoxFuture<'_, AppResult<Vec<u8>>> {
+        mode: ReviewRender,
+    ) -> BoxFuture<'_, AppResult<Vec<Vec<u8>>>> {
         Box::pin(async move {
-            use base64::Engine;
-            use base64::engine::general_purpose::STANDARD;
-            let invalid = || AppError::parse_failed("Invalid rendered PDF page");
             let params = serde_json::json!({
                 "path":path, "sha256":sha256, "page":page, "pages":pages,
-                "renderer":REVIEW_PAGE_RENDERER,
+                "renderer":mode.renderer(),
             });
             // Rasterization is local, idempotent and precedes the provider send.
             // A broken worker or transient read can recover once. Never re-send
@@ -835,12 +881,9 @@ impl SidecarClient for SidecarManager {
                 other => other?,
             };
             if response["page"] != page || response["sha256"] != sha256 {
-                return Err(invalid());
+                return Err(AppError::parse_failed("Mismatched rendered PDF page"));
             }
-            let uri = response["png"].as_str().filter(|s| s.len() <= 16*1024*1024).ok_or_else(invalid)?;
-            let bytes = STANDARD.decode(uri).map_err(|_|invalid())?;
-            crate::parsers::source_manifest::bitmap_mime(&bytes,"png")?;
-            Ok(bytes)
+            mode.decode(&response)
         })
     }
 
@@ -926,8 +969,11 @@ for line in sys.stdin:
         let mgr = SidecarManager::with_command_builder(Box::new(move || {
             Ok(python_script_command(script))
         }));
-        let render = |n| mgr.render_review_page(PathBuf::from("course.pdf"), "a".repeat(64), n, 4);
-        assert!(render(1).await.unwrap().starts_with(b"\x89PNG"));
+        let render = |n| {
+            mgr.render_review_page(PathBuf::from("course.pdf"), "a".repeat(64), n, 4, ReviewRender::Page)
+        };
+        let images = render(1).await.unwrap();
+        assert!(matches!(images.as_slice(), [png] if png.starts_with(b"\x89PNG")));
         assert_eq!(render(2).await.unwrap_err().code, "parse_failed");
         assert_eq!(render(3).await.unwrap_err().code, "sidecar_unavailable");
         assert_eq!(render(4).await.unwrap_err().code, "parse_failed");

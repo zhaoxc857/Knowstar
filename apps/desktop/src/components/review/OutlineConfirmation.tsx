@@ -11,7 +11,7 @@ import {
   type SourceSummary,
 } from "@/lib/reviewIpc";
 import { ReviewModelSelect } from "./ReviewModelSelect";
-import { configuration, useReviewModels } from "./useReviewQuote";
+import { configuration, usePlanTarget, useReviewModels } from "./useReviewQuote";
 
 export function OutlineConfirmation({
   rows,
@@ -28,6 +28,7 @@ export function OutlineConfirmation({
   const errorText = useErrorText();
   const qc = useQueryClient();
   const models = useReviewModels();
+  const onPlan = usePlanTarget();
   const [model, setModel] = useState<ModelRef | null>(null);
   const [session] = useState(() => crypto.randomUUID());
   const request: PrepareReq = {
@@ -63,6 +64,7 @@ export function OutlineConfirmation({
   const names = new Set(lines.flatMap((line) => line.targets.map((target) => target.modelId)));
   const cost = lines.reduce((sum, line) => sum + (line.costCny ?? 0), 0);
   const unknown = lines.some((line) => line.costCny === null);
+  const planOnly = unknown && !cost && lines.every(line => line.targets.every(onPlan));
   const blocked = blockedPreparationTarget(estimate.error, request);
   const title = blocked && rows.find((row) => row.materialId === blocked.materialId)?.title;
 
@@ -90,7 +92,8 @@ export function OutlineConfirmation({
           {!quote ? t("generate.estimatingCost") : !names.size ? t("review.v1.recovered") : (
             <>
               <p className="font-medium">
-                {unknown ? t("review.v1.unknown") : t("generate.estimateCostCny", { cost: "¥" + cost.toFixed(4) })}
+                {planOnly ? t("review.v1.subscriptionUsage") :
+                  unknown ? t("review.v1.unknown") : t("generate.estimateCostCny", { cost: "¥" + cost.toFixed(4) })}
                 {unknown && cost > 0 && " · " + t("review.v1.subtotal", { cost: "¥" + cost.toFixed(4) })}
               </p>
               <p className="text-[11px] text-muted-foreground">

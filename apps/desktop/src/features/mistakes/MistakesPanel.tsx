@@ -1,5 +1,6 @@
 import { useStudyArea } from "@/features/studyCapture/areas";
-import { useId, useMemo, useState, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type Dispatch, type Ref, type SetStateAction } from "react";
+import { useSearchParams } from "react-router";
 import { RetestControls, useRetestBatches } from "@/features/practice/RetestControls";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { open } from "@tauri-apps/plugin-dialog";
@@ -25,6 +26,7 @@ import { applyTaskEventToCache } from "@/components/TaskDrawer";
 import { VirtualizedList } from "@/components/VirtualizedList";
 import { Button } from "@/components/ui/button";
 import { Badge, Card, CardContent, CardDescription, CardHeader } from "@/components/ui/card";
+import { StudySelect } from "@/components/StudySelect";
 import { Input, Label, Select, Textarea } from "@/components/ui/form";
 import { SpecializedAgentModal } from "@/features/tutor/SpecializedAgentModal";
 import type { AgentSessionSnapshot } from "@/lib/agentIpc";
@@ -87,13 +89,20 @@ function localizeMistakeReason(
   return trimmed;
 }
 
-function MistakeStudyCard({ mistake, busy, children }: {
+function MistakeStudyCard({ mistake, busy, children, targetRef }: {
   mistake: MistakeView; busy: boolean; children: React.ReactNode;
+  targetRef?: Ref<HTMLDivElement>;
 }) {
   const studyArea = useStudyArea(!busy && mistake.questionId ? {
     kind: "practice", entityId: mistake.questionId, courseId: mistake.courseId,
   } : null);
-  return <Card data-study-area={studyArea} data-testid={`mistake-card-${mistake.id}`}>{children}</Card>;
+  return (
+    <Card ref={targetRef} tabIndex={targetRef ? -1 : undefined}
+      className={targetRef ? "scroll-mt-4 ring-2 ring-primary/60 ring-inset" : undefined}
+      data-study-area={studyArea} data-testid={`mistake-card-${mistake.id}`}>
+      {children}
+    </Card>
+  );
 }
 
 export function MistakesPanel({
@@ -116,6 +125,14 @@ export function MistakesPanel({
 
   const [statusFilter, setStatusFilter] = useState<MistakeStatus | "">("");
   const [errorTypeFilter, setErrorTypeFilter] = useState<MistakeErrorType | "">("");
+  const [params] = useSearchParams();
+  const targetId = params.get("mistakeId");
+  const targetRef = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (!targetId) return;
+    setStatusFilter("");
+    setErrorTypeFilter("");
+  }, [targetId]);
   const [addonSkillIds, setAddonSkillIds] = useState<string[]>([]);
 
   // Photo/OCR capture state
@@ -249,7 +266,7 @@ export function MistakesPanel({
       await invalidateAfterMistakeMutation(qc);
       if (req.notes !== undefined) {
         setNoteDrafts((prev) => {
-          if (!(req.mistakeId in prev)) return prev;
+          if (prev[req.mistakeId] !== req.notes) return prev;
           const copy = { ...prev };
           delete copy[req.mistakeId];
           return copy;
@@ -377,6 +394,21 @@ export function MistakesPanel({
   };
 
   const mistakes = useMemo(() => mistakesQuery.data ?? [], [mistakesQuery.data]);
+  // Pin the requested card before virtualization so it mounts even if it
+  // was originally hundreds of rows below the viewport.
+  const target = targetId ? mistakes.find(m => m.id === targetId) : undefined;
+  const visibleMistakes = useMemo(() => target && target !== mistakes[0]
+    ? [target, ...mistakes.filter(m => m.id !== target.id)] : mistakes, [mistakes, target]);
+  const foundId = target?.id;
+  useEffect(() => {
+    if (!foundId) return;
+    // Let the measured list replace its provisional rows before focusing.
+    const frame = requestAnimationFrame(() => {
+      targetRef.current?.focus({ preventScroll: true });
+      targetRef.current?.scrollIntoView?.({ block: "start" });
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [foundId]);
   const knowledgePoints: KnowledgePointView[] = useMemo(() => kpQuery.data ?? [], [kpQuery.data]);
   const kpById = useMemo(() => new Map(knowledgePoints.map((kp) => [kp.id, kp])), [knowledgePoints]);
   const batches = useRetestBatches(mistakes, materialId, planId);
@@ -459,6 +491,7 @@ export function MistakesPanel({
                 <Input
                   className="min-w-0"
                   id="mistake-photo-path"
+                  disabled={photoMutation.isPending}
                   data-testid="mistake-photo-path-input"
                   value={imagePath}
                   onChange={(e) => setImagePath(e.target.value)}
@@ -469,6 +502,7 @@ export function MistakesPanel({
                   variant="outline"
                   size="sm"
                   data-testid="mistake-photo-browse-btn"
+                  disabled={photoMutation.isPending}
                   onClick={() => void handleBrowsePhoto()}
                 >
                   <FolderOpen className="size-4" />
@@ -479,18 +513,14 @@ export function MistakesPanel({
 
             <div className="space-y-1.5">
               <Label htmlFor="mistake-photo-kp">{t("mistakes.photo.kpLabel")}</Label>
-              <Select
+              <StudySelect
                 id="mistake-photo-kp"
+                disabled={photoMutation.isPending}
                 value={photoKpId}
                 onChange={(e) => setPhotoKpId(e.target.value)}
-              >
-                <option value="">{t("mistakes.photo.kpNone")}</option>
-                {knowledgePoints.map((kp) => (
-                  <option key={kp.id} value={kp.id}>
-                    {kp.title}
-                  </option>
-                ))}
-              </Select>
+                items={knowledgePoints}
+                emptyLabel={t("mistakes.photo.kpNone")}
+              />
             </div>
           </div>
 
@@ -499,6 +529,7 @@ export function MistakesPanel({
               <Label htmlFor="mistake-photo-notes">{t("mistakes.card.notesLabel")}</Label>
               <Input
                 id="mistake-photo-notes"
+                disabled={photoMutation.isPending}
                 value={photoNotes}
                 onChange={(e) => setPhotoNotes(e.target.value)}
                 placeholder={t("mistakes.photo.notesPlaceholder")}
@@ -596,6 +627,9 @@ export function MistakesPanel({
       )}
 
       {/* Mistake List */}
+      {targetId && !target && !statusFilter && !errorTypeFilter && mistakesQuery.isSuccess && !mistakesQuery.isFetching && (
+        <p role="status" className="ks-hint">{t("mistakes.searchTargetMissing")}</p>
+      )}
       {mistakesQuery.isLoading ? (
         <div className="py-10 text-center text-sm text-muted-foreground">{t("common.loading")}</div>
       ) : mistakesQuery.error ? (
@@ -610,7 +644,8 @@ export function MistakesPanel({
         />
       ) : (
         <VirtualizedList
-          items={mistakes}
+          key={targetId}
+          items={visibleMistakes}
           getItemKey={(m) => m.id}
           estimatedItemHeight={320}
           gap={16}
@@ -628,7 +663,8 @@ export function MistakesPanel({
             const isGeneratingVariantThis = Boolean(generatingVariantById[m.id]);
 
             return (
-              <MistakeStudyCard mistake={m} busy={isClassifyingThis || isGeneratingVariantThis || isUpdatingThis}>
+              <MistakeStudyCard mistake={m} targetRef={m.id === targetId ? targetRef : undefined}
+                busy={isClassifyingThis || isGeneratingVariantThis || isUpdatingThis}>
                 <CardHeader className="pb-3">
                   <div className="flex flex-wrap items-start justify-between gap-2">
                     <div className="flex flex-wrap items-center gap-1.5">

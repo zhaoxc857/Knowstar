@@ -19,7 +19,7 @@ import { ReviewCustomization, ReviewDetail, ReviewFooter, ReviewGoal, ReviewLang
 import { ChapterReviewEditor } from "./review/ChapterReviewEditor";
 import { localizedSkillText, useSkillCatalog } from "@/features/skills/useSkillCatalog";
 import { formatCny } from "@/lib/cost";
-import { useReviewQuote } from "./review/useReviewQuote";
+import { usePlanTarget, useReviewQuote } from "./review/useReviewQuote";
 import { useSourceBusy } from "./review/PrepareSelection";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/card";
@@ -722,9 +722,11 @@ function ReviewPrice({
 }) {
   const { t } = useTranslation();
   const summary = summarizeWarnings(quote, rows);
+  const onPlan = usePlanTarget();
   const unknown =
     quote.lines.some((line) => line.costCny === null) || quote.warnings.includes("price_unknown");
   const amount = quote.lines.reduce((sum, line) => sum + (line.costCny ?? 0), 0);
+  const planOnly = unknown && !amount && quote.targets.length > 0 && quote.targets.every(onPlan);
   const cost = unknown ? "¥" + amount.toFixed(4) : formatCny(amount);
   return (
     <details data-testid="review-price-details" className="group/price">
@@ -734,9 +736,10 @@ function ReviewPrice({
       >
         <Coins className="size-3.5 text-primary" />
         <span data-testid="review-known-subtotal" className="font-medium text-foreground">
-          {t(unknown ? "review.v1.subtotal" : "generate.estimateCostCny", { cost })}
+          {planOnly ? t("review.v1.subscriptionUsage") :
+            t(unknown ? "review.v1.subtotal" : "generate.estimateCostCny", { cost })}
         </span>
-        {unknown && (
+        {unknown && !planOnly && (
           <span className="text-amber-700 dark:text-amber-200">{t("review.v1.unknownPrice")}</span>
         )}
         {summary.partial > 0 && (
@@ -784,7 +787,7 @@ function ReviewPrice({
             </Badge>
             <Badge data-testid={line.costCny === null ? "review-unknown-" + line.kind : undefined}>
               {line.costCny === null
-                ? t("review.v1.unknown")
+                ? t(target && onPlan(target) ? "review.v1.subscription" : "review.v1.unknown")
                 : t("generate.estimateCostCny", { cost: "¥" + line.costCny.toFixed(4) })}
             </Badge>
             {line.kind === "analysis" && (

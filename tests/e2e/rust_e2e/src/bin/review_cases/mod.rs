@@ -1773,6 +1773,7 @@ async fn prepare(
                     revision: before[&ids[key]].clone(),
                     outline: page.is_none(),
                     pages: page.into_iter().collect(),
+                    detail_pages: vec![],
                 })
                 .collect(),
         };

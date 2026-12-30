@@ -1,9 +1,14 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { StudyLabel } from "@/components/StudyLabel";
+import { useLayoutEffect, useRef, useState } from "react";
+import { pastedUrl, useLearningSearch, type LearningResultKind } from "@/features/search/useLearningSearch";
+import { SearchSnippet } from "@/features/search/SearchSnippet";
+import { isImeComposing } from "@/lib/learningShortcuts";
 import { ChatGptUsage } from "@/components/ChatGptUsage";
 import { Select } from "@/components/ui/form";
 import type { ProviderView } from "@/lib/ipc";
 import {
   ArrowUp,
+  AlertTriangle,
   BookOpen,
   BookOpenCheck,
   CalendarPlus,
@@ -14,6 +19,7 @@ import {
   FileUp,
   Globe,
   ListTodo,
+  NotebookPen,
   Plus,
   Scissors,
   Sparkles,
@@ -37,6 +43,7 @@ export interface OpenQuickClipOptions {
 }
 
 export interface HomeCommandHeroProps {
+  simple?: boolean;
   courses: Course[];
   materials: Material[];
   plans: StudyPlan[];
@@ -53,21 +60,13 @@ const RESULT_KINDS = {
   material: [FileText, "home.hero.resultKindMaterial"],
   plan: [ListTodo, "home.hero.resultKindPlan"],
   artifact: [Sparkles, "home.hero.resultKindArtifact"],
+  note: [NotebookPen, "home.hero.resultKindNote"],
+  rag: [BookOpen, "home.hero.resultKindPassage"],
+  mistake: [AlertTriangle, "home.hero.resultKindMistake"],
 } as const;
 
-type SearchResultKind = keyof typeof RESULT_KINDS;
-
-interface LocalSearchResultItem {
-  kind: SearchResultKind;
-  id: string;
-  title: string;
-  subtitle: string | null;
-  to: string;
-}
-
-const URL_DETECTION_RE = /^https?:\/\/\S+/i;
-
 export function HomeCommandHero({
+  simple,
   courses,
   materials,
   plans,
@@ -83,7 +82,9 @@ export function HomeCommandHero({
 
   const [query, setQuery] = useState("");
   const [selectedCourseId, setSelectedCourseId] = useState<string>("");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [activeId, setActiveId] = useState<string | null>(null);
+  const [composing, setComposing] = useState(false);
+  const input = useRef<HTMLInputElement>(null);
   const activeResult = useRef<HTMLDivElement>(null);
   const pointerSelection = useRef(false);
   const [dropdownDismissed, setDropdownDismissed] = useState(false);
@@ -97,97 +98,15 @@ export function HomeCommandHero({
       : t("home.hero.greetingEvening");
 
   const trimmedQuery = query.trim();
-  const detectedUrl = useMemo(() => {
-    const match = URL_DETECTION_RE.exec(trimmedQuery);
-    return match ? match[0] : null;
-  }, [trimmedQuery]);
-
-  const courseTitleMap = useMemo(
-    () => new Map(courses.map((c) => [c.id, c.title])),
-    [courses],
-  );
-
-  const searchResults = useMemo<LocalSearchResultItem[]>(() => {
-    if (!trimmedQuery || detectedUrl) {
-      return [];
-    }
-    const needle = trimmedQuery.toLowerCase();
-    const items: LocalSearchResultItem[] = [];
-
-    for (const course of courses) {
-      if (selectedCourseId && course.id !== selectedCourseId) continue;
-      const hay = `${course.title} ${course.description ?? ""}`.toLowerCase();
-      if (hay.includes(needle)) {
-        items.push({
-          kind: "course",
-          id: course.id,
-          title: course.title,
-          subtitle: course.description,
-          to: `/courses/${course.id}`,
-        });
-      }
-    }
-
-    for (const mat of materials) {
-      if (selectedCourseId && mat.courseId !== selectedCourseId) continue;
-      const hay = `${mat.title} ${mat.filePath}`.toLowerCase();
-      if (hay.includes(needle)) {
-        items.push({
-          kind: "material",
-          id: mat.id,
-          title: mat.title,
-          subtitle: courseTitleMap.get(mat.courseId) ?? mat.kind.toUpperCase(),
-          to: `/reader/${mat.id}`,
-        });
-      }
-    }
-
-    for (const plan of plans) {
-      if (selectedCourseId && plan.courseId !== selectedCourseId) continue;
-      const hay = `${plan.title} ${plan.goal ?? ""}`.toLowerCase();
-      if (hay.includes(needle)) {
-        items.push({
-          kind: "plan",
-          id: plan.id,
-          title: plan.title,
-          subtitle: plan.goal,
-          to: `/plans/${plan.id}`,
-        });
-      }
-    }
-
-    for (const art of artifacts) {
-      if (selectedCourseId && art.courseId !== selectedCourseId) continue;
-      if (art.title.toLowerCase().includes(needle)) {
-        items.push({
-          kind: "artifact",
-          id: art.id,
-          title: art.title,
-          subtitle: art.courseId ? (courseTitleMap.get(art.courseId) ?? null) : null,
-          to: `/artifacts/${art.id}`,
-        });
-      }
-    }
-
-    return items.slice(0, 8);
-  }, [
-    artifacts,
-    courseTitleMap,
-    courses,
-    detectedUrl,
-    materials,
-    plans,
-    selectedCourseId,
-    trimmedQuery,
-  ]);
-
-  const safeActiveIndex =
-    searchResults.length > 0
-      ? Math.min(activeIndex, searchResults.length - 1)
-      : 0;
-
+  const detectedUrl = pastedUrl(trimmedQuery);
   const showSearchDropdown =
-    Boolean(trimmedQuery) && !detectedUrl && !dropdownDismissed;
+    Boolean(trimmedQuery) && !detectedUrl && !dropdownDismissed && !composing;
+  const { results: searchResults, searching, failedSources } = useLearningSearch({
+    query, enabled: showSearchDropdown, courseId: selectedCourseId,
+    dashboard: { courses, materials, plans, artifacts },
+  });
+  const safeActiveIndex = Math.max(0,
+    searchResults.findIndex(item => item.kind + ":" + item.id === activeId));
 
   useLayoutEffect(() => {
     if (showSearchDropdown && !pointerSelection.current) {
@@ -203,6 +122,7 @@ export function HomeCommandHero({
   };
 
   const executeComposerSubmit = () => {
+    if (composing) return;
     if (detectedUrl) {
       const targetUrl = detectedUrl;
       setQuery("");
@@ -215,6 +135,10 @@ export function HomeCommandHero({
       return;
     }
 
+    if (trimmedQuery && (dropdownDismissed || (searchResults.length === 0 && (searching || failedSources.length)))) {
+      setDropdownDismissed(false);
+      return;
+    }
     if (trimmedQuery && searchResults.length > 0) {
       const target = searchResults[safeActiveIndex] ?? searchResults[0];
       setQuery("");
@@ -228,7 +152,7 @@ export function HomeCommandHero({
     navigate("/review-studio");
   };
 
-  const renderKindLabel = (kind: SearchResultKind) => {
+  const renderKindLabel = (kind: LearningResultKind) => {
     const [Icon, labelKey] = RESULT_KINDS[kind];
     return (
       <span className="inline-flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
@@ -245,6 +169,7 @@ export function HomeCommandHero({
     >
       <div className="relative mx-auto flex w-full max-w-3xl flex-col items-center">
         {/* Time-of-day Greeting */}
+        {!simple && <>
         <h1
           data-testid="home-hero-greeting"
           className="ks-prompt-title text-center text-[clamp(1.375rem,4cqi,1.75rem)] tracking-normal"
@@ -302,6 +227,7 @@ export function HomeCommandHero({
           </div>
         </div>
 
+        </>}
         <form
           data-testid="home-command-composer"
           onSubmit={(e) => {
@@ -316,15 +242,18 @@ export function HomeCommandHero({
               type="text"
               aria-label={t("home.hero.composerPlaceholder")}
               data-testid="home-command-input"
+              ref={input}
               value={query}
+              onCompositionStart={() => setComposing(true)}
+              onCompositionEnd={() => setComposing(false)}
               onChange={(e) => {
                 pointerSelection.current = false;
                 setQuery(e.target.value);
-                setActiveIndex(0);
+                setActiveId(null);
                 setDropdownDismissed(false);
               }}
               onKeyDown={(e) => {
-                if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+                if (composing || isImeComposing(e.nativeEvent)) return;
                 if (e.key === "Escape") {
                   if (showSearchDropdown) {
                     e.preventDefault();
@@ -335,12 +264,14 @@ export function HomeCommandHero({
                   }
                   return;
                 }
-                if ((e.key === "ArrowDown" || e.key === "ArrowUp") && searchResults.length > 0) {
+                if ((e.key === "ArrowDown" || e.key === "ArrowUp") && trimmedQuery && !detectedUrl) {
                   e.preventDefault();
                   pointerSelection.current = false;
                   const step = e.key === "ArrowDown" ? 1 : -1;
                   setDropdownDismissed(false);
-                  setActiveIndex((safeActiveIndex + step + searchResults.length) % searchResults.length);
+                  if (!searchResults.length) return;
+                  const next = searchResults[(safeActiveIndex + step + searchResults.length) % searchResults.length];
+                  if (next) setActiveId(next.kind + ":" + next.id);
                   return;
                 }
                 if (e.key === "Enter") {
@@ -402,7 +333,8 @@ export function HomeCommandHero({
                 onChange={(e) => {
                   pointerSelection.current = false;
                   setSelectedCourseId(e.target.value);
-                  setActiveIndex(0);
+                  setActiveId(null);
+                  setDropdownDismissed(false);
                 }}
                 aria-label={t("home.hero.composerAllCourses", {
                   defaultValue: "全部课程",
@@ -438,9 +370,24 @@ export function HomeCommandHero({
           {showSearchDropdown && (
             <div
               data-testid="home-composer-results"
+              aria-busy={searching}
               className="ks-glass-dense absolute left-0 right-0 top-full z-30 mt-2 max-h-72 overflow-y-auto rounded-2xl border p-1.5 group-has-[select:open]/composer:hidden"
             >
-              {searchResults.length === 0 ? (
+              {searching && (
+                <p role="status" className="px-3 py-2 text-xs text-muted-foreground">{t("spotlight.rag.searching")}</p>
+              )}
+              {failedSources.length > 0 && (
+                <div role="status" className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                  <span>{t("spotlight.partialError")}</span>
+                  <button type="button" className="shrink-0 text-primary-text hover:underline" onClick={() => {
+                    input.current?.focus();
+                    for (const source of failedSources) void source.refetch();
+                  }}>
+                    {t("common.retry")}
+                  </button>
+                </div>
+              )}
+              {searchResults.length === 0 && !searching && !failedSources.length ? (
                 <button
                   type="button"
                   data-testid="home-composer-no-matches"
@@ -467,7 +414,7 @@ export function HomeCommandHero({
                         ref={idx === safeActiveIndex ? activeResult : null}
                         onMouseMove={() => {
                           pointerSelection.current = true;
-                          setActiveIndex(idx);
+                          setActiveId(item.kind + ":" + item.id);
                         }}
                         className={cn(
                           "flex w-full min-w-0 flex-col gap-1 rounded-xl px-2 py-1.5 text-xs transition-colors @min-[420px]/search:flex-row @min-[420px]/search:items-center @min-[420px]/search:gap-2",
@@ -488,11 +435,21 @@ export function HomeCommandHero({
                         >
                           <div className="flex min-w-0 flex-1 items-center gap-2">
                             {renderKindLabel(item.kind)}
-                            <span className="truncate font-medium">{item.title}</span>
+                            <span className="min-w-0">
+                              <span className="block truncate font-medium">
+                                {item.kind === "material" ? item.title : <StudyLabel text={item.title} />}
+                              </span>
+                              {item.snippet && (
+                                <span className="mt-0.5 line-clamp-2 text-xs text-muted-foreground">
+                                  <SearchSnippet text={item.snippet} query={trimmedQuery} />
+                                </span>
+                              )}
+                            </span>
                           </div>
                           {item.subtitle && (
-                            <span className="hidden max-w-[30%] shrink-0 truncate text-xs text-muted-foreground @min-[480px]/search:block">
-                              {item.subtitle}
+                            <span className={cn("max-w-[30%] shrink-0 truncate text-xs text-muted-foreground",
+                              item.kind !== "rag" && "hidden @min-[480px]/search:block")}>
+                              <StudyLabel text={item.subtitle} />
                             </span>
                           )}
                         </button>
@@ -552,7 +509,7 @@ export function HomeCommandHero({
             { id: "reviewStudio", icon: BookOpenCheck, run: () => navigate("/review-studio") },
             { id: "quickClip", icon: Scissors, run: () => onOpenQuickClip({ mode: "markdown", courseId: selectedCourseId || null }) },
             { id: "newPlan", icon: CalendarPlus, run: () => navigate("/plans") },
-          ].map(({ id, icon: Icon, run }) => (
+          ].filter(item => !simple || item.id === "importCourseware").map(({ id, icon: Icon, run }) => (
             <button
               key={id}
               type="button"
@@ -564,7 +521,7 @@ export function HomeCommandHero({
               <span>{t(`home.hero.pills.${id}`)}</span>
             </button>
           ))}
-          <button
+          {!simple && <button
             type="button"
             aria-expanded={showIdeas}
             aria-controls="home-ideas"
@@ -573,9 +530,9 @@ export function HomeCommandHero({
           >
             {t("home.hero.tryLabel")}
             <ChevronDown aria-hidden="true" className={cn("size-3.5 motion-safe:transition-transform", showIdeas && "rotate-180")} />
-          </button>
+          </button>}
         </div>
-        <div id="home-ideas" hidden={!showIdeas} className="mt-3 w-full max-w-2xl">
+        <div id="home-ideas" hidden={simple || !showIdeas} className="mt-3 w-full max-w-2xl">
           <div className="grid grid-cols-1 gap-2 @min-[530px]/hero:grid-cols-3">
             {[
               { id: "reviewGuide", run: () => navigate("/review-studio") },

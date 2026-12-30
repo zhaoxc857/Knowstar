@@ -4,6 +4,7 @@ import { useTranslation } from "react-i18next";
 import type { ArtifactSummary } from "@/lib/ipc";
 import { DocRenderer, type DocRendererProps } from "./DocRenderer";
 import { DocExcerpt } from "./DocExcerpt";
+import { firstExplanation, readableText, StudyRecall } from "./StudyRecall";
 import { Button, buttonVariants } from "./ui/button";
 
 interface Destination {
@@ -11,6 +12,7 @@ interface Destination {
   label: string;
   math?: boolean;
   question?: number;
+  explanation?: HTMLElement;
 }
 
 // Read the rendered top level once. Markdown in a quote, code sample, exercise or
@@ -25,17 +27,8 @@ function destinations(root: HTMLElement) {
       items.push({ element, label: "", question: ++count });
       continue;
     }
-    const copy = element.cloneNode(true) as HTMLElement;
-    copy.querySelectorAll("button, [role=tooltip]").forEach(node => node.remove());
-    const formulas = copy.querySelectorAll(".katex");
-    for (const formula of formulas) {
-      // textContent flattens scripts and contains both MathML and the visual copy.
-      const tex = formula.querySelector("annotation")?.textContent;
-      if (tex) formula.replaceWith("$" + tex + "$");
-      else formula.querySelector(".katex-mathml")?.remove();
-    }
-    const label = copy.textContent?.trim().replace(/\s+/g, " ");
-    if (label) items.push({ element, label, math: formulas.length > 0 });
+    const { label, math } = readableText(element);
+    if (label) items.push({ element, label, math, explanation: firstExplanation(element) });
   }
   return items;
 }
@@ -100,6 +93,7 @@ function DocumentBody({ documentId, ...props }: StudyProps) {
   }, [props.content, documentId]);
 
   const questions = items.filter(item => item.question);
+  const topics = items.flatMap(item => item.explanation ? [{ ...item, explanation: item.explanation }] : []);
   const jump = (item?: Destination) => {
     if (menu.current) menu.current.open = false;
     const target = item?.element ?? root.current?.querySelector<HTMLElement>(".ks-prose > h1:first-child") ?? root.current;
@@ -120,7 +114,8 @@ function DocumentBody({ documentId, ...props }: StudyProps) {
 
   return (
     <div className="ks-study-document @container/study mx-auto min-w-0 max-w-[52rem]">
-      {(items.length > 1 || questions.length > 0 || tasks.length > 0) && (
+      {(items.length > 1 || questions.length > 0 || tasks.length > 0 ||
+        topics.some(topic => topic.element.tagName !== "H1")) && (
         <nav aria-label={t("artifacts.navigation")}
           className="sticky top-0 z-20 mb-4 flex min-w-0 items-center gap-2 border-b border-border bg-background/95 py-2 backdrop-blur-md">
           {items.length > 1 && (
@@ -151,6 +146,7 @@ function DocumentBody({ documentId, ...props }: StudyProps) {
             </details>
           )}
           <div className="ml-auto flex items-center gap-1">
+            {topics.length > 0 && <StudyRecall topics={topics} onLocate={jump} />}
             {tasks.length > 0 && (
               <Button type="button" variant="ghost" size="sm" onClick={jumpTask}
                 className="px-2 text-muted-foreground" title={t("artifacts.checklistHint")}

@@ -1,4 +1,5 @@
 import { useEffect, useMemo } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { createStore } from "zustand/vanilla";
 import { api } from "@/lib/ipc";
 import { NoteLinks } from "./noteLinks";
@@ -13,12 +14,16 @@ export interface NoteState {
   backups: QuickNoteSaveInput[];
   error?: unknown;
   recoveryFailed?: boolean;
+  titleDraft?: boolean;
 }
 
 export const unsaved = ({ status }: NoteState) =>
   status === "dirty" || status === "saving" || status === "error" || status === "conflict";
 
 const sessions = new Map<string, NoteSession>();
+// Window fallback when disk storage is unavailable. Title-only drafts never
+// enter the database or the body recovery/retry queue.
+const draftTitles = new Map<string, string>();
 type StoredDraft = QuickNoteSaveInput & { savedAt?: number; backup?: boolean; conflict?: boolean };
 interface DraftSlot {
   key: string;
@@ -42,6 +47,7 @@ export class NoteSession {
   private slot?: DraftSlot;
   private baseRevision = 0;
   private initialTitle = "";
+  private storedTitle: string | null = null;
   private editId?: string;
   private lastEdit = 0;
   users = 0;
@@ -64,6 +70,10 @@ export class NoteSession {
       const [note, info] = await Promise.all([quickNotesApi.get(this.materialId), api.appInfo().catch(() => null)]);
       if (note && note.materialId !== this.materialId) throw new Error();
       this.recoveryKey = info?.dataDir ? `knowstar.quickNote:${info.dataDir}:${this.materialId}` : "";
+      if (this.recoveryKey) {
+        try { this.storedTitle = localStorage.getItem(this.recoveryKey + ":title"); }
+        catch { /* The in-memory fallback remains available. */ }
+      }
       const drafts = this.readDrafts().filter(({ draft }) =>
         draft.backup || draft.bodyMarkdown !== note?.bodyMarkdown || draft.title.trim() !== note?.title);
       this.slot = drafts.find(({ draft }) => !draft.backup);
@@ -74,7 +84,7 @@ export class NoteSession {
         // The current database version isn't the version this draft was written against.
         this.baseRevision = recovered.expectedRevision;
         this.state.setState({
-          title: recovered.title, bodyMarkdown: recovered.bodyMarkdown, pending: recovered.refs ?? [],
+          title: recovered.title, titleDraft: false, bodyMarkdown: recovered.bodyMarkdown, pending: recovered.refs ?? [],
           status: note?.deletedAt || recovered.conflict || others.some(item => !item.backup) ||
             recovered.expectedRevision !== (note?.revision ?? 0) ? "conflict" : "error",
         });
@@ -109,10 +119,34 @@ export class NoteSession {
 
   private accept(note: QuickNote | null, backups = this.state.getState().backups) {
     this.baseRevision = note?.revision ?? 0;
+    if (note) this.persistTitle(null);
+    const title = draftTitles.get(this.recoveryKey) ?? this.storedTitle;
+    const titleDraft = !note && !!title?.trim() && title.length <= 200;
     this.state.setState({
-      note, title: note?.title ?? this.initialTitle, bodyMarkdown: note?.bodyMarkdown ?? "",
-      pending: [], status: note ? "saved" : "idle", error: undefined, recoveryFailed: false, backups,
+      note, title: note?.title ?? (titleDraft ? title! : this.initialTitle), titleDraft, bodyMarkdown: note?.bodyMarkdown ?? "",
+      pending: [], status: note ? "saved" : "idle", error: undefined,
+      recoveryFailed: titleDraft && title !== this.storedTitle, backups,
     });
+  }
+
+  private persistTitle(title: string | null) {
+    if (!this.recoveryKey) return false;
+    const key = this.recoveryKey + ":title";
+    if (title) draftTitles.set(this.recoveryKey, title);
+    else draftTitles.delete(this.recoveryKey);
+    try {
+      // Saving a body or discarding an old title must not clear another window's edits.
+      if (localStorage.getItem(key) !== this.storedTitle) return false;
+      if (title) localStorage.setItem(key, title);
+      else if (this.storedTitle !== null) localStorage.removeItem(key);
+      this.storedTitle = title;
+      draftTitles.delete(this.recoveryKey);
+      return true;
+    } catch { return false; }
+  }
+
+  discardTitle() {
+    if (this.state.getState().status === "idle") this.edit({ title: this.initialTitle });
   }
 
   private snapshot(): QuickNoteSaveInput {
@@ -206,9 +240,15 @@ export class NoteSession {
     this.lastEdit = now;
     this.seq++;
     const status = prev.status === "conflict" ? "conflict" : empty ? "idle" : "dirty";
-    this.state.setState({ ...change, pending, status });
+    this.state.setState({ ...change, pending, status, titleDraft: false });
     window.clearTimeout(this.debounce);
-    if (status === "idle") this.persist();
+    if (status === "idle") {
+      const title = change.title ?? prev.title;
+      const titleDraft = !!title.trim() && title !== this.initialTitle;
+      const stored = this.persistTitle(titleDraft ? title : null);
+      this.state.setState({ titleDraft, recoveryFailed: !stored });
+      this.persist();
+    }
     if (status === "conflict") this.state.setState({ recoveryFailed: !this.persist(this.snapshot()) });
     if (status !== "dirty") return;
     this.debounce = window.setTimeout(() => void this.flush(), 500);
@@ -252,6 +292,7 @@ export class NoteSession {
         // A response only acknowledges what was sent. Subsequent insertions keep their own assets.
         const pending = this.state.getState().pending.slice(input.refs?.length ?? 0);
         this.baseRevision = note.revision;
+        this.persistTitle(null);
         this.state.setState({ note, pending, status: this.seq === seq ? "saved" : "dirty", recoveryFailed: false });
         if (this.seq === seq) this.persist();
       } catch (error) {
@@ -266,17 +307,20 @@ export class NoteSession {
 }
 
 export function useNoteSession(materialId: string) {
+  const client = useQueryClient();
   const session = useMemo(() => sessions.get(materialId) ?? new NoteSession(materialId), [materialId]);
   useEffect(() => {
     sessions.set(materialId, session);
     session.users++;
     return () => {
       session.users--;
+      const before = session.state.getState().note;
       void session.flush().then(ok => {
+        if (session.state.getState().note !== before) void client.invalidateQueries({ queryKey: ["quick-notes"] });
         if (ok && !session.users && sessions.get(materialId) === session) sessions.delete(materialId);
       });
     };
-  }, [materialId, session]);
+  }, [client, materialId, session]);
   return session;
 }
 

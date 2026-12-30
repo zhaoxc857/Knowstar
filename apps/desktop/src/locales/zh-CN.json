@@ -65,6 +65,8 @@
     "keepResults": "删除对话会保留已创建的学习计划和其他成果。",
     "selectBlocks": "全选 · 已选 {{checked}} / {{total}} 块",
     "original": "第 {{index}} 块原文",
+    "showSource": "查看原文",
+    "showPreview": "查看排版",
     "replacement": "第 {{index}} 块修改稿",
     "receipt": "收据",
     "undoReceipt": "撤销收据",
@@ -202,6 +204,9 @@
   },
   "quickNotes": {
     "defaultTitle": "{{title}} · 随手笔记",
+    "titleDraft": "标题已暂存，写入正文后会出现在「我的笔记」。",
+    "titleTemporary": "标题无法写入本地，请先补写正文。",
+    "discardTitle": "重置标题",
     "title": "笔记标题",
     "body": "笔记正文",
     "placeholder": "随手记点什么…",
@@ -505,6 +510,33 @@
     "notFoundDesc": "您访问的页面路径不存在或已被移动。"
   },
   "home": {
+    "focus": {
+      "today": "今天考试",
+      "exam": "距考试 {{days}} 天",
+      "tomorrow": "明天考试",
+      "task": "先做考前任务",
+      "plan": "查看备考计划",
+      "practice": "针对性练习",
+      "correct": "先订正错题",
+      "verify": "复查已回顾的错题",
+      "weak": "近期练习掌握偏弱",
+      "accuracy": "近 {{total}} 题答对 {{correct}} 题",
+      "open": "仍有错题未订正",
+      "reviewed": "已回顾，待验证"
+    },
+    "resume": {
+      "simple": "简洁首页",
+      "restoreLayout": "恢复原布局",
+      "title": "继续学习",
+      "reading": "继续阅读",
+      "practice": "继续练习",
+      "page": "第 {{page}} 页 / 共 {{total}} 页",
+      "question": "第 {{index}} 题 / 共 {{total}} 题",
+      "percent": "已读 {{value}}%",
+      "next": "下一项任务",
+      "hideEmpty": "自动收起暂无内容的组件",
+      "hidden": "已收起"
+    },
     "welcome": "欢迎使用 KnowStar",
     "stages": {
       "preview": {
@@ -557,7 +589,7 @@
       "contextToday": "今日任务 {{done}}/{{total}}",
       "contextModelReady": "主模型：{{model}}",
       "contextModelUnset": "设置 AI 模型",
-      "composerPlaceholder": "搜索课程、资料或计划，或粘贴网页链接",
+      "composerPlaceholder": "搜索课程、课件正文、笔记、错题或计划，也可粘贴链接",
       "composerUrlDetected": "已识别网页链接 · 按回车一键剪藏",
       "composerSubmitLabel": "执行或跳转",
       "composerAllCourses": "全部课程",
@@ -566,6 +598,9 @@
       "resultKindMaterial": "资料",
       "resultKindPlan": "计划",
       "resultKindArtifact": "文档",
+      "resultKindNote": "笔记",
+      "resultKindPassage": "正文",
+      "resultKindMistake": "错题",
       "quickTabs": {
         "practice": "练习",
         "mistakes": "错题",
@@ -775,6 +810,8 @@
     "dropping": "松开鼠标以导入文件",
     "browse": "选择文件",
     "browseFolder": "导入文件夹",
+    "scanning": "正在扫描文件并整理导入顺序…",
+    "failureDetails": "查看失败原因",
     "folderEmpty": "所选文件夹中未找到支持的课本或课件文件（支持 PDF / PPTX / DOCX / EPUB / MD / TXT）。",
     "fileFilterName": "学习资料",
     "pathLabel": "文件路径",
@@ -803,6 +840,8 @@
     "openMaterial": "立即阅读",
     "stages": {
       "hashing": "计算文件哈希",
+      "images": "正在校验并保存原图…",
+      "saving": "正在保存资料和检索索引…",
       "parse": "解析文档",
       "parsing": "解析文档",
       "ocr": "执行 OCR 识别",
@@ -878,6 +917,10 @@
   },
   "reader": {
     "back": "返回",
+    "resumePage": "已回到上次阅读的第 {{page}} 页",
+    "resumeText": "已回到上次阅读的位置（{{percent}}%）",
+    "startOver": "从头阅读",
+    "resumeFailed": "阅读位置未能保存在本机。",
     "outline": "目录大纲",
     "aiOutline": "AI 提炼",
     "aiOutlineGenerating": "提炼中…",
@@ -995,6 +1038,15 @@
     },
     "annotations": {
       "tab": "标注",
+      "recover": "查看 {{count}} 份批注草稿",
+      "pendingDraft": "第 {{page}} 页 · 批注草稿",
+      "draftStored": "草稿已暂存到本机。点击「保存」写入资料。",
+      "draftFailed": "无法暂存到本机，请在离开前保存批注。",
+      "restore": "恢复草稿",
+      "restoreCopy": "恢复为新批注",
+      "discard": "丢弃草稿",
+      "changedDraft": "原批注已更改或移除，草稿只能另存为新批注。",
+      "finishDraft": "请先保存或取消正在编辑的批注。",
       "highlightToolbarLabel": "PDF 高亮颜色",
       "highlightAction": "高亮",
       "addNoteAction": "批注",
@@ -1403,6 +1455,14 @@
     "globalDesc": "可以试着问「能用一个例子解释这个概念吗？」"
   },
   "settings": {
+    "recovery": {
+      "hint": "升级前可保存当前版本的加密快照。请保留口令和旧版安装包。回退后，在「设置 → 备份与同步」选择该快照恢复工作区。",
+      "prepare": "创建升级前快照",
+      "save": "保存并回读校验",
+      "busy": "正在备份和校验…",
+      "failed": "回读结果不一致，请重新备份。",
+      "verified": "已校验快照 {{path}}"
+    },
     "title": "设置",
     "tabs": {
       "general": "通用",
@@ -1809,6 +1869,7 @@
     "approval_required": "请打开对应的操作卡查看变更。",
     "proposal_stale": "资料或计划已变化，请重新预览。",
     "proposal_invalid": "无法生成这份草稿，请明确天数和每日时长，或使用编辑表单。",
+    "workspace_plan_invalid": "模型返回的计划未通过检查，未写入日程。请核对起始日期、每日分钟数和课程范围后重新生成。",
     "tool_access_denied": "这项操作未获授权。",
     "agent_scope_denied": "所选对象不属于当前学习范围，请重新选择。",
     "workspace_timeout": "模型请求超过 90 秒，已停止。请先核对用量，再决定是否重试。",
@@ -2040,6 +2101,18 @@
     },
     "checkpointHint": "请核对以下内容。批准后，任务会继续执行。"
   },
+  "studyLinks": {
+    "reader": "返回第 {{page}} 页",
+    "point": "返回知识点",
+    "question": "返回原题",
+    "note": "返回笔记",
+    "all": "显示全部知识点",
+    "missing": "此范围内已找不到该知识点。",
+    "practice": "练习此知识点",
+    "related": "关联练习",
+    "openPage": "打开原文第 {{page}} 页",
+    "openNote": "查看第 {{page}} 页笔记"
+  },
   "kp": {
     "searchPlaceholder": "筛选知识点标题、摘要或标签…",
     "totalCount": "共 {{count}} 个知识点",
@@ -2053,6 +2126,16 @@
     "sourcesMissing": "未找到对应的原文片段（可能已被删除）。"
   },
   "artifacts": {
+    "recall": {
+      "open": "闭卷回想",
+      "cue": "先用自己的话说出核心结论、成立条件和关键步骤，再对照讲解。",
+      "excerpt": "本节首段 · 供回想后核对",
+      "show": "对照讲解",
+      "known": "已想起",
+      "again": "稍后再练",
+      "locate": "回到本节",
+      "finished": "这一轮已完成。自评不会计入考试成绩。"
+    },
     "navigation": "文档导航",
     "outline": "目录",
     "checklist": "清单已勾选 {{done}}/{{total}}",
@@ -2381,6 +2464,21 @@
         "manual": "手动录入"
       }
     },
+    "sheet": {
+      "title": "答题卡",
+      "untouched": "未做",
+      "draft": "草稿",
+      "pending": "待自评",
+      "correct": "正确",
+      "incorrect": "错误",
+      "question": "第 {{number}} 题，{{state}}",
+      "saved": "草稿已保存到本机",
+      "restored": "已恢复本机草稿",
+      "failed": "草稿未能保存到本机，离开前请复制答案。",
+      "discard": "丢弃本题草稿",
+      "discardFailed": "未能删除本机草稿，重新打开时可能仍会显示。",
+      "unavailable": "原练习已变化或已结束，请从题库重新选择。"
+    },
     "runner": {
       "backToBank": "返回题库",
       "progress": "第 {{current}} / {{total}} 题",
@@ -2453,6 +2551,7 @@
     "title": "错题本",
     "desc": "整理错题、拍照 OCR 录题、AI 智能错因归因，并生成同知识点变式题巩固。",
     "empty": "暂无错题记录",
+    "searchTargetMissing": "当前范围内找不到这道错题，可能已被移除。",
     "emptyDesc": "练习答错的题目会自动收入错题本，也可在上方拍照上传错题。",
     "classifyAll": "AI 批量诊断",
     "classifying": "诊断中…",
@@ -2568,6 +2667,8 @@
       "transcript": "核对识别文字",
       "transcriptPage": "跳至已识别页",
       "transcriptNextCheck": "核对第 {{n}} 页",
+      "transcriptPartial": "已识别，仍需核对",
+      "transcriptUncertainty": "请对照原图核对 [unclear] 标记处。原图模糊、被遮挡或缺字时，请保留标记，避免猜填。",
       "transcriptFind": "定位模糊文字（{{n}} 处）",
       "transcriptEdited": "已校对",
       "transcriptEdit": "编辑识别文字",
@@ -2587,6 +2688,12 @@
       "vectorCount": "{{n}} 页含矢量图，已提取文字",
       "repeatRead": "你选的页中有 {{n}} 页已识别过。重新识别可能消耗额度。",
       "previewOnly": "本机预览，勾选并确认后才发送页图",
+      "localZoom": "本机放大",
+      "fullPage": "整页",
+      "upperLeft": "左上",
+      "upperRight": "右上",
+      "lowerLeft": "左下",
+      "lowerRight": "右下",
       "choosePreview": "补识别本页",
       "allPages": "全选可补识别页",
       "enterPages": "输入页码，如 3, 5–8",
@@ -2596,6 +2703,9 @@
       "checkPages": "请使用可选页码，多个页码或连续范围之间用逗号分隔。",
       "unreadableOnly": "勾选无正文页（{{n}}）",
       "selectedPages": "已选 {{n}} 页",
+      "detailPages": "高清识别所选 PDF（{{n}} 页）",
+      "detailHint": "适合电路、密表和小字。每页同时发送整页和 4 张局部放大图，用量会增加。更改选页后需重新勾选。",
+      "detailLine": "高清 · 整页和 4 张放大图",
       "estimate": "估算补处理费用",
       "apply": "确认补处理",
       "skip": "跳过",
@@ -2621,6 +2731,8 @@
       "reloadModels": "重新加载模型列表",
       "more": "更多选项",
       "unknownPrice": "部分费用未知或使用套餐额度",
+      "subscription": "ChatGPT 订阅",
+      "subscriptionUsage": "使用 ChatGPT 订阅额度，实际用量以服务返回为准。",
       "partialCount": "{{n}} 页的图文或公式待核对",
       "missingCount": "{{n}} 页无可读正文",
       "breakdown": "费用与页码详情",
@@ -2847,8 +2959,23 @@
     "badge": "交互式 HTML"
   },
   "onboarding": {
-    "title": "快速初始化配置",
-    "subtitle": "三步完成语言外观、大模型连通性与首份资料导入，随时可在设置中重新打开。",
+    "lesson": {
+      "title": "先学一分钟 · 条件概率",
+      "intro": "两道题，答错有提示。无需登录，也不会写入学习记录。",
+      "try": "开始试学",
+      "own": "导入自己的资料",
+      "facts": "全班 100 人，40 人打球，20 人游泳，12 人两项都会。",
+      "first": "从打球的人中随机选一人，会游泳的概率是多少？",
+      "firstRight": "答对了！只看打球的 40 人，其中 12 人会游泳，所以 12 ÷ 40 = 30%。",
+      "firstHint": "再试一次。已知这个人打球，分母应是打球的 40 人。",
+      "transfer": "换个条件再试",
+      "second": "从会游泳的人中随机选一人，会打球的概率是多少？",
+      "secondRight": "答对了！12 ÷ 20 = 60%。两项都会的人数没变，已知条件变了，分母也跟着变。",
+      "secondHint": "现在只从会游泳的 20 人中选。两项都会的还是 12 人，再算一次。",
+      "open": "打开资料开始学习"
+    },
+    "title": "开始使用 KnowStar",
+    "subtitle": "可以直接学习，也可以先配置模型。随时可从设置重新打开引导。",
     "stepIndicator": "第 {{current}} / {{total}} 步",
     "step1Title": "选择语言与主题",
     "step1Desc": "设置界面语言与亮暗外观主题。",
@@ -2981,20 +3108,23 @@
   "spotlight": {
     "triggerLabel": "命令与搜索",
     "dialogLabel": "全局命令与资料检索面板",
-    "inputPlaceholder": "跳转页面、检索课程/资料、粘贴网页剪藏，或切换界面风格…",
+    "inputPlaceholder": "搜索课件正文、笔记、错题或命令，也可粘贴网页链接…",
     "empty": "未找到匹配的命令或学习资料",
+    "partialError": "部分内容检索失败，已显示其余结果。",
     "groups": {
       "actions": "快捷操作与外观",
       "navigation": "页面导航",
       "courses": "课程",
       "materials": "学习资料（直达阅读器）",
+      "plans": "学习计划",
+      "notes": "我的笔记",
       "rag": "全文与语义片段（直达页码）",
-      "artifacts": "生成文档与笔记",
+      "artifacts": "生成文档",
       "mistakes": "错题本",
       "skills": "技能与工作流"
     },
     "rag": {
-      "searching": "正在全库语义检索…",
+      "searching": "正在检索学习内容…",
       "pageBadge": "第 {{page}} 页",
       "pageRangeBadge": "第 {{start}}-{{end}} 页",
       "hint": "输入至少 2 个字符可检索学习资料、笔记与错题"
@@ -3089,7 +3219,9 @@
     "step3Title": "已生成的复习文档",
     "step3Desc": "点击引用可回到原文。文档可导出为 PDF、Word 或 Markdown。",
     "noArtifactsYet": "第 2 步生成的复习文档会显示在这里。",
-    "exportDoc": "导出文档",
+    "exportDoc": "导出当前文档",
+    "exportAllDocs": "导出全部（{{count}} 份）",
+    "exportAllHint": "包括本课程已有的通用版和个人版复习文档。",
     "capsule": {
       "readySummary": "已就绪 {{ready}} / {{total}} 份复习资料 · 共 {{pages}} 页",
       "expandImport": "展开导入与资料管理",

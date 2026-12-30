@@ -38,6 +38,8 @@ import {
   type Theme,
 } from "@/lib/ipc";
 import { cn } from "@/lib/utils";
+import { useNavigate } from "react-router";
+import { FirstLesson } from "./FirstLesson";
 
 export const OPEN_ONBOARDING_EVENT = "knowstar:open-onboarding";
 
@@ -107,6 +109,8 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
   const { settings, update } = useSettings();
 
   const [step, setStep] = useState<1 | 2 | 3>(1);
+  const navigate = useNavigate();
+  const [directImport, setDirectImport] = useState(false);
   const [finishing, setFinishing] = useState(false);
 
   // Step 2: Choose a plan connection or API credentials.
@@ -601,6 +605,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
         <div className="flex-1 space-y-4 overflow-y-auto p-6">
           {step === 1 && (
             <div className="space-y-4" data-testid="onboarding-step-1">
+              <FirstLesson disabled={isBusy} onImport={() => { setDirectImport(true); setStep(3); }} />
               <div>
                 <h3 className="flex items-center gap-2 text-sm font-semibold text-foreground">
                   <Languages className="size-4 text-primary" />
@@ -922,7 +927,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 size="sm"
                 data-testid="onboarding-prev-btn"
                 disabled={isBusy}
-                onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
+                onClick={() => setStep((s) => (s === 3 && !directImport ? 2 : 1))}
               >
                 {t("onboarding.prev")}
               </Button>
@@ -934,7 +939,7 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 size="sm"
                 data-testid="onboarding-next-btn"
                 disabled={isBusy}
-                onClick={() => setStep(2)}
+                onClick={() => { setDirectImport(false); setStep(2); }}
               >
                 {t("onboarding.next")}
               </Button>
@@ -970,10 +975,16 @@ function OnboardingModalBody({ onClose }: { onClose: () => void }) {
                 size="sm"
                 data-testid="onboarding-finish-btn"
                 disabled={isBusy}
-                onClick={() => void completeAndClose()}
+                onClick={async () => {
+                  await completeAndClose();
+                  if (importedMaterial?.parseStatus === "ready") {
+                    void navigate(`/reader/${encodeURIComponent(importedMaterial.id)}`);
+                  }
+                }}
               >
                 {finishing && <Loader2 className="size-3.5 animate-spin" />}
-                {importedMaterial ? t("onboarding.finish") : t("onboarding.skipAndFinish")}
+                {importedMaterial?.parseStatus === "ready" ? t("onboarding.lesson.open")
+                  : importedMaterial ? t("onboarding.finish") : t("onboarding.skipAndFinish")}
               </Button>
             )}
           </div>

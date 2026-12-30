@@ -1666,6 +1666,22 @@ export interface PlanDailyTaskView {
   updatedAt: number;
 }
 
+export interface StudyFocus {
+  courseId: string;
+  subject: string;
+  materialId: string | null;
+  kpId: string | null;
+  kpTitle: string | null;
+  mistakeId: string | null;
+  mistakeStatus: "open" | "reviewed" | null;
+  recentTotal: number;
+  recentCorrect: number;
+  practiceTier: "weak" | "learning" | "mastered" | null;
+  examDay: string | null;
+  examMinute: number | null;
+  planId: string | null;
+}
+
 export interface HomeDashboardSummary {
   coursesCount: number;
   materialsCount: number;
@@ -1676,6 +1692,7 @@ export interface HomeDashboardSummary {
   firstDueCourseId?: string | null;
   firstDueMaterialId?: string | null;
   firstDueStandalone?: boolean;
+  studyFocus?: StudyFocus | null;
   recentMaterials: Material[];
   recentArtifacts: ArtifactSummary[];
 }

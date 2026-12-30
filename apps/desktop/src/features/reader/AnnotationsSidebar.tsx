@@ -34,6 +34,7 @@ import {
 } from "@/lib/materialAnnotationsIpc";
 import { cn } from "@/lib/utils";
 import { AnnotationColorPicker } from "./AnnotationColorPicker";
+import { editDraft, sameOriginal, useAnnotationDrafts, type AnnotationDraft } from "./annotationDrafts";
 import { annotationInk, markupFor, type PageMarkup } from "./pageMarkup";
 
 type KindFilter = AnnotationKind | "all" | "drawings";
@@ -60,8 +61,13 @@ const KIND_FILTERS: readonly KindFilter[] = [
 ];
 
 export interface AnnotationsSidebarProps {
+  active?: boolean;
+  draftKey?: string;
+  onRecoverableChange?: (count: number) => void;
+  onCheckOriginal?: (draft: AnnotationDraft) => Promise<boolean>;
   materialId: string;
   currentPage: number;
+  totalPages?: number;
   annotations: MaterialAnnotation[];
   isLoading: boolean;
   focusedAnnotationId?: string | null;
@@ -74,9 +80,24 @@ export interface AnnotationsSidebarProps {
   onSendToTutor: (annotation: MaterialAnnotation) => void;
 }
 
-export function AnnotationsSidebar({
+export function AnnotationsSidebar(props: AnnotationsSidebarProps) {
+  // The first app_info response can arrive after typing starts. Once known,
+  // a workspace change must remount the editors before they can write again.
+  const [scope, setScope] = useState({ key: props.draftKey, revision: 0 });
+  if (scope.key !== props.draftKey) {
+    setScope({ key: props.draftKey, revision: scope.revision + (scope.key ? 1 : 0) });
+  }
+  return <AnnotationPanel key={props.materialId + ":" + scope.revision} {...props} />;
+}
+
+function AnnotationPanel({
+  active = true,
+  draftKey,
+  onRecoverableChange,
+  onCheckOriginal,
   materialId,
   currentPage,
+  totalPages,
   annotations,
   isLoading,
   focusedAnnotationId = null,
@@ -93,14 +114,20 @@ export function AnnotationsSidebar({
   const [kindFilter, setKindFilter] = useState<KindFilter>("all");
   const [colorFilter, setColorFilter] = useState<AnnotationColor | "all">("all");
   const [searchQuery, setSearchQuery] = useState("");
-  const [creatingNote, setCreatingNote] = useState(false);
-  const [draftPage, setDraftPage] = useState(currentPage);
-  const [draftColor, setDraftColor] = useState<AnnotationColor>("amber");
-  const [draftQuote, setDraftQuote] = useState("");
-  const [draftNote, setDraftNote] = useState("");
+  const [creatingNote, setCreatingNote] = useState<AnnotationDraft | null>(null);
+  const { page: pageInput, color: draftColor, quote: draftQuote, note: draftNote } =
+    creatingNote ?? { page: "", color: "amber", quote: "", note: "" };
+  const draftPage = Number(pageInput);
+  const validPage = Number.isSafeInteger(draftPage) && draftPage >= 1 && (totalPages === undefined || draftPage <= totalPages);
   const [editingId, setEditingId] = useState<string | null>(null);
-  const [editColor, setEditColor] = useState<AnnotationColor>("amber");
-  const [editNote, setEditNote] = useState("");
+  const [edits, setEdits] = useState<Record<string, AnnotationDraft>>({});
+  const drafts = useAnnotationDrafts(draftKey, creatingNote, edits);
+  const draftCount = drafts.available.length + drafts.activeCount;
+  useEffect(() => onRecoverableChange?.(draftCount), [draftCount, onRecoverableChange]);
+  const editInput = useRef<HTMLTextAreaElement>(null);
+  useEffect(() => {
+    if (active && editingId) editInput.current?.focus();
+  }, [active, editingId]);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [formBusy, setFormBusy] = useState(false);
   const [panelError, setPanelError] = useState<string | null>(null);
@@ -113,12 +140,12 @@ export function AnnotationsSidebar({
   );
 
   // Keep stroke decoding out of the search and edit paths.
-  const rows = useMemo(() => annotations.map((ann) => {
+  const rows = useMemo(() => !active ? [] : annotations.map((ann) => {
     const tool = markupFor(ann)?.tool;
     const kind = tool && tool !== "text" ? "drawings" : ann.kind;
     const label = tool ? t(`reader.markup.${tool}`) : t(`reader.annotations.kinds.${ann.kind}`);
     return { ann, tool, kind, label };
-  }), [annotations, t]);
+  }), [active, annotations, t]);
 
   const colors = useMemo(() => Array.from(new Set<AnnotationColor>([
     ...ANNOTATION_COLORS, ...annotations.map(a => normalizeAnnotationColor(a.color)),
@@ -148,43 +175,58 @@ export function AnnotationsSidebar({
 
   // A click on the page should reveal a newly focused item even if filtered out.
   useEffect(() => {
-    if (!focusedAnnotationId || focusedCard.current) return;
+    if (!active || !focusedAnnotationId || focusedCard.current) return;
     setKindFilter("all");
     setColorFilter("all");
     setSearchQuery("");
-  }, [focusedAnnotationId]);
+  }, [active, focusedAnnotationId]);
 
   const focusVisible = !isLoading && filtered.some(({ ann }) => ann.id === focusedAnnotationId);
   useEffect(() => {
     if (focusVisible) focusedCard.current?.scrollIntoView?.({ block: "nearest" });
   }, [focusedAnnotationId, focusVisible]);
 
+  // Keep drafts in the material's reader while the learner checks the search tab.
+  if (!active) return null;
+
   const openCreateNoteForm = () => {
-    setEditingId(null);
-    setCreatingNote(true);
-    setDraftPage(Math.max(1, currentPage));
-    setDraftColor("amber");
-    setDraftQuote("");
-    setDraftNote("");
+    setCreatingNote({ slot: crypto.randomUUID(), page: String(Math.max(1, currentPage)), color: "amber", quote: "", note: "" });
+    setPanelError(null);
+  };
+
+  const discardNewNote = () => {
+    drafts.remove(creatingNote);
+    setCreatingNote(null);
+  };
+
+  const recover = (item: AnnotationDraft, existing: boolean) => {
+    if (existing && item.original) {
+      setSearchQuery("");
+      setColorFilter("all");
+      setKindFilter("all");
+      setEdits({ ...edits, [item.original.id]: item });
+      setEditingId(item.original.id);
+    } else {
+      setCreatingNote({ ...item, original: undefined });
+    }
+    drafts.take(item);
     setPanelError(null);
   };
 
   const handleSaveNewNote = async () => {
-    if (!draftNote.trim() && !draftQuote.trim()) return;
+    if (!validPage || (!draftNote.trim() && !draftQuote.trim())) return;
     setFormBusy(true);
     setPanelError(null);
     try {
       await onCreateAnnotation({
         materialId,
-        page: Math.max(1, draftPage || 1),
+        page: draftPage,
         kind: "note",
         color: draftColor,
         quoteText: draftQuote.trim() || null,
         noteText: draftNote.trim() || null,
       });
-      setCreatingNote(false);
-      setDraftQuote("");
-      setDraftNote("");
+      discardNewNote();
     } catch (err) {
       setPanelError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -193,23 +235,38 @@ export function AnnotationsSidebar({
   };
 
   const startEdit = (ann: MaterialAnnotation) => {
-    setCreatingNote(false);
     setEditingId(ann.id);
-    setEditColor(normalizeAnnotationColor(ann.color));
-    setEditNote(ann.noteText);
     setPanelError(null);
+  };
+
+  const closeEdit = (id: string, keepCopy = false) => {
+    if (keepCopy && edits[id]) drafts.putBack(edits[id]);
+    else drafts.remove(edits[id]);
+    setEditingId(current => current === id ? null : current);
+    setEdits(current => {
+      if (!current[id]) return current;
+      const next = { ...current };
+      delete next[id];
+      return next;
+    });
   };
 
   const handleSaveEdit = async (ann: MaterialAnnotation) => {
     setBusyId(ann.id);
     setPanelError(null);
     try {
+      const draft = edits[ann.id] ?? editDraft(ann);
+      if (!sameOriginal(draft, ann) || (onCheckOriginal && !await onCheckOriginal(draft))) {
+        closeEdit(ann.id, true);
+        if (!edits[ann.id]) setPanelError(t("reader.annotations.changedDraft"));
+        return;
+      }
       await onUpdateAnnotation({
         id: ann.id,
-        color: editColor,
-        noteText: editNote.trim(),
+        color: edits[ann.id]?.color ?? normalizeAnnotationColor(ann.color),
+        noteText: (edits[ann.id]?.note ?? ann.noteText).trim(),
       });
-      setEditingId(null);
+      closeEdit(ann.id);
     } catch (err) {
       setPanelError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -222,9 +279,7 @@ export function AnnotationsSidebar({
     setPanelError(null);
     try {
       await onDeleteAnnotation(id);
-      if (editingId === id) {
-        setEditingId(null);
-      }
+      closeEdit(id);
     } catch (err) {
       setPanelError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -237,12 +292,38 @@ export function AnnotationsSidebar({
       className="flex h-full flex-col gap-2.5 overflow-y-auto pr-0.5"
       data-testid="annotations-sidebar"
     >
+      {drafts.available.map(item => {
+        const id = item.original?.id;
+        const original = id && annotations.find(ann => ann.id === id);
+        const existing = !!original && sameOriginal(item, original);
+        const changed = !!id && !isLoading && !existing;
+        const blocked = existing && id ? !!edits[id] || busyId === id : !!creatingNote;
+        return <section key={item.slot} className="space-y-1.5 rounded-lg border border-primary/25 bg-primary/5 p-2 text-xs">
+          <p className="font-medium">{t("reader.annotations.pendingDraft", { page: item.page || "—" })}</p>
+          <p className="line-clamp-2 break-words text-muted-foreground">{item.note || item.quote}</p>
+          {changed && <p>{t("reader.annotations.changedDraft")}</p>}
+          {blocked && <p>{t("reader.annotations.finishDraft")}</p>}
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="button" className="py-1 text-primary-text disabled:opacity-50" data-testid="annotation-restore"
+              disabled={blocked || (!!id && isLoading)} onClick={() => recover(item, existing)}>
+              {t(changed ? "reader.annotations.restoreCopy" : "reader.annotations.restore")}
+            </button>
+            <button type="button" data-testid="annotation-discard" className="py-1 text-muted-foreground hover:text-destructive"
+              onClick={() => drafts.remove(item)}>{t("reader.annotations.discard")}</button>
+          </div>
+        </section>;
+      })}
+      {(drafts.activeCount > 0 || drafts.failed) && <span role="status" data-testid="annotation-draft-status"
+        className={cn("text-[11px]", drafts.failed ? "text-destructive" : "text-muted-foreground")}>
+        {t(drafts.failed ? "reader.annotations.draftFailed" : "reader.annotations.draftStored")}
+      </span>}
       {/* Quick Actions */}
       <div className="flex flex-wrap items-center justify-between gap-1.5">
         <Button
           type="button"
           size="sm"
           data-testid="annotations-add-note-btn"
+          disabled={!!creatingNote}
           onClick={openCreateNoteForm}
           className="h-7 px-2.5 text-xs"
         >
@@ -361,13 +442,18 @@ export function AnnotationsSidebar({
               <Input
                 type="number"
                 min={1}
+                max={totalPages}
+                aria-label={t("reader.annotations.pageInputLabel")}
+                aria-invalid={!validPage}
                 data-testid="annotations-create-page-input"
-                value={draftPage}
-                onChange={(e) => setDraftPage(Math.max(1, Number(e.target.value) || 1))}
+                disabled={formBusy}
+                value={pageInput}
+                onChange={e => setCreatingNote({ ...creatingNote, page: e.target.value })}
                 className="h-7 w-16 text-xs"
               />
             </div>
-            <AnnotationColorPicker id="annotation-create-color" value={draftColor} onChange={setDraftColor} />
+            <AnnotationColorPicker id="annotation-create-color" value={draftColor}
+              onChange={color => setCreatingNote({ ...creatingNote, color })} disabled={formBusy} />
           </div>
 
           <div className="space-y-1">
@@ -375,8 +461,9 @@ export function AnnotationsSidebar({
             <Textarea
               rows={2}
               data-testid="annotations-create-quote-input"
+              disabled={formBusy}
               value={draftQuote}
-              onChange={(e) => setDraftQuote(e.target.value)}
+              onChange={e => setCreatingNote({ ...creatingNote, quote: e.target.value })}
               className="text-xs"
             />
             <MathInputPreview text={draftQuote} />
@@ -387,8 +474,9 @@ export function AnnotationsSidebar({
             <Textarea
               rows={3}
               data-testid="annotations-create-note-input"
+              disabled={formBusy}
               value={draftNote}
-              onChange={(e) => setDraftNote(e.target.value)}
+              onChange={e => setCreatingNote({ ...creatingNote, note: e.target.value })}
               placeholder={t("reader.annotations.notePlaceholder")}
               className="text-xs"
             />
@@ -401,7 +489,7 @@ export function AnnotationsSidebar({
               variant="ghost"
               size="sm"
               disabled={formBusy}
-              onClick={() => setCreatingNote(false)}
+              onClick={discardNewNote}
               className="h-7 px-2 text-xs"
             >
               {t("common.cancel")}
@@ -410,7 +498,7 @@ export function AnnotationsSidebar({
               type="button"
               size="sm"
               data-testid="annotations-create-save-btn"
-              disabled={(!draftNote.trim() && !draftQuote.trim()) || formBusy}
+              disabled={!validPage || (!draftNote.trim() && !draftQuote.trim()) || formBusy}
               onClick={() => void handleSaveNewNote()}
               className="h-7 px-2.5 text-xs"
             >
@@ -442,6 +530,8 @@ export function AnnotationsSidebar({
             const isEditing = editingId === ann.id;
             const isFocused = focusedAnnotationId === ann.id;
             const isBusy = busyId === ann.id;
+            const editNote = edits[ann.id]?.note ?? ann.noteText;
+            const editColor = edits[ann.id]?.color ?? color;
 
             return (
               <div
@@ -483,9 +573,10 @@ export function AnnotationsSidebar({
                         type="button"
                         aria-label={t("common.edit")}
                         data-testid={`annotation-edit-${ann.id}`}
-                        disabled={isBusy}
+                        disabled={isBusy || isEditing}
                         onClick={() => startEdit(ann)}
-                        className="rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground"
+                        className={cn("rounded p-1 text-muted-foreground hover:bg-accent hover:text-foreground",
+                          edits[ann.id] && "bg-primary/10 text-primary")}
                       >
                         <Pencil className="size-3" />
                       </button>
@@ -494,7 +585,7 @@ export function AnnotationsSidebar({
                       type="button"
                       aria-label={t("common.delete")}
                       data-testid={`annotation-delete-${ann.id}`}
-                      disabled={isBusy}
+                      disabled={busyId !== null}
                       onClick={() => void handleDelete(ann.id)}
                       className="rounded p-1 text-muted-foreground hover:bg-destructive/10 hover:text-destructive"
                     >
@@ -524,15 +615,18 @@ export function AnnotationsSidebar({
                       <span className="text-[10px] text-muted-foreground">
                         {t("reader.annotations.colorInputLabel")}:
                       </span>
-                      <AnnotationColorPicker id="annotation-edit-color" value={editColor} onChange={setEditColor} />
+                      <AnnotationColorPicker id="annotation-edit-color" value={editColor} disabled={isBusy}
+                        onChange={color => setEdits({ ...edits, [ann.id]: { ...(edits[ann.id] ?? editDraft(ann)), color } })} />
                     </div>
                     <Textarea
+                      ref={editInput}
                       rows={2}
                       data-testid={`annotation-edit-input-${ann.id}`}
                       aria-label={tool === "text" ? label : t("reader.annotations.noteInputLabel")}
                       required={tool === "text"}
+                      disabled={isBusy}
                       value={editNote}
-                      onChange={(e) => setEditNote(e.target.value)}
+                      onChange={e => setEdits({ ...edits, [ann.id]: { ...(edits[ann.id] ?? editDraft(ann)), note: e.target.value } })}
                       placeholder={t("reader.annotations.notePlaceholder")}
                       className="text-xs"
                     />
@@ -543,7 +637,7 @@ export function AnnotationsSidebar({
                         variant="ghost"
                         size="sm"
                         disabled={isBusy}
-                        onClick={() => setEditingId(null)}
+                        onClick={() => closeEdit(ann.id)}
                         className="h-6 px-2 text-[11px]"
                       >
                         {t("common.cancel")}
@@ -552,7 +646,7 @@ export function AnnotationsSidebar({
                         type="button"
                         size="sm"
                         data-testid={`annotation-edit-save-${ann.id}`}
-                        disabled={isBusy || (tool === "text" && !editNote.trim())}
+                        disabled={busyId !== null || (tool === "text" && !editNote.trim())}
                         onClick={() => void handleSaveEdit(ann)}
                         className="h-6 px-2 text-[11px]"
                       >

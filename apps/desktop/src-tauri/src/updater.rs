@@ -125,51 +125,84 @@ pub fn compare_semver(a: &str, b: &str) -> CmpOrdering {
     }
 }
 
-fn select_platform_asset<'a>(
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum BundleVariant {
+    Lite,
+    Full,
+}
+
+impl BundleVariant {
+    fn from_config(config: &tauri::Config) -> Self {
+        // Only the Full build overlay sets this marker. A Lite user can install the
+        // same model and export tools later without changing their update channel.
+        match config
+            .plugins
+            .0
+            .get("knowstar")
+            .and_then(|settings| settings.get("bundleVariant"))
+            .and_then(|value| value.as_str())
+        {
+            Some("full") => Self::Full,
+            _ => Self::Lite,
+        }
+    }
+}
+
+fn select_release_asset<'a>(
     assets: &'a [GitHubReleaseAsset],
+    version: &str,
+    target_os: &str,
+    target_arch: &str,
+    variant: BundleVariant,
+) -> Option<&'a GitHubReleaseAsset> {
+    let prefix = format!("knowstar_{version}_").to_ascii_lowercase();
+    let candidates = assets.iter().filter(|asset| {
+        let name = asset.name.to_ascii_lowercase();
+        name.strip_prefix(&prefix).is_some_and(|installer| {
+            // Current builds use x64-full-setup.exe, older ones used Full_x64-setup.exe.
+            let full = installer.starts_with("full_") || installer.contains("-full");
+            full == (variant == BundleVariant::Full)
+        })
+    });
+    select_platform_asset(candidates, target_os, target_arch)
+}
+
+fn select_platform_asset<'a>(
+    assets: impl IntoIterator<Item = &'a GitHubReleaseAsset>,
     target_os: &str,
     target_arch: &str,
 ) -> Option<&'a GitHubReleaseAsset> {
-    let lower_assets: Vec<(&GitHubReleaseAsset, String)> = assets
-        .iter()
-        .filter(|a| !a.name.to_ascii_lowercase().ends_with(".sig"))
-        .map(|a| (a, a.name.to_ascii_lowercase()))
-        .collect();
-
-    match target_os {
-        "windows" => lower_assets
-            .iter()
-            .find(|(_, n)| n.ends_with("-setup.exe"))
-            .or_else(|| lower_assets.iter().find(|(_, n)| n.ends_with(".exe")))
-            .or_else(|| lower_assets.iter().find(|(_, n)| n.ends_with(".msi")))
-            .map(|(a, _)| *a),
-        "macos" => {
-            if target_arch == "aarch64" {
-                lower_assets
-                    .iter()
-                    .find(|(_, n)| {
-                        n.ends_with(".dmg") && (n.contains("aarch64") || n.contains("arm64"))
-                    })
-                    .or_else(|| lower_assets.iter().find(|(_, n)| n.ends_with(".dmg")))
-                    .map(|(a, _)| *a)
-            } else {
-                lower_assets
-                    .iter()
-                    .find(|(_, n)| {
-                        n.ends_with(".dmg") && (n.contains("x64") || n.contains("x86_64"))
-                    })
-                    .or_else(|| lower_assets.iter().find(|(_, n)| n.ends_with(".dmg")))
-                    .map(|(a, _)| *a)
-            }
-        }
-        "linux" => lower_assets
-            .iter()
-            .find(|(_, n)| n.ends_with(".deb") && (n.contains("amd64") || n.contains("x86_64")))
-            .or_else(|| lower_assets.iter().find(|(_, n)| n.ends_with(".deb")))
-            .or_else(|| lower_assets.iter().find(|(_, n)| n.ends_with(".appimage")))
-            .map(|(a, _)| *a),
-        _ => None,
-    }
+    let extensions: &[&str] = match target_os {
+        "windows" => &["-setup.exe", ".exe", ".msi"],
+        "macos" => &[".dmg"],
+        "linux" => &[".deb", ".appimage"],
+        _ => return None,
+    };
+    let arches: &[&str] = match (target_os, target_arch) {
+        ("linux", "x86_64") => &["amd64", "x86_64", "x64"],
+        (_, "x86_64") => &["x64", "x86_64", "amd64"],
+        (_, "aarch64") => &["aarch64", "arm64"],
+        (_, "x86") => &["x86", "i686", "i386"],
+        _ => return None,
+    };
+    assets
+        .into_iter()
+        .filter_map(|asset| {
+            let name = asset.name.to_ascii_lowercase();
+            let (_, installer) = name.strip_prefix("knowstar_")?.split_once('_')?;
+            let ext = extensions.iter().position(|ext| installer.ends_with(*ext))?;
+            let stem = installer.strip_suffix(extensions[ext])?;
+            let legacy = stem
+                .strip_prefix("lite_")
+                .or_else(|| stem.strip_prefix("full_"));
+            let arch = legacy
+                .or_else(|| stem.strip_suffix("-full"))
+                .unwrap_or(stem);
+            let rank = arches.iter().position(|candidate| *candidate == arch)?;
+            Some(((ext, legacy.is_some(), rank), asset))
+        })
+        .min_by_key(|(priority, _)| *priority)
+        .map(|(_, asset)| asset)
 }
 
 fn build_http_client(timeout_secs: u64, current_version: &str) -> AppResult<reqwest::Client> {
@@ -208,6 +241,7 @@ async fn check_github_release_at_url(
     current_version: &str,
     target_os: &str,
     target_arch: &str,
+    variant: BundleVariant,
 ) -> UpdateCheckResult {
     let release = match fetch_github_release(api_url, current_version).await {
         Ok(r) => r,
@@ -240,9 +274,14 @@ async fn check_github_release_at_url(
 
     let latest_version = normalize_version_str(&release.tag_name);
     let release_url = Some(GITHUB_RELEASES_PAGE_URL.to_string());
-    let matched_asset = select_platform_asset(&release.assets, target_os, target_arch);
-
     if compare_semver(&latest_version, current_version) == CmpOrdering::Greater {
+        let matched_asset = select_release_asset(
+            &release.assets,
+            &latest_version,
+            target_os,
+            target_arch,
+            variant,
+        );
         UpdateCheckResult {
             status: "available".to_string(),
             current_version: current_version.to_string(),
@@ -345,6 +384,9 @@ impl std::fmt::Display for SignedUpdaterCheckError {
 #[async_trait::async_trait]
 pub(crate) trait SignedUpdaterBackend: Sync {
     fn current_version(&self) -> String;
+    fn bundle_variant(&self) -> BundleVariant {
+        BundleVariant::Lite
+    }
     fn is_configured(&self) -> bool;
     async fn check_signed_update(
         &self,
@@ -382,6 +424,10 @@ struct TauriUpdaterBackend<'a> {
 impl SignedUpdaterBackend for TauriUpdaterBackend<'_> {
     fn current_version(&self) -> String {
         self.app.package_info().version.to_string()
+    }
+
+    fn bundle_variant(&self) -> BundleVariant {
+        BundleVariant::from_config(self.app.config())
     }
 
     fn is_configured(&self) -> bool {
@@ -477,6 +523,7 @@ pub(crate) async fn check_for_updates_with_backend(
         &current_version,
         std::env::consts::OS,
         std::env::consts::ARCH,
+        backend.bundle_variant(),
     )
     .await)
 }

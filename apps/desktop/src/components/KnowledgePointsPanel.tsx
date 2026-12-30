@@ -1,10 +1,12 @@
 import { DocExcerpt } from "@/components/DocExcerpt";
 import { useCallback, useMemo, useState } from "react";
 import { useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
-import { BookMarked, Brain, ExternalLink, Search, ShieldCheck } from "lucide-react";
-import { useNavigate } from "react-router";
+import { BookMarked, Brain, ExternalLink, ListChecks, Search, ShieldCheck } from "lucide-react";
+import { useLocation, useNavigate, useSearchParams } from "react-router";
 import { useTranslation } from "react-i18next";
 import { EmptyState } from "@/components/common";
+import { chunkTarget, StudyBackButton, studyState, studyTarget } from "@/components/learning/StudyNavigation";
+import { SourceNotes } from "@/components/learning/SourceNotes";
 import { VirtualizedList } from "@/components/VirtualizedList";
 import { Badge, Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
@@ -49,6 +51,9 @@ export function KnowledgePointsPanel({
   const { t } = useTranslation();
   const errorText = useErrorText();
   const navigate = useNavigate();
+  const location = useLocation();
+  const [params, setParams] = useSearchParams();
+  const focused = params.get("kpId");
   const qc = useQueryClient();
 
   const [filter, setFilter] = useState("");
@@ -114,6 +119,7 @@ export function KnowledgePointsPanel({
   );
 
   const filteredKps = useMemo(() => {
+    if (focused) return knowledgePoints.filter(kp => kp.id === focused);
     const q = filter.trim().toLowerCase();
     if (!q) return knowledgePoints;
     return knowledgePoints.filter(
@@ -122,25 +128,25 @@ export function KnowledgePointsPanel({
         kp.summary.toLowerCase().includes(q) ||
         kp.tags.some((tag) => tag.toLowerCase().includes(q)),
     );
-  }, [filter, knowledgePoints]);
+  }, [filter, focused, knowledgePoints]);
+
+  const openFromPoint = (kpId: string, path: string) =>
+    void navigate(path, { state: studyState(location, { kind: "point", kpId }) });
 
   const handleLoadSources = async (kp: KnowledgePointView) => {
     if (kp.chunkIds.length === 0) return;
     if (resolvedChunksByKp[kp.id]) {
       // If already loaded, jump directly to the first chunk if available
       const first = resolvedChunksByKp[kp.id][0];
-      if (first) {
-        navigate(
-          `/reader/${first.materialId}?page=${Math.max(1, first.pageStart)}&chunkId=${encodeURIComponent(first.chunkId)}`,
-        );
-      }
+      if (first) openFromPoint(kp.id, chunkTarget(first));
       return;
     }
 
     setResolvingKpId(kp.id);
     setResolveError(null);
     try {
-      const resolved = (await api.chunksResolve(kp.chunkIds)) ?? [];
+      const resolved = ((await api.chunksResolve(kp.chunkIds)) ?? []).filter(chunk =>
+        kp.chunkIds.includes(chunk.chunkId) && (!kp.materialId || kp.materialId === chunk.materialId));
       setResolvedChunksByKp((prev) => ({ ...prev, [kp.id]: resolved }));
     } catch (err) {
       setResolveError(errorText(err));
@@ -168,6 +174,7 @@ export function KnowledgePointsPanel({
   if (queryError) {
     return (
       <div className="rounded-lg border border-destructive/40 bg-destructive/10 p-4 text-sm text-destructive">
+        <StudyBackButton />
         {errorText(queryError)}
       </div>
     );
@@ -176,7 +183,13 @@ export function KnowledgePointsPanel({
   return (
     <div className="space-y-4" data-testid="knowledge-points-panel">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="relative flex-1 min-w-52">
+        <StudyBackButton />
+        {focused ? <Button type="button" variant="outline" size="sm" onClick={() => {
+          const next = new URLSearchParams(params);
+          next.delete("kpId");
+          setFilter("");
+          setParams(next, { replace: true, state: location.state });
+        }}>{t("studyLinks.all")}</Button> : <div className="relative flex-1 min-w-52">
           <Search className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground" />
           <Input
             value={filter}
@@ -185,7 +198,7 @@ export function KnowledgePointsPanel({
             aria-label={t("kp.searchPlaceholder")}
             className="pl-8"
           />
-        </div>
+        </div>}
         <Badge className="bg-muted">
           {t("kp.totalCount", { count: filteredKps.length })}
         </Badge>
@@ -200,8 +213,8 @@ export function KnowledgePointsPanel({
       {filteredKps.length === 0 ? (
         <EmptyState
           icon={BookMarked}
-          title={t("kp.empty")}
-          description={t("kp.emptyDesc")}
+          title={t(focused ? "studyLinks.missing" : "kp.empty")}
+          description={focused ? "" : t("kp.emptyDesc")}
         />
       ) : (
         <VirtualizedList
@@ -273,6 +286,10 @@ export function KnowledgePointsPanel({
                               : t("kp.showSources", { count: kp.chunkIds.length })}
                         </Button>
                       )}
+                      <Button type="button" size="sm" variant="outline" onClick={() => openFromPoint(kp.id,
+                        studyTarget(location.pathname, "practice", materialId, { kpId: kp.id }))}>
+                        <ListChecks className="size-3.5" />{t("studyLinks.practice")}
+                      </Button>
                       <Button
                         type="button"
                         size="sm"
@@ -306,11 +323,7 @@ export function KnowledgePointsPanel({
                             <button
                               key={chunk.chunkId}
                               type="button"
-                              onClick={() =>
-                                navigate(
-                                  `/reader/${chunk.materialId}?page=${Math.max(1, chunk.pageStart)}&chunkId=${encodeURIComponent(chunk.chunkId)}`,
-                                )
-                              }
+                              onClick={() => openFromPoint(kp.id, chunkTarget(chunk))}
                               className="block w-full rounded-md border border-border bg-muted/30 p-2 text-left text-xs transition-colors hover:border-primary/50 hover:bg-accent/50"
                             >
                               <div className="font-medium text-primary">
@@ -323,6 +336,8 @@ export function KnowledgePointsPanel({
                             </button>
                           ))
                         )}
+                        {!!resolvedSources.length && kp.materialId && <SourceNotes materialId={kp.materialId}
+                          chunks={resolvedSources} origin={{ kind: "point", kpId: kp.id }} />}
                       </div>
                     )}
                   </div>

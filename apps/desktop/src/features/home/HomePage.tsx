@@ -1,3 +1,4 @@
+import { StudyLabel } from "@/components/StudyLabel";
 import { useCallback, useMemo, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CalendarCheck, CalendarClock, ExternalLink, ListTodo, Plus } from "lucide-react";
@@ -8,6 +9,8 @@ import { ObsidianVaultSyncModal } from "@/components/ObsidianVaultSyncModal";
 import { QuickClipModal, type ClipMode } from "@/components/QuickClipModal";
 import { buttonVariants } from "@/components/ui/button";
 import { HomeBentoWidgets } from "@/features/home/HomeBentoWidgets";
+import { HomeResume } from "./HomeResume";
+import { usePanelOpen } from "@/lib/usePanelOpen";
 import {
   HomeCommandHero,
   type OpenQuickClipOptions,
@@ -46,6 +49,7 @@ export function HomePage() {
   const qc = useQueryClient();
   const errorText = useErrorText();
   const openTaskDrawer = useTaskDrawerStore((s) => s.openDrawer);
+  const [simple, setSimple] = usePanelOpen("home.simple");
 
   const [taskError, setTaskError] = useState<string | null>(null);
   const [obsidianSyncOpen, setObsidianSyncOpen] = useState(false);
@@ -75,7 +79,9 @@ export function HomePage() {
     queryKey: ["homeDashboardSummary"],
     queryFn: async () => {
       try {
-        return (await api.homeDashboardSummary()) ?? null;
+        const snapshot = await api.homeDashboardSummary();
+        return snapshot && Array.isArray(snapshot.recentMaterials) && Array.isArray(snapshot.recentArtifacts)
+          ? snapshot : null;
       } catch {
         return null;
       }
@@ -287,6 +293,7 @@ export function HomePage() {
 
   const hero = (
     <HomeCommandHero
+      simple={simple}
       courses={courses}
       materials={materials}
       plans={plans}
@@ -382,7 +389,7 @@ export function HomePage() {
                         task.completed && "line-through text-muted-foreground",
                       )}
                     >
-                      {task.title}
+                      <StudyLabel text={task.title} />
                     </div>
                     <div className="text-xs text-muted-foreground empty:hidden">
                       {[
@@ -395,7 +402,7 @@ export function HomePage() {
                     </div>
                     {(task.planTitle || task.kpTitle) && (
                       <div className="truncate text-xs text-muted-foreground">
-                        {[task.planTitle, task.kpTitle].filter(Boolean).join(" · ")}
+                        <StudyLabel text={[task.planTitle, task.kpTitle].filter(Boolean).join(" · ")} />
                       </div>
                     )}
                   </div>
@@ -471,14 +478,14 @@ export function HomePage() {
                         to={`/plans/${plan.id}`}
                         className="min-w-0 flex-1 truncate text-sm font-semibold text-foreground hover:text-primary-text"
                       >
-                        {plan.title}
+                        <StudyLabel text={plan.title} />
                       </Link>
                       <span className="shrink-0 text-xs text-muted-foreground">
                         {t("plans.materialCount", { count: plan.materialIds.length })}
                       </span>
                     </div>
                     {plan.goal && (
-                      <p title={plan.goal} className="truncate text-xs text-muted-foreground">{plan.goal}</p>
+                      <p title={plan.goal} className="truncate text-xs text-muted-foreground"><StudyLabel text={plan.goal} /></p>
                     )}
                     <div className="flex flex-wrap items-center gap-x-4 gap-y-1 pt-0.5 text-xs break-words text-muted-foreground">
                       {plan.deadline ? (
@@ -494,7 +501,7 @@ export function HomePage() {
                         </span>
                       )}
                       {linkedCourse && (
-                        <span title={linkedCourse.title} className="truncate">{t("plans.courseLabel", { title: linkedCourse.title })}</span>
+                        <span title={linkedCourse.title} className="truncate"><StudyLabel text={t("plans.courseLabel", { title: linkedCourse.title })} /></span>
                       )}
                     </div>
                   </div>
@@ -536,7 +543,17 @@ export function HomePage() {
   return (
     <div className="min-w-0">
       <HomeBentoWidgets
+        simple={simple}
+        onToggleSimple={() => setSimple(!simple)}
         hero={hero}
+        resume={<HomeResume courses={courses} materials={materials} plans={plans} tasks={todayTasks} studyFocus={summary?.studyFocus}
+          loaded={!!summary || (needsLegacyFallback && materialsQuery.isFetched)} />}
+        idle={{
+          todayPulse: todayTasks.length === 0 && !dueReviewCardsCount,
+          studyPlans: plans.length === 0 && !plansQuery.isError,
+          modelQuota: !usageQuery.isError && (!usage || (usage.todayRequests === 0 && usage.todayCostCny === 0)),
+          libraryTelemetry: coursesCount + materialsCount + plansCount + artifactsCount === 0,
+        }}
         todayTasks={todayTasksCard}
         studyPlans={studyPlansCard}
         completedTodayCount={completedCount}

@@ -193,6 +193,9 @@ function seedTutorBase(uiLang: "zh-CN" | "en-US" = "en-US") {
 
 afterEach(() => {
   cleanup();
+  // PDF and slide fixtures reuse the same workspace, material ID and hash.
+  // Reset jsdom storage between tests, while retaining progress across routes within a test.
+  window.localStorage.clear();
   vi.restoreAllMocks();
 });
 

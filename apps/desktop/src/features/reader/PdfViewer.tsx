@@ -53,6 +53,7 @@ import { AnnotationColorPicker } from "./AnnotationColorPicker";
 import { MarkupToggle, MarkupToolbar } from "./MarkupToolbar";
 import { PageMarkupLayer } from "./PageMarkupLayer";
 import { usePageMarkup } from "./usePageMarkup";
+import { isPageArrow, readerOwnsKey } from "./readerShortcuts";
 
 export interface PdfCitationHighlight {
   chunkId: string;
@@ -776,7 +777,7 @@ export function PdfViewer({
   // Keyboard shortcuts: Left/Right page nav + Ctrl/Cmd+F search bar
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f" && readerOwnsKey(e)) {
         e.preventDefault();
         setFindOpen(true);
         window.setTimeout(() => {
@@ -786,23 +787,14 @@ export function PdfViewer({
         return;
       }
 
-      if (e.key === "Escape" && findOpen) {
+      if (e.key === "Escape" && findOpen && readerOwnsKey(e)) {
+        e.preventDefault();
         setFindOpen(false);
         setFindMatches([]);
         return;
       }
 
-      if (e.defaultPrevented || e.altKey || e.ctrlKey || e.metaKey) return;
-      const target = e.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === "INPUT" ||
-          target.tagName === "TEXTAREA" ||
-          target.tagName === "SELECT" ||
-          target.isContentEditable)
-      ) {
-        return;
-      }
+      if (!isPageArrow(e)) return;
       if (e.key === "ArrowLeft" && safePage > 1) {
         readerShortcut(e, materialId);
         onPageChange(safePage - 1);
@@ -1000,8 +992,11 @@ export function PdfViewer({
     }
 
     let cancelled = false;
+    // Never let Enter or the arrow buttons navigate the previous query during debounce.
+    setFindMatches([]);
+    setFindActiveIndex(0);
+    setFindSearching(true);
     const timer = window.setTimeout(() => {
-      setFindSearching(true);
       const needle = trimmed.toLowerCase();
 
       void (async () => {
@@ -1036,6 +1031,7 @@ export function PdfViewer({
                 baseWidth: vp.width || DEFAULT_PAGE_SIZE.width,
                 baseHeight: vp.height || DEFAULT_PAGE_SIZE.height,
               };
+              if (cancelled) return;
               pageTextCacheRef.current.set(p, cached);
             } catch {
               cached = {
@@ -1074,7 +1070,7 @@ export function PdfViewer({
         setFindMatches(matches);
         setFindActiveIndex(0);
         setFindSearching(false);
-        if (matches.length > 0 && matches[0].page !== safePage) {
+        if (matches.length > 0 && matches[0].page !== safePageRef.current) {
           onPageChange(matches[0].page);
         }
       })();
@@ -1622,6 +1618,7 @@ export function PdfViewer({
             value={findQuery}
             onChange={(e) => setFindQuery(e.target.value)}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
               if (e.key === "Enter") {
                 e.preventDefault();
                 navigateFindMatch(e.shiftKey ? -1 : 1);

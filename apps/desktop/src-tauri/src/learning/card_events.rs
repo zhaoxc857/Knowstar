@@ -56,6 +56,7 @@ pub(super) fn snapshot(
         answer_json: None,
         rubric: None,
         answer_key: None,
+        explanation: None,
     };
     let mut stmt = db.prepare(
         "SELECT s.id,s.attempt_id,s.status,s.assisted,s.answer_json,a.score,a.grading_mode,a.feedback,
@@ -86,6 +87,11 @@ pub(super) fn snapshot(
         if state.attempt_id.is_some() || row.get::<_, bool>(8)? {
             state.rubric = q.rubric.clone().filter(|s| !s.trim().is_empty());
             state.answer_key = Some(q.answer_key.clone()).filter(|s| !s.trim().is_empty());
+            // Hints also mark a session as assisted. Only a submitted answer
+            // or a reveal event in this session unlocks the worked solution.
+            if state.answer_key.is_some() {
+                state.explanation = q.explanation.clone().filter(|s| !s.trim().is_empty());
+            }
         }
     } else if sid.is_some() {
         return Err(conflict());

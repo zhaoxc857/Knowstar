@@ -1,14 +1,14 @@
 import type { ExtraProps } from "react-markdown";
 import type rehypeKatex from "rehype-katex";
 import katex from "katex";
+import { mayContainMath, SCRIPT } from "./mathHint";
+
+export { mayContainMath } from "./mathHint";
 
 type Element = NonNullable<ExtraProps["node"]>;
 type Child = Element["children"][number];
 
 export const mathOptions = { trust: false, strict: false, throwOnError: false, maxSize: 20 } as const;
-
-const SCRIPT = /[_^²³¹⁰⁴-⁹⁺⁻⁼⁽⁾ⁿⁱ₀-₉₊-₎ₐ-ₜᵢⱼᵣᵤᵥ]/;
-export const mayContainMath = (s: string) => SCRIPT.test(s) || /[$\\]|<(?:su[bp]|u|br *\/?)>/i.test(s);
 
 // Some PowerPoint PDF bookmarks contain spoken font descriptions instead of
 // the signal name. Only recognize a slide heading or its saved reader badge.

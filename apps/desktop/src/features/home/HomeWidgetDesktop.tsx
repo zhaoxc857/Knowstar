@@ -17,7 +17,12 @@ import { useWidgetGestures } from "./useWidgetGestures";
 import "./homeWidgets.css";
 
 interface DesktopProps {
+  simple?: boolean;
+  onToggleSimple?: () => void;
+  hasTasks?: boolean;
   content: Record<TileId, ReactNode>;
+  resume?: ReactNode;
+  idle?: Partial<Record<BentoWidgetId, boolean>>;
   label: (id: BentoWidgetId) => string;
   dueReviews: ReactNode;
   shortcuts: (expand: () => void) => ReactNode;
@@ -27,8 +32,11 @@ interface DesktopProps {
 const tool = "inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg px-2.5 text-xs font-medium text-muted-foreground transition-colors hover:bg-foreground/6 hover:text-foreground";
 const handle = "absolute z-10 flex touch-none items-center justify-center rounded-full border border-primary/25 bg-background text-primary-text shadow-sm hover:bg-accent focus-visible:outline-2 focus-visible:outline-ring";
 
-function WidgetSettings({ widgets, label, layout, save, expand }: {
+function WidgetSettings({ widgets, label, layout, save, expand, compact, setCompact, collapsed }: {
   widgets: BentoWidgetId[];
+  compact: boolean;
+  setCompact: (next: boolean) => void;
+  collapsed: BentoWidgetId[];
   label: DesktopProps["label"];
   layout: HomeLayout;
   save: (next: HomeLayout) => void;
@@ -41,6 +49,11 @@ function WidgetSettings({ widgets, label, layout, save, expand }: {
   return (
     <div data-testid="home-bento-customize-popover"
       className="ks-glass-dense absolute right-0 top-full mt-2 max-h-[65vh] w-[min(22rem,96cqw)] space-y-1 overflow-y-auto rounded-2xl border p-3 text-xs">
+      <label className="mb-2 flex cursor-pointer items-center gap-2 border-b border-foreground/10 px-1.5 pb-3 font-medium">
+        <input type="checkbox" data-testid="home-auto-hide-empty" checked={compact}
+          className="size-4 shrink-0 accent-primary" onChange={event => setCompact(event.target.checked)} />
+        {t("home.resume.hideEmpty")}
+      </label>
       <div className="flex flex-wrap items-center justify-between gap-1 px-1.5 pb-2 font-medium">
         <span>{t("home.bento.enabled")}</span>
         <div className="flex items-center gap-2">
@@ -71,6 +84,7 @@ function WidgetSettings({ widgets, label, layout, save, expand }: {
                   if (!enabledWidgets[id] && isOverviewWidget(id)) expand();
                 }} />
               {label(id)}
+              {collapsed.includes(id) && <span className="text-muted-foreground">{t("home.resume.hidden")}</span>}
             </label>
             <label className="flex w-[48%] shrink-0 items-center gap-1.5 tabular-nums">
               <input type="range" min={overall ? 10 : 0} max={100} value={value}
@@ -92,6 +106,7 @@ function WidgetSettings({ widgets, label, layout, save, expand }: {
         <button type="button" data-testid="home-bento-reset-btn" className={cn(tool, "w-full")}
           onClick={() => {
             resetBentoWidgets();
+            setCompact(true);
             save({ placements: [], opacity: {} });
             expand();
           }}>
@@ -131,23 +146,32 @@ function useDesktopSize(visible: string) {
   return { ref, width, heights };
 }
 
-export function HomeWidgetDesktop({ content, label, dueReviews, shortcuts, showCompletion }: DesktopProps) {
+export function HomeWidgetDesktop({
+  content, label, dueReviews, shortcuts, showCompletion, resume, idle, simple = false, onToggleSimple, hasTasks,
+}: DesktopProps) {
   const { t } = useTranslation();
-  const { enabledWidgets, widgetStyle } = useUiStyleStore();
+  const { enabledWidgets, widgetStyle, pomodoro } = useUiStyleStore();
   // The global classic setting still starts with just tasks and plans. Changes
   // here affect Home only, never the course or plan pages' display mode.
   const bento = usePanelOpen("home.overview", true);
   const classic = usePanelOpen("home.classicOverview");
   const [overview, setOverview] = widgetStyle === "classic" ? classic : bento;
   const [layout, setLayout] = useState(readHomeLayout);
-  const [editing, setEditing] = useState(false);
+  const [compact, setCompact] = usePanelOpen("home.hideEmpty", true);
+  const [layoutEditing, setEditing] = useState(false);
+  const editing = layoutEditing && !simple;
   const [menu, setMenu] = useState(false);
   const manager = useRef<HTMLDivElement>(null);
   const expanded = overview || editing || (showCompletion && enabledWidgets.pomodoro);
   const widgets = BENTO_WIDGET_IDS.filter(id => content[id] != null);
   const available = widgets.filter(id => enabledWidgets[id]);
   const hasOverview = available.some(isOverviewWidget);
-  const visible: TileId[] = available.filter(id => expanded || !isOverviewWidget(id));
+  const collapsed = compact && !editing ? available.filter(id => idle?.[id] &&
+    !layout.placements.some(item => item.id === id) && layout.opacity[id] == null && layout.widgetOpacity?.[id] == null) : [];
+  const visible: TileId[] = simple
+    ? available.filter(id => (id === "todayTasks" && hasTasks) ||
+      (id === "pomodoro" && (pomodoro.status !== "idle" || showCompletion)))
+    : available.filter(id => !collapsed.includes(id) && (expanded || !isOverviewWidget(id)));
   if (content.hero) visible.unshift("hero");
   const { ref, width, heights } = useDesktopSize(visible.join(","));
   const { preview, handlers } = useWidgetGestures(ref, width, layout, (id, next) => {
@@ -158,7 +182,7 @@ export function HomeWidgetDesktop({ content, label, dueReviews, shortcuts, showC
   const tiles = arrangeHome(width, visible, heights, active);
   const height = Math.max(0, ...tiles.map(tile => tile.top + tile.height));
   // Follow the visual reading order for Tab, but keep DOM order stable during pointer capture.
-  const order = editing ? visible : tiles.sort((a, b) => a.top - b.top || a.left - b.left).map(tile => tile.id);
+  const order = editing || simple ? visible : tiles.sort((a, b) => a.top - b.top || a.left - b.left).map(tile => tile.id);
 
   function save(next: HomeLayout) {
     setLayout(next);
@@ -190,11 +214,11 @@ export function HomeWidgetDesktop({ content, label, dueReviews, shortcuts, showC
   }, [editing, menu]);
 
   return (
-    <div className="@container/widgets min-w-0 space-y-4">
+    <div className={cn("@container/widgets min-w-0 space-y-4", simple && "mx-auto max-w-3xl")}>
       <div className={cn("z-30 flex flex-wrap items-center gap-1", editing ? "ks-glass-dense sticky top-1 rounded-2xl border p-1" : "relative")}>
         {editing ? (
           <span className="px-2 text-xs text-muted-foreground">{t("home.bento.editHint")}</span>
-        ) : hasOverview && (
+        ) : !simple && hasOverview && (
           <>
             <button type="button" data-testid="home-overview-toggle" className={tool}
               aria-expanded={expanded} disabled={showCompletion && enabledWidgets.pomodoro}
@@ -210,7 +234,15 @@ export function HomeWidgetDesktop({ content, label, dueReviews, shortcuts, showC
           </>
         )}
         <div className="relative ml-auto flex items-center gap-1">
-          <div ref={manager}>
+          {onToggleSimple && (
+            <button type="button" className={cn(tool, simple && "bg-primary/10 text-primary-text")}
+              data-testid="home-simple-toggle" aria-pressed={simple}
+              onClick={() => { setMenu(false); onToggleSimple(); }}>
+              <LayoutGrid className="size-3.5" aria-hidden="true" />
+              {t(simple ? "home.resume.restoreLayout" : "home.resume.simple")}
+            </button>
+          )}
+          {!simple && <div ref={manager}>
             <button type="button" className={tool} data-testid="home-bento-customize-btn"
               aria-expanded={menu} onClick={() => setMenu(!menu)}>
               <SlidersHorizontal className="size-3.5" />
@@ -218,10 +250,11 @@ export function HomeWidgetDesktop({ content, label, dueReviews, shortcuts, showC
             </button>
             {menu && (
               <WidgetSettings widgets={widgets} label={label} layout={layout} save={save}
+                compact={compact} setCompact={setCompact} collapsed={collapsed}
                 expand={() => { if (!overview) setOverview(true); }} />
             )}
-          </div>
-          {(editing || available.length > 0) && (
+          </div>}
+          {!simple && (editing || available.length > 0) && (
             <button type="button" data-testid="home-widget-edit" aria-pressed={editing}
               className={cn(tool, editing && "rounded-full bg-primary text-primary-foreground hover:bg-primary/90 hover:text-primary-foreground")}
               onClick={() => {
@@ -235,23 +268,25 @@ export function HomeWidgetDesktop({ content, label, dueReviews, shortcuts, showC
         </div>
       </div>
 
+      {resume}
       <div ref={ref} data-testid="home-widget-desktop"
-        className={cn("relative min-w-0", editing && "ks-widget-editing")}
-        style={{ height: height + (editing ? 160 : 0) }}>
+        className={cn("relative min-w-0", editing && "ks-widget-editing", simple && "grid gap-4")}
+        style={simple ? undefined : { height: height + (editing ? 160 : 0) }}>
         {order.map(id => {
           const tile = tiles.find(item => item.id === id)!;
           const { left, top, width, height } = tile;
           if (id === "hero") return (
-            <div key={id} data-measure={id} inert={editing} className="absolute z-20" style={{ left, top, width }}>
+            <div key={id} data-measure={id} inert={editing} className={simple ? "relative z-20 min-w-0" : "absolute z-20"}
+              style={simple ? undefined : { left, top, width }}>
               {content.hero}
             </div>
           );
           return (
             <div key={id} data-testid={`home-widget-${id}`}
-              className={cn("absolute rounded-[20px]", editing && "outline outline-primary/35",
+              className={cn("min-w-0 rounded-[20px]", !simple && "absolute", editing && "outline outline-primary/35",
                 preview?.placements[0]?.id === id && "z-10 ring-2 ring-primary")}
               style={{
-                left, top, width, height,
+                ...(!simple && { left, top, width, height }),
                 "--widget-background": (layout.opacity[id] ?? DEFAULT_OPACITY) / 100,
                 "--widget-opacity": (layout.widgetOpacity?.[id] ?? 100) / 100,
               } as CSSProperties}>

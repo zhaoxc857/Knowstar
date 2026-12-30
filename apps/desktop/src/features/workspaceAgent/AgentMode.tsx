@@ -1,4 +1,5 @@
 import { useTranslation } from "react-i18next";
+import { DocExcerpt } from "@/components/DocExcerpt";
 import { useAgentRuns } from "./agentQueries";
 
 export function AgentMode({ active, onChange }: { active: boolean; onChange: (agent: boolean) => void }) {
@@ -26,9 +27,9 @@ export function AgentHistory({ sessionId }: { sessionId: string }) {
       </summary>
       {runs.map(run => (
         <div key={run.taskId} className="mt-2 border-t py-2 [overflow-wrap:anywhere]">
-          <b>{run.userText}</b>
-          <p>{t("workspaceAgent.phase." + run.phase)} · {run.message}</p>
-          {run.changes.map((item, index) => <p key={index}>{item.day} {item.after}</p>)}
+          <b><DocExcerpt text={run.userText} /></b>
+          <p>{t("workspaceAgent.phase." + run.phase)} · <DocExcerpt text={run.message} /></p>
+          {run.changes.map((item, index) => <p key={index}>{item.day} <DocExcerpt text={item.after} /></p>)}
           {run.receiptId && <p>{t("workspaceAgent.receipt")} {run.receiptId}</p>}
           {run.undoReceiptId && <p>{t("workspaceAgent.undoReceipt")} {run.undoReceiptId}</p>}
         </div>

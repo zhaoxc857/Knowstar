@@ -19,7 +19,7 @@ import {
   type PrepareReq,
   type SourceSummary,
 } from "@/lib/reviewIpc";
-import { configuration, useReviewModels } from "./useReviewQuote";
+import { configuration, usePlanTarget, useReviewModels } from "./useReviewQuote";
 
 // The lock belongs to the workspace. Leaving the editor while an apply is
 // outstanding must not enable reindex or another apply in the reader.
@@ -116,8 +116,10 @@ export function PrepareSelection({
   const errorText = useErrorText();
   const qc = useQueryClient();
   const models = useReviewModels();
+  const onPlan = usePlanTarget();
   const busy = useSourceBusy();
   const [selected, setSelected] = useState(new Set<string>());
+  const [detail, setDetail] = useState(false);
   const [expanded, setExpanded] = useState<string>();
   const [edits, setEdits] = useState(new Map<string, string>());
   const panel = useRef<HTMLElement>(null);
@@ -209,13 +211,20 @@ export function PrepareSelection({
     }
     setSelected(next);
   }
+  const detailTargets = new Map(files.filter(row => row.pdfPreview).map(row => [
+    row.materialId, selectable(row).filter(p => viewable(p) &&
+      selected.has(keyOf({ materialId: row.materialId, page: p.page }))).map(p => p.page),
+  ]));
+  const detailCount = [...detailTargets.values()].reduce((n, pages) => n + pages.length, 0);
   const request = {
     items: files
       .map((row) => {
         const { materialId, revision } = row;
+        const detailPages = detailTargets.get(materialId);
         return {
           materialId,
           revision,
+          ...(detail && detailPages?.length && { detailPages }),
           outline: hasOutline(row) && selected.has(keyOf({ materialId, page: null })),
           pages: selectable(row)
             .map((p) => p.page)
@@ -250,10 +259,12 @@ export function PrepareSelection({
   // Detach the observer from the previous estimate. A late reply cannot
   // re-arm confirmation even after the exact same selection is restored.
   useLayoutEffect(() => reset(), [reset, versions, models, busy, disabled]);
+  useLayoutEffect(() => setDetail(false), [selected, versions]);
   useLayoutEffect(() => {
     setEdits(new Map());
     setSlide(undefined);
     setDraft(undefined);
+    setResults([]);
   }, [versions]);
   useLayoutEffect(() => {
     if (correction.data) {
@@ -310,6 +321,10 @@ export function PrepareSelection({
     " · " +
     (page === null ? t("review.v1.outline") : t("review.v1.page", { n: page }));
   const blocked = blockedPreparationTarget(error, request);
+  const subscription = (line: PrepareQuote["lines"][number]) =>
+    line.costCny === null && line.targets.length > 0 && line.targets.every(onPlan);
+  const unknown = data?.lines.some(line => line.costCny === null && !subscription(line));
+  const subtotal = data?.lines.reduce((sum, line) => sum + (line.costCny ?? 0), 0) ?? 0;
   const retry =
     results.some((item) => item.status === "failed") &&
     results.filter((item) => item.status === "failed").length === selected.size &&
@@ -339,6 +354,21 @@ export function PrepareSelection({
           })}
         </span>
       </div>
+      {detailCount > 0 && (
+        <label className="flex items-start gap-2 rounded-md bg-muted/40 p-2">
+          <input type="checkbox" data-testid="review-prepare-detail" className="mt-0.5"
+            disabled={editing} checked={detail}
+            onChange={event => {
+              reset();
+              apply.reset();
+              setDetail(event.target.checked);
+            }} />
+          <span>
+            <strong className="font-medium">{t("review.v1.detailPages", { n: detailCount })}</strong>
+            <span className="ml-2 text-muted-foreground">{t("review.v1.detailHint")}</span>
+          </span>
+        </label>
+      )}
       {repeated > 0 && (
         <p role="status" data-testid="review-prepare-repeat" className="text-amber-800 dark:text-amber-200">
           {t("review.v1.repeatRead", { n: repeated })}
@@ -645,12 +675,24 @@ export function PrepareSelection({
       )}
       {!!results.length && (
         <div role="status" className="max-h-40 space-y-1 overflow-auto">
-          {results.map((item) => (
-            <p key={keyOf(item)} data-testid={"review-prepare-" + item.status}>
-              {targetName(item)} · {t("review.v1." + item.status)}
-              {item.code && " · " + errorText({ code: item.code, message: "" })}
-            </p>
-          ))}
+          {results.map((item) => {
+            const row = item.status === "done" && item.page !== null
+              ? files.find((f) => f.materialId === item.materialId) : undefined;
+            const page = row?.pages.find((p) => p.page === item.page && p.recognized && p.state === "partial");
+            return (
+              <p key={keyOf(item)} data-testid={"review-prepare-" + item.status}>
+                {targetName(item)} · {t("review.v1." + (page ? "transcriptPartial" : item.status))}
+                {item.code && " · " + errorText({ code: item.code, message: "" })}
+                {row && page && (
+                  <Button type="button" size="sm" variant="outline" disabled={editing} className="ms-2"
+                    data-testid={"review-prepare-check-" + row.materialId + "-" + page.page}
+                    onClick={() => openSlide(row, page.page, "transcript")}>
+                    {t("review.v1.transcriptNextCheck", { n: page.page })}
+                  </Button>
+                )}
+              </p>
+            );
+          })}
         </div>
       )}
       {(error || apply.error) && (
@@ -668,6 +710,9 @@ export function PrepareSelection({
               data-testid="review-prepare-line"
             >
               <span>{targetName(line)}</span>
+              {line.detail && <span data-testid="review-prepare-detail-line" className="font-medium">
+                {t("review.v1.detailLine")}
+              </span>}
               {!line.targets.length &&
                 line.promptTokens === 0 &&
                 line.completionTokens === 0 &&
@@ -680,7 +725,7 @@ export function PrepareSelection({
                   completion: line.completionTokens,
                 })}
               </span>
-              {line.costCny === null ? (
+              {subscription(line) ? null : line.costCny === null ? (
                 <span data-testid="review-prepare-unknown">{t("review.v1.unknown")}</span>
               ) : (
                 <span>
@@ -689,19 +734,22 @@ export function PrepareSelection({
               )}
               {line.targets.map((target) => (
                 <span key={JSON.stringify(target)}>
-                  {target.providerId} / {target.modelId}
+                  {onPlan(target) ? t("review.v1.subscription") : target.providerId} / {target.modelId}
                 </span>
               ))}
             </div>
           ))}
-          {data.lines.some((line) => line.costCny === null) && (
+          {data.lines.some(subscription) && (
+            <p className="text-muted-foreground" data-testid="review-prepare-subscription">
+              {t("review.v1.subscriptionUsage")}
+            </p>
+          )}
+          {unknown && (
             <p className="text-amber-800 dark:text-amber-200">{t("review.v1.unknownPrice")}</p>
           )}
-          <p className="font-medium">
-            {t("review.v1.subtotal", {
-              cost: "¥" + data.lines.reduce((sum, line) => sum + (line.costCny ?? 0), 0).toFixed(4),
-            })}
-          </p>
+          {(subtotal > 0 || data.lines.every(line => line.costCny !== null)) && (
+            <p className="font-medium">{t("review.v1.subtotal", { cost: "¥" + subtotal.toFixed(4) })}</p>
+          )}
         </div>
       )}
       <div className="flex flex-wrap items-center gap-2">

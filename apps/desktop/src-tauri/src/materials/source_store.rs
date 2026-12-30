@@ -235,6 +235,20 @@ fn bit_width_mismatch(local: &str, recognized: &str) -> bool {
     shorter_in(&a, &b) || shorter_in(&b, &a)
 }
 
+/// Empty bullets or table cells repeated across views are not a usable
+/// replacement for an earlier transcription. Keep symbolic content intact.
+pub(super) fn has_transcription(text: &str) -> bool {
+    if text.trim().is_empty() || text.contains('\0') {
+        return false;
+    }
+    let lower = text.to_ascii_lowercase();
+    !lower.contains("[unclear]")
+        || lower.split("[unclear]").any(|part| {
+            part.chars()
+                .any(|c| !c.is_whitespace() && !"|*•,，、.。:：;；–—-".contains(c))
+        })
+}
+
 /// Apply only to a freshly forked revision, in the same transaction as the CAS.
 pub(super) fn recognize_page(
     tx: &Transaction<'_>,

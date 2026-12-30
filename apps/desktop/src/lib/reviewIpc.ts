@@ -368,8 +368,12 @@ export type TranscriptResult = TranscriptReq & { text: string; edited: boolean }
 
 export function validCorrection(text: string) {
   const value = text.trim();
-  return !!value && !value.includes("\0") && value.toLowerCase() !== "[unclear]" &&
-    new TextEncoder().encode(value).length <= 65_536;
+  if (!value || value.includes("\0") || new TextEncoder().encode(value).length > 65_536)
+    return false;
+  // Same rule as source_store::has_transcription. Strip only the empty
+  // structure around uncertainty markers, never a standalone formula.
+  const rest = value.replace(/\[unclear\]/gi, "");
+  return rest === value || /[^\s|*•,，、.。:：;；–—-]/u.test(rest);
 }
 
 function transcriptReq(value: unknown): TranscriptReq {
@@ -393,7 +397,7 @@ export function decodePrepareReq(value: unknown) {
   const revisions = new Map<string, string>();
   const input = withOptionals(value, "items", "modelOverride");
   const items = list(input.items, (raw) => {
-    const item = object(raw, "materialId revision outline pages");
+    const item = withOptionals(raw, "materialId revision outline pages", "detailPages");
     const materialId = id(item.materialId);
     const revision = id(item.revision);
     if (revisions.has(materialId) && revisions.get(materialId) !== revision)
@@ -402,7 +406,11 @@ export function decodePrepareReq(value: unknown) {
     const pages = list(item.pages, page);
     if (typeof item.outline !== "boolean" || (!item.outline && !pages.length))
       invalid("review_scope_invalid");
-    return { materialId, revision, outline: item.outline, pages };
+    const detailPages = "detailPages" in item ? list(item.detailPages, page) : [];
+    const scope = new Set(pages);
+    if (new Set(detailPages).size !== detailPages.length || detailPages.some(p => !scope.has(p)))
+      invalid("review_scope_invalid");
+    return { materialId, revision, outline: item.outline, pages, ...(detailPages.length && { detailPages }) };
   });
   if (!items.length) invalid("review_scope_invalid");
   return { items, ...decodeModelOption(input) };
@@ -445,14 +453,18 @@ export type ApplyReq = TauriCommandArgs["review_prepare_apply"]["req"];
 export function decodePrepareQuote(value: unknown, request: PrepareReq) {
   const quote = object(value, "quoteId digest lines");
   const expected = new Set<string>();
+  const detailed = new Set<string>();
   for (const item of request.items) {
     if (item.outline) expected.add(targetKey(item.materialId, null));
     for (const physical of item.pages) expected.add(targetKey(item.materialId, physical));
+    for (const p of item.detailPages ?? []) detailed.add(targetKey(item.materialId, p));
   }
   const lines = list(quote.lines, (raw) => {
-    const line = object(raw, "materialId kind page promptTokens completionTokens costCny targets");
+    const line = withOptionals(raw, "materialId kind page promptTokens completionTokens costCny targets", "detail");
     const target = prepareTarget(line);
-    if (!expected.delete(targetKey(target.materialId, target.page))) invalid();
+    const key = targetKey(target.materialId, target.page);
+    if (!expected.delete(key) || ("detail" in line && line.detail !== true) || detailed.has(key) !== (line.detail === true))
+      invalid();
     const targets = list(line.targets, (model) => {
       const t = object(model, "providerId modelId");
       return { providerId: id(t.providerId), modelId: id(t.modelId) };
@@ -468,7 +480,7 @@ export function decodePrepareQuote(value: unknown, request: PrepareReq) {
     } else if (!promptTokens || !completionTokens || (costCny !== null &&
         (typeof costCny !== "number" || !Number.isFinite(costCny) || costCny < 0 ||
           costCny > Number.MAX_SAFE_INTEGER))) invalid();
-    return { ...target, promptTokens, completionTokens, costCny, targets };
+    return { ...target, promptTokens, completionTokens, costCny, targets, ...(line.detail === true && { detail: true }) };
   });
   if (!lines.length || expected.size) invalid();
   count(lines.reduce((sum, line) => sum + line.promptTokens + line.completionTokens, 0));
@@ -524,7 +536,8 @@ function distinctIds(value: unknown, allowEmpty = false) {
 export function decodeGuideCard(value: unknown) {
   const fields = "cardKey questionId sessionId attemptId status assisted score source feedback answerJson rubric answerKey";
   const uncertain = isObject(value) && Object.hasOwn(value, "gradeUncertain");
-  const c = object(value, uncertain ? fields + " gradeUncertain" : fields);
+  const explained = isObject(value) && Object.hasOwn(value, "explanation");
+  const c = object(value, fields + (uncertain ? " gradeUncertain" : "") + (explained ? " explanation" : ""));
   const status = choice(c.status, "new", "started", "submitted", "graded");
   const sessionId = nullableId(c.sessionId), attemptId = nullableId(c.attemptId);
   const score = c.score, source = scoreSource(c.source);
@@ -533,6 +546,7 @@ export function decodeGuideCard(value: unknown) {
   const submitted = status === "submitted" || status === "graded";
   if (
     (uncertain && (c.gradeUncertain !== true || !submitted || source === "objective")) ||
+    (explained && !answerKey?.trim()) ||
     typeof c.assisted !== "boolean" ||
     (status === "new") !== (sessionId === null) ||
     submitted !== (attemptId !== null) || submitted !== (answerJson !== null) ||
@@ -550,6 +564,7 @@ export function decodeGuideCard(value: unknown) {
     cardKey: id(c.cardKey), questionId: id(c.questionId), sessionId, attemptId,
     status, assisted: c.assisted, score, source, feedback, answerJson, rubric, answerKey,
     ...(uncertain ? { gradeUncertain: true as const } : {}),
+    ...(explained ? { explanation: id(c.explanation) } : {}),
   };
 }
 export type GuideCardState = ReturnType<typeof decodeGuideCard>;

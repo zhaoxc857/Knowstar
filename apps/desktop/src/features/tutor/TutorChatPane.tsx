@@ -84,6 +84,7 @@ export interface TutorChatPaneProps {
   smartSkillMode?: boolean;
   onSmartSkillModeChange?: (enabled: boolean) => void;
   newDraftKey?: string;
+  onStartDraft?: () => void;
   draftPrompt?: string;
   onDraftPromptConsumed?: (keepDraft?: boolean) => void;
   onBeforeNavigateArtifact?: () => void;
@@ -382,6 +383,7 @@ export function TutorChatPane({
   smartSkillMode,
   onSmartSkillModeChange,
   newDraftKey,
+  onStartDraft,
   draftPrompt,
   onDraftPromptConsumed,
   onBeforeNavigateArtifact,
@@ -804,7 +806,10 @@ export function TutorChatPane({
           field={textareaRef}
           history={recalled ? undefined : messages}
           input={input}
-          onInput={value => draft.setState({ input: value, suggestion: undefined, ...(!value && { recalled: null }) })}
+          onInput={value => {
+            if (!sessionId && value) onStartDraft?.();
+            draft.setState({ input: value, suggestion: undefined, ...(!value && { recalled: null }) });
+          }}
           placeholder={placeholder ?? t("tutor.placeholder")}
           skills={skills}
           smart={smartSkillMode}

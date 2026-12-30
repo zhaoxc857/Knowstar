@@ -307,11 +307,7 @@ pub(crate) fn transcript_save(
     text: &str,
 ) -> AppResult<TranscriptResult> {
     let text = text.trim();
-    if text.is_empty()
-        || text.len() > 65_536
-        || text.contains('\0')
-        || text.eq_ignore_ascii_case("[unclear]")
-    {
+    if text.len() > 65_536 || !source_store::has_transcription(text) {
         return Err(invalid());
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

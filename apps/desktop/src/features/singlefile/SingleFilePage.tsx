@@ -62,6 +62,9 @@ export function SingleFilePage() {
   const updateWorkspaceParams = (updates: Record<string, string | null | undefined>) => {
     const next = new URLSearchParams(searchParams);
     next.delete("courseId");
+    next.delete("mistakeId");
+    next.delete("resume");
+    next.delete("retestBatchId");
     for (const [k, v] of Object.entries(updates)) {
       if (v === null || v === undefined || v === "") {
         next.delete(k);
@@ -89,6 +92,12 @@ export function SingleFilePage() {
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
   const [kindFilter, setKindFilter] = useState<FileKindFilter>("all");
 
+  const removeImportShortcuts = (materialId: string) => {
+    queue.forgetMaterial(materialId);
+    setSelection((current) => current?.ids.includes(materialId) ? null : current);
+    setReviewMaterial((current) => current?.id === materialId ? null : current);
+  };
+
   const materialsQuery = useQuery({
     queryKey: ["materials", { onlyImplicit: true }],
     queryFn: () => api.materialList({ onlyImplicit: true }),
@@ -103,11 +112,11 @@ export function SingleFilePage() {
 
   const promoteMutation = useMutation({
     onMutate: () => setActionError(null),
-    mutationFn: () => {
-      if (!promoting) throw new Error("No material selected");
-      return api.coursePromote(promoting.courseId, promoteTitle.trim(), promoteDesc.trim() || null);
-    },
-    onSuccess: async (course) => {
+    mutationFn: ({ courseId, title, desc }: {
+      materialId: string; courseId: string; title: string; desc: string | null;
+    }) => api.coursePromote(courseId, title, desc),
+    onSuccess: async (course, { materialId }) => {
+      removeImportShortcuts(materialId);
       setPromoting(null);
       setPromoteTitle("");
       setPromoteDesc("");
@@ -122,7 +131,8 @@ export function SingleFilePage() {
     onMutate: () => setActionError(null),
     mutationFn: ({ materialId, targetCourseId }: { materialId: string; targetCourseId: string }) =>
       api.materialMoveToCourse(materialId, targetCourseId),
-    onSuccess: async () => {
+    onSuccess: async (_, { materialId }) => {
+      removeImportShortcuts(materialId);
       setActionError(null);
       await invalidateMaterialScopeQueries(qc);
     },
@@ -132,7 +142,8 @@ export function SingleFilePage() {
   const deleteMutation = useMutation({
     onMutate: () => setActionError(null),
     mutationFn: (id: string) => api.materialDelete(id),
-    onSuccess: async () => {
+    onSuccess: async (_, materialId) => {
+      removeImportShortcuts(materialId);
       setActionError(null);
       await invalidateMaterialScopeQueries(qc);
     },
@@ -193,6 +204,7 @@ export function SingleFilePage() {
   };
 
   const openPromote = (m: Material) => {
+    if (promoteMutation.isPending || promoting?.id === m.id) return;
     setPromoting(m);
     setPromoteTitle(m.title);
     setPromoteDesc("");
@@ -201,8 +213,13 @@ export function SingleFilePage() {
 
   const handlePromoteSubmit = (e: FormEvent) => {
     e.preventDefault();
-    if (!promoteTitle.trim()) return;
-    promoteMutation.mutate();
+    if (!promoting || !promoteTitle.trim() || promoteMutation.isPending) return;
+    promoteMutation.mutate({
+      materialId: promoting.id,
+      courseId: promoting.courseId,
+      title: promoteTitle.trim(),
+      desc: promoteDesc.trim() || null,
+    });
   };
 
   const materials = useMemo(() => materialsQuery.data ?? [], [materialsQuery.data]);
@@ -418,6 +435,7 @@ export function SingleFilePage() {
                     <Label htmlFor="promote-title">{t("courses.courseTitle")}</Label>
                     <Input
                       id="promote-title"
+                      disabled={promoteMutation.isPending}
                       value={promoteTitle}
                       onChange={(e) => setPromoteTitle(e.target.value)}
                       required
@@ -427,6 +445,7 @@ export function SingleFilePage() {
                     <Label htmlFor="promote-desc">{t("courses.courseDesc")}</Label>
                     <Textarea
                       id="promote-desc"
+                      disabled={promoteMutation.isPending}
                       rows={2}
                       value={promoteDesc}
                       onChange={(e) => setPromoteDesc(e.target.value)}
@@ -436,7 +455,7 @@ export function SingleFilePage() {
                     <Button type="submit" size="sm" disabled={promoteMutation.isPending || !promoteTitle.trim()}>
                       {t("files.promoteConfirm")}
                     </Button>
-                    <Button type="button" variant="ghost" size="sm" onClick={() => setPromoting(null)}>
+                    <Button type="button" variant="ghost" size="sm" disabled={promoteMutation.isPending} onClick={() => setPromoting(null)}>
                       {t("common.cancel")}
                     </Button>
                   </div>
@@ -638,6 +657,7 @@ export function SingleFilePage() {
                             type="button"
                             variant="ghost"
                             size="sm"
+                            disabled={promoteMutation.isPending}
                             onClick={() => openPromote(m)}
                           >
                             <FolderUp className="size-3.5" />

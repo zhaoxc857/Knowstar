@@ -8,6 +8,7 @@ import { DocRenderer } from "@/components/DocRenderer";
 import { EmptyState } from "@/components/common";
 import { Badge, Card, CardContent, CardHeader } from "@/components/ui/card";
 import { Button } from "@/components/ui/button";
+import { StudySelect } from "@/components/StudySelect";
 import { Select } from "@/components/ui/form";
 import { useErrorText } from "@/lib/errors";
 import {
@@ -98,20 +99,15 @@ export function QuestionBank({
       <div className="space-y-3">
         <div className="flex flex-wrap items-center gap-2">
           {knowledgePoints.length > 0 && (
-            <Select
+            <StudySelect
               aria-label={t("practice.review.selectTopic")}
               title={selectedKp?.title}
               value={kpFilter}
               onChange={(e) => onKpFilterChange(e.target.value)}
               className="h-8 min-w-0 truncate px-2 @min-[560px]/practice:max-w-72 @min-[560px]/practice:flex-[1_1_14rem]"
-            >
-              <option value="">{kpFilter ? t("practice.bank.filterKp") : t("practice.review.selectTopic")}</option>
-              {knowledgePoints.map((kp) => (
-                <option key={kp.id} value={kp.id}>
-                  {kp.title}
-                </option>
-              ))}
-            </Select>
+              items={knowledgePoints}
+              emptyLabel={kpFilter ? t("practice.bank.filterKp") : t("practice.review.selectTopic")}
+            />
           )}
           <Button
             type="button"

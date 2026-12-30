@@ -8,6 +8,7 @@ import {
   type MaterialAnnotationCreateInput,
 } from "@/lib/materialAnnotationsIpc";
 import type { MarkupTool, PageMarkup } from "./pageMarkup";
+import { readerOwnsKey } from "./readerShortcuts";
 
 interface MarkupProps {
   materialId: string;
@@ -129,18 +130,16 @@ function useMarkupController({ materialId, annotations, create, remove, inspect,
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || e.isComposing || e.altKey ||
-          document.querySelector('[role="dialog"], [data-quick-note-capture]')) return;
+      if (e.key !== "Escape" && !e.ctrlKey && !e.metaKey) return;
+      if (!readerOwnsKey(e)) return;
       if (e.target instanceof HTMLElement &&
-          (e.target.isContentEditable || e.target.matches("textarea, input, select") ||
-            e.target.closest("[data-quick-note-window],[data-pinned-figure]"))) return;
+          (e.target.isContentEditable || e.target.matches("textarea, input, select"))) return;
       if (e.key === "Escape") {
         if (document.querySelector("[data-pdf-find-bar]")) return;
         e.preventDefault();
         setOpen(false);
         return;
       }
-      if (!e.ctrlKey && !e.metaKey) return;
       const key = e.key.toLowerCase();
       if (key !== "z" && key !== "y") return;
       e.preventDefault();

@@ -3,6 +3,9 @@ import { type QueryClient, useQueryClient } from "@tanstack/react-query";
 import { BookOpen, ChevronDown } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useStore } from "zustand";
+import { useLocation, useNavigate } from "react-router";
+import { chunkTarget, studyState, type StudyOrigin } from "@/components/learning/StudyNavigation";
+import { SourceNotes } from "@/components/learning/SourceNotes";
 import { DocExcerpt } from "@/components/DocExcerpt";
 import { ReviewPagePreview } from "@/components/review/ReviewPagePreview";
 import { api, type KnowledgePointView, type QuestionView } from "@/lib/ipc";
@@ -17,11 +20,12 @@ interface Props {
   question: QuestionView;
   kpById: Map<string, KnowledgePointView>;
   hint?: Hint;
+  origin?: StudyOrigin;
 }
 
 // A topic name or the order of questions in a guide is not evidence of
 // which slide a student should see. No lookup until an explicit click.
-export function PracticeSource({ question, kpById, hint }: Props) {
+export function PracticeSource({ question, kpById, hint, origin }: Props) {
   const { generation, restoring } = useStore(materialImportQueue(useQueryClient()).workspace);
   const { courseId, materialId, sectionId, kpIds } = question;
   if (restoring || !sectionId || !materialId) return null;
@@ -34,7 +38,7 @@ export function PracticeSource({ question, kpById, hint }: Props) {
   }
   if (!ids.size) return null;
   return <SourceToggle key={JSON.stringify([generation, question.id, materialId, sectionId, ...ids])}
-    ids={[...ids]} materialId={materialId} sectionId={sectionId} generation={generation} hint={hint} />;
+    ids={[...ids]} materialId={materialId} sectionId={sectionId} generation={generation} hint={hint} origin={origin} />;
 }
 
 interface Scope {
@@ -75,7 +79,7 @@ async function resolveSource(qc: QueryClient, { ids, materialId, sectionId, gene
 
 type Resolved = NonNullable<Awaited<ReturnType<typeof resolveSource>>>;
 
-function SourceToggle({ hint, ...scope }: Scope & { hint?: Hint }) {
+function SourceToggle({ hint, origin, ...scope }: Scope & Pick<Props, "hint" | "origin">) {
   const { t } = useTranslation();
   const qc = useQueryClient();
   const [panel, setPanel] = useState<Resolved | "loading" | "missing" | null>(null);
@@ -118,12 +122,12 @@ function SourceToggle({ hint, ...scope }: Scope & { hint?: Hint }) {
       </button>
       {panel === "loading" && <p role="status">{t("doc.citation.loading")}</p>}
       {panel === "missing" && <p role="status" className="text-muted-foreground">{t("doc.citation.missing")}</p>}
-      {panel && typeof panel === "object" && (!hint || hint.assisted) && <SourcePage {...panel} />}
+      {panel && typeof panel === "object" && (!hint || hint.assisted) && <SourcePage {...panel} origin={origin} />}
     </section>
   );
 }
 
-function SourcePage({ source, selected, single }: Resolved) {
+function SourcePage({ source, selected, single, origin }: Resolved & Pick<Props, "origin">) {
   const { t } = useTranslation();
   const excerpts = selected.map((row) => (
     <div key={row.chunkId} className="max-w-full overflow-x-auto py-1">
@@ -142,6 +146,24 @@ function SourcePage({ source, selected, single }: Resolved) {
             page={page} count={source.pageCount} name={label} fallback={excerpts} />
         </>
       ) : excerpts}
+      {origin && <SourceLinks selected={selected} origin={origin} />}
     </div>
   );
+}
+
+function SourceLinks({ selected, origin }: Pick<Resolved, "selected"> & { origin: StudyOrigin }) {
+  const { t } = useTranslation();
+  const navigate = useNavigate();
+  const location = useLocation();
+  const pages = new Map(selected.map(chunk => [chunk.pageStart, chunk]));
+  return <>
+    <div className="flex flex-wrap gap-2">
+      {[...pages.values()].map(chunk => <button type="button" key={chunk.chunkId}
+        className="inline-flex min-h-7 items-center gap-1 text-primary-text hover:underline"
+        onClick={() => void navigate(chunkTarget(chunk), { state: studyState(location, origin) })}>
+        <BookOpen className="size-3.5" />{t("studyLinks.openPage", { page: chunk.pageStart })}
+      </button>)}
+    </div>
+    <SourceNotes chunks={selected} materialId={selected[0].materialId} origin={origin} />
+  </>;
 }

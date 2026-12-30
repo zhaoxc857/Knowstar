@@ -1408,14 +1408,49 @@ def _render_ocr_staging_pixmap(pymupdf_mod: Any, page: Any) -> Any:
     return page.get_pixmap(dpi=150, colorspace=pymupdf_mod.csRGB, alpha=False)
 
 
+def _review_detail_tiles(page: Any, budget: int) -> list[bytes]:
+    """Re-render the visible page, including masks and annotations, at higher resolution."""
+    import pymupdf
+
+    rect = page.rect
+    if rect.is_empty or rect.is_infinite:
+        raise ValueError
+    # 56.25% per axis leaves 12.5% in common across each seam. A terminal,
+    # fraction or label near the middle is usually intact in at least one view.
+    width, height = rect.width * 9 / 16, rect.height * 9 / 16
+    for limit in (MAX_STAGED_OCR_DIM, 1400, 1100):
+        scale = min(5.0, (limit - 2) / max(width, height))
+        tiles: list[bytes] = []
+        remaining = budget
+        for i in range(4):
+            x = rect.x1 - width if i % 2 else rect.x0
+            y = rect.y1 - height if i >= 2 else rect.y0
+            pix = page.get_pixmap(
+                matrix=pymupdf.Matrix(scale, scale),
+                clip=pymupdf.Rect(x, y, x + width, y + height),
+                colorspace=pymupdf.csRGB,
+                alpha=False,
+            )
+            if not 0 < min(pix.width, pix.height) <= max(pix.width, pix.height) <= limit:
+                raise ValueError
+            image = pix.tobytes("png")
+            remaining -= len(image)
+            if remaining < 0:
+                break
+            tiles.append(image)
+        if len(tiles) == 4:
+            return tiles
+    raise ValueError
+
+
 def handle_review_page(params: dict[str, Any]) -> dict[str, Any]:
-    """Return exactly one opt-in vision input, never the source document or a path."""
+    """Render one confirmed page. Only the detail renderer also returns its four regions."""
     import base64
 
     import pymupdf
 
     try:
-        if params.get("renderer") != "pdf-page-v1":
+        if params.get("renderer") not in ("pdf-page-v1", "pdf-detail-v1"):
             raise ValueError
         path = Path(params["path"])
         page, pages = params["page"], params["pages"]
@@ -1438,11 +1473,17 @@ def handle_review_page(params: dict[str, Any]) -> dict[str, Any]:
         with pymupdf.open(stream=data, filetype="pdf") as doc:
             if doc.needs_pass or doc.page_count != pages:
                 raise ValueError
-            pix = _render_ocr_staging_pixmap(pymupdf, doc[page - 1])
+            physical = doc[page - 1]
+            pix = _render_ocr_staging_pixmap(pymupdf, physical)
             if not 0 < min(pix.width, pix.height) <= max(pix.width, pix.height) <= MAX_STAGED_OCR_DIM:
                 raise ValueError
             image = pix.tobytes("png")
-        return {"page": page, "sha256": digest, "png": base64.b64encode(image).decode("ascii")}
+            result = {"page": page, "sha256": digest, "png": base64.b64encode(image).decode("ascii")}
+            if params["renderer"] == "pdf-detail-v1":
+                # Keep the combined base64 payload within the desktop's 16 MiB limit.
+                tiles = _review_detail_tiles(physical, 12 * 1024 * 1024 - 16 - len(image))
+                result["tiles"] = [base64.b64encode(tile).decode("ascii") for tile in tiles]
+            return result
     except Exception as exc:
         retryable = isinstance(exc, (OSError, RuntimeError, MemoryError)) and not isinstance(
             exc, (FileNotFoundError, PermissionError, pymupdf.FileDataError)
@@ -1582,6 +1623,9 @@ class _Originals:
         self.root = root.resolve()
         self.pages: list[dict[str, Any]] = []
         self.files: set[str] = set()
+        # One _Originals per PDF. An xref names immutable image data within
+        # that document. Keep only the manifest reference across pages.
+        self._embedded: dict[int, tuple[dict[str, Any], bool]] = {}
         self._marks: dict[tuple[str, tuple[float, ...]], list[int]] = {}
         # At most 2 MiB of small, verified PNGs. Never read an oversized mask
         # just to recover an unrelated repeated tile on a later slide.
@@ -1651,7 +1695,10 @@ class _Originals:
         # still needs verification against the complete slide.
         entry["warnings"].append("inline_image")
 
-    def collect(self, page: Any, number: int, blocks: list[dict[str, Any]]) -> dict[str, Any]:
+    def collect(
+        self, page: Any, number: int, blocks: list[dict[str, Any]],
+        preview_data: dict[int, dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         warnings: list[str] = []
         entry = {
             "page": number, "readerPage": number, "hidden": False,
@@ -1670,6 +1717,7 @@ class _Originals:
             warnings.append("image_extraction_failed")
             return entry
         inline = _inline_pdf_blocks(page, occurrences)
+        preview_budget = 8 * 1024 * 1024
         for info in occurrences:
             xref = info.get("xref")
             band = _running_band(page.rect, info.get("bbox"))
@@ -1680,23 +1728,44 @@ class _Originals:
             if info.get("width", 0) * info.get("height", 0) > 36_000_000:
                 warnings.append("oversized_image")
                 continue
-            try:
-                raw = page.parent.extract_image(xref)
-                if not band and (raw.get("smask") or info.get("has-mask")):
-                    bbox = info.get("bbox")
-                    if not bbox or bbox[2] - bbox[0] > 0.025 * page.rect.width or bbox[3] - bbox[1] > 0.045 * page.rect.height:
-                        warnings.append("image_mask")
+            cached = self._embedded.get(xref)
+            if cached is None:
                 try:
-                    image, ext = _pdf_figure(page.parent, raw)
-                except Exception:  # noqa: BLE001
-                    # Keep the original occurrence and its warning. The full
-                    # PDF is still available for rendering and recognition.
+                    raw = page.parent.extract_image(xref)
+                    masked = bool(raw.get("smask"))
+                    if preview_data is not None and len(raw["image"]) <= preview_budget:
+                        preview_data[xref] = raw
+                        preview_budget -= len(raw["image"])
+                except Exception:  # noqa: BLE001 - isolate failures to this occurrence
+                    warnings.append("image_extraction_failed")
+                    continue
+            else:
+                figure, masked = cached
+            # Placement-specific warnings and figure ordering still belong
+            # to each occurrence, including several copies on the same page.
+            if not band and (masked or info.get("has-mask")):
+                bbox = info.get("bbox")
+                if not bbox or bbox[2] - bbox[0] > 0.025 * page.rect.width or bbox[3] - bbox[1] > 0.045 * page.rect.height:
                     warnings.append("image_mask")
-                    image, ext = raw["image"], str(raw["ext"]).lower()
-            except Exception:  # noqa: BLE001 - isolate failures to this occurrence
-                warnings.append("image_extraction_failed")
+            figures = entry["figures"]
+            if cached is not None:
+                figures.append({**figure, "ord": len(figures)})
                 continue
+            try:
+                image, ext = _pdf_figure(page.parent, raw)
+            except Exception:  # noqa: BLE001
+                # Do not cache incomplete extractions. Later occurrences
+                # must keep the same warning and full-page alternative.
+                warnings.append("image_mask")
+                try:
+                    self.add(entry, raw["image"], str(raw["ext"]).lower(), "embedded")
+                except Exception:  # noqa: BLE001
+                    warnings.append("image_extraction_failed")
+                continue
+            before = len(figures)
             self.add(entry, image, ext, "embedded")
+            if len(figures) > before:
+                self._embedded[xref] = (figures[-1], masked)
         return entry
 
     def write(self) -> None:
@@ -1765,15 +1834,16 @@ def _parse_pdf(
 
         originals = _Originals(images_out_dir) if images_out_dir is not None else None
         xref_page_counts: dict[int, int] = {}
-        cached_page_images: dict[int, list[Any]] = {}
+        cached_page_images: dict[int, list[int]] = {}
         if images_out_dir is not None and page_count >= 4:
             for p_idx in range(page_count):
-                p_imgs = list(doc[p_idx].get_images(full=True))
-                cached_page_images[p_idx] = p_imgs
-                page_xrefs = {int(im[0]) for im in p_imgs}
-                for xr in page_xrefs:
+                # Only the resource number and order are used by previews.
+                page_xrefs = [int(im[0]) for im in doc[p_idx].get_images()]
+                cached_page_images[p_idx] = page_xrefs
+                for xr in set(page_xrefs):
                     xref_page_counts[xr] = xref_page_counts.get(xr, 0) + 1
         seen_doc_img_hashes: set[str] = set()
+        previewed_xrefs: set[int] = set()
 
         dict_flags = _pdf_dict_flags(pymupdf)
         ocr_staging_warned = False
@@ -1825,22 +1895,22 @@ def _parse_pdf(
 
             table_blocks = _extract_pdf_page_tables(page, page_num, recovered)
             blocks.extend(table_blocks)
-            source = originals.collect(page, page_num, blocks) if originals else None
+            preview_data: dict[int, dict[str, Any]] = {}
+            source = originals.collect(page, page_num, blocks, preview_data) if originals else None
 
             if images_out_dir is not None:
                 seen_xrefs: set[int] = set()
-                page_images = cached_page_images.get(i)
+                page_images = cached_page_images.pop(i, None)
                 if page_images is None:
-                    page_images = list(page.get_images(full=True))
-                for img_idx, img_info in enumerate(page_images, start=1):
-                    xref = int(img_info[0])
-                    if xref in seen_xrefs:
+                    page_images = [int(im[0]) for im in page.get_images()]
+                for img_idx, xref in enumerate(page_images, start=1):
+                    if xref in seen_xrefs or xref in previewed_xrefs:
                         continue
                     seen_xrefs.add(xref)
                     if page_count >= 4 and xref_page_counts.get(xref, 0) >= 3:
                         continue
                     try:
-                        extracted = doc.extract_image(xref)
+                        extracted = preview_data.pop(xref, None) or doc.extract_image(xref)
                         w = int(extracted.get("width", 0))
                         h = int(extracted.get("height", 0))
                         img_bytes, ext = _pdf_figure(doc, extracted, preview=True)
@@ -1850,6 +1920,7 @@ def _parse_pdf(
                         if img_hash in seen_doc_img_hashes:
                             continue
                         seen_doc_img_hashes.add(img_hash)
+                        previewed_xrefs.add(xref)
                         sanitized = _sanitize_extracted_image(img_bytes, ext)
                         if sanitized is None:
                             continue
@@ -1869,6 +1940,7 @@ def _parse_pdf(
                         )
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("Failed extracting PDF image xref=%d: %s", xref, exc)
+                preview_data.clear()
 
             should_ocr = False
             if ocr_mode == "force":

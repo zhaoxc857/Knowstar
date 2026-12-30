@@ -1,5 +1,6 @@
 import { useQueries } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
+import { DocExcerpt, MathInputPreview } from "@/components/DocExcerpt";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/form";
 import { api } from "@/lib/ipc";
@@ -53,6 +54,7 @@ export function PlanEditor({ value, onChange, changes = [], courseIds, materialI
         <Input className="mt-1 h-8" required maxLength={160} value={value.title}
           onChange={event => onChange({ ...value, title: event.target.value })} />
       </label>
+      <MathInputPreview text={value.title} />
       <div className="flex flex-wrap gap-2">
         <label className="min-w-0 flex-[2_1_11rem]">{t("workspaceAgent.startDay")}
           <Input className="mt-1 h-8 min-w-0" type="date" min={today()} value={startDay} required
@@ -99,7 +101,7 @@ export function PlanEditor({ value, onChange, changes = [], courseIds, materialI
           ?? { index, day: task.day!, minutes: task.minutes!, startMinute: task.startMinute };
         return (
           <fieldset key={task.id} className="min-w-0 rounded-xl border p-2">
-            <legend className="max-w-full px-1">{task.after}</legend>
+            <legend className="max-w-full px-1"><DocExcerpt text={task.after} /></legend>
             <div className="flex flex-wrap gap-2 [&>label]:min-w-0">
               <label className="flex-[2_1_11rem]">{t("workspaceAgent.day")}
                 <Input type="date" className="mt-1 h-8 min-w-0" value={current.day} min={date(0)} max={date(minutes.length - 1)}

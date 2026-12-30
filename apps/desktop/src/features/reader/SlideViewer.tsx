@@ -12,6 +12,7 @@ import { cn } from "@/lib/utils";
 import { MarkupToggle, MarkupToolbar } from "./MarkupToolbar";
 import { PageMarkupLayer } from "./PageMarkupLayer";
 import { parseChunkBboxes } from "./citationUtils";
+import { isPageArrow } from "./readerShortcuts";
 
 export interface SlideCitationHighlight {
   chunkId: string;
@@ -206,8 +207,7 @@ export function SlideViewer({
     if (sortedSlides.length === 0) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.defaultPrevented || (e.target instanceof Element &&
-        e.target.closest('input, textarea, [contenteditable=true], [data-pinned-figure], [data-quick-note-window], [role=dialog]'))) return;
+      if (!isPageArrow(e)) return;
 
       if (e.key === "ArrowLeft" && currentIdx > 0) {
         readerShortcut(e, materialId);

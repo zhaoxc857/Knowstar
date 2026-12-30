@@ -1595,7 +1595,7 @@ async fn import_material_inner<F>(
 where
     F: Fn(ImportEvent) + Send + Sync + 'static,
 {
-    let lease = state.begin_workspace_lease()?;
+    let lease = Arc::new(state.begin_workspace_lease()?);
     let generation = lease.generation();
 
     lease
@@ -1620,7 +1620,7 @@ where
 #[allow(clippy::too_many_arguments)]
 async fn import_material_leased<F>(
     state: &Arc<AppState>,
-    lease: &crate::state::WorkspaceLease,
+    lease: &Arc<crate::state::WorkspaceLease>,
     generation: u64,
     path: String,
     course_id: Option<String>,
@@ -1639,6 +1639,15 @@ where
         .filter(|s| !s.is_empty())
         .map(ToOwned::to_owned);
 
+    let begin_stage = |stage: &str| {
+        emit(ImportEvent::Progress {
+            stage: stage.to_owned(),
+            done: 0,
+            // No measured work units yet. The UI shows an indeterminate bar.
+            total: 0,
+        });
+    };
+    begin_stage("hashing");
     let (lock_key, locked_sha) = if let Some(ref existing_id) = force_existing_id {
         let conn = state.db_read()?;
         let (mat, _) = get_material(&conn, existing_id)?;
@@ -1800,6 +1809,7 @@ where
     copy_verified_source(&src_path, &dest_file, &sha256).await?;
 
     if let Some(mut cached) = cached {
+        begin_stage("saving");
         let hydrate_res: AppResult<Material> = (|| {
             if let Some(source) = &mut cached.source {
                 source_store::store_images(&state.data_dir, &run_id, source, None)?;
@@ -1900,11 +1910,7 @@ where
         None
     };
 
-    emit(ImportEvent::Progress {
-        stage: "parse".to_string(),
-        done: 0,
-        total: 1,
-    });
+    begin_stage("parse");
 
     let (prog_tx, mut prog_rx) = mpsc::unbounded_channel::<SidecarProgress>();
     let emit_prog = Arc::clone(&emit);
@@ -1917,7 +1923,19 @@ where
 
     let prog_task = tokio::spawn(async move {
         let mut switched_to_ocr = false;
+        let mut last_parse = None;
         while let Some(prog) = prog_rx.recv().await {
+            // Keep page counts exact at both ends. On text-heavy books the
+            // parser can produce hundreds of updates per second.
+            if prog.stage == "parse" {
+                let now = std::time::Instant::now();
+                if prog.total > 32 && prog.done > 0 && prog.done < prog.total
+                    && last_parse.is_some_and(|at| now.duration_since(at).as_millis() < 80)
+                {
+                    continue;
+                }
+                last_parse = Some(now);
+            }
             if prog.stage == "ocr" && !switched_to_ocr {
                 switched_to_ocr = true;
                 if let Some(ref mid) = mat_id_prog
@@ -1987,11 +2005,22 @@ where
     };
     let _ = prog_task.await;
 
-    let mut source = None;
-    let parse_res = parse_res.and_then(|mut parsed| {
-        if managed {
-            if kind == MaterialKind::Pdf && !staging.join("source-v1.json").try_exists()? {
-                if base_revision.is_some() {
+    let parse_res = if managed && parse_res.is_ok() {
+        // Validating original figures decodes each bitmap. Do not tie up
+        // an async runtime worker while reading and verifying a large deck.
+        // Retain the workspace lease even if the caller goes away.
+        begin_stage("images");
+        let worker = Arc::clone(lease);
+        let data_dir = state.data_dir.clone();
+        let run_id = run_id.clone();
+        let asset_dir = asset_dir.clone();
+        let is_pdf = kind == MaterialKind::Pdf;
+        let replacing = base_revision.is_some();
+        tokio::task::spawn_blocking(move || worker.scope_sync(|| {
+            let mut parsed = parse_res?;
+            let mut source = None;
+            if is_pdf && !staging.join("source-v1.json").try_exists()? {
+                if replacing {
                     return Err(AppError::new("sidecar_version_mismatch", "Missing source manifest"));
                 }
                 parsed.doctree.warnings.push("sidecar_version_mismatch".into());
@@ -2000,7 +2029,7 @@ where
                 if manifest.pages.iter().filter(|p| p.reader_page.is_some()).count() != parsed.doctree.page_count as usize {
                     return Err(AppError::parse_failed("Inconsistent source page count"));
                 }
-                source_store::store_images(&state.data_dir, &run_id, &mut manifest, Some(&staging))?;
+                source_store::store_images(&data_dir, &run_id, &mut manifest, Some(&staging))?;
                 source = Some(manifest);
             }
             std::fs::remove_dir_all(&staging)?;
@@ -2008,14 +2037,18 @@ where
             if !is_slides_kind {
                 let _ = std::fs::remove_dir(&asset_dir);
             }
-        }
-        Ok(parsed)
-    });
+            Ok((parsed, source))
+        }))
+        .await
+        .unwrap_or_else(|e| Err(AppError::parse_failed(format!("Source validation worker failed: {e}"))))
+    } else {
+        parse_res.map(|parsed| (parsed, None))
+    };
 
-    let (mut doctree, pending_ocr_pages) = match parse_res {
-        Ok(mut parsed) => {
+    let (mut doctree, pending_ocr_pages, mut source) = match parse_res {
+        Ok((mut parsed, source)) => {
             normalize_doctree_run_id_titles(&mut parsed.doctree, &run_id, &file_stem);
-            (parsed.doctree, parsed.pending_ocr_pages)
+            (parsed.doctree, parsed.pending_ocr_pages, source)
         }
         Err(err) => {
             if let Ok(mut conn) = state.db_write_in_generation(generation) {
@@ -2118,6 +2151,7 @@ where
     let warnings = doctree.warnings.clone();
 
     // Structural chunking
+    begin_stage("chunking");
     let (sections, chunks) = chunker::chunk_doctree_default(&target_material_id, &doctree);
 
     // Embedding
@@ -2214,6 +2248,7 @@ where
         });
     }
 
+    begin_stage("saving");
     let slides = collect_slides(&doctree);
     let text_content = build_text_content(&doctree);
     let page_count = doctree.page_count.max(1);

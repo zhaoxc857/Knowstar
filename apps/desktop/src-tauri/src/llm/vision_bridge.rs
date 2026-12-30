@@ -266,7 +266,7 @@ pub(crate) fn review_vision_target(
     })
 }
 
-/// One image per reserved call. Embedded figures have no page-layout context.
+/// Embedded figures have no page-layout context.
 pub(crate) fn review_vision_prompt(page: i32, whole_page: bool) -> String {
     let scope = if whole_page { "full page" } else { "embedded figure only" };
     format!(
@@ -289,22 +289,41 @@ pub(crate) fn review_vision_prompt(page: i32, whole_page: bool) -> String {
     )
 }
 
+pub(crate) fn detail_vision_prompt(page: i32) -> String {
+    format!(
+        "{}\nThe five images show ONE page: an overview, then overlapping top left, top right, \
+         bottom left and bottom right close-ups. Transcribe it once in overview reading order. \
+         Use the close-ups to inspect small print, code, pin names, accents and thin strokes. \
+         For circuits, count the hollow circles touching each gate edge from left to right. \
+         Report the count and trace each to its labeled source, including any control line that \
+         takes a different path. Distinguish bubbles at a gate from separate inverter blocks \
+         on other branches. Do not infer a circuit from its name. Do not fill in obscured text \
+         or merge repeated lines within the original; deduplicate only the overlap between views.",
+        review_vision_prompt(page, true)
+    )
+}
+
 pub(crate) fn review_vision_request(
     model: &str,
     prompt: &str,
     mime: &str,
-    image: &[u8],
+    images: &[Vec<u8>],
     completion_tokens: u32,
 ) -> MultimodalCompletionRequest {
-    let url = format!("data:{mime};base64,{}", STANDARD.encode(image));
+    let mut parts = vec![VisionContentPart::Text {
+        text: prompt.to_string(),
+    }];
+    parts.extend(images.iter().map(|image| {
+        let url = format!("data:{mime};base64,{}", STANDARD.encode(image));
+        VisionContentPart::ImageUrl {
+            image_url: ImageUrlDetail { url },
+        }
+    }));
     MultimodalCompletionRequest {
         model: model.to_string(),
         messages: vec![MultimodalMessage {
             role: ChatRole::User,
-            content: MultimodalContent::Parts(vec![
-                VisionContentPart::Text { text: prompt.to_string() },
-                VisionContentPart::ImageUrl { image_url: ImageUrlDetail { url } },
-            ]),
+            content: MultimodalContent::Parts(parts),
         }],
         temperature: Some(0.0),
         max_tokens: Some(completion_tokens),

@@ -30,9 +30,11 @@ impl AgentTool for ProposalTool {
     fn parameters_schema(&self) -> Value {
         json!({"type":"object","additionalProperties":false,"required":["kind"],"properties":{
             "kind":{"type":"string","enum":["plan","note","addNote","practice","flashcard","read"]},
-            "title":{"type":"string"},"startDay":{"type":"string","format":"date"},
-            "minutes":{"type":"array","items":{"type":"integer","minimum":1,"maximum":1440},"maxItems":90},
-            "focusKpIds":{"type":"array","items":{"type":"string"}},
+            "title":{"type":"string"},"startDay":{"type":"string","format":"date","description":"First local day of a plan, YYYY-MM-DD. Resolve relative dates using reference.localDay."},
+            "minutes":{"type":"array","items":{"type":"integer","minimum":1,"maximum":1440},"minItems":1,"maxItems":90,
+                "description":"One integer per consecutive day, starting on startDay."},
+            "focusKpIds":{"type":"array","items":{"type":"string"},
+                "description":"Only explicit weakKps IDs requested by the learner. Omit for a whole course."},
             "expectedRevision":{"type":"integer"},"blocks":{"type":"array","items":{"type":"object","additionalProperties":false,
                 "required":["id","before","after"],"properties":{"id":{"type":"string"},"before":{"type":"string"},"after":{"type":"string"}}}},
             "front":{"type":"string"},"back":{"type":"string"},"text":{"type":"string"},"mistakeId":{"type":"string"}
@@ -343,7 +345,14 @@ pub(super) fn finish(
         }
         history::remember(&mut run, intent.as_ref(), &out.final_text, now);
         if let Some(intent) = intent {
-            policy::propose(&tx, &mut run, intent, false, now)
+            let plan = intent["kind"] == "plan";
+            policy::propose(&tx, &mut run, intent, false, now).map_err(|e| {
+                if plan && e.code == "invalid_input" {
+                    err("workspace_plan_invalid")
+                } else {
+                    e
+                }
+            })
         } else if history::is_clarification(&out.final_text) {
             run.payload["message"] = json!(out.final_text.chars().take(500).collect::<String>());
             run.checkpoint(&tx, "completed", now)
@@ -352,6 +361,11 @@ pub(super) fn finish(
         }
     });
     if let Err(e) = validated {
+        // A failed proposal must not leave unvalidated date or budget fields
+        // in the stored conversation. Keep the usage and the error.
+        if let Some(payload) = run.payload.as_object_mut() {
+            payload.remove("modelTurn");
+        }
         run.payload["errorCode"] = json!(e.code);
         run.checkpoint(&tx, "failed", now)?;
     }

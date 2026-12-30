@@ -20,6 +20,7 @@ import { StudyDocument } from "@/components/StudyDocument";
 import { GuidePractice } from "@/components/review/GuideQuestion";
 import { ReviewCoverage, ReviewVersion } from "@/components/review/ReviewSourceBlock";
 import { useReviewPublication, useReviewReading } from "@/components/review/reviewMeta";
+import { ConfirmModal } from "@/components/ConfirmModal";
 import { ExportModal } from "@/components/ExportModal";
 import { LearningSpaceTabs } from "@/components/LearningSpaceTabs";
 import { MaterialImportPanel } from "@/components/MaterialImportPanel";
@@ -35,8 +36,11 @@ import {
 } from "@/components/ui/card";
 import { Input, Label, Select } from "@/components/ui/form";
 import { GuideInspector } from "@/features/artifacts/GuideInspector";
-import { api, type Material, type ResolvedChunk } from "@/lib/ipc";
+import { useErrorText } from "@/lib/errors";
+import { api, type ArtifactSummary, type Material, type ResolvedChunk } from "@/lib/ipc";
 import { invalidateAfterMaterialOrCourseMutation } from "@/lib/learningCacheSync";
+import { materialImportQueue } from "@/lib/materialImportQueue";
+import { duplicateMaterialNumbers } from "@/lib/materialLabels";
 import { cn } from "@/lib/utils";
 import { ReviewSprint } from "./ReviewSprint";
 
@@ -91,8 +95,26 @@ function PreviewBody({ immediate, children }: { immediate: boolean; children: Re
   );
 }
 
+function LoadFeedback({ query }: {
+  query: { error: unknown; isLoading: boolean; isFetching: boolean; refetch: () => Promise<unknown> };
+}) {
+  const { t } = useTranslation();
+  const errorText = useErrorText();
+  if (query.isLoading) return <p role="status" className="ks-hint">{t("common.loading")}</p>;
+  if (!query.error) return null;
+  return (
+    <div role="alert" className="flex flex-wrap items-center gap-2 text-sm text-destructive">
+      <span className="min-w-0 [overflow-wrap:anywhere]">{errorText(query.error)}</span>
+      <Button type="button" variant="outline" size="sm" disabled={query.isFetching} onClick={() => void query.refetch()}>
+        {t("common.retry")}
+      </Button>
+    </div>
+  );
+}
+
 export function ReviewStudioPage() {
   const { t } = useTranslation();
+  const errorText = useErrorText();
   const navigate = useNavigate();
   const qc = useQueryClient();
   const reading = useReviewReading();
@@ -102,9 +124,22 @@ export function ReviewStudioPage() {
   const [modeExplicit, setModeExplicit] = useState(false);
   const [newTopicName, setNewTopicName] = useState("");
   const [selectedCourseId, setSelectedCourseId] = useState<string>(reading.bookmark?.courseId ?? "");
-  const [exportOpen, setExportOpen] = useState(false);
+  const [exportTargets, setExportTargets] = useState<ArtifactSummary[]>([]);
+  const [deleteId, setDeleteId] = useState<string | null>(null);
   const [hasImportedInSession, setHasImportedInSession] = useState(false);
   const [userExpanded, setUserExpanded] = useState<boolean | null>(null);
+  // Reset local input only on deliberate switches. A new topic receives its
+  // course id mid-import and must keep listening to the original batch.
+  const [importSession, setImportSession] = useState(0);
+  // The panel captures this render's callback before it scans a folder.
+  // Keep that revision alongside the latest intent, even while scanning.
+  const [topicRevision, setTopicRevision] = useState(0);
+  const latestRevision = useRef(0);
+  const advanceTopic = () => {
+    const revision = ++latestRevision.current;
+    setTopicRevision(revision);
+    return revision;
+  };
 
   const coursesQuery = useQuery({
     queryKey: ["courses"],
@@ -144,6 +179,12 @@ export function ReviewStudioPage() {
   });
 
   const materials = useMemo(() => materialsQuery.data ?? [], [materialsQuery.data]);
+  const materialNumbers = useMemo(() => duplicateMaterialNumbers(materials), [materials]);
+  const materialName = (m: Material) => {
+    const number = materialNumbers.get(m.id);
+    return number ? m.title + " · #" + number : m.title;
+  };
+  const pendingDelete = materials.find((m) => m.id === deleteId);
   const readyMaterials = useMemo(
     () => materials.filter((m) => m.parseStatus === "ready"),
     [materials],
@@ -172,6 +213,14 @@ export function ReviewStudioPage() {
   const { activeId: activeArtifactId, detail } = publication;
   const review = reading.context(activeArtifactId, detail);
 
+  const switchDestination = () => {
+    advanceTopic();
+    setImportSession((value) => value + 1);
+    setHasImportedInSession(false);
+    setUserExpanded(null);
+    publication.reset();
+  };
+
   const handleNavigateCitation = useCallback(
     (chunk: ResolvedChunk) => {
       void navigate(`/reader/${chunk.materialId}?page=${chunk.pageStart}`);
@@ -181,7 +230,8 @@ export function ReviewStudioPage() {
 
   const deleteMaterialMut = useMutation({
     mutationFn: (materialId: string) => api.materialDelete(materialId),
-    onSuccess: async () => {
+    onSuccess: async (_, materialId) => {
+      materialImportQueue(qc).forgetMaterial(materialId);
       await invalidateAfterMaterialOrCourseMutation(qc);
     },
   });
@@ -190,11 +240,14 @@ export function ReviewStudioPage() {
     paths: string[],
     sourceDir?: string | null,
   ): Promise<string | null> => {
-    setHasImportedInSession(true);
-    setUserExpanded((prev) => (prev === false ? true : prev));
-    if (effectiveCourseId) {
-      return effectiveCourseId;
+    const current = topicRevision === latestRevision.current;
+    if (current) {
+      setHasImportedInSession(true);
+      setUserExpanded(true);
+      setModeExplicit(true);
     }
+    if (effectiveCourseId) return effectiveCourseId;
+    const revision = current ? advanceTopic() : topicRevision;
     const title = deriveWorkspaceTitle(
       newTopicName,
       paths,
@@ -203,7 +256,9 @@ export function ReviewStudioPage() {
     );
     const created = await api.courseCreate(title, null);
     await invalidateAfterMaterialOrCourseMutation(qc);
-    setModeExplicit(true);
+    // The batch still belongs to its original course if the learner has
+    // changed destinations or started writing the next topic in the meantime.
+    if (revision !== latestRevision.current) return created.id;
     setMode("existing");
     setSelectedCourseId(created.id);
     setNewTopicName("");
@@ -281,6 +336,7 @@ export function ReviewStudioPage() {
                 data-testid="review-studio-mode-new"
                 aria-pressed={mode === "new"}
                 onClick={() => {
+                  if (mode !== "new") switchDestination();
                   setModeExplicit(true);
                   setMode("new");
                   setUserExpanded(true);
@@ -301,6 +357,7 @@ export function ReviewStudioPage() {
                 aria-pressed={mode === "existing"}
                 disabled={courses.length === 0}
                 onClick={() => {
+                  if (mode !== "existing") switchDestination();
                   setModeExplicit(true);
                   setMode("existing");
                   if (!selectedCourseId && courses[0]) {
@@ -323,6 +380,7 @@ export function ReviewStudioPage() {
         </header>
 
         <div className="space-y-3">
+          <LoadFeedback query={coursesQuery} />
           {mode === "new" ? (
             <div className="space-y-1.5">
               <Label htmlFor="review-studio-new-topic">
@@ -332,10 +390,14 @@ export function ReviewStudioPage() {
                 id="review-studio-new-topic"
                 data-testid="review-studio-new-name-input"
                 value={newTopicName}
-                onChange={(e) => setNewTopicName(e.target.value)}
+                onChange={(e) => {
+                  advanceTopic();
+                  setModeExplicit(true);
+                  setNewTopicName(e.target.value);
+                }}
                 placeholder={t("reviewStudio.newTopicPlaceholder")}
               />
-              {courses.length === 0 && (
+              {coursesQuery.isSuccess && courses.length === 0 && (
                 <p className="text-xs text-muted-foreground">
                   {t("reviewStudio.noCoursesYet")}
                 </p>
@@ -352,10 +414,8 @@ export function ReviewStudioPage() {
                   data-testid="review-studio-course-select"
                   value={effectiveCourseId ?? ""}
                   onChange={(e) => {
+                    switchDestination();
                     setSelectedCourseId(e.target.value);
-                    publication.reset();
-                    setHasImportedInSession(false);
-                    setUserExpanded(null);
                   }}
                 >
                   {courses.map((c) => (
@@ -448,6 +508,7 @@ export function ReviewStudioPage() {
             >
               <div className="min-h-0 overflow-hidden space-y-4">
                 <MaterialImportPanel
+                  key={importSession}
                   courseId={effectiveCourseId}
                   prominentActions
                   onBeforeBatchImport={handleBeforeBatchImport}
@@ -489,7 +550,7 @@ export function ReviewStudioPage() {
                           <div className="flex min-w-0 items-center gap-2">
                             <FileText className="size-4 shrink-0 text-primary" />
                             <div className="min-w-0">
-                              <div className="truncate font-medium text-foreground">{m.title}</div>
+                              <div className="truncate font-medium text-foreground" title={materialName(m)}>{materialName(m)}</div>
                               <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
                                 <span className="uppercase">{m.kind}</span>
                                 {m.pageCount > 0 && (
@@ -518,9 +579,13 @@ export function ReviewStudioPage() {
                               variant="ghost"
                               size="icon"
                               data-testid={`review-studio-delete-material-${m.id}`}
-                              aria-label={t("reviewStudio.removeMaterial")}
+                              aria-label={t("common.delete") + " · " + materialName(m)}
+                              title={t("common.delete") + " · " + materialName(m)}
                               disabled={deleteMaterialMut.isPending}
-                              onClick={() => deleteMaterialMut.mutate(m.id)}
+                              onClick={() => {
+                                deleteMaterialMut.reset();
+                                setDeleteId(m.id);
+                              }}
                               className="size-7 text-muted-foreground hover:text-destructive"
                             >
                               <Trash2 className="size-3.5" />
@@ -529,6 +594,11 @@ export function ReviewStudioPage() {
                         </div>
                       ))}
                     </div>
+                    {deleteMaterialMut.isError && materials.some((m) => m.id === deleteMaterialMut.variables) && (
+                      <p role="alert" className="text-sm text-destructive [overflow-wrap:anywhere]">
+                        {errorText(deleteMaterialMut.error)}
+                      </p>
+                    )}
                   </div>
                 )}
               </div>
@@ -538,15 +608,20 @@ export function ReviewStudioPage() {
       </section>
 
       {/* Step 2: Inline Review Document Generator */}
+      {materials.length > 0 && <LoadFeedback query={materialsQuery} />}
       {!effectiveCourseId || materials.length === 0 ? (
         <section data-testid="review-studio-generator-card" className="min-w-0 space-y-1">
           <h3 className="flex flex-wrap items-baseline gap-x-2 font-semibold">
             <span className="text-sm text-primary">{t("reviewStudio.step2Badge")}</span>
             {t("reviewStudio.step2Title")}
           </h3>
-          <p data-testid="review-studio-generator-empty" className="ks-hint">
-            {t("reviewStudio.waitingForImport")}
-          </p>
+          {materialsQuery.isLoading || materialsQuery.isError ? (
+            <LoadFeedback query={materialsQuery} />
+          ) : (
+            <p data-testid="review-studio-generator-empty" className="ks-hint">
+              {t("reviewStudio.waitingForImport")}
+            </p>
+          )}
         </section>
       ) : (
         <Card data-testid="review-studio-generator-card" className="min-w-0">
@@ -580,15 +655,20 @@ export function ReviewStudioPage() {
       )}
 
       {/* Step 3: Generated Review Documents (Preview & Export) */}
+      {reviewArtifacts.length > 0 && <LoadFeedback query={artifactsQuery} />}
       {reviewArtifacts.length === 0 ? (
         <section data-testid="review-studio-artifacts-card" className="min-w-0 space-y-1">
           <h3 className="flex flex-wrap items-baseline gap-x-2 font-semibold">
             <span className="text-sm text-primary">{t("reviewStudio.step3Badge")}</span>
             {t("reviewStudio.step3Title")}
           </h3>
-          <p data-testid="review-studio-artifacts-empty" className="ks-hint">
-            {t("reviewStudio.noArtifactsYet")}
-          </p>
+          {artifactsQuery.isLoading || artifactsQuery.isError ? (
+            <LoadFeedback query={artifactsQuery} />
+          ) : (
+            <p data-testid="review-studio-artifacts-empty" className="ks-hint">
+              {t("reviewStudio.noArtifactsYet")}
+            </p>
+          )}
         </section>
       ) : (
         <Card data-testid="review-studio-artifacts-card" className="min-w-0">
@@ -606,11 +686,25 @@ export function ReviewStudioPage() {
                   variant="outline"
                   size="sm"
                   data-testid="review-studio-export-btn"
-                  onClick={() => setExportOpen(true)}
+                  disabled={publication.pending}
+                  onClick={() => setExportTargets([activeArtifactSummary])}
                 >
                   <Download className="size-3.5" />
                   {t("reviewStudio.exportDoc")}
                 </Button>
+                {reviewArtifacts.length > 1 && (
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    data-testid="review-studio-export-all-btn"
+                    title={t("reviewStudio.exportAllHint")}
+                    disabled={publication.pending}
+                    onClick={() => setExportTargets(reviewArtifacts)}
+                  >
+                    {t("reviewStudio.exportAllDocs", { count: reviewArtifacts.length })}
+                  </Button>
+                )}
                 <Link
                   to={`/artifacts/${activeArtifactSummary.id}`}
                   data-testid="review-studio-open-full"
@@ -686,11 +780,23 @@ export function ReviewStudioPage() {
         </Card>
       )}
 
-      {activeArtifactSummary && (
+      {pendingDelete && (
+        <ConfirmModal
+          isOpen
+          title={t("common.delete")}
+          description={t("courses.deleteMaterialConfirm", { title: materialName(pendingDelete) })}
+          isPending={deleteMaterialMut.isPending}
+          onCancel={() => setDeleteId(null)}
+          onConfirm={() => deleteMaterialMut.mutate(pendingDelete.id, {
+            onSettled: () => setDeleteId(null),
+          })}
+        />
+      )}
+      {exportTargets.length > 0 && (
         <ExportModal
-          isOpen={exportOpen}
-          onClose={() => setExportOpen(false)}
-          artifacts={reviewArtifacts}
+          isOpen
+          onClose={() => setExportTargets([])}
+          artifacts={exportTargets}
         />
       )}
     </div>

@@ -80,13 +80,16 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   const isFloatingChrome = uiStyle.chromeLayout === "floating";
   const zenPeek = uiStyle.zenPeek;
 
-  const [isNewDraft, setIsNewDraft] = useState(false);
+  const [newDraftScope, setNewDraftScope] = useState<string | null>(null);
   const [agent, setAgent] = useState(false);
   const creatingSession = useRef<symbol | null>(null);
   const scopeKey = JSON.stringify([
     context.scopeType, context.scopeId, context.materialId,
     context.kpId, context.mistakeId, context.artifactId,
   ]);
+  // On the first render after switching materials the previous scope's effects
+  // have not reset yet. Don't consume a new selection before its history loads.
+  const isNewDraft = newDraftScope === scopeKey;
   const [confirmDeleteSession, setConfirmDeleteSession] = useState<TutorSession | null>(null);
   const [memoryModalOpen, setMemoryModalOpen] = useState(false);
   const [activeCoach, setActiveCoach] = useState<LearningAgentId | null>(null);
@@ -172,7 +175,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     onDeletedActive: () => {
       setAgent(false);
       stream.resetStream();
-      setIsNewDraft(true);
+      setNewDraftScope(scopeKey);
       selectSession(null);
     },
     onAfterDelete: () => setConfirmDeleteSession(null),
@@ -189,7 +192,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
   useEffect(() => {
     resetStream();
     setAgent(false);
-    setIsNewDraft(false);
+    setNewDraftScope(null);
     setDrawerError(null);
     setAddonSkillIds([]);
   }, [scopeKey, resetStream]);
@@ -320,6 +323,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
 
     if (!targetSessionId) {
       if (creatingSession.current) return false;
+      setNewDraftScope(scopeKey);
       const request = Symbol();
       creatingSession.current = request;
       const stillCurrent = () => {
@@ -344,7 +348,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         if (!stillCurrent()) return false;
         targetSessionId = created.id;
         selection.onCreated(created.id);
-        setIsNewDraft(false);
+        setNewDraftScope(null);
         selectSession(created.id);
       } catch (err) {
         if (stillCurrent()) setDrawerError(errorText(err));
@@ -399,7 +403,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     selection.resetDraft();
     creatingSession.current = null;
     stream.resetStream();
-    setIsNewDraft(true);
+    setNewDraftScope(scopeKey);
     selectSession(null);
     setDrawerError(null);
   }
@@ -412,7 +416,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
     }
     creatingSession.current = null;
     stream.resetStream();
-    setIsNewDraft(false);
+    setNewDraftScope(null);
     selectSession(nextId);
   }
 
@@ -628,7 +632,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
             selectionText: showSelection ? context.selectionText : null }}
           onCreated={id => {
             selection.onCreated(id);
-            setIsNewDraft(false);
+            setNewDraftScope(null);
             selectSession(id);
           }}
         />
@@ -655,6 +659,7 @@ export function TutorDrawer({ maxWidth = MAX_TUTOR_PANEL_WIDTH }: { maxWidth?: n
         smartSkillMode={smartSkillMode}
         onSmartSkillModeChange={setSmartSkillMode}
         newDraftKey={"new:" + scopeKey}
+        onStartDraft={isNewDraft ? undefined : () => setNewDraftScope(scopeKey)}
         draftPrompt={effectiveSessionId || isNewDraft || !sessionsQuery.isPending ? draftPrompt : undefined}
         onDraftPromptConsumed={finishDraftPrompt}
         onBeforeNavigateArtifact={closeTutor}

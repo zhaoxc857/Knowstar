@@ -1,11 +1,12 @@
 import { useEffect, useState } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useTranslation } from "react-i18next";
-import { useNavigate, useSearchParams } from "react-router";
+import { useSearchParams } from "react-router";
 import { useStore } from "zustand";
-import { ArrowLeft, BookOpen, Download, NotebookPen, Search, Sparkles, Trash2 } from "lucide-react";
+import { ArrowLeft, BookMarked, BookOpen, Download, ListChecks, NotebookPen, Search, Sparkles, Trash2 } from "lucide-react";
 import { useTutorDrawerStore } from "@/stores/tutorDrawerStore";
 import { EmptyState, PageHeader } from "@/components/common";
+import { StudyBackButton, studyPath, studyTarget } from "@/components/learning/StudyNavigation";
 import { Button } from "@/components/ui/button";
 import { Input, Select } from "@/components/ui/form";
 import { ConfirmModal } from "@/components/ConfirmModal";
@@ -15,6 +16,7 @@ import { api } from "@/lib/ipc";
 import { quickNotesApi, type QuickNoteSummary } from "@/lib/quickNotesIpc";
 import { cn } from "@/lib/utils";
 import { useNoteSession } from "./noteSession";
+import { useNoteNavigation } from "./useNoteNavigation";
 import { QuickNoteEditor } from "./QuickNoteEditor";
 import { PaperColors, useNotePaper } from "./NotePaper";
 
@@ -79,17 +81,18 @@ function NoteItem({ note, selected, onOpen }: {
   );
 }
 
-function Detail({ id, onMoved }: { id: string; onMoved: (deleted: boolean) => void }) {
+function Detail({ id, path, refId, onMoved }: { id: string; path?: string; refId: string | null; onMoved: (deleted: boolean) => void }) {
   const { t } = useTranslation();
   const errorText = useErrorText();
-  const navigate = useNavigate();
   const session = useNoteSession(id);
+  const openAfterSave = useNoteNavigation(session);
   const paper = useNotePaper(id);
   const { note, status, backups } = useStore(session.state);
   const client = useQueryClient();
   const [confirm, setConfirm] = useState(false);
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState("");
+  const [focusRef, setFocusRef] = useState(refId ? { id: refId } : undefined);
   useEffect(() => { void session.load(t("common.untitled")); }, [session, t]);
   useEffect(() => {
     if (note) void client.invalidateQueries({ queryKey: ["quick-notes"] });
@@ -120,10 +123,19 @@ function Detail({ id, onMoved }: { id: string; onMoved: (deleted: boolean) => vo
     {note && <div className="ks-paper-band flex flex-wrap items-center gap-1 px-2 py-1">
       <span className="min-w-0 flex-1 truncate px-1 text-xs text-muted-foreground" title={note.materialTitleSnapshot}>{note.materialTitleSnapshot}</span>
       {!note.deletedAt && <PaperColors materialId={id} />}
-      {note.sourceStatus !== "missing" && <button className={action} disabled={busy} onClick={async () => {
-        if (await session.flush()) navigate("/reader/" + encodeURIComponent(id));
-      }}><BookOpen />{t("quickNotes.source")}</button>}
+      {note.sourceStatus !== "missing" && <button className={action} disabled={busy}
+        onClick={() => void openAfterSave("/reader/" + encodeURIComponent(id))}><BookOpen />{t("quickNotes.source")}</button>}
       {!note.deletedAt && <>
+        {note.sourceStatus === "available" && path && <>
+          <button className={action} disabled={busy}
+            onClick={() => void openAfterSave(studyTarget(path, "knowledgePoints", id))}>
+            <BookMarked />{t("workspace.tabs.knowledgePoints")}
+          </button>
+          <button className={action} disabled={busy}
+            onClick={() => void openAfterSave(studyTarget(path, "practice", id))}>
+            <ListChecks />{t("workspace.tabs.practice")}
+          </button>
+        </>}
         {note.sourceStatus === "available" && <button className={action} disabled={busy}
           onClick={() => useTutorDrawerStore.getState().openTutor({
             scopeType: "material", scopeId: id, materialId: id, label: note.materialTitleSnapshot,
@@ -134,7 +146,8 @@ function Detail({ id, onMoved }: { id: string; onMoved: (deleted: boolean) => vo
       </>}
     </div>}
     {message && <p role="status" className="break-all px-3 py-2 text-xs">{message}</p>}
-    <QuickNoteEditor session={session} defaultTitle={t("common.untitled")} onRefresh={() => onMoved(false)} />
+    <QuickNoteEditor session={session} defaultTitle={t("common.untitled")} onRefresh={() => onMoved(false)}
+      focusRef={focusRef} onFocused={() => setFocusRef(undefined)} />
     <ConfirmModal isOpen={confirm} title={t("quickNotes.confirmDelete")} description={t("quickNotes.deleteInfo")}
       onCancel={() => setConfirm(false)} isPending={busy} onConfirm={() => void run("delete")} />
   </section>;
@@ -167,6 +180,10 @@ export function NotesPage() {
     getNextPageParam: (last, _, offset) => last.length === limit ? offset + limit : undefined,
   });
   const notes = list.data?.pages.flat() ?? [];
+  const file = materials.data?.find(m => m.id === selected && m.parseStatus === "ready");
+  const course = file && courses.data?.find(c => c.id === file.courseId);
+  const path = course ? studyPath(course.id, course.isImplicit) : undefined;
+  const refId = params.get("ref");
   const select = (id?: string) => setParams(id ? { material: id } : {}, { replace: true });
   return <div className="flex h-full min-h-96 flex-col gap-4 @container">
     <LearningSpaceTabs activeTab="notes" />
@@ -178,6 +195,7 @@ export function NotesPage() {
       )}
       actions={
         <div className="flex min-w-0 flex-1 basis-[28rem] flex-wrap items-center justify-end gap-2">
+          <StudyBackButton />
           <div className="relative min-w-36 flex-1 @lg:max-w-xs">
             <Search aria-hidden className="pointer-events-none absolute top-1/2 left-3 z-10 size-3.5 -translate-y-1/2 text-muted-foreground" />
             <Input type="search" className="h-8 pl-9" maxLength={200} aria-label={t("quickNotes.search")}
@@ -216,7 +234,7 @@ export function NotesPage() {
         {list.hasNextPage && <button className={cn(action, "col-span-full justify-self-center")} disabled={list.isFetchingNextPage}
           onClick={() => void list.fetchNextPage()}>{t("quickNotes.more")}</button>}
       </div>
-      {selected && <Detail key={selected} id={selected} onMoved={removed => {
+      {selected && <Detail key={JSON.stringify([selected, refId])} id={selected} path={path} refId={refId} onMoved={removed => {
         if (removed) select();
         else setDeleted(false);
         void client.invalidateQueries({ queryKey: ["quick-notes"] });

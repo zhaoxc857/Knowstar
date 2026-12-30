@@ -8,6 +8,9 @@ use crate::materials::{Material, MaterialKind, ParseStatus};
 use crate::tasks::ArtifactSummary;
 use crate::tasks::repo::{LEARNING_ARTIFACT, LEARNING_TASK};
 
+mod study_focus;
+pub use study_focus::StudyFocus;
+
 pub const DEFAULT_RECENT_LIMIT: usize = 20;
 const MAX_RECENT_LIMIT: usize = 100;
 
@@ -23,6 +26,7 @@ pub struct HomeDashboardSummary {
     pub first_due_course_id: Option<String>,
     pub first_due_standalone: bool,
     pub first_due_material_id: Option<String>,
+    pub study_focus: Option<StudyFocus>,
     pub recent_materials: Vec<Material>,
     pub recent_artifacts: Vec<ArtifactSummary>,
 }
@@ -149,6 +153,7 @@ pub fn home_dashboard_summary_at(
         first_due_course_id,
         first_due_standalone,
         first_due_material_id,
+        study_focus: study_focus::choose(conn, now_ms)?,
         recent_materials,
         recent_artifacts,
     })

@@ -5,9 +5,20 @@ use super::{
     table,
 };
 use serde_json::Value;
-use std::{collections::HashMap, fmt::Write};
+use std::{collections::HashMap, fmt::Write, sync::LazyLock};
 
 const TEMPLATE: &str = include_str!("../../../assets/latex/knowstar.tex");
+
+// Only short, flat state labels may wrap at an arrow. Keep nested notation
+// and unbounded terms inside the normal width-limited math box.
+static STATE_SEQUENCE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(
+        r"(?x) ^[a-zA-Z0-9]{1,8}
+        (?: \s* (?: \\(?:to|gets|rightarrow|leftarrow|Rightarrow|leftrightarrow) | [→←⇒↔] )
+            \s* [a-zA-Z0-9]{1,8} ){3,}$",
+    )
+    .unwrap()
+});
 
 pub(super) struct Renderer<'a> {
     images: &'a HashMap<String, String>,
@@ -141,6 +152,7 @@ impl Renderer<'_> {
                     }
                     let expr = super::math::scoped_colors(expr);
                     let cmd = match c[0]["t"].as_str()? {
+                        "InlineMath" if STATE_SEQUENCE.is_match(&expr) => "KSsequence",
                         "InlineMath" => "KSmath",
                         "DisplayMath" => "KSdisplay",
                         _ => return None,
@@ -251,7 +263,7 @@ impl Renderer<'_> {
                     }
                     s.push('\n');
                     for row in rows.as_array()? {
-                        write!(s, "\\item\\relax {}", self.blocks(row, depth + 1)?).ok()?;
+                        write!(s, "\\KSitem {}", self.blocks(row, depth + 1)?).ok()?;
                     }
                     writeln!(s, "\\end{{{env}}}").ok()?;
                 }
@@ -438,7 +450,8 @@ mod tests {
             [["",[],[]],[[["",[],[]],cells]]], [], [["",[],[]],[]]
         ]}]});
         let tex = book(&doc, "Encoder", &HashMap::new()).unwrap();
-        assert_eq!(tex.matches(r"\KSmath{").count(), 14);
+        let (_, body) = tex.split_once(r"\begin{document}").unwrap();
+        assert_eq!(body.matches(r"\KSmath{").count(), 14);
         assert!(tex.contains(r"\KSmath{\overline{Y_{EX}}}"));
         assert!(tex.contains(r"\KSmath{Y_S}"));
     }

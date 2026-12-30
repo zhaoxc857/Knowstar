@@ -7,7 +7,7 @@ type Failure = { path: string; error: unknown };
 
 interface ImportObserver {
   owner?: { current: boolean };
-  onStart?: (path: string) => void;
+  onStart?: (path: string, batchId: number) => void;
   onEvent?: (event: ImportEvent) => void;
   onImported?: (material: Material) => void;
   onFailure?: (error: unknown) => void;
@@ -93,14 +93,28 @@ function createImportQueue(qc: QueryClient) {
     }
   }
 
+  // Successful imports are history, but their shortcuts must follow changes
+  // to the library. Keep the original failures available for a later retry.
+  function forgetMaterial(materialId: string) {
+    batches.setState((all) => all.map((batch) => {
+      const ready = batch.ready.filter((m) => m.id !== materialId);
+      return ready.length === batch.ready.length ? batch : { ...batch, ready };
+    }), true);
+  }
+
   async function run(batch: ImportInput & { id: number }) {
     const { id, paths, courseId, enableVision } = batch;
-    const previous = batches.getState().find((b) => b.id === id)?.ready ?? [];
-    const ready = new Map(previous.map((m) => [m.id, m] as const));
+    const currentReady = () => batches.getState().find((b) => b.id === id)?.ready ?? [];
     const failures: Failure[] = [];
+    // A refetch must not turn a successful import into a failed file or
+    // strand the following batches. Refresh the live lists in the background
+    // and invalidate expensive downstream views once, at the batch boundary.
+    const refreshError = (error: unknown) => console.error("Material list refresh failed", error);
+    let refreshing: Promise<void> | undefined;
+    let nextRefresh = 0;
     for (const [index, path] of paths.entries()) {
       update(id, { state: "running", current: index + 1, fileName: importFileName(path), progress: null });
-      void notify(() => observers.get(id)?.onStart?.(path));
+      void notify(() => observers.get(id)?.onStart?.(path, id));
       let listening = true;
       try {
         const material = await api.materialImport({ path, courseId, enableVision }, (event) => {
@@ -109,6 +123,8 @@ function createImportQueue(qc: QueryClient) {
           void notify(() => observers.get(id)?.onEvent?.(event));
         });
         if (material.parseStatus === "ready") {
+          // A move or deletion can finish while this IPC is pending.
+          const ready = new Map(currentReady().map((m) => [m.id, m] as const));
           ready.set(material.id, material);
           update(id, { ready: [...ready.values()] });
         }
@@ -119,14 +135,19 @@ function createImportQueue(qc: QueryClient) {
         void notify(() => observers.get(id)?.onFailure?.(error));
       } finally {
         listening = false;
-        await Promise.all([
-          invalidateAfterMaterialOrCourseMutation(qc),
-          invalidateQueryKeys(qc, [["usageSummary"], ["providerBalance"]]),
-        ]);
+        if (index + 1 < paths.length && !refreshing && Date.now() >= nextRefresh) {
+          nextRefresh = Date.now() + 1000;
+          refreshing = invalidateQueryKeys(qc, [["materials"], ["courses"]])
+            .catch(refreshError)
+            .finally(() => { refreshing = undefined; });
+        }
       }
     }
+    await refreshing;
+    await invalidateAfterMaterialOrCourseMutation(qc, { includeUsage: true }).catch(refreshError);
     update(id, { state: "completed", progress: null });
-    if (ready.size) void notify(() => observers.get(id)?.onComplete?.([...ready.values()]));
+    const ready = currentReady();
+    if (ready.length) void notify(() => observers.get(id)?.onComplete?.([...ready]));
     if (!failures.length) observers.delete(id);
   }
 
@@ -221,7 +242,7 @@ function createImportQueue(qc: QueryClient) {
     update(id, { courseId, bundling: false, ready: batch.ready.map((m) => ({ ...m, courseId })) });
   }
 
-  return { batches, workspace, prepare, beginRestore, detach, submit, dismiss, retry,
+  return { batches, workspace, prepare, beginRestore, detach, submit, dismiss, retry, forgetMaterial,
     beginBundle, endBundle, addCompleted };
 }
 

@@ -1,16 +1,16 @@
+import { StudyLabel } from "@/components/StudyLabel";
 import {
-  lazy,
-  Suspense,
   type ComponentType,
   type KeyboardEvent as ReactKeyboardEvent,
   useCallback,
   useEffect,
+  useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
 import { createPortal } from "react-dom";
-import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   AlertTriangle,
   BookOpen,
@@ -25,6 +25,7 @@ import {
   LayoutGrid,
   ListChecks,
   Loader2,
+  NotebookPen,
   PanelTop,
   Puzzle,
   Scissors,
@@ -32,23 +33,19 @@ import {
   Settings,
   Sparkles,
   SunMoon,
+  UserRound,
   X,
 } from "lucide-react";
-import { localizedSkillText } from "@/features/skills/useSkillCatalog";
+import { localizedSkillText, useSkillCatalog } from "@/features/skills/useSkillCatalog";
 import { useTranslation } from "react-i18next";
 import { useNavigate } from "react-router";
 import { reconcileIncompatiblePresetPatch, useAppearance } from "@/app/useAppearance";
 import { useSettings } from "@/app/useSettings";
 import { QuickClipModal } from "@/components/QuickClipModal";
-import {
-  api,
-  type ArtifactSummary,
-  type Course,
-  type Material,
-  type MistakeView,
-  type SearchHit,
-  type SkillView,
-} from "@/lib/ipc";
+import type { SkillView } from "@/lib/ipc";
+import { pastedUrl, useLearningSearch } from "@/features/search/useLearningSearch";
+import { SearchSnippet } from "@/features/search/SearchSnippet";
+import { isImeComposing } from "@/lib/learningShortcuts";
 import { cn } from "@/lib/utils";
 import { useTaskDrawerStore } from "@/stores/taskDrawerStore";
 import {
@@ -60,16 +57,23 @@ import {
 
 export const QUICK_CLIP_PREFILL_EVENT = "knowstar:quick-clip-prefill";
 
-const DocExcerpt = lazy(() => import("./DocExcerpt").then(({ DocExcerpt }) => ({ default: DocExcerpt })));
-
-const HTTP_URL_PATTERN = /^https?:\/\/\S+/i;
-const DEEP_SEARCH_DEBOUNCE_MS = 180;
+const resultKinds = {
+  course: ["courses", BookOpen],
+  material: ["materials", FileText],
+  plan: ["plans", CalendarCheck],
+  note: ["notes", NotebookPen],
+  rag: ["rag", Sparkles],
+  artifact: ["artifacts", BookOpenCheck],
+  mistake: ["mistakes", AlertTriangle],
+} as const;
 
 type SpotlightGroupKey =
   | "actions"
   | "navigation"
   | "courses"
   | "materials"
+  | "plans"
+  | "notes"
   | "rag"
   | "artifacts"
   | "mistakes"
@@ -87,21 +91,11 @@ interface SpotlightItem {
   onSelect: () => void;
 }
 
-const GROUP_ORDER: readonly SpotlightGroupKey[] = [
-  "actions",
-  "navigation",
-  "courses",
-  "materials",
-  "rag",
-  "artifacts",
-  "mistakes",
-  "skills",
-] as const;
-
 const ROUTE_ENTRIES = [
   { key: "home", to: "/", icon: Home, keywords: "home dashboard index" },
   { key: "courses", to: "/courses", icon: BookOpen, keywords: "courses class syllabus" },
   { key: "files", to: "/files", icon: FileText, keywords: "standalone files single pdf pptx" },
+  { key: "notes", to: "/notes", icon: NotebookPen, keywords: "notes notebook 随手记 笔记" },
   {
     key: "reviewStudio",
     to: "/review-studio",
@@ -112,10 +106,12 @@ const ROUTE_ENTRIES = [
   { key: "skills", to: "/skills", icon: Puzzle, keywords: "skills workflow custom prompt" },
   {
     key: "playground",
+    labelKey: "nav.spaces.aiAssistant",
     to: "/playground",
     icon: FlaskConical,
-    keywords: "model playground chat llm rag",
+    keywords: "model playground chat llm rag 对话 问答",
   },
+  { key: "profile", labelKey: "profile.title", to: "/profile", icon: UserRound, keywords: "profile 个人中心 成长报告" },
   {
     key: "settings",
     to: "/settings",
@@ -135,7 +131,7 @@ export function SpotlightCommandPalette({
 }: SpotlightCommandPaletteProps = {}) {
   const { t, i18n } = useTranslation();
   const navigate = useNavigate();
-  const qc = useQueryClient();
+  const listId = useId();
   const { settings, update: updateSettings, resolvedTheme } = useSettings();
   const { appearance, updateAppearance } = useAppearance();
   const uiStyle = useUiStyleStore();
@@ -155,11 +151,14 @@ export function SpotlightCommandPalette({
   );
 
   const [query, setQuery] = useState("");
-  const [debouncedQuery, setDebouncedQuery] = useState("");
-  const [activeIndex, setActiveIndex] = useState(0);
+  const [composing, setComposing] = useState(false);
+  const [activeId, setActiveId] = useState<string | null>(null);
   const [clipOpen, setClipOpen] = useState(false);
   const [pendingPrefillUrl, setPendingPrefillUrl] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const closeRef = useRef<HTMLButtonElement>(null);
+  const retryRef = useRef<HTMLButtonElement>(null);
+  const selectedRef = useRef<HTMLButtonElement>(null);
   const openRef = useRef(open);
   const setOpenRef = useRef(setOpen);
 
@@ -171,6 +170,7 @@ export function SpotlightCommandPalette({
   // Register global Ctrl+K / Cmd+K shortcut once on mount (never re-attach on renders/typing).
   useEffect(() => {
     const handleGlobalKeyDown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || isImeComposing(event)) return;
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "k") {
         event.preventDefault();
         const next = !openRef.current;
@@ -182,17 +182,24 @@ export function SpotlightCommandPalette({
     return () => window.removeEventListener("keydown", handleGlobalKeyDown);
   }, []);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (!open) {
       setQuery("");
-      setDebouncedQuery("");
-      setActiveIndex(0);
+      setComposing(false);
+      setActiveId(null);
       return;
     }
-    const raf = window.requestAnimationFrame(() => {
-      inputRef.current?.focus();
-    });
-    return () => window.cancelAnimationFrame(raf);
+    const previous = document.activeElement;
+    // A busy import can delay the next frame. Receive Escape and typing as
+    // soon as the dialog mounts, before the first paint.
+    const dialog = inputRef.current?.closest('[role="dialog"]');
+    inputRef.current?.focus({ preventScroll: true });
+    return () => {
+      if ((document.activeElement === document.body || dialog?.contains(document.activeElement)) &&
+          previous instanceof HTMLElement && previous.isConnected) {
+        previous.focus({ preventScroll: true });
+      }
+    };
   }, [open]);
 
   useEffect(() => {
@@ -208,139 +215,10 @@ export function SpotlightCommandPalette({
 
   const trimmedQuery = query.trim();
   const normalizedQuery = trimmedQuery.toLowerCase();
-  const isTypedHttpUrl = HTTP_URL_PATTERN.test(trimmedQuery);
-
-  useEffect(() => {
-    if (!open || trimmedQuery.length < 2 || isTypedHttpUrl) {
-      setDebouncedQuery("");
-      return;
-    }
-    const timer = window.setTimeout(() => {
-      setDebouncedQuery(trimmedQuery);
-    }, DEEP_SEARCH_DEBOUNCE_MS);
-    return () => window.clearTimeout(timer);
-  }, [isTypedHttpUrl, open, trimmedQuery]);
-
-  const deepSearchEnabled =
-    open && debouncedQuery.length >= 2 && !HTTP_URL_PATTERN.test(debouncedQuery);
-  const normalizedDebounced = debouncedQuery.toLowerCase();
-
-  const coursesQuery = useQuery({
-    queryKey: ["courses"],
-    queryFn: async () => (await api.courseList(false)) ?? [],
-    enabled: open,
-  });
-
-  const materialsQuery = useQuery({
-    queryKey: ["materials", "spotlight"],
-    queryFn: async () => (await api.materialList()) ?? [],
-    enabled: open,
-  });
-
-  const ragQuery = useQuery({
-    queryKey: ["spotlight", "rag", debouncedQuery],
-    queryFn: async () => {
-      try {
-        return (await api.ragSearch({ query: debouncedQuery, limit: 8 })) ?? [];
-      } catch {
-        return [];
-      }
-    },
-    enabled: deepSearchEnabled,
-    staleTime: 30_000,
-    retry: false,
-  });
-
-  const artifactsQuery = useQuery({
-    queryKey: ["spotlight", "artifacts"],
-    queryFn: async () => {
-      try {
-        return (await api.artifactsList()) ?? [];
-      } catch {
-        return [];
-      }
-    },
-    enabled: deepSearchEnabled,
-    staleTime: 60_000,
-    retry: false,
-  });
-
-  const mistakesQuery = useQuery({
-    queryKey: ["spotlight", "mistakes"],
-    queryFn: async () => {
-      try {
-        return (await api.mistakesList()) ?? [];
-      } catch {
-        return [];
-      }
-    },
-    enabled: deepSearchEnabled,
-    staleTime: 60_000,
-    retry: false,
-  });
-
-  const skillsQuery = useQuery({
-    queryKey: ["spotlight", "skills"],
-    queryFn: async () => {
-      try {
-        return (await api.skillList()) ?? [];
-      } catch {
-        return [];
-      }
-    },
-    enabled: deepSearchEnabled,
-    staleTime: 60_000,
-    retry: false,
-  });
-
-  const allCourses = useMemo<Course[]>(() => {
-    const fetched = coursesQuery.data ?? [];
-    return fetched.filter((c) => !c.isImplicit);
-  }, [coursesQuery.data]);
-
-  const allMaterials = useMemo<Material[]>(() => {
-    if (!open) return [];
-    const byId = new Map<string, Material>();
-    for (const m of materialsQuery.data ?? []) {
-      byId.set(m.id, m);
-    }
-    const cachedEntries = qc.getQueriesData<Material[]>({ queryKey: ["materials"] });
-    for (const [, list] of cachedEntries) {
-      if (Array.isArray(list)) {
-        for (const m of list) {
-          if (m && typeof m.id === "string" && !byId.has(m.id)) {
-            byId.set(m.id, m);
-          }
-        }
-      }
-    }
-    return [...byId.values()];
-  }, [materialsQuery.data, open, qc]);
-
-  const ragHits = useMemo<SearchHit[]>(
-    () => (deepSearchEnabled ? (ragQuery.data ?? []) : []),
-    [deepSearchEnabled, ragQuery.data],
-  );
-
-  const matchedArtifacts = useMemo<ArtifactSummary[]>(() => {
-    if (!deepSearchEnabled) return [];
-    return (artifactsQuery.data ?? [])
-      .filter((art) => {
-        const hay = `${art.title} ${art.stage} ${art.skillId} ${art.outputType}`.toLowerCase();
-        return hay.includes(normalizedDebounced);
-      })
-      .slice(0, 6);
-  }, [artifactsQuery.data, deepSearchEnabled, normalizedDebounced]);
-
-  const matchedMistakes = useMemo<MistakeView[]>(() => {
-    if (!deepSearchEnabled) return [];
-    return (mistakesQuery.data ?? [])
-      .filter((mistake) => {
-        const hay = `${mistake.stem} ${mistake.kpTitle ?? ""} ${mistake.notes ?? ""} ${mistake.diagnosis ?? ""} ${mistake.errorReason ?? ""} ${mistake.errorType}`.toLowerCase();
-        return hay.includes(normalizedDebounced);
-      })
-      .slice(0, 6);
-  }, [deepSearchEnabled, mistakesQuery.data, normalizedDebounced]);
+  const isTypedHttpUrl = Boolean(pastedUrl(trimmedQuery));
+  const search = useLearningSearch({ query, enabled: open && !composing });
+  const { results, deep: deepSearchEnabled } = search;
+  const skillsQuery = useSkillCatalog(deepSearchEnabled);
 
   const matchedSkills = useMemo<SkillView[]>(() => {
     if (!deepSearchEnabled) return [];
@@ -349,12 +227,16 @@ export function SpotlightCommandPalette({
         const names = Object.values(skill.name ?? {}).join(" ");
         const descs = Object.values(skill.description ?? {}).join(" ");
         const hay = `${skill.id} ${skill.stage} ${names} ${descs}`.toLowerCase();
-        return hay.includes(normalizedDebounced);
+        return hay.includes(normalizedQuery);
       })
       .slice(0, 6);
-  }, [deepSearchEnabled, normalizedDebounced, skillsQuery.data]);
+  }, [deepSearchEnabled, normalizedQuery, skillsQuery.data]);
 
-  const isDeepSearching = deepSearchEnabled && ragQuery.isFetching;
+  const isDeepSearching = search.searching || (deepSearchEnabled && skillsQuery.isFetching);
+  const failedSources = [
+    ...search.failedSources,
+    ...(deepSearchEnabled && skillsQuery.isError && !skillsQuery.isFetching ? [skillsQuery] : []),
+  ];
 
   const launchQuickClip = useCallback(
     (prefillUrl?: string) => {
@@ -480,7 +362,7 @@ export function SpotlightCommandPalette({
     );
 
     const navItems: SpotlightItem[] = ROUTE_ENTRIES.map((entry) => {
-      const label = t(`nav.${entry.key}`);
+      const label = t("labelKey" in entry ? entry.labelKey : `nav.${entry.key}`);
       return {
         id: `nav-${entry.key}`,
         testId: `spotlight-nav-${entry.key}`,
@@ -516,105 +398,16 @@ export function SpotlightCommandPalette({
       }
     }
 
-    const matchedCourses = allCourses
-      .filter((c) => matchesQuery(`${c.title} ${c.description ?? ""}`))
-      .slice(0, normalizedQuery ? 8 : 4);
-
-    for (const course of matchedCourses) {
+    for (const item of results) {
+      const [group, icon] = resultKinds[item.kind];
+      const id = item.kind + "-" + item.id;
       result.push({
-        id: `course-${course.id}`,
-        testId: `spotlight-course-${course.id}`,
-        group: "courses",
-        label: course.title,
-        subtitle: t("courses.materialCount", { count: course.materialCount }),
-        keywords: course.title,
-        icon: BookOpen,
+        id, group, icon, testId: "spotlight-" + id,
+        label: item.title, subtitle: item.subtitle ?? undefined, snippet: item.snippet,
+        keywords: item.title,
         onSelect: () => {
           setOpen(false);
-          navigate(`/courses/${course.id}`);
-        },
-      });
-    }
-
-    const matchedMaterials = allMaterials
-      .filter((m) => matchesQuery(`${m.title} ${m.kind} ${m.filePath}`))
-      .slice(0, normalizedQuery ? 10 : 5);
-
-    for (const mat of matchedMaterials) {
-      result.push({
-        id: `material-${mat.id}`,
-        testId: `spotlight-material-${mat.id}`,
-        group: "materials",
-        label: mat.title,
-        subtitle: `${mat.kind.toUpperCase()} · ${t("common.pages", { count: mat.pageCount })}`,
-        keywords: `${mat.title} ${mat.kind}`,
-        icon: FileText,
-        onSelect: () => {
-          setOpen(false);
-          navigate(`/reader/${mat.id}`);
-        },
-      });
-    }
-
-    for (const hit of ragHits) {
-      const pageStart = Math.max(1, hit.pageStart || 1);
-      const pageEnd = Math.max(pageStart, hit.pageEnd || pageStart);
-      const pageLabel =
-        pageEnd > pageStart
-          ? t("spotlight.rag.pageRangeBadge", { start: pageStart, end: pageEnd })
-          : t("spotlight.rag.pageBadge", { page: pageStart });
-      const titleLabel =
-        hit.sectionTitle && hit.sectionTitle !== hit.materialTitle
-          ? `${hit.materialTitle} · ${hit.sectionTitle}`
-          : hit.materialTitle;
-      result.push({
-        id: `rag-${hit.chunkId}`,
-        testId: `spotlight-rag-${hit.chunkId}`,
-        group: "rag",
-        label: titleLabel,
-        snippet: hit.snippet,
-        subtitle: pageLabel,
-        keywords: `${hit.materialTitle} ${hit.sectionTitle} ${hit.snippet}`,
-        icon: Sparkles,
-        onSelect: () => {
-          setOpen(false);
-          navigate(
-            `/reader/${hit.materialId}?page=${pageStart}&chunkId=${encodeURIComponent(hit.chunkId)}`,
-          );
-        },
-      });
-    }
-
-    for (const art of matchedArtifacts) {
-      result.push({
-        id: `artifact-${art.id}`,
-        testId: `spotlight-artifact-${art.id}`,
-        group: "artifacts",
-        label: art.title,
-        subtitle: `${art.stage} · ${art.outputType}`,
-        keywords: art.title,
-        icon: BookOpenCheck,
-        onSelect: () => {
-          setOpen(false);
-          navigate(`/artifacts/${art.id}`);
-        },
-      });
-    }
-
-    for (const mistake of matchedMistakes) {
-      const label = mistake.stem.trim() || mistake.kpTitle || mistake.id;
-      const subtitle = [mistake.kpTitle, mistake.errorType].filter(Boolean).join(" · ");
-      result.push({
-        id: `mistake-${mistake.id}`,
-        testId: `spotlight-mistake-${mistake.id}`,
-        group: "mistakes",
-        label,
-        subtitle: subtitle || undefined,
-        keywords: label,
-        icon: AlertTriangle,
-        onSelect: () => {
-          setOpen(false);
-          navigate(`/courses/${mistake.courseId}?tab=mistakes`);
+          navigate(item.to);
         },
       });
     }
@@ -639,19 +432,15 @@ export function SpotlightCommandPalette({
 
     return result;
   }, [
-    allCourses,
-    allMaterials,
+    results,
     handleTogglePolarity,
     i18n.language,
     isTypedHttpUrl,
     launchQuickClip,
-    matchedArtifacts,
-    matchedMistakes,
     matchedSkills,
     navigate,
     normalizedQuery,
     openTaskDrawer,
-    ragHits,
     setOpen,
     t,
     trimmedQuery,
@@ -659,8 +448,12 @@ export function SpotlightCommandPalette({
     uiStyle.widgetStyle,
   ]);
 
-  const safeActiveIndex =
-    items.length === 0 ? -1 : Math.min(activeIndex, items.length - 1);
+  // Results arrive independently. Keep the chosen destination when a group is inserted above it.
+  const safeActiveIndex = items.length ? Math.max(0, items.findIndex(item => item.id === activeId)) : -1;
+  const selectedId = items[safeActiveIndex]?.id;
+  useEffect(() => {
+    if (open) selectedRef.current?.scrollIntoView({ block: "nearest" });
+  }, [open, selectedId, safeActiveIndex, trimmedQuery]);
 
   const groupedSections = useMemo(() => {
     const sections: Array<{
@@ -668,7 +461,8 @@ export function SpotlightCommandPalette({
       entries: Array<{ item: SpotlightItem; flatIndex: number }>;
     }> = [];
 
-    for (const group of GROUP_ORDER) {
+    // Use exactly the same order for keyboard navigation and the visible groups.
+    for (const group of new Set(items.map(item => item.group))) {
       const entries: Array<{ item: SpotlightItem; flatIndex: number }> = [];
       items.forEach((item, idx) => {
         if (item.group === group) {
@@ -683,23 +477,26 @@ export function SpotlightCommandPalette({
   }, [items]);
 
   const handleDialogKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>) => {
+    if (event.defaultPrevented || composing || isImeComposing(event.nativeEvent)) return;
+    if (event.key === "Tab") {
+      event.preventDefault();
+      const controls = [inputRef.current, closeRef.current, retryRef.current].filter(Boolean);
+      const current = controls.findIndex(control => event.target === control);
+      controls[(current + (event.shiftKey ? -1 : 1) + controls.length) % controls.length]?.focus();
+      return;
+    }
     if (event.key === "Escape") {
       event.preventDefault();
       event.stopPropagation();
       setOpen(false);
       return;
     }
-    if (event.key === "ArrowDown") {
+    if (event.target !== inputRef.current && event.target !== event.currentTarget) return;
+    if (event.key === "ArrowDown" || event.key === "ArrowUp") {
       event.preventDefault();
       if (items.length > 0) {
-        setActiveIndex((prev) => (prev + 1) % items.length);
-      }
-      return;
-    }
-    if (event.key === "ArrowUp") {
-      event.preventDefault();
-      if (items.length > 0) {
-        setActiveIndex((prev) => (prev - 1 + items.length) % items.length);
+        const step = event.key === "ArrowDown" ? 1 : -1;
+        setActiveId(items[(safeActiveIndex + step + items.length) % items.length].id);
       }
       return;
     }
@@ -741,17 +538,25 @@ export function SpotlightCommandPalette({
           <input
             ref={inputRef}
             type="text"
+            role="combobox"
+            aria-expanded="true"
+            aria-controls={listId}
+            aria-activedescendant={selectedId ? `${listId}-${safeActiveIndex}` : undefined}
+            aria-autocomplete="list"
             value={query}
             data-testid="spotlight-search-input"
             aria-label={t("spotlight.dialogLabel")}
             placeholder={t("spotlight.inputPlaceholder")}
+            onCompositionStart={() => setComposing(true)}
+            onCompositionEnd={() => setComposing(false)}
             onChange={(event) => {
               setQuery(event.target.value);
-              setActiveIndex(0);
+              setActiveId(null);
             }}
             className="min-w-0 flex-1 bg-transparent text-sm text-foreground placeholder:text-muted-foreground focus:outline-none"
           />
           <button
+            ref={closeRef}
             type="button"
             aria-label={t("common.close")}
             data-testid="spotlight-close-btn"
@@ -764,6 +569,8 @@ export function SpotlightCommandPalette({
 
         <div
           role="listbox"
+          id={listId}
+          aria-busy={isDeepSearching}
           aria-label={t("spotlight.dialogLabel")}
           data-testid="spotlight-results"
           className="ks-scroll-stable min-h-0 flex-1 space-y-3 overflow-y-auto p-3"
@@ -773,7 +580,7 @@ export function SpotlightCommandPalette({
               data-testid="spotlight-empty"
               className="py-10 text-center text-xs text-muted-foreground"
             >
-              {isDeepSearching ? t("spotlight.rag.searching") : t("spotlight.empty")}
+              {isDeepSearching ? t("spotlight.rag.searching") : failedSources.length ? null : t("spotlight.empty")}
             </div>
           ) : (
             groupedSections.map(({ group, entries }) => (
@@ -792,11 +599,14 @@ export function SpotlightCommandPalette({
                   return (
                     <button
                       key={item.id}
+                      id={`${listId}-${flatIndex}`}
+                      ref={isActive ? selectedRef : undefined}
+                      tabIndex={-1}
                       type="button"
                       role="option"
                       aria-selected={isActive}
                       data-testid={item.testId}
-                      onMouseEnter={() => setActiveIndex(flatIndex)}
+                      onMouseMove={() => setActiveId(item.id)}
                       onClick={() => item.onSelect()}
                       className={cn(
                         "flex w-full min-w-0 items-center justify-between gap-3 rounded-xl border px-3 py-2 text-left text-xs transition-colors",
@@ -818,18 +628,23 @@ export function SpotlightCommandPalette({
                         </span>
                         {item.snippet ? (
                           <span className="min-w-0 flex-1">
-                            <span className="block truncate font-medium">{item.label}</span>
-                            <span className="mt-0.5 line-clamp-2 block text-[11px] font-normal text-muted-foreground">
-                              <Suspense fallback={item.snippet}><DocExcerpt text={item.snippet} /></Suspense>
+                            <span className="block truncate font-medium"><StudyLabel text={item.label} /></span>
+                            <span className="mt-0.5 line-clamp-2 text-xs font-normal text-muted-foreground">
+                              <SearchSnippet text={item.snippet} query={trimmedQuery} />
                             </span>
                           </span>
                         ) : (
-                          <span className="truncate font-medium">{item.label}</span>
+                          <span className="truncate font-medium">
+                            {item.group === "mistakes" || item.group === "artifacts"
+                              ? <StudyLabel text={item.label} /> : item.label}
+                          </span>
                         )}
                       </span>
                       <span className="flex shrink-0 items-center gap-2 text-[11px] text-muted-foreground">
                         {item.subtitle && (
-                          <span className="max-w-44 truncate">{item.subtitle}</span>
+                          <span className="max-w-44 truncate">
+                            {item.group === "mistakes" ? <StudyLabel text={item.subtitle} /> : item.subtitle}
+                          </span>
                         )}
                         {isActive && <CornerDownLeft className="size-3 text-primary" />}
                       </span>
@@ -841,6 +656,22 @@ export function SpotlightCommandPalette({
           )}
         </div>
 
+        {failedSources.length > 0 && (
+          <div role="status" className="flex items-center justify-between gap-2 border-t px-4 py-2 text-xs">
+            <span>{t("spotlight.partialError")}</span>
+            <button
+              ref={retryRef}
+              type="button"
+              className="shrink-0 font-medium text-primary-text hover:underline"
+              onClick={() => {
+                inputRef.current?.focus();
+                for (const source of failedSources) void source.refetch();
+              }}
+            >
+              {t("common.retry")}
+            </button>
+          </div>
+        )}
         <div className="flex items-center justify-between gap-2 border-t border-border/60 px-4 py-2 text-[11px] text-muted-foreground">
           <span className="truncate">
             {trimmedQuery.length < 2 && !isTypedHttpUrl

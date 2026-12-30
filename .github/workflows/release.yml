@@ -106,7 +106,7 @@ jobs:
             TAG_NAME="v${RAW_VER}"
           fi
 
-          if ! [[ "$RAW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+          if ! [[ "$RAW_VER" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
             echo "Invalid semantic version derived from tag '$TAG_NAME': '$RAW_VER'" >&2
             exit 1
           fi
@@ -355,42 +355,48 @@ jobs:
         env:
           WINDOWS_CODESIGN_PFX: ${{ secrets.WINDOWS_CODESIGN_PFX }}
           WINDOWS_CODESIGN_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_PASSWORD }}
+          REQUIRE_SIGNING: ${{ vars.KNOWSTAR_REQUIRE_SIGNING }}
         run: |
           if (-not $env:WINDOWS_CODESIGN_PFX) {
+            if ($env:REQUIRE_SIGNING -eq 'true') {
+              throw "Signed release required. Configure WINDOWS_CODESIGN_PFX before publishing."
+            }
             Write-Host "WINDOWS_CODESIGN_PFX not set; skipping Windows Authenticode signing"
             exit 0
           }
           $pfxPath = Join-Path $env:RUNNER_TEMP "codesign.pfx"
           [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:WINDOWS_CODESIGN_PFX))
-          $signtool = Get-ChildItem "C:\Program Files (x86)\Windows Kits\10\bin\*\x64\signtool.exe" | Sort-Object FullName -Descending | Select-Object -First 1
-          if (-not $signtool) {
-            throw "signtool.exe not found under Windows Kits 10"
-          }
-          $signArgs = @("sign", "/f", $pfxPath)
-          if ($env:WINDOWS_CODESIGN_PASSWORD) {
-            $signArgs += @("/p", $env:WINDOWS_CODESIGN_PASSWORD)
-          }
-          $signArgs += @("/fd", "SHA256", "/tr", "http://timestamp.digicert.com", "/td", "SHA256", "%1")
-          $signConf = Join-Path $env:RUNNER_TEMP "tauri.winsign.conf.json"
-          $cfg = @{
-            bundle = @{
-              windows = @{
-                signCommand = @{
-                  cmd = $signtool.FullName
-                  args = $signArgs
-                }
-              }
+          try {
+            $import = @{FilePath=$pfxPath; CertStoreLocation='Cert:\CurrentUser\My'}
+            if ($env:WINDOWS_CODESIGN_PASSWORD) {
+              $import.Password = ConvertTo-SecureString $env:WINDOWS_CODESIGN_PASSWORD -AsPlainText -Force
             }
+            $imported = @(Import-PfxCertificate @import -ErrorAction Stop)
+          } finally {
+            Remove-Item -LiteralPath $pfxPath -Force -ErrorAction SilentlyContinue
           }
+          $signers = @(Get-ChildItem Cert:\CurrentUser\My -CodeSigningCert | Where-Object {
+            $_.Thumbprint -in $imported.Thumbprint -and $_.HasPrivateKey -and
+            $_.NotBefore -le (Get-Date) -and $_.NotAfter -gt (Get-Date)
+          })
+          if ($signers.Count -ne 1) { throw "Expected one valid code signing identity." }
+          $thumb = $signers[0].Thumbprint
+          "thumbprint=$thumb" >> $env:GITHUB_OUTPUT
+          $signConf = Join-Path $env:RUNNER_TEMP "tauri.winsign.conf.json"
+          $cfg = @{ bundle = @{ windows = @{
+            certificateThumbprint = $thumb
+            digestAlgorithm = "sha256"
+            timestampUrl = "http://timestamp.digicert.com"
+            tsp = $true
+          } } }
           [IO.File]::WriteAllText($signConf, ($cfg | ConvertTo-Json -Depth 6))
-          "config_path=$signConf" | Out-File -FilePath $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "config_path=$signConf" >> $env:GITHUB_OUTPUT
 
       - name: Configure conditional Tauri updater & signing env
         id: updater_config
         shell: bash
         env:
-          RAW_TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          RAW_TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          HAS_UPDATER_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
           TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY || vars.TAURI_UPDATER_PUBKEY }}
           RAW_APPLE_SIGNING_IDENTITY: ${{ secrets.MACOS_CODESIGN_IDENTITY }}
           RAW_APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -398,7 +404,14 @@ jobs:
           RAW_APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           WIN_SIGN_CONF: ${{ steps.windows_sign_config.outputs.config_path }}
           BUNDLE_VARIANT: ${{ matrix.variant }}
+          REQUIRE_SIGNING: ${{ vars.KNOWSTAR_REQUIRE_SIGNING }}
         run: |
+          if [[ "$BUNDLE_VARIANT" == lite && ( "$REQUIRE_SIGNING" == true || "$HAS_UPDATER_KEY" == true || -n "$TAURI_UPDATER_PUBKEY" ) ]]; then
+            if [[ "$HAS_UPDATER_KEY" != true || -z "$TAURI_UPDATER_PUBKEY" ]]; then
+              echo "Both updater signing keys must be configured. Keeping the release in draft." >&2
+              exit 1
+            fi
+          fi
           # Only export optional signing/notarization env vars when non-empty.
           # Passing empty strings (e.g. APPLE_SIGNING_IDENTITY="") causes tauri-bundler
           # to run `codesign --sign ""` on macOS and fail with keychain item not found.
@@ -406,8 +419,6 @@ jobs:
             const fs = require("fs");
             const crypto = require("crypto");
             const mappings = [
-              ["RAW_TAURI_SIGNING_PRIVATE_KEY", "TAURI_SIGNING_PRIVATE_KEY"],
-              ["RAW_TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "TAURI_SIGNING_PRIVATE_KEY_PASSWORD"],
               ["RAW_APPLE_SIGNING_IDENTITY", "APPLE_SIGNING_IDENTITY"],
               ["RAW_APPLE_ID", "APPLE_ID"],
               ["RAW_APPLE_PASSWORD", "APPLE_PASSWORD"],
@@ -437,18 +448,23 @@ jobs:
           if [ -n "${WIN_SIGN_CONF:-}" ]; then
             BASE_ARGS="$BASE_ARGS --config $WIN_SIGN_CONF"
           fi
-          if [ "$BUNDLE_VARIANT" = "lite" ] && [ -n "${RAW_TAURI_SIGNING_PRIVATE_KEY:-}" ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
+          if [ "$BUNDLE_VARIANT" = "lite" ] && [ "$HAS_UPDATER_KEY" = true ] && [ -n "${TAURI_UPDATER_PUBKEY:-}" ]; then
             UPDATER_CONF="$RUNNER_TEMP/tauri.updater.conf.json"
             node -e '
               const fs = require("fs");
               const endpoints = [];
-              if (process.env.UPDATER_PRIMARY_URL) endpoints.push(process.env.UPDATER_PRIMARY_URL);
+              const primary = process.env.UPDATER_PRIMARY_URL?.trim();
+              if (primary) {
+                if (new URL(primary).protocol !== "https:") throw Error("Updater requires HTTPS");
+                endpoints.push(primary);
+              }
               endpoints.push(process.env.UPDATER_FALLBACK_URL);
               const cfg = {
                 bundle: { createUpdaterArtifacts: true },
                 plugins: {
                   updater: {
-                    pubkey: process.env.TAURI_UPDATER_PUBKEY,
+                    pubkey: process.env.TAURI_UPDATER_PUBKEY.trim(),
+                    requireSignedVersion: true,
                     endpoints,
                   },
                 },
@@ -467,11 +483,14 @@ jobs:
         uses: tauri-apps/tauri-action@v1
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
         with:
           projectPath: apps/desktop
           args: ${{ steps.updater_config.outputs.args }}
-          uploadUpdaterJson: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' && (secrets.TAURI_SIGNING_PUBLIC_KEY != '' || vars.TAURI_UPDATER_PUBKEY != '') }}
-          updaterJsonPreferNsis: true
+          # Merge Lite artifacts once after the platform matrix has completed.
+          uploadUpdaterJson: false
+          uploadUpdaterSignatures: true
           tagName: ${{ needs.prepare.outputs.tag_name }}
           releaseName: "智星 KnowStar ${{ needs.prepare.outputs.tag_name }}"
           releaseBody: "See the assets below to download and install KnowStar."
@@ -494,6 +513,23 @@ jobs:
           set -euo pipefail
           # shellcheck disable=SC2086
           pnpm --dir apps/desktop tauri build $TAURI_ARGS
+
+      - name: Verify Windows executable and installer signatures before publication
+        if: runner.os == 'Windows' && steps.windows_sign_config.outputs.config_path != ''
+        shell: pwsh
+        run: |
+          $release = if (Test-Path "target/release/bundle/nsis") { "target/release" } else { "apps/desktop/src-tauri/target/release" }
+          $installers = @(Get-ChildItem -LiteralPath "$release/bundle/nsis" -File -Filter '*-setup.exe')
+          if ($installers.Count -ne 1) { throw "Expected exactly one Windows installer." }
+          $exe = Get-Item -LiteralPath "$release/knowstar.exe" -ErrorAction Stop
+          $app = Get-AuthenticodeSignature -LiteralPath $exe.FullName
+          $setup = Get-AuthenticodeSignature -LiteralPath $installers[0].FullName
+          $thumb = "${{ steps.windows_sign_config.outputs.thumbprint }}"
+          if ($app.Status -ne 'Valid' -or $setup.Status -ne 'Valid' -or
+              -not $app.TimeStamperCertificate -or -not $setup.TimeStamperCertificate -or
+              $app.SignerCertificate.Thumbprint -ne $thumb -or $setup.SignerCertificate.Thumbprint -ne $thumb) {
+            throw "Invalid or mismatched Windows signatures. Keeping release in draft."
+          }
 
       - name: Rename and upload Full offline installer assets
         if: matrix.variant == 'full'
@@ -547,6 +583,8 @@ jobs:
         if: always() && runner.os == 'Windows'
         shell: pwsh
         run: |
+          $thumb = "${{ steps.windows_sign_config.outputs.thumbprint }}"
+          if ($thumb -match '^[0-9A-F]{40}$') { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumb" -DeleteKey }
           Remove-Item (Join-Path $env:RUNNER_TEMP "codesign.pfx") -Force -ErrorAction SilentlyContinue
           Remove-Item (Join-Path $env:RUNNER_TEMP "tauri.winsign.conf.json") -Force -ErrorAction SilentlyContinue
 
@@ -581,6 +619,8 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG_NAME: ${{ needs.prepare.outputs.tag_name }}
           BUNDLE_MODE: ${{ needs.prepare.outputs.bundle_mode }}
+          SIGNED_UPDATER: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY != '' }}
+          TAURI_UPDATER_PUBKEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY || vars.TAURI_UPDATER_PUBKEY }}
         run: |
           set -euo pipefail
 
@@ -615,6 +655,18 @@ jobs:
             done
           done
 
+          MAKE_LATEST=false
+          if [[ "$BUNDLE_MODE" != full && "$SIGNED_UPDATER" == true ]]; then
+            sudo apt-get update
+            sudo apt-get install -y minisign
+            python3 scripts/build_update_manifest.py "$ASSETS_DIR" "$TAG_NAME"
+            gh release upload "$TAG_NAME" "$ASSETS_DIR/latest.json" --clobber
+            MAKE_LATEST=true
+          elif [[ -e "$ASSETS_DIR/latest.json" ]]; then
+            echo "Unexpected updater index left in the draft." >&2
+            exit 1
+          fi
+
           # Generate deterministic SHA-256 checksums for every uploaded release artifact
           CHECKSUMS_FILE="$RUNNER_TEMP/SHA256SUMS.txt"
           : > "$CHECKSUMS_FILE"
@@ -640,6 +692,12 @@ jobs:
           fi
           echo >> "$NOTES"
           echo "### 下载安装包" >> "$NOTES"
+          if [[ "$MAKE_LATEST" == true ]]; then
+            echo '从较早的手动更新版升级时，请先备份学习数据，再手动安装一次同架构 Lite 版。此后 Lite 可在应用内校验更新签名并安装。Full 继续手动更新。' >> "$NOTES"
+          fi
+          if [[ "${{ secrets.WINDOWS_CODESIGN_PFX != '' }}" != true ]]; then
+            echo 'Windows 安装包未使用 Authenticode 证书签名。请从本发布页下载，安装前核对 SHA-256。' >> "$NOTES"
+          fi
           echo >> "$NOTES"
           if [[ "$BUNDLE_MODE" != full ]]; then
             echo '- **轻量版 Lite** 按需下载 bge-m3 向量模型与 Pandoc、Typst 导出工具，首次下载需要联网。' >> "$NOTES"
@@ -661,7 +719,7 @@ jobs:
 
           gh release edit "$TAG_NAME" \
             --draft=false \
-            --latest \
+            --latest="$MAKE_LATEST" \
             --title "智星 KnowStar ${TAG_NAME}" \
             --notes-file "$RUNNER_TEMP/release_notes.md"
 
